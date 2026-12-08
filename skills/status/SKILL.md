@@ -1,4 +1,5 @@
 ---
+name: status
 description: Read a verification's status and result on exactory. Use when the user asks what came back for a submitted paper or wants to follow a verification.
 ---
 

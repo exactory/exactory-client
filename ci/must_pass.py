@@ -68,9 +68,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 # The modules that compare with frozen values or pin a fixture, a version or a release file.
-ALWAYS = ("test_capacity_packet_inventory", "test_capture_classes", "test_codex", "test_incident_ledger",
-          "test_installed_runtime_readers", "test_manifest", "test_packet_call_rows", "test_release_records",
-          "test_research_guidance", "test_review_request_parity", "test_series_code_reach")
+ALWAYS = ("test_antigravity", "test_capacity_packet_inventory", "test_capture_classes", "test_codex",
+          "test_incident_ledger", "test_installed_runtime_readers", "test_manifest", "test_packet_call_rows",
+          "test_release_records", "test_research_guidance", "test_review_request_parity", "test_series_code_reach")
 # The slow modules that pin the certificates of the harness code. The list prints them first.
 HARNESS_PINS = ("test_capacity_guard", "test_continuity_guard", "test_continuity_guard_stage3",
                 "test_capacity_guard_fixes")

@@ -335,7 +335,7 @@ def discover(payload, paths=None):
                 seen.add(root)
                 roots[root] = identity
             for key, pointer_entry in value["sessions"].items():
-                if (not isinstance(key, str) or not re.match(r"^(codex|claude):.+", key)
+                if (not isinstance(key, str) or not re.match(r"^(codex|claude|antigravity):.+", key)
                         or not isinstance(pointer_entry, dict) or set(pointer_entry) != {"generation", "target"}
                         or not isinstance(pointer_entry["generation"], str)
                         or not re.fullmatch(r"[0-9a-f]{64}", pointer_entry["generation"])):

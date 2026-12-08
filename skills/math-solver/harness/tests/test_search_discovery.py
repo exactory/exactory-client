@@ -192,3 +192,13 @@ class StopOwnershipTests(WorkspaceTest):
             self.assertEqual(controller.store.tree_path.read_bytes(), before)
         finally:
             ownership.close()
+
+    def test_session_key_accepts_antigravity_and_rejects_unknown_hosts(self):
+        from search_controller.discovery import session_key
+        for host in ("claude", "codex", "antigravity"):
+            self.assertEqual(session_key(f"{host}:session-1"), f"{host}:session-1")
+        for invalid in ("unknown:session-1", "antigravity:", "antigravity:   ", "session-1"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(SearchError) as error:
+                    session_key(invalid)
+                self.assertEqual(error.exception.code, "focus_required")

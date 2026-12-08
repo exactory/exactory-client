@@ -1,4 +1,5 @@
 ---
+name: ideate
 description: Use when a study needs candidate questions, a direction decision against the Q1 bar or an investigation plan at any stage.
 ---
 

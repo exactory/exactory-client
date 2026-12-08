@@ -1,4 +1,5 @@
 ---
+name: experiment
 description: Use when a study needs an exploratory calculation at any stage, an admitted execution, result assessment or a decision before writing.
 ---
 

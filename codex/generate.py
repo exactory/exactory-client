@@ -12,6 +12,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 UPDATE_MESSAGE = "[exactory] The Exactory plugin was updated during this session; start a new session."
+ANTIGRAVITY_TOOL_MAP = {
+    "*": "*",
+    "Bash": "run_command",
+    "exec_command": "run_command",
+    "Write": "write_file",
+    "Edit": "edit_file",
+}
 
 
 def build_hook_command(root_variable: str, script: str, event: str, argument: str = "") -> str:
@@ -23,6 +30,85 @@ def build_hook_command(root_variable: str, script: str, event: str, argument: st
         f"printf '%s\\n' {shlex.quote(UPDATE_MESSAGE)} >&2; exit {missing_exit}; }}; "
         f"exec python3 {path}" + (f" {argument}" if argument else "")
     )
+
+
+def map_antigravity_matcher(matcher: str) -> str:
+    """Translate Claude/Codex tool matchers into unique Antigravity tool names."""
+    mapped = [ANTIGRAVITY_TOOL_MAP[token] for token in matcher.split("|")]
+    return "|".join(dict.fromkeys(mapped))
+
+
+def build_antigravity_command(script: str, event: str, argument: str = "") -> str:
+    """Wrap an Antigravity plugin hook with an exit-0 update diagnostic."""
+    path = f'"./{script}"'
+    missing_stdout = (
+        json.dumps({"decision": "deny", "reason": UPDATE_MESSAGE})
+        if event == "PreToolUse"
+        else "{}"
+    )
+    suffix = f" {event} {argument}" if argument else ""
+    return (
+        f"[ -f {path} ] || {{ "
+        f"printf '%s\\n' {shlex.quote(UPDATE_MESSAGE)} >&2; "
+        f"printf '%s\\n' {shlex.quote(missing_stdout)}; exit 0; }}; "
+        f"exec python3 {path}{suffix}"
+    )
+
+
+def build_antigravity_hooks(source_hooks: dict) -> dict:
+    """Build the root hooks.json configuration consumed natively by Antigravity."""
+    group: dict[str, list[dict]] = {}
+    for event in ("PreToolUse", "PostToolUse"):
+        entries = []
+        for matcher_group in source_hooks[event]:
+            handlers = []
+            for handler in matcher_group["hooks"]:
+                script = handler["command"].rsplit("/", 1)[1].rstrip('"')
+                timeout = handler.get("timeout", 15)
+                if script == "guard_attack_files.py":
+                    timeout = max(timeout, 30)
+                handlers.append({
+                    "type": "command",
+                    "command": build_antigravity_command("antigravity/hook.py", event, script),
+                    "timeout": timeout,
+                })
+            entries.append({
+                "matcher": map_antigravity_matcher(matcher_group["matcher"]),
+                "hooks": handlers,
+            })
+        group[event] = entries
+
+    group["SessionStart"] = [{
+        "type": "command",
+        "command": build_antigravity_command("antigravity/session_start.py", "SessionStart"),
+        "timeout": 10,
+    }]
+    for matcher_group in source_hooks["SessionStart"]:
+        for handler in matcher_group["hooks"]:
+            script = handler["command"].rsplit("/", 1)[1].rstrip('"')
+            group["SessionStart"].append({
+                "type": "command",
+                "command": build_antigravity_command("antigravity/hook.py", "SessionStart", script),
+                "timeout": max(handler.get("timeout", 0), 30),
+            })
+
+    group["PreInvocation"] = [{
+        "type": "command",
+        "command": build_antigravity_command("antigravity/hook.py", "PreInvocation", "--flush-advisories"),
+        "timeout": 10,
+    }]
+
+    group["Stop"] = []
+    for matcher_group in source_hooks["Stop"]:
+        for handler in matcher_group["hooks"]:
+            script = handler["command"].rsplit("/", 1)[1].rstrip('"')
+            group["Stop"].append({
+                "type": "command",
+                "command": build_antigravity_command("antigravity/hook.py", "Stop", script),
+                "timeout": max(handler.get("timeout", 0), 30),
+            })
+
+    return {"exactory": group}
 
 
 def build_files() -> dict[Path, str]:
@@ -48,6 +134,8 @@ def build_files() -> dict[Path, str]:
                 script = handler["command"].rsplit("/", 1)[1].rstrip('"')
                 handler["command"] = build_hook_command("CLAUDE_PLUGIN_ROOT", f"hooks/{script}", event)
     files[ROOT / "hooks/hooks.json"] = json.dumps(config, indent=2) + "\n"
+    antigravity_hooks = build_antigravity_hooks(copy.deepcopy(config["hooks"]))
+    files[ROOT / "hooks.json"] = json.dumps(antigravity_hooks, indent=2) + "\n"
     for event, groups in config["hooks"].items():
         for group in groups:
             if "Write" in group.get("matcher", "") or "Edit" in group.get("matcher", ""):

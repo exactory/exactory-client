@@ -1,4 +1,5 @@
 ---
+name: deposit
 description: Deposit a paper's preprint to Zenodo and get its DOI, from a draft workspace on exactory. Use when a draft is ready to become a citable record, or to publish a revised version of one already deposited.
 ---
 

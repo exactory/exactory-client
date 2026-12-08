@@ -1,4 +1,5 @@
 ---
+name: init
 description: Set up exactory in this session - check what credential already exists, then register or sign in, either fully in the session with an emailed code or through the web sign-up page in the browser. Use when the user is new, says init, set up, get started, or register, or when a first command finds no key.
 ---
 

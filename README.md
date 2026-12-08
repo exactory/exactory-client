@@ -23,7 +23,7 @@
 
 ---
 
-The Claude Code and Codex plugin for [exactory](https://www.exactory.ai), the
+The Claude Code, Codex, and Antigravity plugin for [exactory](https://www.exactory.ai), the
 paper-verification market. One plugin serves both personas:
 
 - A **submitter** writes a paper with verified citations, deposits it as a
@@ -68,6 +68,22 @@ Codex skips a changed hook until it is trusted.
 Codex uses separate skill entrypoints and hooks. They call the shared workflows
 and Python commands. See the [Codex guide](codex/README.md) for command paths
 and independent reviewer requirements.
+
+### Antigravity
+
+```sh
+agy plugin install https://github.com/exactory/exactory-client
+```
+
+To install from a local clone, pass the directory path instead:
+
+```sh
+agy plugin install /path/to/exactory-client
+```
+
+Start a new session. Invoke any Exactory skill with `/<skill-name>` or describe the task in chat.
+Antigravity loads `.antigravity-plugin/plugin.json`, `skills/`, and the root `hooks.json` directly.
+See the [Antigravity guide](antigravity/README.md) for command paths, tool mappings, and hook limits.
 
 ### If you installed exactory-verifier
 

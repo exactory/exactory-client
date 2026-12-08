@@ -186,8 +186,9 @@ class MustPassRunTests(unittest.TestCase):
                               text=True, timeout=120)
 
     def test_two_modules_of_one_shard_run_in_one_process_and_state_left_behind_fails_the_later_one(self):
-        # Test i of the discovery belongs to shard i mod 8. test_a_leaves holds tests 0 to 7, and test_b_reads holds
-        # test 8, so shard 0 runs test_a_leaves.test_0 and then test_b_reads in one process.
+        # Test i of the discovery belongs to shard i mod 8. test_0a_leaves holds tests 0 to 7, and test_0b_reads holds
+        # test 8 (both sort before every test_<letter>* module in ALWAYS), so shard 0 runs test_0a_leaves.test_0 and
+        # then test_0b_reads in one process.
         leaves = "".join("    def test_%d(self):\n        shared_state.VALUE = 'changed'\n" % index
                          for index in range(8))
         with tempfile.TemporaryDirectory() as directory:
@@ -195,32 +196,32 @@ class MustPassRunTests(unittest.TestCase):
             copy_runner(root)
             write_tree(root, {
                 "tests/shared_state.py": "VALUE = 'initial'\n",
-                "tests/test_a_leaves.py": "import unittest\n\nimport shared_state\n\n\n"
-                                          "class LeaveTests(unittest.TestCase):\n" + leaves,
-                "tests/test_b_reads.py": "import unittest\n\nimport shared_state\n\n\n"
-                                         "class ReadTests(unittest.TestCase):\n"
-                                         "    def test_reads_initial_value(self):\n"
-                                         "        self.assertEqual(shared_state.VALUE, 'initial')\n",
+                "tests/test_0a_leaves.py": "import unittest\n\nimport shared_state\n\n\n"
+                                           "class LeaveTests(unittest.TestCase):\n" + leaves,
+                "tests/test_0b_reads.py": "import unittest\n\nimport shared_state\n\n\n"
+                                          "class ReadTests(unittest.TestCase):\n"
+                                          "    def test_reads_initial_value(self):\n"
+                                          "        self.assertEqual(shared_state.VALUE, 'initial')\n",
             })
-            alone = subprocess.run((sys.executable, "ci/unittest_shards.py", "run-modules", "tests.test_b_reads"),
+            alone = subprocess.run((sys.executable, "ci/unittest_shards.py", "run-modules", "tests.test_0b_reads"),
                                    cwd=root, capture_output=True, text=True, timeout=60)
             self.assertEqual(alone.returncode, 0, alone.stderr)
             logs = root / "logs"
-            run = self.run_command(root, "run", "--module", "test_a_leaves", "--module", "test_b_reads",
+            run = self.run_command(root, "run", "--module", "test_0a_leaves", "--module", "test_0b_reads",
                                    "--jobs", "2", "--logs", str(logs))
             self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
             report = json.loads((logs / must_pass.REPORT_FILE_NAME).read_text(encoding="utf-8"))
             groups = {group["shard_index"]: group for group in report["groups"]}
             self.assertEqual(sorted(groups), list(range(8)))
             shard = json.loads(Path(groups[0]["result"]).read_text(encoding="utf-8"))
-            self.assertEqual(shard["executed_test_ids"], ["test_a_leaves.LeaveTests.test_0",
-                                                          "test_b_reads.ReadTests.test_reads_initial_value"])
-            self.assertEqual(groups[0]["failed_tests"], ["test_b_reads.ReadTests.test_reads_initial_value"])
+            self.assertEqual(shard["executed_test_ids"], ["test_0a_leaves.LeaveTests.test_0",
+                                                          "test_0b_reads.ReadTests.test_reads_initial_value"])
+            self.assertEqual(groups[0]["failed_tests"], ["test_0b_reads.ReadTests.test_reads_initial_value"])
             self.assertEqual([index for index, group in groups.items() if group["status"] != "ok"], [0])
             self.assertEqual({row["module"]: row["status"] for row in report["module_times"]},
-                             {"test_a_leaves": "ok", "test_b_reads": "FAILED"})
+                             {"test_0a_leaves": "ok", "test_0b_reads": "FAILED"})
             self.assertEqual({row["module"]: row["tests"] for row in report["module_times"]},
-                             {"test_a_leaves": 8, "test_b_reads": 1})
+                             {"test_0a_leaves": 8, "test_0b_reads": 1})
             self.assertEqual([row[1] for row in report["test_seconds"]][:2], shard["executed_test_ids"])
             for group in report["groups"]:
                 self.assertGreater(group["processor_seconds"], 0)
