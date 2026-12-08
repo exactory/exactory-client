@@ -18,11 +18,14 @@ import urllib.request
 from pathlib import Path
 
 from integration_fixtures import build_unconfirmed_write_msg
+from tests.test_us13_math_preflight_cli import preflight_report, public_detail, public_html
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _SHA = "3f2a9c1e4b5d6a7f8091a2b3c4d5e6f708192a3b"
 _PROBLEM_ID = "656c336e-e892-4c47-80d2-a71d022f4116"
 _PROOF_ID = "1f0d5a52-6f5a-4a3e-9c9d-0d3f6f4b2a10"
+_POST_PROBLEM_REQUESTS = [("POST", "/api/v1/math-problems/preflight"), ("POST", "/api/v1/math-problems"),
+                          ("GET", f"/api/v1/math-problems/{_PROBLEM_ID}"), ("GET", f"/math/{_PROBLEM_ID}")]
 # The reason the link checks give for a control character, an invisible character, or an
 # unpaired surrogate. The tests build those characters with chr(), so no source line holds one.
 _NON_TEXT_REASON = "a control character, an invisible character, or an unpaired surrogate"
@@ -69,7 +72,7 @@ class _MathCliTestCase(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.scratch_dir)
 
-        saved = {key: os.environ.get(key) for key in ("EXACTORY_API_KEY", "EXACTORY_API_URL")}
+        saved = {key: os.environ.get(key) for key in ("EXACTORY_API_KEY", "EXACTORY_API_URL", "XDG_STATE_HOME")}
 
         def restore_env() -> None:
             for key, value in saved.items():
@@ -81,6 +84,7 @@ class _MathCliTestCase(unittest.TestCase):
         self.addCleanup(restore_env)
         os.environ["EXACTORY_API_KEY"] = "test-key"
         os.environ["EXACTORY_API_URL"] = "https://api.test"
+        os.environ["XDG_STATE_HOME"] = str(self.scratch_dir / "state")
 
         self.sent: list[urllib.request.Request] = []
         self.me = {"displayName": "Ada", "orcidId": None}
@@ -92,7 +96,18 @@ class _MathCliTestCase(unittest.TestCase):
             path = urllib.parse.urlparse(request.full_url).path
             if (request.get_method(), path) == ("GET", "/api/v1/me"):
                 return _FakeResponse(json.dumps(self.me).encode(), 200)
-            status, body = self.answers.get((request.get_method(), path), (200, {}))
+            if (request.get_method(), path) == ("POST", "/api/v1/math-problems/preflight"):
+                self.problem_body = json.loads(request.data)
+                return _FakeResponse(json.dumps(preflight_report(self.problem_body)).encode(), 200)
+            default = (200, {})
+            if hasattr(self, "problem_body"):
+                if (request.get_method(), path) == ("POST", "/api/v1/math-problems"):
+                    default = (201, {"id": _PROBLEM_ID})
+                elif (request.get_method(), path) == ("GET", f"/api/v1/math-problems/{_PROBLEM_ID}"):
+                    default = (200, public_detail(self.problem_body))
+                elif (request.get_method(), path) == ("GET", f"/math/{_PROBLEM_ID}"):
+                    return _FakeResponse(public_html(self.problem_body).encode(), 200)
+            status, body = self.answers.get((request.get_method(), path), default)
             if status >= 400:
                 raise urllib.error.HTTPError(request.full_url, status, "refused", {}, io.BytesIO(json.dumps(body).encode()))
             return _FakeResponse(json.dumps(body).encode(), status)
@@ -247,7 +262,7 @@ class TestPostProblem(_MathCliTestCase):
         self.answers[("POST", "/api/v1/math-problems")] = (201, {"id": _PROBLEM_ID})
         self.run_cli(self.build_post_problem_argv(
             "--paper", "2609.92001", "--github-link", "https://github.com/o/r/issues/1", "Tracking issue"))
-        self.assertEqual(self.list_sent_requests(), [("POST", "/api/v1/math-problems")])
+        self.assertEqual(self.list_sent_requests(), _POST_PROBLEM_REQUESTS)
         self.assertEqual(self.read_sent_body("POST", "/api/v1/math-problems"), {
             "title": "Dittert conjecture for n = 7",
             "area": "math.CO",
@@ -325,7 +340,7 @@ class TestPostProblemChangesIfResolved(_MathCliTestCase):
                 self.assertEqual(stderr_text, _cli._CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG + "\n")
                 self.assertIn("is posted under the id of the answer above", stderr_text)
                 self.assertIn("Do not post the problem again.", stderr_text)
-                self.assertEqual(self.list_sent_requests(), [("POST", "/api/v1/math-problems")])
+                self.assertEqual(self.list_sent_requests(), _POST_PROBLEM_REQUESTS[:2])
 
     def test_the_length_after_the_trim_in_utf16_units_is_checked_before_any_request(self) -> None:
         self.answers[("POST", "/api/v1/math-problems")] = (201, {"id": _PROBLEM_ID})
@@ -339,7 +354,7 @@ class TestPostProblemChangesIfResolved(_MathCliTestCase):
                     self.answers[("POST", "/api/v1/math-problems")] = (201, {"id": _PROBLEM_ID,
                                                                             "changesIfResolved": text})
                     self.run_cli(argv)
-                    self.assertEqual(self.list_sent_requests(), [("POST", "/api/v1/math-problems")])
+                    self.assertEqual(self.list_sent_requests(), _POST_PROBLEM_REQUESTS)
                 else:
                     _, stderr_text = self.run_cli(argv, expected_exit_code=1)
                     self.assertTrue(stderr_text.startswith("The text of what a resolution would change is "))
@@ -561,7 +576,7 @@ class TestPostProblemInputs(_MathCliTestCase):
                     argv[argv.index(flag) + 1] = "x" * length
                     if is_accepted:
                         self.run_cli(argv)
-                        self.assertEqual(self.list_sent_requests(), [("POST", "/api/v1/math-problems")])
+                        self.assertEqual(self.list_sent_requests(), _POST_PROBLEM_REQUESTS)
                     else:
                         self.run_cli(argv, expected_exit_code=1)
                         self.assertEqual(self.sent, [])
@@ -2346,7 +2361,7 @@ class TestAsciiDigitsInIdentifierPatterns(_MathCliTestCase):
             with self.subTest(locator=locator):
                 self.sent.clear()
                 self.run_cli(self.build_post_problem_argv_with_locator(locator))
-                self.assertEqual(self.list_sent_requests(), [("POST", "/api/v1/math-problems")])
+                self.assertEqual(self.list_sent_requests(), _POST_PROBLEM_REQUESTS)
 
     def test_a_locator_with_digits_of_another_script_is_refused_before_any_request(self) -> None:
         arabic_three, fullwidth_two = chr(0x663), chr(0xFF12)
@@ -2430,7 +2445,8 @@ class TestGithubContextParsedPaths(_MathCliTestCase):
                 with self.subTest(command=command[0], url=url):
                     self.sent.clear()
                     self.run_cli(command)
-                    body = json.loads(self.sent[-1].data)
+                    body = (self.read_sent_body("POST", "/api/v1/math-problems") if command[0] == "post-problem"
+                            else json.loads(self.sent[-1].data))
                     self.assertEqual(body["githubLinks"][0]["url"] if command[0] == "post-problem" else body["url"], url)
 
 
