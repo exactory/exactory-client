@@ -162,7 +162,7 @@ jobs:
               python3 -m py_compile "$file"
             fi
           done
-          python3 -m compileall -q ci hooks codex research_harness tests skills/math-solver/harness
+          python3 -m compileall -q antigravity ci hooks codex research_harness tests skills/math-solver/harness
       - name: Check Codex entrypoints and hook registrations
         run: python3 codex/generate.py --check
       - name: Measure Codex adapter coverage, including hook subprocesses

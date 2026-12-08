@@ -15,7 +15,7 @@ from .storage import canonical_bytes, safe_path, _strict_json
 def session_key(value):
     s.text(value)
     host, separator, identity = value.partition(":")
-    s.require(host in {"codex", "claude"} and separator and identity.strip(),
+    s.require(host in {"codex", "claude", "antigravity"} and separator and identity.strip(),
               "A host-qualified session identity is required", "focus_required")
     return value
 

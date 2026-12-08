@@ -135,7 +135,7 @@ class ResearchGuidanceTests(unittest.TestCase):
         self.assertIn("Neither a policy migration nor a limited delivery requires all old cycles to be executed again.", workflow)
 
     def test_release_manifests_and_notes_describe_the_same_final_version(self):
-        for relative in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+        for relative in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".antigravity-plugin/plugin.json"):
             self.assertEqual(json.loads((PLUGIN / relative).read_text())["version"], "0.93.0")
         self.assertTrue((PLUGIN / "docs/releases/0.93.0.md").is_file())
 

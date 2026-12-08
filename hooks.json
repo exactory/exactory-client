@@ -1,0 +1,104 @@
+{
+  "exactory": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\": \"deny\", \"reason\": \"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PreToolUse guard_attack_files.py",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\": \"deny\", \"reason\": \"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PreToolUse guard_experiment_exec.py",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\": \"deny\", \"reason\": \"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PreToolUse enforce_decision_log.py",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\": \"deny\", \"reason\": \"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PreToolUse enforce_unit_flow.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PostToolUse check_references_edit.py",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PostToolUse record_paper_authorship.py",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PostToolUse record_attack_activity.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "[ -f \"./antigravity/session_start.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/session_start.py\"",
+        "timeout": 10
+      },
+      {
+        "type": "command",
+        "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" SessionStart resume_attack.py",
+        "timeout": 30
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" PreInvocation --flush-advisories",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" Stop continue_autopilot.py",
+        "timeout": 30
+      },
+      {
+        "type": "command",
+        "command": "[ -f \"./antigravity/hook.py\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec python3 \"./antigravity/hook.py\" Stop continue_attack.py",
+        "timeout": 30
+      }
+    ]
+  }
+}

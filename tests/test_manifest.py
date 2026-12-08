@@ -92,6 +92,7 @@ class TestSkillLayout(unittest.TestCase):
                 lines = (skill_dir / "SKILL.md").read_text().splitlines()
                 self.assertEqual(lines[0], "---")
                 frontmatter = lines[1 : lines.index("---", 1)]
+                self.assertIn(f"name: {skill_dir.name}", frontmatter)
                 self.assertTrue(any(line.startswith("description:") for line in frontmatter))
 
 
@@ -107,11 +108,15 @@ class TestExecutableSources(unittest.TestCase):
             status.return_value.stdout = '{"kind":"execute_node","node_id":"sample"}'
             module.controller_call(Path("attack"), "next", session="codex:session")
         lookup_timeout = status.call_args.kwargs["timeout"]
-        for config_path in ("hooks/hooks.json", "codex/hooks.json"):
+        for config_path in ("hooks/hooks.json", "codex/hooks.json", "hooks.json"):
             with self.subTest(host_config=config_path):
                 config = json.loads((_PLUGIN_ROOT / config_path).read_text())
-                handlers = [handler for group in config["hooks"]["Stop"]
-                            for handler in group["hooks"]
+                if config_path == "hooks.json":
+                    stop_handlers = config["exactory"]["Stop"]
+                else:
+                    stop_handlers = [handler for group in config["hooks"]["Stop"]
+                                     for handler in group["hooks"]]
+                handlers = [handler for handler in stop_handlers
                             if "continue_attack.py" in handler["command"]]
                 self.assertEqual(len(handlers), 1)
                 self.assertGreater(handlers[0]["timeout"], lookup_timeout)

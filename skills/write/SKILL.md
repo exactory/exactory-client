@@ -1,4 +1,5 @@
 ---
+name: write
 description: Use when a managed study has supported results selected for a manuscript, or the user requests a paper from existing research evidence. For a full study from a topic, use /exactory:ai-science.
 ---
 

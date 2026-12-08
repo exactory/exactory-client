@@ -1,4 +1,5 @@
 ---
+name: ai-science
 description: Use when the user asks for AI Science or a managed study through direction, investigation, result, manuscript and authorized publication milestones, choosing research tools at any stage.
 ---
 

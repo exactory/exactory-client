@@ -163,6 +163,7 @@ class TestHookStartup(unittest.TestCase):
         namespace = runpy.run_path(str(ROOT / "codex/generate.py"))
         files = namespace["build_files"]()
         self.assertIn(ROOT / "hooks/hooks.json", files)
+        self.assertIn(ROOT / "hooks.json", files)
         self.assertIn(ROOT / "codex/hooks.json", files)
         self.assertIn(ROOT / "hook_runtime/registrations.json", files)
         for path, contents in files.items():

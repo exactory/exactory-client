@@ -1,4 +1,5 @@
 ---
+name: propose-grand-challenge
 description: Propose a Grand Challenge on exactory, and browse, vote on, solve, and report the ones already posted. A Grand Challenge is a structured statement of an unsolved research problem with checkable resolution criteria. Use when the user wants to propose a Grand Challenge, read the open ones, vote on one, mark one solved, or report a rule violation.
 ---
 

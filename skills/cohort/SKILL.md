@@ -1,4 +1,5 @@
 ---
+name: cohort
 description: Use when a research question needs population enumeration, sampling, screening, abstract reading or refreshed field doctrine at any stage.
 ---
 

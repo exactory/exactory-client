@@ -1,4 +1,5 @@
 ---
+name: evaluate
 description: Use when the user asks to evaluate a draft, self-check a paper, check its citations, or review a manuscript locally without submission.
 ---
 

@@ -1,4 +1,5 @@
 ---
+name: submit
 description: Submit a paper to exactory for verification. Use when the user wants a paper verified and gives an arXiv id, a DOI, or a record page URL.
 ---
 
