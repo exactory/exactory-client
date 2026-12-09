@@ -47,6 +47,12 @@ use exactory_core::lab::{
     update_study_state,
 };
 use exactory_core::market::{MarketClient, Method};
+use exactory_core::math_search::{
+    SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
+    check_problem, compute_attack_budget, compute_attack_status, execute_search_command,
+    finish_attack, init_attack, manage_attack_task, mark_strategy_failed, plan_attack, rank_attack,
+    stall_attack, verify_attack_step,
+};
 use exactory_core::openness::{export_openness_packet, record_problem_openness};
 use exactory_core::package::build_deposit_package;
 use exactory_core::problem::{
@@ -72,7 +78,7 @@ use exactory_core::review::{
     register_review_route, request_or_release_review_stop, set_review_budget,
 };
 use exactory_core::secret::SecretString;
-use exactory_core::store::{ResearchStore, find_research_workspace};
+use exactory_core::store::{ResearchStore, encode_canonical_json, find_research_workspace};
 use exactory_core::validation::{
     DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path, normalize_paper_identifier,
     parse_citations_json, parse_strict_json, split_math_statement, validate_evidence_url,
@@ -85,9 +91,10 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     AddFormalStatementArgs, CheckCommand, CohortCommand, Command, DeclaredProblemStatus,
-    DeriveCommand, DraftCommand, LabCommand, LabStateCommand, OnOff, PostChallengeArgs,
-    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand,
-    ReviewCommand, SkillsCommand, SubmitArgs,
+    DeriveCommand, DraftCommand, LabCommand, LabStateCommand, MathCommand, MathJournalCommand,
+    MathTaskCommand, MathVerifyCommand, OnOff, PostChallengeArgs, PostLeanCheckArgs,
+    PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand, ReviewCommand,
+    SkillsCommand, SubmitArgs,
 };
 
 pub struct RuntimeContext {
@@ -258,6 +265,10 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         Command::Lab { action } => dispatch_lab(ctx, action).await,
         Command::Research { workspace, action } => dispatch_research(ctx, workspace, action).await,
         Command::Review { workspace, action } => dispatch_review(ctx, workspace, action).await,
+        Command::Math {
+            attack_root,
+            action,
+        } => dispatch_math(ctx, attack_root, action).await,
         Command::Problem {
             problem_id: None,
             workspace,
@@ -1680,6 +1691,180 @@ fn dispatch_problem(
     }
 }
 
+fn refuse_math_check(check: bool, subcommand: &str) -> CoreResult<()> {
+    if check {
+        Err(CoreError::Validation(format!(
+            "check_unsupported: --check is not supported on math {subcommand}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+async fn dispatch_math(
+    ctx: &RuntimeContext,
+    attack_root: PathBuf,
+    action: MathCommand,
+) -> CoreResult<i32> {
+    let root = if attack_root.is_absolute() {
+        attack_root
+    } else {
+        ctx.cwd.join(attack_root)
+    };
+    match action {
+        MathCommand::Init {
+            slug,
+            parent,
+            check,
+        } => {
+            refuse_math_check(check, "init")?;
+            print_json(&init_attack(&root, &slug, parent.as_deref())?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::CheckProblem { slug } => {
+            print_json(&check_problem(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Plan { slug, check } => {
+            refuse_math_check(check, "plan")?;
+            print_json(&plan_attack(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Rank { slug, check } => {
+            refuse_math_check(check, "rank")?;
+            print_json(&rank_attack(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Budget { slug } => {
+            print_json(&compute_attack_budget(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Stall { slug, check } => {
+            refuse_math_check(check, "stall")?;
+            print_json(&stall_attack(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Finish { slug, check } => {
+            refuse_math_check(check, "finish")?;
+            print_json(&finish_attack(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Status { slug } => {
+            print_json(&compute_attack_status(&root, &slug)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Fail {
+            slug,
+            strategy,
+            check,
+        } => {
+            refuse_math_check(check, "fail")?;
+            print_json(&mark_strategy_failed(&root, &slug, &strategy)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::CheckUnit { slug, unit, check } => {
+            refuse_math_check(check, "check-unit")?;
+            print_json(&check_attack_unit(&root, &slug, unit)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        MathCommand::Journal { action: sub } => match sub {
+            MathJournalCommand::Add {
+                slug,
+                move_json,
+                check,
+            } => {
+                refuse_math_check(check, "journal add")?;
+                let parsed = parse_strict_json(&move_json, DEFAULT_JSON_MAX_DEPTH)?;
+                print_json(&add_journal_move(&root, &slug, parsed)?)?;
+                Ok(EXIT_CODE_OK)
+            }
+        },
+        MathCommand::Task { action: sub } => match sub {
+            MathTaskCommand::Add { slug, text, check } => {
+                refuse_math_check(check, "task add")?;
+                print_json(&manage_attack_task(
+                    &root,
+                    &slug,
+                    TaskAction::Add(text.join(" ")),
+                )?)?;
+                Ok(EXIT_CODE_OK)
+            }
+            MathTaskCommand::Done { slug, id, check } => {
+                refuse_math_check(check, "task done")?;
+                print_json(&manage_attack_task(&root, &slug, TaskAction::Done(id))?)?;
+                Ok(EXIT_CODE_OK)
+            }
+            MathTaskCommand::List { slug } => {
+                print_json(&manage_attack_task(&root, &slug, TaskAction::List)?)?;
+                Ok(EXIT_CODE_OK)
+            }
+        },
+        MathCommand::Verify { action: sub } => {
+            let (slug, step_dir, kind, label, check) = match sub {
+                MathVerifyCommand::Lean {
+                    slug,
+                    step_dir,
+                    check,
+                } => (slug, step_dir, StepVerifyKind::Lean, "verify lean", check),
+                MathVerifyCommand::Certificate {
+                    slug,
+                    step_dir,
+                    check,
+                } => (
+                    slug,
+                    step_dir,
+                    StepVerifyKind::Certificate,
+                    "verify certificate",
+                    check,
+                ),
+            };
+            refuse_math_check(check, label)?;
+            let res = verify_attack_step(&root, &slug, &step_dir, kind).await?;
+            print_json(&res)?;
+            Ok(
+                if res.get("status").and_then(Value::as_str) == Some("fail") {
+                    EXIT_CODE_ERROR
+                } else {
+                    EXIT_CODE_OK
+                },
+            )
+        }
+        MathCommand::Search {
+            command,
+            target,
+            spec,
+            workspace_root,
+            expected_revision,
+            request_id,
+            json: compact,
+            check,
+        } => {
+            let spec_val = match spec {
+                Some(path) => read_json_payload_file(&path)?,
+                None => json!({}),
+            };
+            let out = execute_search_command(
+                &root,
+                &SearchCommandRequest {
+                    command: &command,
+                    target: target.as_deref(),
+                    spec: spec_val,
+                    workspace_root: workspace_root.as_deref(),
+                    expected_revision,
+                    request_id: request_id.as_deref(),
+                    is_check: check,
+                },
+            )?;
+            if compact {
+                println!("{}", encode_canonical_json(&out)?);
+            } else {
+                print_json(&out)?;
+            }
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
 async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResult<i32> {
     let client = ctx.build_market_client()?;
     match cmd {
@@ -2158,6 +2343,7 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         | Command::Lab { .. }
         | Command::Research { .. }
         | Command::Review { .. }
+        | Command::Math { .. }
         | Command::Problem { .. } => Ok(EXIT_CODE_OK),
     }
 }
