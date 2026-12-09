@@ -79,7 +79,7 @@ class ImportFulltextTests(unittest.TestCase):
         self.assertEqual({key: source['supplied'][key] for key in ORIGIN}, ORIGIN)
         self.assertEqual(source['supplied']['evidence'], 'reported_by_agent')
         note = source['supplied']['note']
-        for phrase in ('person', 'did not fetch', 'did not verify', 'decisive'):
+        for phrase in ('saved_by', 'did not fetch', 'did not verify', 'decisive'):
             self.assertIn(phrase, note)
         for use in source_links.CAPTURE_CLASSES_BY_USE:
             self.assertEqual(source_links.admits_capture_class(source, use), use in (

@@ -21,6 +21,8 @@ The default transport also bounds header/body reads by an absolute deadline.
 RequestBudget counts EVERY attempted resolution/connection, redirect and retry.
 """
 
+from __future__ import annotations
+
 import http.client
 import io
 import ipaddress
@@ -43,6 +45,13 @@ from .provider_pacing import ProviderPacing
 _SECRET = re.compile(r"(^|[-_])(key|token|secret|password|sig|signature|credential|authorization)($|[-_])", re.I)
 _COMPACT_SECRET_NAMES = {"apikey", "accesskey", "accesskeyid", "accesstoken", "authtoken", "authentication",
                          "bearertoken", "clientsecret", "clientkey", "refreshtoken", "sessiontoken", "subscriptionkey"}
+_REDIRECT_PARAMETER_NAMES = frozenset(_COMPACT_SECRET_NAMES) | frozenset((
+    "key", "token", "secret", "password", "sig", "signature", "credential", "authorization",
+    "api_key", "access_key", "access_key_id", "access_token", "auth_token", "bearer_token",
+    "client_secret", "client_key", "refresh_token", "session_token", "subscription_key",
+    "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires", "x-amz-security-token",
+    "x-amz-signature", "x-amz-signedheaders", "x-goog-algorithm", "x-goog-credential", "x-goog-date",
+    "x-goog-expires", "x-goog-signature", "x-goog-signedheaders"))
 _SAFE_HEADERS = {"content-type", "content-length", "content-range", "content-encoding", "retry-after", "etag", "last-modified", "date"}
 _RETRY = {408, 429, 500, 502, 503, 504}
 # Largest response body kept in memory; arXiv PDFs with many figures exceed 32 MiB.
@@ -101,6 +110,47 @@ def safe_url(value, *, allow_http=False):
         message = ("Expected a public HTTP or HTTPS URL without credentials or fragments" if allow_http else
                    "Expected a public HTTPS URL without credentials or fragments")
         raise ResearchError("unsafe_url", message) from error
+
+
+def _describe_redirect_refusal(number, public_url, location):
+    """Keep only a bounded host and recognized credential parameter names."""
+    host, refused = "unknown", []
+    try:
+        parts = urlsplit(urljoin(public_url, location))
+        candidate = parts.hostname or ""
+        if len(candidate) <= 253 and re.fullmatch(r"[A-Za-z0-9.:-]+", candidate):
+            host = candidate.lower()
+        for key, _ in parse_qsl(parts.query, keep_blank_values=True):
+            compact = re.sub(r"[-_]", "", key).lower()
+            if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", key)
+                    or _SECRET.search(key) or compact in _COMPACT_SECRET_NAMES
+                    or key.lower().startswith(("x-amz-", "x-goog-"))):
+                name = key if key.lower() in _REDIRECT_PARAMETER_NAMES else "credential_parameter"
+                if name not in refused:
+                    refused.append(name)
+                if len(refused) >= 16:
+                    break
+    except (ValueError, TypeError):
+        pass
+    return {"number": number, "from": public_url, "target_host": host, "refused_parameters": refused}
+
+
+def _validate_redirect_target(public_url, location, number):
+    if not location:
+        raise ResearchError("invalid_redirect", "Redirect omitted its destination")
+    try:
+        if (not isinstance(location, str) or len(location) > 16384 or "\\" in location
+                or any(ord(character) <= 32 or ord(character) >= 127 for character in location)):
+            raise ValueError()
+        target = safe_url(urljoin(public_url, location))
+    except (ValueError, ResearchError):
+        target = None
+    if target is None:
+        # Raise outside the handler so no exception chain retains parser messages
+        # that may contain rejected credentials, ports or raw URL components.
+        raise ResearchError("unsafe_url", "Redirect target failed the public-URL policy",
+                            {"redirect": _describe_redirect_refusal(number, public_url, location)})
+    return target
 
 
 class SystemClock:
@@ -448,6 +498,24 @@ class HttpClient:
                         attempt["headers"] = {k: v for k, v in all_headers.items() if k in _SAFE_HEADERS}
                         attempt["status"] = response.status
                         attempt["response_received_at"] = self.clock.now()
+                        target = None
+                        if response.status in (301, 302, 303, 307, 308):
+                            try:
+                                target = _validate_redirect_target(url, all_headers.get("location"), redirects + 1)
+                                if redirects >= self.max_redirects:
+                                    raise ResearchError("redirect_limit", "HTTP redirect limit reached")
+                            except ResearchError as error:
+                                attempt.pop("body", None)
+                                attempt.update(response=None, complete=False,
+                                               headers={},
+                                               body_retention="omitted_unsafe_redirect")
+                                redirect_info = (error.details or {}).get("redirect")
+                                if redirect_info is not None:
+                                    attempt["redirect"] = redirect_info
+                                declared = all_headers.get("content-length", "")
+                                if re.fullmatch(r"[0-9]{1,20}", declared):
+                                    attempt["declared_content_length"] = int(declared)
+                                raise
                         attempt["next_eligible_at"] = _retry_after_time(all_headers.get("retry-after"), attempt["response_received_at"])
                         if attempt["next_eligible_at"] is not None:
                             self.pacing.defer_until(url, attempt["next_eligible_at"], deadline=deadline,
@@ -529,7 +597,7 @@ class HttpClient:
                         timeout_details = {"timeout_seconds": max(0, attempt_timeout),
                                            "elapsed_seconds": self.clock.monotonic() - started,
                                            "bytes_received": reader.size if reader is not None else len(body)}
-                        if not streaming:
+                        if not streaming and attempt.get("body_retention") != "omitted_unsafe_redirect":
                             attempt["body"] = bytes(body)
                         if response is not None:
                             response.close()
@@ -545,12 +613,6 @@ class HttpClient:
                 if not streaming and (status == 206 or "content-range" in attempt["headers"]):
                     raise ResearchError("partial_response", "A partial HTTP response cannot satisfy full source capture")
                 if status in (301, 302, 303, 307, 308):
-                    if redirects >= self.max_redirects:
-                        raise ResearchError("redirect_limit", "HTTP redirect limit reached")
-                    location = all_headers.get("location")
-                    if not location:
-                        raise ResearchError("invalid_redirect", "Redirect omitted its destination")
-                    target = safe_url(urljoin(url, location))
                     if urlsplit(target).netloc != urlsplit(url).netloc:
                         request_headers = {k: v for k, v in request_headers.items()
                                            if k.lower() in ("user-agent", "accept", "accept-encoding")}

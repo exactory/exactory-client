@@ -1,5 +1,7 @@
 """Diagnostic mutation preparation over one authenticated, non-writing view."""
 
+from __future__ import annotations
+
 from .artifacts import _CheckEffectRequired, _StagedArtifacts
 from .errors import ResearchError
 from .storage import (Transaction, _canonical, _check_stored_bounds, _digest, _encode_mutation_input,
@@ -85,6 +87,9 @@ class _CheckingStore:
         self._read_preparation()
         original = _read_original_response(self._snapshot._original_request, operation, encoded_payload, request_id)
         if original is not None:
+            if operation == 'fulltext.import':
+                from .acquisition import _read_recorded_result
+                original = _read_recorded_result(self, original, request_id)
             raise _CheckComplete(original)
         _check_stored_bounds(payload)
         transaction = _CheckTransaction()
@@ -118,6 +123,11 @@ class _CheckingStore:
             response.update({key: result[key] for key in ('carried_selection', 'carried_readings') if key in result})
         if operation == "literature.search":
             response.update(result)
+        if operation == 'literature.bundle' and 'warnings' in result:
+            response['warnings'] = result['warnings']
+        if operation == 'fulltext.import':
+            response.update({key: result[key] for key in ('availability', 'extraction_status', 'extraction',
+                                                          'visual_inspection_required', 'pending')})
         if operation == "research.gate_override":
             from .overrides import describe_override_write_authorities, read_unrecorded_overrides
             authorities = describe_override_write_authorities(self._records,
@@ -134,6 +144,27 @@ class _CheckingStore:
             from .problem_forming_import import describe_import_size
             response['size_report'] = describe_import_size(self._records, self._artifacts, result)
         raise _CheckComplete(response)
+
+
+def check_fulltext_import(store, payload, *, expected_revision, request_id):
+    """Run local supplied-file preparation using only the checking store's staged artifacts."""
+    from .acquisition import read_fulltext_import, prepare_fulltext_import, _refuse_revision_ahead
+    from .operations import fields
+    fields(payload, ('identifier', 'file', 'origin'), ('extraction_options',))
+    value, data, media_type = read_fulltext_import(store.root, **payload)
+    result = {}
+    if store.committed_request(request_id) is None:
+        snapshot = store.snapshot()
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ResearchError('invalid_input', 'Expected revision must be a nonnegative integer')
+        _refuse_revision_ahead(expected_revision, snapshot['revision'] + 1)
+        _, capture, pending = prepare_fulltext_import(snapshot, store.build_artifact_store(), value, data,
+                                                      media_type, request_id=request_id)
+        result = {key: capture[key] for key in ('availability', 'extraction_status', 'extraction',
+                                               'visual_inspection_required')}
+        result['pending'] = pending
+    return store.mutate('fulltext.import', value, lambda transaction: result,
+                        expected_revision=expected_revision, request_id=request_id)
 
 
 def check_mutation(store, operation, payload, *, expected_revision, request_id, bounded_payload, replay=None,

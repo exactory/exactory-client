@@ -28,6 +28,8 @@ is kept, including duplicates and unresolved non-paper citations. Each
 reference_set binds the occurrence ids and provider coverage to its source.
 """
 
+from __future__ import annotations
+
 import copy
 import hashlib
 import json
@@ -67,6 +69,9 @@ def prepare_sources(artifacts, attempts, provider, operation_id, *, start=0, ver
                   "response_complete": attempt["complete"],
                   "response": response,
                   "error": attempt["error"] or (None if successful else "partial_response" if attempt["status"] == 206 else "http_status" if attempt["status"] is not None else "network_error")}
+        for key in ("body_retention", "declared_content_length", "redirect"):
+            if key in attempt:
+                source[key] = copy.deepcopy(attempt[key])
         sources.append(source)
     return sources
 

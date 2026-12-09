@@ -42,7 +42,8 @@ from .operations import (fields, immutable_record, is_finite_number, iso_date, p
                          text)
 from .principles import preparation_policy
 from . import resources
-from .source_links import TEXT_KINDS, complete_original, contains, covers_text, exact_work, link_identity, original_identity, span_locator, validate_link
+from .source_links import (TEXT_KINDS, complete_original, contains, covers_text, exact_work, link_identity,
+                           original_identity, span_locator, uncovered_text_intervals, validate_link)
 from .visual_assets import asset_dependencies
 
 
@@ -219,12 +220,36 @@ def _assess(records, artifacts, value):
 def record_reading(store, payload, *, expected_revision, request_id):
     def prepare(records, value):
         fields(value, ("id", "version_id", "depth", "inspections", "notes"), ("bundle_id",), code="invalid_reading")
-        assessment = _assess(records, store.build_artifact_store(), value)
+        evaluation = Evaluation.of(records, store.build_artifact_store())
+        assessment = _assess(records, evaluation, value)
         value = dict(value, assessment=assessment)
-        return [immutable_record(records, "reading", value["id"], value)], dict(id=value["id"], **assessment)
+        result = dict(id=value["id"], **assessment)
+        warnings = describe_ocr_inspections(evaluation, value['inspections'])
+        if warnings:
+            result['warnings'] = warnings
+        return [immutable_record(records, "reading", value["id"], value)], result
 
     return prepared_mutation(store, "literature.reading", payload, prepare,
                              expected_revision=expected_revision, request_id=request_id)
+
+
+def describe_ocr_inspections(evaluation, inspections):
+    """Advise on newly recorded OCR text without changing reading assessment."""
+    warnings = []
+    for index, inspection in enumerate(inspections):
+        link = inspection['link']
+        if link['locator']['kind'] not in TEXT_KINDS:
+            continue
+        capture = evaluation.link(link)['capture']
+        extraction = capture.get('extraction', {}) if capture else {}
+        if (not extraction.get('options', {}).get('ocr')
+                and extraction.get('extractor') != 'pdftoppm+tesseract'):
+            continue
+        warnings.append(dict(code='ocr_text_inspection', inspection_index=index, source_id=link['source_id'],
+            artifact=link['artifact'], message='This passage was extracted with OCR. Check each formula, exponent '
+            'and sign used in your notes against the original page image. Record a pdf inspection beside the '
+            'text span for each passage you use.'))
+    return warnings
 
 
 def _usage(value):
@@ -506,16 +531,28 @@ source inspection, not comprehension, entailment, or the truth of a claim.
         validate_fulltext_link(records, link)
     targets = list_reading_targets(records, link, context['capture'], target=target)
     eligible_ids = None if eligible_reading_ids is None else frozenset(eligible_reading_ids)
+    coverage, assessed = [], set()
     for pin in targets:
         readings, _ = current_readings(records, evaluation, link["version_id"], target=pin,
                                        eligible_reading_ids=eligible_ids)
         for reading in readings:
             eligible = (reading["depth"] == "fulltext" and complete_original(context) if depth == "fulltext" else
                         reading["assessment"]["includes_abstract"] if depth == "abstract" else True)
-            if eligible and any(contains(i["link"], link, records) for i in reading["inspections"]):
+            if not eligible or reading['id'] in assessed:
+                continue
+            assessed.add(reading['id'])
+            inspections = [i['link'] for i in reading['inspections']]
+            gaps = uncovered_text_intervals(inspections, link, records)
+            if gaps == [] or gaps is None and any(contains(i, link, records) for i in inspections):
                 return {"reading_id": reading["id"], "digest": digest(reading), "depth": depth, "mechanical_only": True}
+            if gaps is not None:
+                identity = link_identity(link, records)
+                identity.pop('locator')
+                coverage.append(dict(reading_id=reading['id'], source_id=link['source_id'], artifact=link['artifact'],
+                    **identity, uncovered_intervals=gaps, coordinate_unit='unicode_code_points', interval_semantics='half_open'))
     raise ResearchError("reading_missing", "Read the linked exact source at the required depth before relying on it",
-                        {"version_id": link["version_id"], "depth": depth, "path": link["artifact"]["path"]})
+                        {"version_id": link["version_id"], "depth": depth, "path": link["artifact"]["path"],
+                         "coverage": coverage, "coverage_status": 'uncovered' if assessed else 'no_eligible_complete_reading'})
 
 
 def fulltext_coverage(records, artifacts, version_id, *, target=None, eligible_reading_ids=None):

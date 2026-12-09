@@ -7,6 +7,8 @@ changed totals, duplicate results and missing chain segments remain pending.
 Count equality proves only coverage of this captured query, never field novelty.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -108,14 +110,52 @@ def compute_query_identity(source):
     return {"provider": source["provider"], "endpoint": endpoint, "parameters": sorted(parameters)}
 
 
-def _number(parameters, key, default, minimum, maximum=None):
+def describe_page_size(provider):
+    """Describe the supported size of one captured native provider page."""
+    parameter, default, minimum, maximum = {
+        'arxiv': ('max_results', 10, 1, 2000),
+        'crossref': ('rows', 20, 0, 1000),
+        'openalex': ('per_page', 25, 1, 100),
+    }[provider]
+    return {'provider': provider, 'parameter': parameter, 'default': default,
+            'minimum': minimum, 'maximum': maximum}
+
+
+def _number(parameters, key, default, minimum, maximum=None, *, provider=None):
     value = parameters.get(key, str(default))
-    if not value.isascii() or not value.isdigit() or len(value) > 8:
-        raise ResearchError("invalid_search", "Invalid captured pagination parameter", {"parameter": key})
-    value = int(value)
-    if value < minimum or maximum is not None and value > maximum:
+    valid = value.isascii() and value.isdigit() and len(value) <= 8
+    value = int(value) if valid else value
+    if not valid or value < minimum or maximum is not None and value > maximum:
+        if provider is not None:
+            details = {'provider': provider, 'parameter': key, 'value': value,
+                       'minimum': minimum, 'maximum': maximum}
+            raise ResearchError('invalid_search',
+                'The captured {provider} parameter {parameter} is {value}; the supported range is {minimum} to '
+                '{maximum}. Capture the query again within this range before binding it to a search.'.format(**details),
+                details)
+        if not valid:
+            raise ResearchError("invalid_search", "Invalid captured pagination parameter", {"parameter": key})
         raise ResearchError("invalid_search", "Captured pagination is outside the supported range", {"parameter": key})
     return value
+
+
+def describe_page_size_warnings(provider, source_url):
+    """Keep usable imported metadata while explaining an inadmissible page size."""
+    if provider not in ('arxiv', 'crossref', 'openalex'):
+        return []
+    description = describe_page_size(provider)
+    warnings = []
+    for key, value in _parse_parameters({'provider': provider, 'url': source_url}):
+        if key != description['parameter']:
+            continue
+        try:
+            _number({key: value}, key, description['default'], description['minimum'],
+                    description['maximum'], provider=provider)
+        except ResearchError as error:
+            warnings.append(dict(error.details, code='search_page_size_unsupported', message=
+                'The work metadata can be imported, but this capture cannot bind a search because {parameter} '
+                'is {value}. The supported range for {provider} is {minimum} to {maximum}.'.format(**error.details)))
+    return warnings
 
 
 def native_page(source, data, query, scope, *, parse_version=1):
@@ -127,9 +167,9 @@ def native_page(source, data, query, scope, *, parse_version=1):
         raise ResearchError("invalid_search", "Captured query parameters cannot have ambiguous repeated values")
     if query not in find_captured_query_values(source):
         raise ResearchError("invalid_search", "The native page must retain its actual captured query parameter")
-    size_key, default, maximum = {"arxiv": ("max_results", 10, 2000), "crossref": ("rows", 20, 1000),
-                                 "openalex": ("per_page", 25, 100)}[provider]
-    size = _number(parameters, size_key, default, 0 if provider == "crossref" else 1, maximum)
+    description = describe_page_size(provider)
+    size = _number(parameters, description['parameter'], description['default'], description['minimum'],
+                   description['maximum'], provider=provider)
     cursor = parameters.get("cursor")
     if cursor is not None and (not cursor.strip() or any(k in parameters for k in ("offset", "page"))):
         raise ResearchError("invalid_search", "Cursor paging cannot be mixed with offsets or page numbers")

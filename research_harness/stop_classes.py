@@ -777,8 +777,8 @@ STOP_GROUPS['named_cause'] = dict(id='named_cause', **{'class': 'decision'}, own
         entry='It writes the code as the code of an entry in a report, an obligation list or a member of a line.',
         record='It refuses because a record that another command of the harness writes is absent, stale, '
                'pending or incomplete.',
-        environment='It reads something outside the workspace: the network, a provider, a credential, the clock, '
-                    'a process, or a file or a store outside the workspace.',
+        environment='It checks the runtime environment: the network, a provider, a credential, the clock, '
+                    'a process, or the filesystem inside or outside the workspace.',
         form='It reads an input of a command, a source or a route, and the input has a form that the harness '
              'does not read.',
         limit='It compares a size or a count with a bound.',

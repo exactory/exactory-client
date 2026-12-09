@@ -4,6 +4,8 @@ Source receipts are projection metadata outside the export: existing exported by
 manifest formats, and posted export digests retain their meaning.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -68,7 +70,7 @@ def read_problem_export(directory, records):
     """Recognize a complete generated export; leave foreign or edited folders alone."""
     from .problem_delivery import (
         _OVERRIDE_CITATIONS_EXPORT_SCHEMA, _REFERENCE_EXPORT_SCHEMA, _REGISTRY_CITATIONS_EXPORT_SCHEMA,
-        has_exported_files,
+        _EDITION_CITATIONS_EXPORT_SCHEMA, has_exported_files,
     )
     if directory.is_symlink() or find_entry_kind(directory, 'problem-export.json') != 'regular':
         return None
@@ -83,7 +85,17 @@ def read_problem_export(directory, records):
                    'decision_id', 'problem_evidence_digest'}
     if 'supplied_texts' in manifest:
         base_fields.add('supplied_texts')
-    use_registry = manifest.get('schema') == _REGISTRY_CITATIONS_EXPORT_SCHEMA
+    edition_bound = manifest.get('schema') == _EDITION_CITATIONS_EXPORT_SCHEMA
+    if edition_bound:
+        from .problem_citation_editions import validate_edition_manifest_shape
+        try:
+            validate_edition_manifest_shape(manifest)
+        except ResearchError:
+            return None
+        base_fields.update(('citation_policy', 'citation_snapshot_revision', 'citation_bindings', 'citation_diagnostics'))
+        if manifest.get('gate') == 'bypassed':
+            base_fields.add('omitted_citation_bindings')
+    use_registry = manifest.get('schema') == _REGISTRY_CITATIONS_EXPORT_SCHEMA or edition_bound
     expanded_citations = (manifest.get('schema') == _OVERRIDE_CITATIONS_EXPORT_SCHEMA
                           or use_registry and manifest.get('gate') == 'bypassed')
     include_references = use_registry or expanded_citations or manifest.get('schema') == _REFERENCE_EXPORT_SCHEMA
@@ -101,6 +113,8 @@ def read_problem_export(directory, records):
             return None
     bypassed = manifest.get('gate') == 'bypassed'
     if expanded_citations and not bypassed:
+        return None
+    if edition_bound and bypassed and 'authority' not in manifest:
         return None
     if bypassed and 'authority' in manifest:
         if not has_export_authority(manifest['authority']):
@@ -147,7 +161,7 @@ def read_problem_export(directory, records):
 
 
 def build_current_export(records, artifacts, bypassed, *, include_references=False, citation_spec=None,
-                         authority=None, use_registry=False):
+                         authority=None, use_registry=False, citation_policy="legacy", citation_snapshot_revision=None):
     """Build the current projection without reopening a post gate or altering any record."""
     from .problem_delivery import build_override_projection, build_projection, find_post_override
     statement, value = find_current_statement(records), find_value(records)
@@ -157,10 +171,12 @@ def build_current_export(records, artifacts, bypassed, *, include_references=Fal
         override = find_post_override(records)
         return None if override is None else build_override_projection(
             records, artifacts, override, include_references=include_references, citation_spec=citation_spec,
-            authority=authority, use_registry=use_registry)[0]
+            authority=authority, use_registry=use_registry, citation_policy=citation_policy,
+            citation_snapshot_revision=citation_snapshot_revision)[0]
     decision = find_latest(records, 'problem_decision')
     return None if decision is None or decision['action'] != 'post' else build_projection(
-        records, artifacts, include_references=include_references, use_registry=use_registry)[0]
+        records, artifacts, include_references=include_references, use_registry=use_registry, citation_policy=citation_policy,
+        citation_snapshot_revision=citation_snapshot_revision)[0]
 
 
 def iterate_problem_exports(store_root, records):
@@ -205,11 +221,19 @@ def find_export_supplied_texts(store_root, records, export_digest, statement_dig
 
 def find_reusable_override_export(store_root, records, manifest):
     """Reuse previously composed bytes when the material and authority remain identical."""
-    expected = {key: value for key, value in manifest.items() if key != 'authority'}
+    from .problem_citation_editions import EDITION_EXPORT_SCHEMA, resolve_export_citation_bindings
+    ignored = {'authority'}
+    edition_bound = manifest.get('schema') == EDITION_EXPORT_SCHEMA
+    if edition_bound:
+        ignored.add('citation_snapshot_revision')
+    expected = {key: value for key, value in manifest.items() if key not in ignored}
     authority = {key: manifest['authority'][key] for key in ('override_ids', 'conditions')}
     for previous, files in iterate_problem_exports(store_root, records):
-        if ('authority' in previous and expected == {key: value for key, value in previous.items() if key != 'authority'}
+        if ('authority' in previous and expected == {key: value for key, value in previous.items() if key not in ignored}
                 and authority == {key: previous['authority'][key] for key in ('override_ids', 'conditions')}):
+            if edition_bound:
+                from .artifacts import ArtifactStore
+                resolve_export_citation_bindings(records, ArtifactStore(store_root), previous)
             return files, previous
     return None
 
@@ -218,7 +242,7 @@ def archive_problem_exports(store_root, workspace_root, records, artifacts):
     """Move only complete generated exports, preserving conflicts and every historical byte."""
     from .output_views import PROBLEM_EXPORTS_FOLDER, PROBLEM_EXPORT_HISTORY_FOLDER
     from .problem_delivery import compute_export_digest
-    from .problem_delivery import _REGISTRY_CITATIONS_EXPORT_SCHEMA
+    from .problem_citation_editions import EDITION_EXPORT_SCHEMA, export_citation_options, resolve_export_citation_bindings
     folder = workspace_root / PROBLEM_EXPORTS_FOLDER
     with describe_error_at(PROBLEM_EXPORTS_FOLDER):
         if not folder.is_dir() or find_entry_kind(workspace_root, PROBLEM_EXPORTS_FOLDER) != 'other':
@@ -237,7 +261,10 @@ def archive_problem_exports(store_root, workspace_root, records, artifacts):
             bypassed = manifest.get('gate') == 'bypassed'
             include_references = 'schema' in manifest
             citation_spec = manifest.get('citation_spec')
-            use_registry = manifest.get('schema') == _REGISTRY_CITATIONS_EXPORT_SCHEMA
+            citation_options = export_citation_options(manifest)
+            if manifest.get('schema') == EDITION_EXPORT_SCHEMA:
+                resolve_export_citation_bindings(records, artifacts, manifest)
+            use_registry = citation_options['use_registry']
             authority = None
             authorized = True
             if 'authority' in manifest:
@@ -247,12 +274,15 @@ def archive_problem_exports(store_root, workspace_root, records, artifacts):
                 authorized = assessment['authorized']
                 authority = dict(override_ids=assessment['override_ids'], conditions=assessment['conditions'],
                                  evaluated_at_revision=manifest['authority']['evaluated_at_revision'])
-            export_format = (bypassed, include_references, digest(citation_spec), digest(authority), use_registry)
+            export_format = (bypassed, include_references, digest(citation_spec), digest(authority), use_registry,
+                             citation_options['citation_policy'], citation_options['citation_snapshot_revision'])
             if export_format not in current:
                 try:
                     current[export_format] = (build_current_export(
                         records, artifacts, bypassed, include_references=include_references,
-                        citation_spec=citation_spec, authority=authority, use_registry=use_registry) if authorized else None)
+                        citation_spec=citation_spec, authority=authority, use_registry=use_registry,
+                        citation_policy=citation_options['citation_policy'],
+                        citation_snapshot_revision=citation_options['citation_snapshot_revision']) if authorized else None)
                 except ResearchError:
                     # An export with unavailable source evidence has lost its standing.
                     current[export_format] = None

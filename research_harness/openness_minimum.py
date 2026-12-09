@@ -1,5 +1,7 @@
 """Mechanical openness minimum over exact common search and reading records."""
 
+from __future__ import annotations
+
 from datetime import timezone
 from collections import ChainMap
 import re
@@ -179,6 +181,8 @@ def validate_minimum_bindings(minimum, statement, records):
     only the minimum and the immutable common records, so an export makes them before it writes a packet, and
     audit_minimum makes them first.
     """
+    from .literature import SEARCH_COMPLETION_GUIDANCE
+
     validate_minimum(minimum)
     _require(minimum["statement"] == statement, "Openness minimum names a different exact statement",
              "openness_statement_mismatch")
@@ -186,9 +190,9 @@ def validate_minimum_bindings(minimum, statement, records):
     bound = {item["search_digest"] for item in minimum["searches"]}
     unbound = sorted(search["id"] for search in find_material_searches(records, formulations, bound)
                      if digest(search) not in bound)
-    _require(not unbound, "Bind each search in search_ids to the declared formulation it addresses: a search with a "
-             "relevant, contradictory, potentially_relevant, unresolved or duplicate result, or with gaps, can change "
-             "the openness claim", "openness_search_stale", {"search_ids": unbound})
+    _require(not unbound, "Bind each search listed in search_ids, or record and bind a new search that explicitly "
+             "completes it and passes the completion checks. A newer date alone does not replace an earlier search. "
+             + SEARCH_COMPLETION_GUIDANCE, "openness_search_stale", {"search_ids": unbound})
     unknown = sorted(set(minimum["reading_digests"]) - {digest(row) for row in records.get("reading", {}).values()})
     _require(not unknown, "Openness readings must be exact records in the associated common store",
              "openness_evidence_mismatch", {"reading_digests": unknown})

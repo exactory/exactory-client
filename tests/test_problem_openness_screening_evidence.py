@@ -85,8 +85,10 @@ class ScreeningEvidenceTests(unittest.TestCase):
         self.assertNotIn("Unrelated second hit.", json.dumps(self.supplied("screen-review")))
         self.assertEqual(f.assessment(), [])
 
-    def test_invalid_empty_duplicate_or_unknown_bindings_are_rejected(self):
-        for bindings in (None, [], [self.binding, self.binding], [{"source_id": "absent", "reason": "Inspect."}],
+    def test_invalid_duplicate_or_unknown_bindings_are_rejected(self):
+        empty_packet = self.export(bindings=[])
+        self.assertNotIn("source_evidence", empty_packet["scientific_context"])
+        for bindings in (None, [self.binding, self.binding], [{"source_id": "absent", "reason": "Inspect."}],
                          [dict(self.binding, reason="")], [dict(self.binding, locator=None)]):
             with self.subTest(bindings=bindings):
                 with self.assertRaises(ResearchError) as caught:

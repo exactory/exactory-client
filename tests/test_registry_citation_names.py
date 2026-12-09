@@ -1,5 +1,7 @@
 """Citations use the registry record of the selected locator, including its version."""
 
+from __future__ import annotations
+
 import copy
 import json
 import shlex
@@ -22,11 +24,11 @@ def build_datacite_response(doi="10.5281/zenodo.12345", title="A registry paper"
         "doi": doi, "titles": [{"title": title}], "creators": [{"name": name}], "publicationYear": 2026}}}
 
 
-class RegistryCitationExportTests(OverrideCommandMixin, ProblemCase):
+class LegacyRegistryCitationExportTests(OverrideCommandMixin, ProblemCase):
     add_reading = override_fixtures.OverrideCitationTests.add_reading
     add_registry_reading = override_fixtures.OverrideCitationTests.add_registry_reading
     record_value = override_fixtures.OverrideCitationTests.record_value
-    export_citations = override_fixtures.OverrideCitationTests.export_citations
+    export_citations = override_fixtures.OverrideCitationTests.export_legacy_citations
 
     def setUp(self):
         super().setUp()
@@ -336,7 +338,15 @@ class RegistryRequestTests(unittest.TestCase):
     def test_named_registry_locator_precedes_a_published_alias_and_other_named_ids_keep_the_priority(self):
         from research_harness.problem_evidence import find_citation_locator
         work = {"id": "arxiv:2601.00001v2", "aliases": ["doi:10.1234/published"]}
-        self.assertEqual(find_citation_locator(work, []), "10.1234/published")
-        self.assertEqual(find_citation_locator(work, [], named_version=work["id"]), "2601.00001v2")
-        self.assertEqual(find_citation_locator(work, [], named_version="doi:10.1234/selected"), "10.1234/selected")
-        self.assertEqual(find_citation_locator(work, [], named_version="url:https://example.org/paper"), "10.1234/published")
+        self.assertEqual(find_citation_locator(work, [], citation_policy="legacy"), "10.1234/published")
+        self.assertEqual(find_citation_locator(work, [], citation_policy="legacy", named_version=work["id"]), "2601.00001v2")
+        self.assertEqual(find_citation_locator(work, [], citation_policy="legacy", named_version="doi:10.1234/selected"), "10.1234/selected")
+        self.assertEqual(find_citation_locator(work, [], citation_policy="legacy", named_version="url:https://example.org/paper"), "10.1234/published")
+
+
+class EditionLocatorPolicyTests(unittest.TestCase):
+    def test_new_policy_preserves_exact_version_while_legacy_preserves_doi_priority(self):
+        from research_harness.problem_evidence import find_citation_locator
+        work = {"id": "arxiv:2601.00001v2", "aliases": ["doi:10.1234/published"]}
+        self.assertEqual(find_citation_locator(work, [], citation_policy="edition-bound-v1"), "2601.00001v2")
+        self.assertEqual(find_citation_locator(work, [], citation_policy="legacy"), "10.1234/published")

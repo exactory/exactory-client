@@ -470,15 +470,21 @@ def project_imported_record(value):
     return value
 
 
-def collect_import_projections(records, artifacts):
+def collect_import_projections(records, artifacts, *, account_delivery_version=1):
     delivered = {}
     for imported in sorted(records.get('problem_forming_import', {}).values(), key=lambda row: (row['recorded_revision'], row['id'])):
         origin = imported['source_origin']
         with open_snapshot(artifacts, imported['proof']) as (foreign, local):
-            inherited = collect_import_projections(foreign, local)
+            inherited = collect_import_projections(foreign, local, account_delivery_version=account_delivery_version)
             rows = [dict(record=project_imported_record(foreign[member['record_kind']][member['id']]),
                          cite=dict(kind='record', origin=origin, record_kind=member['record_kind'], id=member['id'], digest=member['digest']),
                          date=member['date'], standing=member['standing']) for member in imported['members']]
+            if account_delivery_version == 2:
+                from .problem_forming import describe_ground_material
+                for member, row in zip(imported['members'], rows):
+                    if member['record_kind'] == 'forming_call':
+                        row['ground_material'] = describe_ground_material(
+                            foreign, local, foreign['forming_call'][member['id']], origin=origin)
             inherited[origin] = dict(source_origin=origin, source_revision=imported['source_revision'], records=rows)
             for source_origin, row in inherited.items():
                 if source_origin not in delivered or delivered[source_origin]['source_revision'] <= row['source_revision']:
@@ -486,9 +492,10 @@ def collect_import_projections(records, artifacts):
     return delivered
 
 
-def describe_imports(records, artifacts):
+def describe_imports(records, artifacts, *, account_delivery_version=1):
     verify_imports(records, artifacts)
-    return [row for _, row in sorted(collect_import_projections(records, artifacts).items())]
+    return [row for _, row in sorted(collect_import_projections(
+        records, artifacts, account_delivery_version=account_delivery_version).items())]
 
 
 def describe_import_size(records, artifacts, imported):

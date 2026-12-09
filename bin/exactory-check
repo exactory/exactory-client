@@ -53,6 +53,9 @@ from research_harness.errors import ResearchError
 from research_harness.http import SystemClock
 from research_harness.native_writes import write_atomic
 from research_harness.provider_pacing import ProviderPacing, group_provider
+from research_harness.problem_citation_check import (
+    CIT_HELP, CIT_SEARCH_INCOMPLETE, load_problem_export_context, verify_record_citation,
+)
 
 _CROSSREF_API_URL = "https://api.crossref.org/works"
 _DATACITE_API_URL = "https://api.datacite.org/dois"
@@ -86,7 +89,8 @@ _TITLE_SIMILARITY_FLOOR = 0.97
 # a tight full-name similarity floor absorbs that without accepting a different name.
 _NAME_SIMILARITY_FLOOR = 0.93
 
-_BLOCKING_STATUSES = {"not_found", "unresolved", "title_mismatch", "author_mismatch"}
+_BLOCKING_STATUSES = {"not_found", "unresolved", "title_mismatch", "author_mismatch",
+                      "record_association_failed", "record_evidence_missing", "record_field_mismatch"}
 _WARNING_STATUSES = {"year_mismatch"}
 _INCOMPLETE_STATUSES = {"no_query", "network_error", "search_incomplete"}
 
@@ -1270,6 +1274,10 @@ def _build_search_continuation(args: argparse.Namespace) -> str:
         command.extend(["--refs-json", args.refs_json] if args.refs_json else
                        ["--bib", args.bib or _DEFAULT_BIB_PATH])
         command.extend(["--out", args.out])
+        if args.workspace:
+            command.extend(["--workspace", args.workspace, "--problem-export", args.problem_export])
+        if args.record_revision is not None:
+            command.extend(["--record-revision", str(args.record_revision)])
         if args.main:
             command.extend(["--main", args.main])
     else:
@@ -1293,7 +1301,11 @@ def _print_lookup_summary(report: dict, out_path: Path, continuation: str) -> No
     print(f"Lookup complete: {report['lookup_complete']}. All verified: {report['all_verified']}.")
     for entry in report["entries"]:
         _print_search_coverage(entry["searches"], continuation)
+        for notice in entry.get("notices", []):
+            print(notice)
         if entry["status"] == "verified":
+            if entry.get("verification_basis") == "record":
+                print(entry["detail"])
             continue
         label = ("blocking" if entry["status"] in _BLOCKING_STATUSES else
                  "incomplete" if entry["status"] in _INCOMPLETE_STATUSES else "warning")
@@ -1315,6 +1327,12 @@ def _print_lookup_summary(report: dict, out_path: Path, continuation: str) -> No
 
 
 def _run_lookup(args: argparse.Namespace) -> None:
+    managed = bool(args.workspace or args.problem_export)
+    if (bool(args.workspace) != bool(args.problem_export) or managed and not args.refs_json
+            or args.record_revision is not None and not managed):
+        _exit_with_error(CIT_HELP, 2)
+    if managed and Path(args.refs_json).absolute() != (Path(args.problem_export) / "citation-refs.json").absolute():
+        _exit_with_error("--refs-json must name the exact problem export's citation-refs.json. " + CIT_HELP, 2)
     source_path = Path(args.refs_json) if args.refs_json else Path(args.bib or _DEFAULT_BIB_PATH)
     # One read serves both the parse and the hash, so the report can never
     # certify bytes that were not the bytes checked.
@@ -1334,14 +1352,24 @@ def _run_lookup(args: argparse.Namespace) -> None:
         except _ManuscriptSelectionError as error:
             _exit_with_error(str(error), 2)
 
+    context, context_failure = None, None
+    if managed:
+        try:
+            context = load_problem_export_context(args.workspace, args.problem_export, source_bytes,
+                                                  revision=args.record_revision)
+        except ResearchError as error:
+            context_failure = {"status": error.code, "detail": error.message}
+
     out_path = Path(args.out)
     cache_path = out_path.parent / _CACHE_FILE_NAME
     cache = _load_cache(cache_path)
 
     report_entries = []
     continuation = _build_search_continuation(args)
-    for entry in entries:
-        cache_key = _build_cache_key(entry)
+    for reference_index, entry in enumerate(entries, 1):
+        # Managed URL citations always revalidate local evidence and registry attempts.
+        cache_key = (_build_cache_key(entry) if not managed or _extract_doi(entry) or _extract_arxiv_id(entry)
+                     else "")
         cached_meta = cache.get(cache_key) if cache_key else None
         result = None
         if isinstance(cached_meta, dict):
@@ -1355,11 +1383,25 @@ def _run_lookup(args: argparse.Namespace) -> None:
             meta = result.pop("_meta", None)
             if meta is not None and cache_key and result["status"] in ("verified", "year_mismatch"):
                 cache[cache_key] = meta
+        registry_result = dict(result)
+        if managed:
+            record_result = (context_failure if context_failure is not None
+                             else verify_record_citation(context, reference_index, entry))
+            if record_result is not None:
+                # An actual registry identity mismatch retains its registry verdict.
+                if ((_extract_doi(entry) or _extract_arxiv_id(entry))
+                        and result["status"] in ("title_mismatch", "author_mismatch", "year_mismatch")):
+                    result = dict(result, record_verification_error=record_result)
+                else:
+                    result = dict(record_result, searches=registry_result.get("searches", []))
+                    if result.get("verification_basis") == "record" and any(
+                            not search["complete"] for search in result["searches"]):
+                        result["notices"] = [*result.get("notices", []), CIT_SEARCH_INCOMPLETE]
         searches = result.get("searches", [])
         for search in searches:
             if not search["complete"]:
                 search["continuation"] = continuation
-        report_entries.append({
+        reported = {
             "key": entry.get("key", ""),
             "doi": _extract_doi(entry),
             "arxiv_id": _extract_arxiv_id(entry),
@@ -1367,14 +1409,20 @@ def _run_lookup(args: argparse.Namespace) -> None:
             "status": result["status"],
             "detail": result.get("detail", ""),
             "searches": searches,
-        })
+        }
+        if managed:
+            reported["registry_verification"] = registry_result
+            for name in ("verification_basis", "record_verification", "record_verification_error", "notices"):
+                if name in result:
+                    reported[name] = result[name]
+        report_entries.append(reported)
 
     # counts are per reference, from the registries; the gate's blocking count also
     # includes the entries that the manuscript never cites.
     summary = _summarize_lookup_entries(report_entries)
     blocking_count = summary["counts"]["blocking"] + len(manuscript["uncited_keys"])
     report = {
-        "version": 2,
+        "version": 3 if managed else 2,
         "bib_sha256": hashlib.sha256(source_bytes).hexdigest(),
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "entries": report_entries,
@@ -1597,6 +1645,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Path of a JSON reference list in the o1_citation_existence"
                              " payload shape (the claim format exactory uses for"
                              " citation-existence checks).")
+    lookup.add_argument("--workspace", help=CIT_HELP)
+    lookup.add_argument("--problem-export", help=CIT_HELP)
+    lookup.add_argument("--record-revision", type=int,
+                        help="Select the authenticated record snapshot revision for this problem export.")
     lookup.add_argument("--main",
                         help="The manuscript's main LaTeX file, relative to the bibliography's"
                              f" directory (default: {_DEFAULT_MAIN_TEX_NAME}, or the only file there with"

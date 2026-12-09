@@ -1103,6 +1103,9 @@ def run(args):
             if args.command == "gate-auto-pass":
                 def operation(store, value, **identity):
                     return record_automatic_override(store, value, _diagnostic=True, **identity)
+            elif args.command == 'import-fulltext':
+                from .check_mode import check_fulltext_import
+                operation = check_fulltext_import
             elif args.command in ACQUISITION:
                 def replay_acquisition(store, value, **identity):
                     return acquisition_command(store, args.command, value, identity)

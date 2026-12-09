@@ -189,6 +189,7 @@ class AccountValueRefreshTests(unittest.TestCase):
         value = copy.deepcopy(records['problem_value']['value-1'])
         value.pop('recorded_revision')
         value.pop('accounts_version')
+        value.pop('account_delivery_version')
         value['id'] = 'value-refreshed'
         case.mutate(problem_claims.record_value, value)
         records = case.store.snapshot()['records']

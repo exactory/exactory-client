@@ -1,5 +1,7 @@
 """Current exports follow their source records; historical bytes and posted identities survive."""
 
+from __future__ import annotations
+
 import copy
 import contextlib
 import hashlib
@@ -39,6 +41,7 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
         value = copy.deepcopy(problem_claims.find_value(self.store.snapshot()['records']))
         value.pop('recorded_revision')
         value.pop('accounts_version')
+        value.pop('account_delivery_version')
         value['id'] = identifier
         if text is not None:
             # The changed sentence follows the fixture's text, so that the section keeps the length that the post accepts.
@@ -142,6 +145,7 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
         value = copy.deepcopy(problem_claims.find_value(self.store.snapshot()['records']))
         value.pop('recorded_revision')
         value.pop('accounts_version')
+        value.pop('account_delivery_version')
         value['id'] = 'later-value'
         value['current_state'][0]['text'] = CURRENT_STATE_TEXT + ' ' + 'The source record has changed.'
         self.mutate(problem_claims.record_value, value)
@@ -343,7 +347,7 @@ class ReviewedExportHistoryTests(ProblemDeliveryCase):
         problem_delivery.write_problem_export(self.store, records, v2_files, v2_manifest, v2)
         current = Path(problem_delivery.export_problem(self.store)['destination'])
         current_files = {path.name: path.read_bytes() for path in current.iterdir()}
-        self.assertEqual(json.loads(current_files['problem-export.json'])['schema'], 'exactory-problem-export-v4')
+        self.assertEqual(json.loads(current_files['problem-export.json'])['schema'], 'exactory-problem-export-v5')
         self.assertIn('citation-refs.json', current_files)
         render_all(self.store)
         self.assertEqual({path.name: path.read_bytes() for path in legacy.iterdir()}, legacy_files)
@@ -352,6 +356,7 @@ class ReviewedExportHistoryTests(ProblemDeliveryCase):
         value = copy.deepcopy(problem_claims.find_value(records))
         value.pop('recorded_revision')
         value.pop('accounts_version')
+        value.pop('account_delivery_version')
         value['id'] = 'later-value'
         value['current_state'][0]['text'] = CURRENT_STATE_TEXT + ' ' + 'A later source changes the current state.'
         self.mutate(problem_claims.record_value, value)
@@ -369,6 +374,7 @@ class ReviewedExportHistoryTests(ProblemDeliveryCase):
         value = copy.deepcopy(problem_claims.find_value(self.store.snapshot()['records']))
         value.pop('recorded_revision')
         value.pop('accounts_version')
+        value.pop('account_delivery_version')
         value['id'] = 'revised-value'
         value['current_state'][0]['text'] = CURRENT_STATE_TEXT + ' ' + 'A later source changes the current state.'
         self.mutate(problem_claims.record_value, value)

@@ -767,6 +767,28 @@ def select_kind(context):
     return 'final'
 
 
+def _measure_minimum_read_cards(packet, inventory):
+    header = packet[KEY]
+    by_handle = {unit['handle']: unit for unit in inventory['units']}
+    owners = {by_handle[handle].get('carded_under', handle) for handle in header['delivered_units']}
+    covered = {}
+    for unit in header['units']:
+        owner = unit.get('carded_under', unit['handle'])
+        if owner != unit['handle']:
+            covered.setdefault(owner, []).append(unit)
+    cards = []
+    retained = []
+    for owner in sorted(owners):
+        card = dict(unit=owner, summary='x', bearing=[], statements=[], depends_on='', questions='')
+        cards.append(card)
+        metadata = {key: value for key, value in by_handle[owner].items() if key != 'handle'}
+        carried = dict(card, **metadata, turn=header['turn'], unverified_statements=0)
+        if owner in covered:
+            carried['carded_units'] = covered[owner]
+        retained.append(carried)
+    return len(render_json(cards)), len(render_json(retained))
+
+
 def plan_read(context):
     empty = dict(cards=[], combinations=[], findings=[])
     before = _count_content(context.units, context.read_packets)
@@ -784,9 +806,14 @@ def plan_read(context):
                    if unit['handle'] in handles}
         carried = dict(empty, cards=[card for card in context.state['cards'] if card['unit'] in parents])
         provisional = context.render('read', selected, state=carried)
+        minimum_cards, minimum_retained = _measure_minimum_read_cards(provisional, context.inventory)
+        if minimum_cards > min(CARD_CHARACTERS, available) or minimum_retained > available:
+            budget //= 2
+            continue
         characters = _count_content(context.units, context.read_packets + [provisional]) - before
         card_allowance = min(CARD_CHARACTERS, available,
-                             max(CARD_FLOOR_CHARACTERS, available * characters // remaining_characters))
+                             max(CARD_FLOOR_CHARACTERS, available * characters // remaining_characters,
+                                 minimum_cards))
         context.header['plan'].update(card_allowance=card_allowance,
                                       unit_allowance=allowance)
         context.header['plan']['remaining_turns']['read']['estimate'] = math.ceil(

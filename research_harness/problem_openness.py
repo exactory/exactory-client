@@ -614,7 +614,10 @@ def export_openness(store, spec, destination=None, *, accept_gaps=False):
     scientific_context = {"openness_minimum": minimum, "minimum_gaps": gaps, "audit_forecast": forecast,
                           **bindings["context"],
                           **describe_capture_selections(records)}
-    if "source_evidence" in spec:
+    if "source_evidence" in spec and not (isinstance(spec["source_evidence"], list) and not spec["source_evidence"]):
+        if not isinstance(spec["source_evidence"], list):
+            from .source_acquisition_diagnostics import SRC_SCREENING_TYPE
+            raise ResearchError("openness_screening_evidence_mismatch", SRC_SCREENING_TYPE)
         from .problem_openness_screening import resolve_source_evidence
         source_evidence, source_artifacts = resolve_source_evidence(records, artifacts, spec["source_evidence"], materialize=True)
         scientific_context["source_evidence"] = source_evidence
