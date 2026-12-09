@@ -266,7 +266,7 @@ class TestMathPreflightCli(unittest.TestCase):
     def test_script_style_template_hidden_and_escaped_errors_do_not_count(self):
         self.html_change = lambda page: page + (
             '<script>"<span class=\"katex-error\">fake</span>"</script>'
-            '<style>.katex-error { color:red }</style><template><span class="katex-error">fake</span></template>'
+            '<style>.katex-error { font-weight:bold }</style><template><span class="katex-error">fake</span></template>'
             '<div hidden><span class="katex-error">fake</span></div>'
             '<div style="display: none"><span class="katex-error">fake</span></div>'
             '&lt;span class="katex-error"&gt;example&lt;/span&gt;')
@@ -671,6 +671,79 @@ class TestMathPreflightCli(unittest.TestCase):
                     _, err = self.retry(1)
                     self.assertIn("visibility cannot be verified", err)
 
+    def test_layout_and_paint_css_on_required_scopes_is_unverifiable(self):
+        self.run_cli(self.argv())
+        declarations = (
+            "position:relative;left:-100000px", "position:relative", "position:absolute",
+            "position:fixed", "position:sticky",
+            "left:-100000px", "right:100000px", "top:-100000px", "bottom:100000px",
+            "inset:-100000px", "inset-inline-start:-100000px", "inset-block-end:100000px",
+            "margin:-100000px", "margin:0 -100000px", "margin-left:-100000px",
+            "margin-right:-100000px", "margin-top:-100000px", "margin-bottom:-100000px",
+            "margin-inline:-100000px", "margin-block-start:-100000px", "text-indent:-9999px",
+            "z-index:-1", "float:right", "transform:translateX(-100000px)", "transform:none",
+            "translate:-100000px", "translate:none", "scale:0", "scale:none", "filter:opacity(0)",
+            "filter:none", "mix-blend-mode:difference", "mask:none",
+            "mask-image:linear-gradient(transparent,transparent)", "clip:auto", "clip-path:inset(100%)",
+            "overflow:hidden;width:0;height:0", "overflow:hidden;width:.001px;height:.001px",
+            "width:0", "width:.001px", "height:0", "height:.001px", "max-width:0",
+            "max-width:.001px", "max-height:0", "max-height:.001px", "line-height:0",
+            "letter-spacing:-9999px", "color:#fff;background-color:#fff", "color:#fff",
+            "background:#fff", "background-color:#fff", "background-image:linear-gradient(white,white)",
+            "text-fill-color:transparent", "-webkit-text-fill-color:transparent", "fill:white", "stroke:white",
+        )
+        targets = ('<main ', '<section data-math-field="motivation"', '<span class="katex-display"')
+        for declaration in declarations:
+            for target in targets:
+                for ancestor in (False, True):
+                    for embedded in (False, True):
+                        with self.subTest(declaration=declaration, target=target,
+                                          ancestor=ancestor, embedded=embedded):
+                            def changed(page):
+                                attribute = ('class="concealed"' if embedded else
+                                             'style="' + declaration + '"')
+                                if ancestor:
+                                    start = page.index(target)
+                                    end = (len(page) if target == '<main ' else
+                                           page.index('</section>', start) +
+                                           (len('</section>') if target.startswith('<section') else 0))
+                                    page = (page[:start] + '<div ' + attribute + '>' + page[start:end] +
+                                            '</div>' + page[end:])
+                                else:
+                                    page = page_with_attribute(page, target, attribute)
+                                return ('<head><style>.concealed{' + declaration + '}</style></head>' + page
+                                        if embedded else page)
+
+                            self.html_change = changed
+                            _, err = self.retry(1)
+                            self.assertIn("visibility cannot be verified", err)
+                            self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"],
+                                             "failed")
+        self.assertEqual(self.creation_count(), 1)
+
+    def test_katex_strut_layout_cannot_exempt_content_or_embedded_css(self):
+        self.run_cli(self.argv())
+        for replacement in (
+                '<span class="strut" style="height:.001em;vertical-align:-9999em">rendered</span>',
+                '<span class="strut" style="height:1.2em;vertical-align:-0.25em"><b>rendered</b></span>',
+                '<span class="strut" style="height:1.2em;vertical-align:-0.25em">rendered</span>',
+                '<span class="strut" style="height:100000em"></span>rendered',
+                '<span class="strut" style="height:1.2em;vertical-align:-9999em"></span>rendered',
+                '<span class="strut" style="height:1.2em;vertical-align:1em"></span>rendered',
+                '<span class="strut" style="height:1.2em;vertical-align:-+0.25em"></span>rendered',
+                '<span class="strut" style="height:1.2em;height:1em"></span>rendered',
+                '<span class="strut" style="vertical-align:-0.25em"></span>rendered',
+                '<span class="strut" style="height:1.2em;left:-100000px"></span>rendered',
+                '<span class="strut" style="height:0"></span>rendered'):
+            with self.subTest(replacement=replacement):
+                self.html_change = lambda page: page.replace('>rendered</span>', '>' + replacement + '</span>')
+                _, err = self.retry(1)
+                self.assertIn("visibility cannot be verified", err)
+        self.html_change = lambda page: ('<head><style>.strut{height:1.2em;vertical-align:-0.25em}</style></head>' +
+            page.replace('>rendered</span>', '><span class="strut"></span>rendered</span>'))
+        _, err = self.retry(1)
+        self.assertIn("visibility cannot be verified", err)
+
     def test_inactive_styles_and_stylesheet_links_do_not_affect_verification(self):
         self.run_cli(self.argv())
         for tag in ("template", "noscript", "script", "textarea", "title"):
@@ -693,7 +766,7 @@ class TestMathPreflightCli(unittest.TestCase):
         # Linked Next.js/Tailwind sheets need resolution. Names and URLs do not establish their contents.
         self.html_change = lambda page: ('<head><link rel="preload" as="style" href="/unused.css">'
             '<style>.flex{display:flex}.text-xl{font-size:1.25rem}.katex{opacity:1}</style></head>' +
-            page.replace('<main ', '<main class="flex text-xl" style="visibility:visible" ', 1).replace(
+            page.replace('<main ', '<main class="flex text-xl" style="visibility:visible;position:static" ', 1).replace(
                 'aria-hidden="true">rendered', 'aria-hidden="true"><span class="base">'
                 '<span class="strut" style="height:1.2em;vertical-align:-0.25em"></span>'
                 '<span class="mord mathnormal" style="font-size:1.21em">x</span></span>'))

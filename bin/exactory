@@ -1155,12 +1155,14 @@ def _math_css_hides(style: str) -> bool:
                      r"\s*(?:!important\s*)?(?:[;}]|$)", style, re.IGNORECASE) is not None
 
 
-def _math_css_unverifiable(style: str) -> bool:
+def _math_css_unverifiable(style: str, *, katex_strut: bool = False) -> bool:
     """Offline CSS contract: visibility declarations must have supported, visible literal values.
 
     There is no computed cascade, variable substitution, function evaluation or animation here.
-    KaTeX's inline dimensions and vertical alignment remain supported. For visibility properties,
-    accept positive opacity/font size, ordinary display modes, visible visibility and no effects.
+    Offsets, constrained dimensions, paint, clipping and compositing require browser resolution,
+    even when their individual values appear harmless. Only empty inline KaTeX struts may set
+    height and vertical alignment, bounded by the renderer's maxSize and their own height. They
+    cannot contain text or wrap required content. This exception never applies to embedded rules.
     Other properties need an explicit literal contract below. Unknown properties, escapes and
     malformed declarations require browser resolution. Custom property definitions are inert
     here because no supported declaration accepts variable substitution.
@@ -1171,21 +1173,16 @@ def _math_css_unverifiable(style: str) -> bool:
     literals = {"display": {"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
                             "flow-root", "contents", "table", "inline-table", "table-row", "table-cell", "list-item"},
                 "visibility": {"visible"}, "content-visibility": {"visible"},
-                "clip": {"auto"}, "clip-path": {"none"}, "transform": {"none"}, "scale": {"none"},
-                "filter": {"none"}, "backdrop-filter": {"none"}, "mask": {"none"}, "mask-image": {"none"},
                 "animation": {"none"}, "animation-name": {"none"}, "transition": {"none"},
                 "transition-property": {"none"}, "all": set(),
                 "overflow": {"visible"}, "overflow-x": {"visible"}, "overflow-y": {"visible"},
-                "position": {"static", "relative"}, "box-sizing": {"border-box", "content-box"},
+                "position": {"static"}, "box-sizing": {"border-box", "content-box"},
                 "white-space": {"normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"},
                 "font-style": {"normal", "italic", "oblique"},
                 "text-align": {"left", "right", "center", "justify", "start", "end"}}
-    number = r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?"
+    number = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?"
     length_units = r"(?:em|rem|ex|ch|px|pt|pc|in|cm|mm|q|vh|vw|vmin|vmax|%)"
-    dimensions = {"width", "height", "min-width", "min-height", "max-width", "max-height",
-                  "top", "right", "bottom", "left", "vertical-align", "margin", "padding", "border-width"}
-    dimensions.update(prefix + side + suffix for side in ("top", "right", "bottom", "left")
-                      for prefix, suffix in (("margin-", ""), ("padding-", ""), ("border-", "-width")))
+    strut_layout = {}
     for declaration in style.split(";"):
         if not declaration.strip():
             continue
@@ -1200,21 +1197,25 @@ def _math_css_unverifiable(style: str) -> bool:
             if name == "line-height" and value == "normal":
                 continue
             units = length_units + "?" if name in ("font-size", "line-height") else r"%?"
-            match = re.fullmatch("(" + number + ")" + units, value)
+            match = re.fullmatch("([+]?" + number + ")" + units, value)
             if match is None or not 0 < float(match.group(1)) < float("inf"):
                 return True
-        elif name in dimensions:
-            if not value or any(not re.fullmatch(r"(?:[-+]?" + number + length_units + r"|0|auto)", part)
-                                for part in value.split()):
+        elif katex_strut and name in ("height", "vertical-align"):
+            match = re.fullmatch("([+-]?" + number + ")em", value)
+            if match is None or name in strut_layout:
                 return True
-        elif name in ("color", "background-color", "border-color"):
-            if value == "transparent" or not re.fullmatch(r"(?:[a-z]+|#[0-9a-f]{3}|#[0-9a-f]{6})", value):
+            size = float(match.group(1))
+            if not -_MATH_RENDERER["options"]["maxSize"] <= size <= _MATH_RENDERER["options"]["maxSize"]:
                 return True
+            strut_layout[name] = size
         elif name == "font-weight":
             if value not in ("normal", "bold", "bolder", "lighter") and not re.fullmatch(r"[1-9][0-9]{0,2}", value):
                 return True
         elif name not in literals or value not in literals[name]:
             return True
+    if strut_layout:
+        height = strut_layout.get("height", 0)
+        return not (height > 0 and -height <= strut_layout.get("vertical-align", 0) <= 0)
     return False
 
 
@@ -1343,7 +1344,10 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
     evidence = [node for node in nodes if node in identity_ancestors
                 or any(ancestor in identity_nodes for ancestor in node.ancestors())]
     if (any(node.tag == "style" and _math_stylesheet_unverifiable(node.text()) for node in active)
-            or any(_math_css_unverifiable(node.attributes.get("style") or "") for node in evidence)):
+            or any(_math_css_unverifiable(node.attributes.get("style") or "", katex_strut=(
+                node.tag == "span" and node.has_class("strut") and not node.children
+                and any(ancestor.has_class("katex-html") for ancestor in node.ancestors())))
+                for node in evidence)):
         errors.append("The public page has unsupported or hiding CSS; visibility cannot be verified. "
                       "The offline CSS contract requires supported literal visibility declarations.")
     identities = [node for node in nodes if "data-math-problem-id" in node.attributes]
