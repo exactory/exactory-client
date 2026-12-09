@@ -2,6 +2,7 @@
 
 pub mod provider;
 pub mod repl;
+pub mod review_runner;
 pub mod session;
 pub mod tools;
 

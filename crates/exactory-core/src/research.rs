@@ -845,6 +845,9 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
     }
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
+    if action == "post" && crate::problem::has_problem_workspace(&snap) {
+        return crate::problem::assess_problem_post_readiness(workspace);
+    }
     let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
     let mut reasons: Vec<String> = Vec::new();
 

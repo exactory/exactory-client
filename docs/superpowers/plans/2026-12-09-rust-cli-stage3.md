@@ -1,0 +1,23 @@
+# Standalone Rust CLI Stage 3 Implementation Plan
+
+**Goal:** Implement Stage 3 of the standalone Rust `exactory` CLI: clean v2/v7 independent review engine (`review.rs`), open-problem creation engine (`problem.rs`), schema-2 openness verification engine (`openness.rs`), live zero-tool isolated `ModelProvider` review/probe runner (`exactory-agent/src/review_runner.rs`), and CLI subcommands under `exactory review` and `exactory problem`.
+
+**Spec:** `docs/superpowers/specs/2026-12-08-rust-standalone-cli-design.md`
+
+## Review Focus
+
+1. **Blind isolation and anti-resampling (`review.rs`):** Route probes verify all 8 `EXCLUDED_SOURCES` markers plus both positive controls (`allowed_control`, `evidence_control`) with `identity_arm_masking = "not_established"`. Imported attempts never authenticate as instrumented. Unrefused completed attempts block resampling (`review_resampling_forbidden`); 2 refused attempts exhaust an ordinary slot (`review_slot_exhausted`, 1 when `context.output_refusal` is set). Store-wide budget counts distinct `(operation, id)` pairs across invocations and completions and rejects lowering below charged count (`review_budget_below_charged`). Standing stops block invocation and refuse release while an invocation is pending.
+2. **Independent review & adjudication rules (`review.rs`):** Caller-authored prompts are rejected. Problem `bar` packets withhold candidates and statement; `slate` strips author `notes` and `disposition`. Reviewers in problem workspaces cannot belong to `workspace.problem.authors`. Adjudicators must be independent of both reviewed authors and prior `bar`/`slate`/same-subject `result` reviewers. Contract errors on `value-review` and `review-adjudication` persist `review_output_refusal` under `<request_id>:refusal`.
+3. **Open-problem lifecycle (`problem.rs`):** Enforces `math.*` area prefix, rejects retired kinds (`phenomenon`, `thought_experiment`), checks candidate slate disjoint partition and potential thresholds (`max(B1, B2) >= 2` and `readiness == "pass"`), enforces UTF-16 post-text bounds, checks full rubric thresholds (`A1..A7 == "pass"`, `attempt == "pass"`, `calibration == "pass"`, `priority >= 2`, `max(B1, B2) >= 2` for `E-F` else `>= 3`), enforces `accounts_version = 2` (non-`expected`-only paragraphs, unique IDs, acyclicity, 4 strength heads, neighbour coverage, tier-two trigger, admissible replacement for refuted expectations/conjectures), attempt limits (`24/24/1/300s`), cross-workspace objection carry (`id@origin:<origin>`, revision lock, non-clearing `source_resolution`), and full post-readiness gate.
+4. **Schema-2 openness verification (`openness.rs`):** Uses exact outcome enum `supported_open`, `already_solved`, `unresolved`. Checks formulation coverage across `{statement} union neighbours`, reassessment superseding, query coverage records (`complete`, `top_k`, `bounded_unordered`), uncertain dispositions (`unresolved`, `potentially_relevant`), 1-to-1 duplicate mapping to decisive (`relevant`, `contradictory`) canonical works, active unresumed deferrals (`reading_deferred`), pinned fulltext reading coverage (`reading_missing`), and `settling_work_id` consistency.
+5. **Live isolated runner (`review_runner.rs`) & CLI wiring (`exactory-cli`):** Executes blind probes and review assignments against any `ModelProvider` with zero tools exposed. Exposes `exactory review ...` and `exactory problem ...` subcommands with `--check` refusal on `review series`, `review strategy-packet`, and `review stop`.
+
+## Tasks
+
+1. Add `review`, `problem`, and `openness` stubs in `crates/exactory-core/src/` and `review_runner` stub in `crates/exactory-agent/src/`, plus failing TDD tests (`stage3_review.rs`, `stage3_problem_openness.rs`, `review_runner_wiremock.rs`).
+2. Confirm RED across all Stage 3 test targets.
+3. Implement `crates/exactory-core/src/{review,problem,openness}.rs` and `crates/exactory-agent/src/review_runner.rs`; update `research.rs` `gate post` to delegate when a problem workspace is present.
+4. Confirm GREEN and zero Clippy warnings with zero `#[allow(]`, commit.
+5. Wire `exactory review` and `exactory problem` subcommands in `crates/exactory-cli/src/{cli,dispatch}.rs` and add an end-to-end binary test in `crates/exactory-cli/tests/cli_integration.rs`.
+6. Run full workspace verification (`cargo fmt --all -- --check`, zero `#[allow(]`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo build --release --locked --bin exactory`, `cargo install --path crates/exactory-cli --locked --force`, `python3 codex/generate.py --check`, `git diff --check`, verify 0 modified legacy Python files).
+7. Commit, push to `origin/feat/rust-cli`, and update PR #169.

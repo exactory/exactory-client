@@ -33,7 +33,9 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn parse_label(raw: &str) -> AgentResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "openai" | "openai_responses" | "openai-responses" => Ok(Self::OpenAi),
+            "openai" | "openai_responses" | "openai_responses_v1" | "openai-responses" => {
+                Ok(Self::OpenAi)
+            }
             "anthropic" | "anthropic_messages" | "anthropic-messages" => Ok(Self::Anthropic),
             "claude-cli" | "claude_cli" | "claude_cli_v1" => Ok(Self::ClaudeCli),
             "codex-cli" | "codex_cli" | "codex_cli_v1" => Ok(Self::CodexCli),
