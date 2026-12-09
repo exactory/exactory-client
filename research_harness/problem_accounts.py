@@ -979,9 +979,29 @@ def validate_replacement(records, artifacts, accounts, entries):
                             {"form_ids": sorted(required_forms - covered_forms), "conjecture_ids": sorted(conjectures - covered_conjectures)})
 
 
-def describe_account_records(records, accounts, derived=None, *, accounts_version=1):
+def read_account_delivery_version(value):
+    """Return 1 or 2, applying the stored account delivery rules."""
+    version = value.get("account_delivery_version", 1)
+    if (type(version) is not int or version not in (1, 2)
+            or version == 2 and ("accounts" not in value or value.get("accounts_version") != 2)):
+        raise ResearchError("problem_account_delivery_version_invalid",
+                            "Use stored account_delivery_version 1 or 2. Version 2 requires accounts and accounts_version 2")
+    return version
+
+
+def describe_account_records(
+    records, accounts, derived=None, *,
+    accounts_version=1,
+    account_delivery_version=1,
+    artifacts=None,
+):
     """Deliver the exact searches, plans and forming provenance cited by accounts."""
     from .problem_evidence import cite_record
+    read_account_delivery_version(dict(accounts=accounts, accounts_version=accounts_version,
+                                      account_delivery_version=account_delivery_version))
+    if account_delivery_version == 2 and artifacts is None:
+        raise ResearchError("problem_account_delivery_artifacts_required",
+                            "Supply the artifact interface to validate version 2 account delivery")
     held = {}
     for part in ("search_coverage", "alternatives"):
         for entry in accounts.get(part, []):
@@ -1054,10 +1074,10 @@ def describe_account_records(records, accounts, derived=None, *, accounts_versio
                      if reference["kind"] == "probe" and "origin" not in reference}
         for (kind, _), record in held.items():
             if kind == "forming_call":
+                from .problem_forming import collect_ground_probe_ids
                 probe_ids.update(probe["probe_id"] for probe in record["probes"])
-                grounds = record["question"]["places"] + record["inputs"]
-                grounds += [ground for form in record["forms"] for ground in form["grounds"]]
-                references = [reference for ground in grounds for reference in ground["evidence"]]
+                probe_ids.update(collect_ground_probe_ids(record))
+                continue
             elif kind == "form_outcome":
                 references = [item["reference"] for item in record["evidence"]]
             else:
@@ -1066,14 +1086,20 @@ def describe_account_records(records, accounts, derived=None, *, accounts_versio
                              and (reference["kind"] == "probe" or reference["kind"] == "record"
                                   and reference["record_kind"] == "probe"))
         for identifier in probe_ids:
-            held[("probe", identifier)] = records["probe"][identifier]
+            held[("probe", identifier)] = strategy.get_record(records, "probe", identifier)
         # Include intents for probes from the older delivery routes as well.
         for kind, identifier in list(held):
             if kind == "probe" and identifier in records.get("probe_intent", {}):
                 held[("probe_intent", identifier)] = records["probe_intent"][identifier]
         from .problem_forming_import import project_imported_record
-        return [{"record": project_imported_record(record), "cite": cite_record(kind, identifier, record)}
-                for (kind, identifier), record in sorted(held.items())]
+        rows = []
+        for (kind, identifier), record in sorted(held.items()):
+            row = {"record": project_imported_record(record), "cite": cite_record(kind, identifier, record)}
+            if account_delivery_version == 2 and kind == "forming_call":
+                from .problem_forming import describe_ground_material
+                row["ground_material"] = describe_ground_material(records, artifacts, record)
+            rows.append(row)
+        return rows
     return [{"record": record, "cite": cite_record(kind, identifier, record)} for (kind, identifier), record in sorted(held.items())]
 
 

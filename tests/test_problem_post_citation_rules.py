@@ -1,5 +1,7 @@
 """The posting field rules apply at the citation-binding and export boundaries."""
 
+from __future__ import annotations
+
 import io
 import json
 import unittest
@@ -285,6 +287,8 @@ class CitationExportCompatibilityTests(ProblemDeliveryCase):
         self.record_post_decision()
         tag = self.full_reading["version_id"].split(":")[-1]
         body = atom([entry(tag).replace("A. Researcher", "A").replace("An authored example", "X")], 1)
+        # Keep the selected registry citation below the post minimum under both policies.
+        body = body.replace(b"<published>2026-01-03T12:00:00Z</published>", b"")
         import_response(self.store, "arxiv", body, source_url="https://export.arxiv.org/api/query?id_list=" + tag,
             captured_at="2026-12-01T12:00:00Z", expected_revision=self.store.revision, request_id="new-registry")
 
@@ -342,13 +346,21 @@ class CitationExportCompatibilityTests(ProblemDeliveryCase):
         """The decision on the locator stop of a refused export: the locator of a DOI work is its DOI, which no
         record of problem-citation-locator replaces, so the refusal carries the decision of a refusal that names its
         cause, whose steps read the record."""
-        import literature_fixtures
         from research_harness.stop_classes import STOP_GROUPS
+        native_doi = "doi:10.1234/" + "x" * 500
+        read_full = self.record_full_reading
 
-        def build_entry(*args, **kwargs):
-            return entry(*args, **dict(kwargs, doi="10.1234/" + "x" * 500))
+        def read_native_doi():
+            # Synthetic native DOI metadata keeps this a DOI field-boundary test under v5.
+            raw = dict(id=native_doi, title="Synthetic native DOI paper", authors=["A. Researcher"],
+                       abstract="An authored abstract.")
+            import_response(self.store, "mcp", json.dumps(raw).encode(),
+                source_url="https://example.org/native-doi", captured_at="2026-09-07T12:00:00Z",
+                media_type="application/json", mappings=[{key: "/" + key for key in raw}],
+                expected_revision=self.store.revision, request_id="native-doi-metadata")
+            return read_full(version_id=native_doi)
 
-        with patch.object(literature_fixtures, "entry", side_effect=build_entry):
+        with patch.object(self, "record_full_reading", side_effect=read_native_doi):
             self.prepare_ready()
         self.record_post_decision()
         version = self.full_reading["version_id"]

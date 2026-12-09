@@ -637,7 +637,7 @@
           "form"
         ],
         "skills/math-solver/harness/search_controller/evidence.py:audit_checkpoint#1": [
-          "form"
+          "content"
         ],
         "skills/math-solver/harness/search_controller/evidence.py:audit_local_delivery#1": [
           "form"
@@ -1278,7 +1278,7 @@
           "store"
         ],
         "skills/math-solver/harness/search_controller/output_views.py:build_views#1": [
-          "environment"
+          "form"
         ],
         "skills/math-solver/harness/search_controller/output_views.py:check_view_path#1": [
           "environment"
@@ -1290,7 +1290,7 @@
           "environment"
         ],
         "skills/math-solver/harness/search_controller/research.py:validate_workspace#1": [
-          "environment"
+          "form"
         ],
         "skills/math-solver/harness/search_controller/service.py:Controller._build#1": [
           "environment"

@@ -656,19 +656,19 @@
           "content"
         ],
         "research_harness/review_math_handoff.py:find_recovery_mode#1": [
-          "record"
+          "form"
         ],
         "research_harness/review_math_handoff.py:require_successor#1": [
           "record"
         ],
         "research_harness/review_math_handoff.py:require_successor#2": [
-          "content"
+          "form"
         ],
         "research_harness/review_math_handoff.py:require_successor#3": [
-          "content"
+          "record"
         ],
         "research_harness/review_math_handoff.py:require_successor#4": [
-          "content"
+          "record"
         ],
         "research_harness/review_parts_v3.py:prepare_capacity_assignment#1": [
           "record"

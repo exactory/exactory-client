@@ -3,6 +3,8 @@
 Each version has a full release note in [docs/releases](docs/releases/). The
 newest version comes first.
 
+Version [0.93.2](docs/releases/0.93.2.md) merges twelve reviewed lanes covering full-text acquisition and redirect diagnostics, import and bundle warnings, second-round search guidance, edition-bound citation selection, contiguous interval unions within a single complete reading, citation-check closure, strict unverified disposition for unaudited Codex CLI declarations, writer evidence dispatch for forming probes, and 0.93.0 open items `D2`, `D8`, and `D10`.
+
 Version [0.93.1](docs/releases/0.93.1.md) adds candidate-forming guidance for attacks on a stated open question to `skills/math-conjecturer/SKILL.md` (two-direction reductions with `exact_reduction`, statement form for objects introduced by a reduction, and checks by two counts) and adds the standalone text test `tests/test_math_conjecturer_skill_text.py`, following the PR #170 Antigravity CI fix. No runtime command or stored record changes.
 
 Version [0.93.0](docs/releases/0.93.0.md) selects four new forms of a review: the session rules v4, the parts protocol v3, the final of protocol v7 in pages, and the math protocol v2. A stored chain keeps its form. A plan names a step only when the store takes it, and a capacity stop prints answers that the store takes. The release adds a search after a slate that selects nothing and repairs the Codex review routes. Each stored Codex route record is stale, and you must record the route again.

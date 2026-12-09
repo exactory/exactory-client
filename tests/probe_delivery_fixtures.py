@@ -72,6 +72,7 @@ def build_legacy_probe_records(case):
     records = build_route_records(case)
     value = records['problem_value']['value-1']
     value.pop('accounts_version')
+    value.pop('account_delivery_version', None)
     # The base's two existing routes, with intents present but undelivered.
     value['accounts']['checks'] = value['accounts']['checks'][:1]
     call = records['forming_call']['forming-1']

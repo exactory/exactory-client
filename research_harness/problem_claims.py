@@ -257,7 +257,7 @@ def prepare_value(records, artifacts, value, revision):
     if statement is None or value["statement_id"] != statement["id"]:
         raise ResearchError("problem_statement_missing", "Select the exact current problem statement")
     from .problem_evidence import list_value_sections, validate_value
-    validated = validate_value(records, artifacts, dict(value, accounts_version=2))
+    validated = validate_value(records, artifacts, dict(value, accounts_version=2, account_delivery_version=2))
     # The post would refuse such a text after the reviews, so the write refuses it now. The post joins the paragraphs.
     require_post_texts("problem_value_post_text_invalid", _VALUE_POST_TEXT_ERR_MSGS, "section",
                        {section: "\n\n".join(paragraph["text"] for paragraph in value[section])
@@ -283,11 +283,17 @@ def record_value(store, payload, *, expected_revision, request_id):
 
 def describe_value_size(records, artifacts, value):
     """Report account material independently of the immutable value record."""
-    from .problem_accounts import describe_account_records
+    from .problem_accounts import describe_account_records, read_account_delivery_version
     from .problem_account_derivations import describe_account_derivations
     from .review_route_capacity import describe_material_size, SIZE_REPORT_VALUE_LABEL
+    delivery_version = read_account_delivery_version(value)
     material = describe_account_records(records, value['accounts'], describe_account_derivations(records, value),
-                                        accounts_version=value.get('accounts_version', 1))
+                                        accounts_version=value.get('accounts_version', 1),
+                                        account_delivery_version=delivery_version, artifacts=artifacts)
+    if delivery_version == 2 and records.get('problem_forming_import'):
+        from .problem_forming_import import describe_imports
+        material.extend(row for imported in describe_imports(records, artifacts, account_delivery_version=2)
+                        for row in imported['records'])
     return describe_material_size(records, artifacts, material, label=SIZE_REPORT_VALUE_LABEL,
                                   records_field='account_records_characters')
 

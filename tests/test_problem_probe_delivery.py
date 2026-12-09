@@ -87,6 +87,11 @@ class ProbeDeliveryTests(unittest.TestCase):
         del records['probe_intent']['probe-check']
         sealed = self.case.artifacts.put_sealed(b'Unread finite output.\n', 'text/plain')
         records['probe']['probe-ground']['stdout'] = sealed
+        call = records['forming_call']['forming-1']
+        call['forms'][0]['grounds'][0]['evidence'] = [problem_evidence.cite_record(
+            'probe', 'probe-ground', records['probe']['probe-ground'])]
+        records['problem_candidate']['candidate-history']['source']['evidence'][0] = (
+            problem_evidence.cite_record('forming_call', call['id'], call))
         _, delivered = self.describe(records)
         rows = {identify_account_record(row): row for row in delivered['account_records']}
         self.assertIn((None, 'probe', 'probe-check'), rows)
@@ -151,6 +156,7 @@ class ProbeDeliveryTests(unittest.TestCase):
             saved = records['problem_value']['value-1']
             if version == 1:
                 saved.pop('accounts_version')
+                saved.pop('account_delivery_version')
             binding = problem_evidence.describe_binding(records, destination.artifacts)
             delivered = problem_evidence.describe_evidence(records, destination.artifacts)
             assert_account_binding_delivery(self, binding, delivered)
@@ -212,6 +218,7 @@ class ProbeDeliveryTests(unittest.TestCase):
         self.assertEqual(receipt['size_report']['account_records_characters'],
                          len(json.dumps(delivered['account_records'], sort_keys=True, ensure_ascii=False)))
         value.pop('accounts_version')
+        value.pop('account_delivery_version')
         legacy = problem_claims.describe_value_size(records, case.artifacts, value)
         self.assertEqual(legacy['account_records_characters'], 2)  # The base's empty JSON list.
         case.value['accounts']['explanatory_use'][0]['evidence'] = [dict(kind='probe', id='probe-check')]

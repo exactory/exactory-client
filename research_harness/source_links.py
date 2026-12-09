@@ -346,6 +346,42 @@ def contains(outer, inner, records):
     return contains_locator(outer["locator"], inner["locator"])
 
 
+def uncovered_text_intervals(links, citation, records):
+    """Return half-open code-point gaps over validated links, or None for non-text.
+
+    Callers validate bytes, membership, bindings and locators before using this
+    geometry. Receipt IDs are not content identity. No text is normalized, and
+    an interval beginning one character after the cursor leaves a real gap.
+    """
+    locator = citation['locator']
+    if locator['kind'] not in TEXT_KINDS:
+        return None
+    identity = link_identity(citation, records)
+    identity.pop('locator')
+    identities, intervals = {}, []
+    start, end = locator['start'], locator['end']
+    for link in links:
+        span = link['locator']
+        if (span['kind'] not in TEXT_KINDS or link['version_id'] != citation['version_id']
+                or link['artifact']['sha256'] != citation['artifact']['sha256']
+                or span['end'] <= start or span['start'] >= end):
+            continue
+        key = (link['version_id'], link['source_id'], link['artifact']['sha256'])
+        if key not in identities:
+            identities[key] = link_identity(link, records)
+            identities[key].pop('locator')
+        if identities[key] == identity:
+            intervals.append((max(start, span['start']), min(end, span['end'])))
+    cursor, gaps = start, []
+    for left, right in sorted(intervals):
+        if left > cursor:
+            gaps.append(dict(start=cursor, end=left))
+        cursor = max(cursor, right)
+    if cursor < end:
+        gaps.append(dict(start=cursor, end=end))
+    return gaps
+
+
 def contains_locator(a, b):
     """Containment of already validated locators, independent of current source bindings."""
     if a["kind"] in TEXT_KINDS and b["kind"] in TEXT_KINDS:

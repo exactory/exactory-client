@@ -1,5 +1,7 @@
 """Validate and deliver the exact readings and empirical support a post cites."""
 
+from __future__ import annotations
+
 from urllib.parse import urlsplit
 
 from .errors import ResearchError
@@ -53,12 +55,36 @@ def collect_binding_record_kinds(records):
     assessment = find_assessment(records)
     account_kinds = set()
     value = find_value(records)
+    from .problem_accounts import read_account_delivery_version
+    delivery_version = read_account_delivery_version(value or {})
     if value is not None and "accounts" in value:
         account_kinds.update(("cycle_plan", "forming_call", "form_outcome", "problem_candidate"))
         if value.get("accounts_version") == 2:
             account_kinds.add("probe_intent")
         account_kinds.update(reference["record_kind"] for entry in value["accounts"]["refuted_conjectures"]
-                             for reference in entry["sources"] if reference.get("kind") == "record")
+                             for reference in entry["sources"] if reference.get("kind") == "record"
+                             and (delivery_version == 1 or "origin" not in reference))
+        if delivery_version == 2 and records.get("problem_forming_import"):
+            account_kinds.add("problem_forming_import")
+        # The renderer must load these kinds before account selection can read them.
+        # A loaded kind may be empty; missing referenced IDs still fail selection.
+        if delivery_version == 2 and account_kinds <= records.keys():
+            from .problem_accounts import describe_account_records
+            from .problem_account_derivations import describe_account_derivations
+            from .strategy import evidence_fields
+            selected = describe_account_records(records, value["accounts"], describe_account_derivations(records, value),
+                                                accounts_version=value.get("accounts_version", 1))
+            for row in selected:
+                if row["cite"]["record_kind"] != "forming_call":
+                    continue
+                call = row["record"]
+                grounds = call["question"]["places"] + call["inputs"]
+                grounds += [ground for form in call["forms"] for ground in form["grounds"]]
+                for ground in grounds:
+                    for reference in ground["evidence"]:
+                        evidence_fields(reference)
+                        if reference.get("kind") == "record" and "origin" not in reference:
+                            account_kinds.add(reference["record_kind"])
     return set(BINDING_RECORD_KINDS) | account_kinds | {
         reference["record_kind"] for item in (assessment or {}).get("items", {}).values()
         for reference in item["evidence"] if reference.get("kind") == "record"}
@@ -519,7 +545,7 @@ def has_correctable_locator(records, reading):
     from .exactory_api import validate_post_citation_field
     work = records["work"][reading["version_id"]]
     bundle = records.get("source_bundle", {}).get(reading.get("bundle_id"))
-    if find_citation_locator(work, (bundle or {}).get("units", [])) is not None:
+    if find_citation_locator(work, (bundle or {}).get("units", []), citation_policy="legacy") is not None:
         return False
     required = find_required_locator_url(work)
     try:
@@ -615,9 +641,15 @@ def find_reading_locator(records, artifacts, reading):
     return record
 
 
-def find_citation_locator(work, units, *, named_version=None):
-    """The locator of a cited work: its DOI, else its arXiv id, else the first HTTPS url of a unit of the bundle that
-    its reading binds. None when the work has none of them."""
+def find_citation_locator(work, units, *, named_version=None, citation_policy="edition-bound-v1"):
+    """Select the exact edition's locator, or preserve historical DOI priority under legacy."""
+    from .problem_citation_editions import EDITION_CITATION_POLICY, require_citation_policy
+    require_citation_policy(citation_policy)
+    if citation_policy == EDITION_CITATION_POLICY:
+        from .bundle_citation_diagnostics import is_https_locator
+        if work["id"].startswith(("doi:", "arxiv:")):
+            return work["id"].split(":", 1)[1]
+        return next((unit["url"] for unit in units if is_https_locator(unit.get("url"))), None)
     if named_version is not None and named_version.startswith(("doi:", "arxiv:")):
         return named_version.split(":", 1)[1]
     identifiers = [work["id"], *work.get("aliases", [])]
@@ -627,7 +659,14 @@ def find_citation_locator(work, units, *, named_version=None):
                             if isinstance(unit.get("url"), str) and unit["url"].startswith("https://")), None)
 
 
-def group_citation_readings(records, readings):
+def group_citation_readings(records, readings, *, citation_policy="legacy"):
+    from .problem_citation_editions import EDITION_CITATION_POLICY, require_citation_policy
+    require_citation_policy(citation_policy)
+    if citation_policy == EDITION_CITATION_POLICY:
+        exact = {}
+        for reading in readings:
+            exact.setdefault(reading["version_id"], []).append(reading)
+        return list(exact.values())
     from .identities import family_id, resolve_arxiv_family
     families, arxiv_works, groups = {}, {}, []
     for reading in readings:
@@ -658,11 +697,25 @@ def group_citation_readings(records, readings):
     return groups
 
 
-def select_citation_readings(records, readings):
-    return [group[0] for group in group_citation_readings(records, readings)]
+def select_citation_readings(records, readings, *, citation_policy="legacy"):
+    return [group[0] for group in group_citation_readings(records, readings, citation_policy=citation_policy)]
 
 
-def compose_citations(records, artifacts, readings, *, use_registry=True, named_versions=()):
+def compose_citations(records, artifacts, readings, *, use_registry=True, named_versions=(), citation_policy="legacy"):
+    from .problem_citation_editions import (EDITION_CITATION_POLICY, require_citation_policy,
+        resolve_citation_identity, describe_citation_diagnostics)
+    require_citation_policy(citation_policy)
+    if citation_policy == EDITION_CITATION_POLICY:
+        from .problem_citation_metadata import compose_citation
+        artifacts = Evaluation.of(records, artifacts)
+        identities = [resolve_citation_identity(records, artifacts, reading,
+            named_version=reading["version_id"] if reading["version_id"] in named_versions else None) for reading in readings]
+        composed = [compose_citation(records, artifacts, records["work"][identity["selected"]["version_id"]], identity["locator"],
+            use_registry=use_registry, citation_policy=citation_policy, identity=identity) for identity in identities]
+        return dict(citations=[row["citation"] for row in composed], references=[row["reference"] for row in composed],
+            missing_registry_citations=[row["fallback"] for row in composed if row["fallback"] is not None],
+            citation_bindings=[dict(identity, reference_index=index) for index, identity in enumerate(identities, 1)],
+            citation_diagnostics=describe_citation_diagnostics(records, identities))
     from .problem_citation_metadata import compose_citation
     composed = []
     for reading in readings:
@@ -671,7 +724,8 @@ def compose_citations(records, artifacts, readings, *, use_registry=True, named_
         bundle = records.get("source_bundle", {}).get(reading.get("bundle_id"))
         location = find_reading_locator(records, artifacts, reading)
         locator = find_citation_locator(work, (bundle or {}).get("units", []),
-                                       named_version=version if use_registry and version in named_versions else None)
+                                       named_version=version if use_registry and version in named_versions else None,
+                                       citation_policy="legacy")
         if locator is None and location is not None:
             locator = location["url"]
         if locator is None:
@@ -683,9 +737,10 @@ def compose_citations(records, artifacts, readings, *, use_registry=True, named_
             "missing_registry_citations": [row["fallback"] for row in composed if row["fallback"] is not None]}
 
 
-def project_citations(records, artifacts, *, for_lookup=False, readings=None, use_registry=True):
-    selected = select_citation_readings(records, collect_readings(records) if readings is None else readings)
-    projected = compose_citations(records, artifacts, selected, use_registry=use_registry)
+def project_citations(records, artifacts, *, for_lookup=False, readings=None, use_registry=True, citation_policy="legacy"):
+    selected = select_citation_readings(records, collect_readings(records) if readings is None else readings,
+                                        citation_policy=citation_policy)
+    projected = compose_citations(records, artifacts, selected, use_registry=use_registry, citation_policy=citation_policy)
     return projected["references" if for_lookup else "citations"]
 
 
@@ -709,13 +764,16 @@ def validate_override_citation_spec(spec):
         raise ResearchError("invalid_input", "Name citation works and versions by their registry identifiers", error.details)
 
 
-def collect_override_readings(records, artifacts):
+def collect_override_readings(records, artifacts, *, citation_policy="legacy"):
     """Extend the ordinary citation readings only for searches of today's formulations."""
     from .identities import find_work_family_link
     from .openness_minimum import find_material_searches
     from .operations import timestamp
     from .problem_attempt import find_attempt
     artifacts = Evaluation.of(records, artifacts)
+    from .problem_citation_editions import EDITION_CITATION_POLICY, require_citation_policy
+    from .identities import family_id, version_of
+    require_citation_policy(citation_policy)
     eligible = {}
 
     def has_complete_reading(reading):
@@ -766,8 +824,12 @@ def collect_override_readings(records, artifacts):
             version = reading["version_id"]
             if reading["depth"] != "fulltext" or (version == work_id) != own:
                 continue
-            if not own and find_work_family_link(records, work_id, version) is None:
-                continue
+            if not own:
+                if citation_policy == EDITION_CITATION_POLICY:
+                    if not (work_id.startswith("arxiv:") and version_of(work_id) is None and family_id(version) == work_id):
+                        continue
+                elif find_work_family_link(records, work_id, version) is None:
+                    continue
             if has_complete_reading(reading):
                 found.append(reading)
         return found
@@ -781,13 +843,15 @@ def collect_override_readings(records, artifacts):
     return ordinary, [readings[key] for key in sorted(readings)], origins, judgments
 
 
-def project_override_citations(records, artifacts, spec, *, use_registry=False):
+def project_override_citations(records, artifacts, spec, *, use_registry=False, citation_policy="legacy", _include_readings=False):
     """Select one read version per citation, with stable ordering and explicit overflow."""
     from .identities import family_id, find_work_family_link
     artifacts = Evaluation.of(records, artifacts)
-    ordinary, readings, origins, judgments = collect_override_readings(records, artifacts)
-    groups = [{"readings": group} for group in group_citation_readings(records, readings)]
-    ordinary_order = {row["id"]: index for index, group in enumerate(group_citation_readings(records, ordinary))
+    from .problem_citation_editions import EDITION_CITATION_POLICY
+    from .identities import version_of
+    ordinary, readings, origins, judgments = collect_override_readings(records, artifacts, citation_policy=citation_policy)
+    groups = [{"readings": group} for group in group_citation_readings(records, readings, citation_policy=citation_policy)]
+    ordinary_order = {row["id"]: index for index, group in enumerate(group_citation_readings(records, ordinary, citation_policy=citation_policy))
                       for row in group}
     for group in groups:
         identifiers = {row["id"] for row in group["readings"]}
@@ -799,6 +863,14 @@ def project_override_citations(records, artifacts, spec, *, use_registry=False):
     groups.sort(key=lambda group: group["rank"])
 
     def find_group(work_id):
+        if citation_policy == EDITION_CITATION_POLICY:
+            matches = [group for group in groups if any(work_id == row["version_id"] or
+                work_id.startswith("arxiv:") and version_of(work_id) is None and family_id(row["version_id"]) == work_id
+                for row in group["readings"])]
+            if len(matches) != 1:
+                raise ResearchError("invalid_input", "Name one eligible exact citation version; an ambiguous family needs a version",
+                                    {"work_id": work_id})
+            return matches[0]
         matches = [group for group in groups if any(
             family_id(work_id) == family_id(row["version_id"]) for row in group["readings"])]
         if not matches and work_id in records["work"]:
@@ -812,9 +884,9 @@ def project_override_citations(records, artifacts, spec, *, use_registry=False):
 
     selected_groups = []
     for entry in spec.get("versions", []):
-        group = find_group(entry["work_id"])
+        group = find_group(entry["version_id"] if citation_policy == EDITION_CITATION_POLICY else entry["work_id"])
         selected = next((row for row in group["readings"] if row["version_id"] == entry["version_id"]), None)
-        if selected is None:
+        if selected is None and citation_policy != EDITION_CITATION_POLICY:
             for _, reading in sorted(records.get("reading", {}).items()):
                 if (reading["version_id"] != entry["version_id"] or reading["depth"] != "fulltext"
                         or not any(len(select_citation_readings(records, [member, reading])) == 1
@@ -829,11 +901,18 @@ def project_override_citations(records, artifacts, spec, *, use_registry=False):
                 else:
                     selected = reading
                     break
-        if (selected is None or any(group is prior for prior in selected_groups)
-                or family_id(entry["work_id"]) != family_id(selected["version_id"])
-                and find_work_family_link(records, entry["work_id"], selected["version_id"]) is None):
-            raise ResearchError("invalid_input", "Choose one eligible read version per cited work",
-                                entry)
+        invalid_selection = selected is None or any(group is prior for prior in selected_groups)
+        if selected is not None:
+            if citation_policy == EDITION_CITATION_POLICY:
+                valid_work = entry["work_id"] == selected["version_id"] or (
+                    entry["work_id"].startswith("arxiv:") and version_of(entry["work_id"]) is None
+                    and family_id(selected["version_id"]) == entry["work_id"])
+            else:
+                valid_work = (family_id(entry["work_id"]) == family_id(selected["version_id"])
+                              or find_work_family_link(records, entry["work_id"], selected["version_id"]) is not None)
+            invalid_selection = invalid_selection or not valid_work
+        if invalid_selection:
+            raise ResearchError("invalid_input", "Choose one eligible read version per cited work", entry)
         group["selected"] = selected
         selected_groups.append(group)
     first = []
@@ -853,7 +932,14 @@ def project_override_citations(records, artifacts, spec, *, use_registry=False):
     uncited = [{"work_id": work_id, "search_ids": sorted(judgment["search_ids"])}
                for work_id, judgment in sorted(judgments.items()) if not judgment["reading_ids"]]
     projected = compose_citations(records, artifacts, selected, use_registry=use_registry,
-                                  named_versions={entry["version_id"] for entry in spec.get("versions", [])})
+                                  named_versions={entry["version_id"] for entry in spec.get("versions", [])}, citation_policy=citation_policy)
+    if citation_policy == EDITION_CITATION_POLICY:
+        from .problem_citation_editions import describe_citation_diagnostics
+        projected["omitted_citation_bindings"] = projected["citation_bindings"][POST_CITATION_LIMIT:]
+        projected["citation_bindings"] = projected["citation_bindings"][:POST_CITATION_LIMIT]
+        projected["citation_diagnostics"] = describe_citation_diagnostics(records, projected["citation_bindings"])
+    if _include_readings:
+        projected["selected_readings"] = selected
     projected["references"] = projected["references"][:POST_CITATION_LIMIT]
     from .source_links import describe_supplied_readings
     supplied = describe_supplied_readings(records, selected[:POST_CITATION_LIMIT])
@@ -888,6 +974,8 @@ def describe_binding(records, artifacts):
     statement = find_current_statement(records)
     attempt = find_current_attempt(records)
     openness, value = find_latest(records, "problem_openness"), find_value(records)
+    from .problem_accounts import read_account_delivery_version
+    delivery_version = read_account_delivery_version(value or {})
     computations = [validate_computation(records, artifacts, item, recorded_revision=value.get("recorded_revision")) for item in collect_value_items(value)
                     if item["kind"] == "computation"]
     results, pending = collect_results(records)
@@ -926,12 +1014,13 @@ def describe_binding(records, artifacts):
         from .problem_account_derivations import describe_account_derivations
         binding["derived_accounts"] = describe_account_derivations(records, value)
         binding["account_records"] = describe_account_records(records, value["accounts"], binding["derived_accounts"],
-                                                             accounts_version=value.get("accounts_version", 1))
+                                                             accounts_version=value.get("accounts_version", 1),
+                                                             account_delivery_version=delivery_version, artifacts=artifacts)
     if pending:
         binding["obligations"] = pending
     if records.get('problem_forming_import'):
         from .problem_forming_import import describe_imports
-        binding['forming_imports'] = describe_imports(records, artifacts)
+        binding['forming_imports'] = describe_imports(records, artifacts, account_delivery_version=delivery_version)
     return binding
 
 
@@ -943,6 +1032,8 @@ def describe_evidence(records, artifacts):
     from .review_protocol import _reference_templates
     from .source_links import TEXT_KINDS, covers_text
     statement, value = find_current_statement(records), find_value(records)
+    from .problem_accounts import read_account_delivery_version
+    delivery_version = read_account_delivery_version(value or {})
     openness = find_latest(records, "problem_openness")
     assessment = find_assessment(records)
     attempt = find_current_attempt(records)
@@ -1041,11 +1132,14 @@ def describe_evidence(records, artifacts):
         delivered["value"]["accounts"] = value["accounts"]
         if value.get("accounts_version") == 2:
             delivered["value"]["accounts_version"] = 2
+        if delivery_version == 2:
+            delivered["value"]["account_delivery_version"] = 2
         from .problem_account_derivations import describe_account_derivations
         derived = describe_account_derivations(records, value)
         delivered["value"]["derived_accounts"] = derived
         delivered["account_records"] = describe_account_records(records, value["accounts"], derived,
-                                                               accounts_version=value.get("accounts_version", 1))
+                                                               accounts_version=value.get("accounts_version", 1),
+                                                               account_delivery_version=delivery_version, artifacts=artifacts)
     if pending:
         delivered["obligations"] = pending
     # Each projected record names how a reviewer cites it, by kind and id.
@@ -1061,7 +1155,7 @@ def describe_evidence(records, artifacts):
         row["cite"] = {"kind": "record", "record_kind": "literature_search", "id": row["search"]["id"]}
     if records.get('problem_forming_import'):
         from .problem_forming_import import describe_imports
-        imports = describe_imports(records, artifacts)
+        imports = describe_imports(records, artifacts, account_delivery_version=delivery_version)
         delivered['forming_imports'] = [{key: value for key, value in row.items() if key != 'records'} for row in imports]
         delivered.setdefault('account_records', []).extend(entry for row in imports for entry in row['records'])
     return delivered

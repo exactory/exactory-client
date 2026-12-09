@@ -85,6 +85,8 @@ repeats a recorded family adds none. The import continues; the field is
 advisory, and an earlier result replays without it.
 """
 
+from __future__ import annotations
+
 import copy
 import fcntl
 import functools
@@ -111,12 +113,16 @@ from .operations import fields, text, timestamp
 from .payload_paths import normalize_payload_path
 from .providers import Arxiv, Crossref, DataCite, OpenAlex
 from .provenance import runtime_provenance
+from .search_pages import describe_page_size_warnings
+from .source_acquisition_diagnostics import (
+    SUPPLIED_TEXT_NOTE,
+    describe_fulltext_failure,
+    is_supported_supplied_note,
+)
+from .source_import_diagnostics import describe_row_dispositions
 from . import resources
 
 
-SUPPLIED_TEXT_NOTE = (
-    "A person saved this text. The harness did not fetch it and did not verify its origin. "
-    "A finding states when a decisive judgment rests on this supplied text.")
 SUPPORTED_PROVIDERS_MESSAGE = "Expected arxiv, openalex, crossref or datacite"
 # The messages of a write of an acquisition that the store refused beyond the wait: for the result of an operation
 # that sends requests, for the result of an import of a supplied file, and for a page and for the end of a cohort
@@ -821,35 +827,34 @@ def read_supplied_fulltext(root, file):
     return file, data, 'text/plain; charset=utf-8'
 
 
-@serialize_acquisition
-def import_fulltext(store, identifier, file, origin, *, request_id, expected_revision,
-                    extraction_options=None, extractor=None):
-    """Retain a supplied original and extraction with explicitly reported provenance."""
+def read_fulltext_import(root, identifier, file, origin, *, extraction_options=None):
+    """Validate and read the supplied input before authenticating a request replay."""
     identifier = normalize_identifier(identifier)
     if not identifier.startswith(('doi:', 'openalex:', 'url:')):
         raise ResearchError('invalid_input', 'import-fulltext takes a work whose identifier is a DOI, an OpenAlex id '
                             'or a url: identifier. Acquire the work under such an identifier and give that identifier.')
     origin = validate_supplied_origin(origin)
     options = _extraction_options(extraction_options)
-    file, data, media_type = read_supplied_fulltext(store.root, file)
+    file, data, media_type = read_supplied_fulltext(root, file)
     payload = {'identifier': identifier, 'file': file, 'origin': origin, 'response_sha256': digest_bytes(data)}
     if options:
         payload['extraction_options'] = options
+    return payload, data, media_type
 
-    def admit(transaction):
-        if transaction.get('work', identifier) is None:
-            raise ResearchError('unknown_work', 'This store holds no work with this identifier. For a DOI or an '
-                                'OpenAlex id, acquire the work with acquire. For a url: identifier, use '
-                                'import-response with a mapping that creates the work under that identifier. Then '
-                                'run import-fulltext again.')
-        # A supplied file is imported without a request, so the operation reserves none.
-        return 0
 
-    replay = _begin(store, 'fulltext.import', payload, request_id, expected_revision, target=identifier, apply=admit)
-    if replay is not None:
-        return replay
-    snapshot = store.snapshot()
-    artifacts = ArtifactStore(store.root)
+def validate_supplied_work(work):
+    if work is None:
+        raise ResearchError('unknown_work', 'This store holds no work with this identifier. For a DOI or an '
+                            'OpenAlex id, acquire the work with acquire. For a url: identifier, use '
+                            'import-response with a mapping that creates the work under that identifier. Then '
+                            'run import-fulltext again.')
+
+
+def prepare_fulltext_import(snapshot, artifacts, payload, data, media_type, *, request_id, extractor=None):
+    """Prepare capture bytes and diagnostics against one snapshot and artifact sink."""
+    identifier, origin = payload['identifier'], payload['origin']
+    options = payload.get('extraction_options', {})
+    validate_supplied_work(snapshot['records'].get('work', {}).get(identifier))
     captured_at = datetime.now(timezone.utc).isoformat()
     sources = prepare_sources(artifacts, [{'url': origin['obtained_from'], 'captured_at': captured_at,
         'status': None, 'headers': {'content-type': media_type}, 'body': data, 'complete': True, 'error': None}],
@@ -885,6 +890,27 @@ def import_fulltext(store, identifier, file, origin, *, request_id, expected_rev
         {key: None for key in ('text_bytes', 'page_count', 'max_line_length', 'whitespace_fraction', 'expansion_ratio')})
     if 'layout_selection' in extracted:
         capture['extraction']['layout_selection'] = extracted['layout_selection']
+    return sources, capture, pending
+
+
+@serialize_acquisition
+def import_fulltext(store, identifier, file, origin, *, request_id, expected_revision,
+                    extraction_options=None, extractor=None):
+    """Retain a supplied original and extraction with explicitly reported provenance."""
+    payload, data, media_type = read_fulltext_import(store.root, identifier, file, origin,
+                                                    extraction_options=extraction_options)
+    identifier = payload['identifier']
+
+    def admit(transaction):
+        validate_supplied_work(transaction.get('work', identifier))
+        # A supplied file is imported without a request, so the operation reserves none.
+        return 0
+
+    replay = _begin(store, 'fulltext.import', payload, request_id, expected_revision, target=identifier, apply=admit)
+    if replay is not None:
+        return replay
+    sources, capture, pending = prepare_fulltext_import(store.snapshot(), ArtifactStore(store.root), payload,
+                                                       data, media_type, request_id=request_id, extractor=extractor)
 
     def commit(transaction):
         put_sources(transaction, sources)
@@ -920,7 +946,7 @@ def check_supplied_sources(records):
             supplied = source.get('supplied')
             fields(supplied, ('saved_by', 'obtained_from', 'obtained_at', 'statement', 'evidence', 'note'))
             validate_supplied_origin({key: supplied[key] for key in ('saved_by', 'obtained_from', 'obtained_at', 'statement')})
-            if (supplied['note'] != SUPPLIED_TEXT_NOTE or supplied['evidence'] != 'reported_by_agent'
+            if (not is_supported_supplied_note(supplied['note']) or supplied['evidence'] != 'reported_by_agent'
                     or source.get('capture_method') != 'supplied_file' or source.get('origin_verified') is not False
                     or source.get('imported') is not True or source.get('http_status') is not None
                     or source.get('provider') != 'fulltext'):
@@ -970,9 +996,7 @@ def acquire_fulltext(store, identifier, url, *, request_id, expected_revision, h
         if extracted["status"] != "extracted":
             pending.append({"code": extracted["status"]})
     except HttpFailure as error:
-        attempts, pending = error.attempts, [{"code": error.code}]
-        if error.code == "timeout":
-            pending[0].update(error.details or {})
+        attempts, pending = error.attempts, describe_fulltext_failure(identifier, url, error)
     except ResearchError as error:
         pending.append({"code": error.code})
     sources = prepare_sources(artifacts, attempts, "fulltext", request_id, requested_identifier=identifier)
@@ -1041,8 +1065,11 @@ def _import_page(provider, response, source_url, captured_at, media_type, mappin
             raise ResearchError("invalid_publisher_capture", "Publisher captures require web/MCP import without mappings")
         page = parse_publisher_capture(response, media_type, source_url, publisher_capture)
     elif provider in ("web", "mcp"):
-        if parse_base_media_type(media_type) not in ("application/json", "text/plain", "text/html"):
-            raise ResearchError("invalid_import", "Web/MCP import must declare JSON, text or HTML media type")
+        if parse_base_media_type(media_type) not in (
+                "application/json", "text/plain", "text/html", "application/xml", "text/xml"):
+            raise ResearchError("invalid_import", "Web and MCP imports accept application/json, text/plain, text/html, "
+                                "application/xml and text/xml. JSON mappings use JSON pointers. Other accepted "
+                                "types use character spans in the original UTF-8 text.")
         try:
             describe_artifact(response, media_type)
         except ResearchError as error:
@@ -1062,6 +1089,7 @@ def _import_page(provider, response, source_url, captured_at, media_type, mappin
         adapter = _provider(provider)
         media_type = media_type or ("application/atom+xml" if provider == "arxiv" else "application/json")
         page = adapter.parse(response)
+    page.warnings.extend(describe_page_size_warnings(provider, source_url))
     return source_url, media_type, page
 
 
@@ -1087,6 +1115,9 @@ def preview_import_response(store, provider, response, *, source_url, captured_a
               "warnings": list(page.warnings),
               "excluded_items": page.excluded_items, "excluded_item_count": len(page.excluded_items),
               "identity_conflicts": find_doi_family_conflicts(snapshot["records"], page.works)}
+    guidance = describe_row_dispositions(result['pending'])
+    if guidance is not None:
+        result['row_disposition_guidance'] = guidance
     if publisher_capture is not None:
         from .source_candidates import find_source_candidates
         artifacts = ArtifactStore(store.root)
@@ -1162,6 +1193,7 @@ def import_response(store, provider, response, *, source_url, captured_at, reque
         prepared = [prepare_work(artifacts, work, sources[0]["id"]) for work in page.works]
         pending = _import_pending(page)
         identity_conflicts = find_doi_family_conflicts(snapshot["records"], page.works)
+        guidance = describe_row_dispositions(pending, source_id=sources[0]['id'])
 
         def commit(transaction):
             put_sources(transaction, sources)
@@ -1178,7 +1210,8 @@ def import_response(store, provider, response, *, source_url, captured_at, reque
                             {"status": "pending" if pending else "complete", "scope": "metadata_import", "pending": pending,
                              "work_ids": [w["id"] for w in page.works], "source_ids": [s["id"] for s in sources],
                              "identity_conflicts": identity_conflicts, "excluded_items": page.excluded_items,
-                             "excluded_item_count": len(page.excluded_items)}, apply=commit)
+                             "excluded_item_count": len(page.excluded_items), "warnings": list(page.warnings),
+                             **({'row_disposition_guidance': guidance} if guidance is not None else {})}, apply=commit)
 
 
 def digest_bytes(data):

@@ -333,8 +333,14 @@ def describe_math_successor_answer(records, artifacts, assignment):
     stopped chain."""
     from .review_route_plan import select_step_route
     found = select_step_route(records, artifacts, assignment['route_id'])
-    admitted = admit_successor_chain(records, artifacts, assignment,
-                                     found['route_id'] if found['lacks'] is None else None)
+    try:
+        admitted = admit_successor_chain(records, artifacts, assignment,
+                                         found['route_id'] if found['lacks'] is None else None)
+    except ResearchError as error:
+        if error.code != 'openness_reading_incomplete':
+            raise
+        return None, dict(protocol=None, admitted=False,
+                          refusal=dict(code=error.code, message=error.message, details=error.details))
     if admitted['protocol'] is None:
         return None, admitted
     if found['lacks'] is not None:
@@ -353,6 +359,14 @@ def describe_math_decision(records, artifacts, assignment, decision, *, estimate
     Return the decision and the admission.
     """
     successor, admitted = describe_math_successor_answer(records, artifacts, assignment)
+    if admitted.get('refusal', {}).get('code') == 'openness_reading_incomplete':
+        from .stop_classes import describe_terminal
+        inspection = describe_terminal(admitted['refusal']['code'])['details']['decision']
+        inspection['owner_decides'] += (
+            ' No successor was admitted because required captured evidence is missing. The original projection '
+            'stop and its measurements remain recorded. Check the named source and retained record; a capacity '
+            'increase does not supply the missing evidence.')
+        return inspection, admitted
     if (not estimate and successor is not None and admitted['protocol'] == reading.MATH_PROTOCOL
             and successor['steps'][0]['command'] == 'search review-packet'
             and admitted.get('route_id', assignment['route_id']) == assignment['route_id']):

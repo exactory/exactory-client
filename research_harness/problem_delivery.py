@@ -1,5 +1,7 @@
 """Post gate, decisions and deterministic record-authoritative delivery."""
 
+from __future__ import annotations
+
 import copy
 from datetime import datetime, timezone
 import hashlib
@@ -24,6 +26,7 @@ _RECORD_RESULT_NOTE = ('Record the observed complete final of the current series
 _REFERENCE_EXPORT_SCHEMA = "exactory-problem-export-v2"
 _OVERRIDE_CITATIONS_EXPORT_SCHEMA = "exactory-problem-export-v3"
 _REGISTRY_CITATIONS_EXPORT_SCHEMA = "exactory-problem-export-v4"
+_EDITION_CITATIONS_EXPORT_SCHEMA = "exactory-problem-export-v5"
 
 
 def assess_minimum(records, artifacts):
@@ -706,13 +709,19 @@ def describe_cited_supplied_texts(records):
     return describe_supplied_readings(records, collect_readings(records))
 
 
-def build_projection(records, artifacts, *, include_references=False, use_registry=False):
+def build_projection(records, artifacts, *, include_references=False, use_registry=False,
+                     citation_policy="legacy", citation_snapshot_revision=None):
     statement = find_current_statement(records)
     decision = find_latest(records, "problem_decision")
+    from .problem_citation_editions import EDITION_CITATION_POLICY, require_citation_policy, citation_manifest_fields
+    require_citation_policy(citation_policy)
+    edition_bound = citation_policy == EDITION_CITATION_POLICY
     projected = None
-    if use_registry:
+    if use_registry or edition_bound:
         from .problem_evidence import collect_readings, compose_citations, select_citation_readings
-        projected = compose_citations(records, artifacts, select_citation_readings(records, collect_readings(records)))
+        projected = compose_citations(records, artifacts,
+            select_citation_readings(records, collect_readings(records), citation_policy=citation_policy),
+            use_registry=use_registry, citation_policy=citation_policy)
         include_references = True
     files = build_post_files(records, artifacts, include_references=include_references, citation_projection=projected)
     formal = statement["formal_statement"]
@@ -753,6 +762,8 @@ def build_projection(records, artifacts, *, include_references=False, use_regist
     if use_registry:
         manifest.update(schema=_REGISTRY_CITATIONS_EXPORT_SCHEMA,
                         missing_registry_citations=projected["missing_registry_citations"])
+    if edition_bound:
+        manifest.update(citation_manifest_fields(projected, citation_snapshot_revision))
     files["problem-export.json"] = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
     return files, manifest
 
@@ -776,10 +787,12 @@ def export_problem(store, destination=None):
     root. A destination that already holds exactly these files is returned as it is."""
     from .exactory_api import validate_post_citation_field
     from .gates import require_ready
-    records = store.snapshot()["records"]
+    snapshot = store.snapshot()
+    records = snapshot["records"]
     artifacts = Evaluation.of(records, ArtifactStore(store.root))
     require_ready(assess_post(records, artifacts), "post")
-    files, manifest = build_projection(records, artifacts, use_registry=True)
+    files, manifest = build_projection(records, artifacts, use_registry=True,
+        citation_policy="edition-bound-v1", citation_snapshot_revision=snapshot["revision"])
     for index, citation in enumerate(json.loads(files["citations.json"]), start=1):
         try:
             validate_post_citation_field("citation", citation["citation"], index=index)
@@ -792,7 +805,8 @@ def export_problem(store, destination=None):
             from .problem_citation_metadata import require_citation_metadata_work
             from .problem_evidence import collect_readings, has_correctable_locator, select_citation_readings
             from .stop_classes import STOP_GROUPS, describe_terminal
-            reading = select_citation_readings(records, collect_readings(records))[index - 1]
+            selected = manifest["citation_bindings"][index - 1]["selected"]
+            reading = records["reading"][selected["reading_id"]]
             error.details["version_id"] = reading["version_id"]
             if error.details["field"] == "citation":
                 try:
@@ -830,7 +844,8 @@ def export_problem_override(store, destination=None, *, spec=None):
     manifest_authority = {key: authority[key] for key in ("override_ids", "conditions")}
     manifest_authority["evaluated_at_revision"] = snapshot["revision"]
     files, manifest = build_override_projection(records, artifacts, override, include_references=True,
-                                                citation_spec=citation_spec, authority=manifest_authority, use_registry=True)
+                                                citation_spec=citation_spec, authority=manifest_authority, use_registry=True,
+                                                citation_policy="edition-bound-v1", citation_snapshot_revision=snapshot["revision"])
     return write_problem_export(store, records, files, manifest, destination)
 
 
@@ -844,16 +859,19 @@ def find_post_override(records):
 
 
 def build_override_projection(records, artifacts, override, *, include_references=False, citation_spec=None,
-                              authority=None, use_registry=False):
+                              authority=None, use_registry=False, citation_policy="legacy", citation_snapshot_revision=None):
     """Reproduce a stored format, or compose current citations from their registries."""
-    if use_registry and citation_spec is None:
+    from .problem_citation_editions import EDITION_CITATION_POLICY, require_citation_policy, citation_manifest_fields
+    require_citation_policy(citation_policy)
+    edition_bound = citation_policy == EDITION_CITATION_POLICY
+    if (use_registry or edition_bound) and citation_spec is None:
         citation_spec = {"first": [], "versions": []}
     include_references = include_references or citation_spec is not None
     statement = find_current_statement(records)
     citation_metadata, projected = {}, None
     if citation_spec is not None:
         from .problem_evidence import POST_CITATION_LIMIT, project_override_citations
-        projected = project_override_citations(records, artifacts, citation_spec, use_registry=use_registry)
+        projected = project_override_citations(records, artifacts, citation_spec, use_registry=use_registry, citation_policy=citation_policy)
         citation_metadata = {key: projected[key] for key in (
             "citation_counts", "uncited_relevant_works")}
         citation_metadata["citation_spec"] = citation_spec
@@ -882,6 +900,10 @@ def build_override_projection(records, artifacts, override, *, include_reference
     if use_registry:
         manifest.update(schema=_REGISTRY_CITATIONS_EXPORT_SCHEMA,
                         missing_registry_citations=projected["missing_registry_citations"])
+    if edition_bound:
+        if authority is None:
+            raise ResearchError("problem_citation_binding_ambiguous", "A v5 override requires its evaluated authority")
+        manifest.update(citation_manifest_fields(projected, citation_snapshot_revision, override=True))
     files["problem-export.json"] = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
     return files, manifest
 
@@ -981,8 +1003,11 @@ def prepare_posted(records, artifacts, value, recorded_revision=None, *, source_
         valid = False
         if exported is not None:
             stored_manifest, _ = exported
-            files, manifest = build_projection(records, artifacts, include_references="schema" in stored_manifest,
-                use_registry=stored_manifest.get("schema") == _REGISTRY_CITATIONS_EXPORT_SCHEMA)
+            from .problem_citation_editions import export_citation_options, resolve_export_citation_bindings
+            options = export_citation_options(stored_manifest)
+            if stored_manifest.get("schema") == _EDITION_CITATIONS_EXPORT_SCHEMA:
+                resolve_export_citation_bindings(records, artifacts, stored_manifest)
+            files, manifest = build_projection(records, artifacts, **options)
             valid = has_exported_files(directory, files)
     except OSError as error:
         raise ResearchError("problem_export_mismatch", "Read the complete approved problem projection", {"export_directory": str(directory)}) from error

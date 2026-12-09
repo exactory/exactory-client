@@ -39,6 +39,8 @@ reuses its exact responses without recapture. Search coverage describes saved
 results and does not establish universal novelty.
 """
 
+from __future__ import annotations
+
 import copy
 import json
 from urllib.parse import urlsplit, urlunsplit
@@ -78,6 +80,11 @@ SEARCH_QUERY_BINDING_MESSAGE = ('query does not equal the value of a search-quer
     'of the CLI reference names the parameters of each provider. For a web or MCP capture, you can instead '
     'name a saved value of the response with query_locator. A capture from arXiv, OpenAlex or Crossref '
     'needs the value of its URL parameter in every case.')
+SEARCH_COMPLETION_GUIDANCE = (
+    'For a planned later round, declare completes when recording each search. '
+    'If both rounds were already recorded without completes, keep them unchanged. Record new searches using '
+    'the retained captures and declare every material predecessor they replace. Bind those new searches in '
+    'the minimum.')
 
 
 def _reference(value, records, artifacts, version_id, bibliography_unit):
@@ -226,14 +233,11 @@ def import_bundle(store, payload, *, expected_revision, request_id):
             updated["reference_sets"].append(reference_set)
         changes.append(("work", work["id"], updated))
         result = {"id": value["id"], "version_id": work["id"], "digest": bundle_digest(bundle, records), "occurrence_ids": occurrence_ids}
-        from .problem_evidence import find_citation_locator
-        if "problem" in records.get("workspace", {}) and find_citation_locator(work, value["units"]) is None:
-            # A unit url belongs to the digest that a full reading binds, so it is set before any reading depends on it.
-            result["warnings"] = [{"code": "problem_citation_locator_missing", "message":
-                "A problem record cites a work by its DOI, arXiv id or an HTTPS unit url, and this work has none of them. "
-                "Before recording a fulltext reading, import another bundle of this version with the HTTPS url of the "
-                "read original in the url of one of its units: a fulltext reading binds the digest of its bundle, so a "
-                "later bundle with that url makes every fulltext reading of this one stale."}]
+        if "problem" in records.get("workspace", {}):
+            from .bundle_citation_diagnostics import describe_bundle_citation_warning
+            warning = describe_bundle_citation_warning(records, artifacts, work, value["units"], bundle["original_sha256"])
+            if warning is not None:
+                result["warnings"] = [warning]
         return changes, result
 
     return prepared_mutation(store, "literature.bundle", payload, prepare, expected_revision=expected_revision, request_id=request_id)
@@ -522,13 +526,28 @@ def build_search_receipt(value, found, pending, page_groups, pages):
             "invalid_work_count": len(invalid), "invalid_works": invalid,
             "incomplete_response_count": len(incomplete), "incomplete_responses": incomplete,
             "excluded_item_count": len(excluded), "excluded_items": excluded,
-            "warnings": find_capture_interval_warnings(pages)}
+            "warnings": find_capture_interval_warnings(pages),
+            "completion_guidance": SEARCH_COMPLETION_GUIDANCE}
     if "row_dispositions" in value:
         result.update(row_disposition_count=len(value["row_dispositions"]), row_dispositions=value["row_dispositions"])
     if any("listed_ids" in page for page in pages):
         missing = [dict(item, query=queries[item["group_id"]]) for item in pending
                    if item["code"] == "search_id_list_entry_missing"]
         result.update(missing_identifier_count=len(missing), missing_identifiers=missing)
+    if invalid:
+        from .source_import_diagnostics import describe_row_dispositions
+        by_source = {}
+        for item in invalid:
+            sid = item.get("source_id")
+            key = sid if isinstance(sid, str) and sid else None
+            by_source.setdefault(key, []).append(item)
+        row_guidance = []
+        for sid in sorted(by_source, key=lambda key: (key is None, key or "")):
+            entry = describe_row_dispositions(by_source[sid], source_id=sid)
+            if entry is not None:
+                row_guidance.append(entry)
+        if row_guidance:
+            result["row_disposition_guidance"] = row_guidance
     return result
 
 
@@ -857,17 +876,29 @@ def record_search(store, payload, *, expected_revision, request_id):
             raise ResearchError("invalid_search", "An empty user list without original captured responses is not a search")
         found, pending, pages, captures, by_query = set(), [], [], [], {}
         evaluation = Evaluation(records, store.build_artifact_store())
-        from .depth import resolve_depth_values
+        from .depth import find_current_depth_plan, resolve_depth_values
         from .lineage import LINEAGE
         from .sampling import SAMPLED
-        overrides = value.get("depth")
+        raw_depth = value.get("depth")
+        overrides = raw_depth
         if "hits_per_query" in value:
             if overrides is not None and not isinstance(overrides, dict):
                 raise ResearchError("invalid_input", "Depth overrides must map supported amounts to positive integers")
             overrides = dict(overrides or {}, hits_per_query=value["hits_per_query"])
         effective = resolve_depth_values(records, overrides, keys=("hits_per_query",), profile=value["profile"])
         amount = effective["hits_per_query"]
-        bounded = preparation_policy(records) in (LINEAGE, SAMPLED)
+        if "hits_per_query" in value:
+            limit_source = "payload"
+        elif isinstance(raw_depth, dict) and "hits_per_query" in raw_depth:
+            limit_source = "payload.depth"
+        else:
+            current_plan = find_current_depth_plan(records, profile=value["profile"])
+            if current_plan is not None and "hits_per_query" in (current_plan.get("values") or {}):
+                limit_source = "depth_plan"
+            else:
+                limit_source = "default"
+        policy = preparation_policy(records)
+        bounded = policy in (LINEAGE, SAMPLED)
         for response in value["responses"]:
             source, identifiers, gaps, page = _search_response(records, evaluation, response, value["scope"],
                                                              parse_version=NATIVE_PARSE_VERSION)
@@ -882,9 +913,13 @@ def record_search(store, payload, *, expected_revision, request_id):
         if bounded:
             for query, hits in sorted(by_query.items()):
                 if len(hits) > amount:
-                    raise ResearchError("invalid_search", "Capture at most " + str(amount)
-                                        + " hits per query under this policy; record the captured ordering when claiming a ranked prefix",
-                                        {"query": query, "found": len(hits), "limit": amount})
+                    message = (f"Query {query} has {len(hits)} distinct found works. "
+                               f"Its hits_per_query limit is {amount}, from {limit_source}, "
+                               f"under preparation policy {policy}. Set hits_per_query to at least "
+                               f"{len(hits)}, or bind responses with fewer results.")
+                    raise ResearchError("invalid_search", message,
+                                        {"query": query, "found": len(hits), "limit": amount,
+                                         "limit_source": limit_source, "policy": policy})
         if "row_dispositions" in value:
             value = dict(value, row_dispositions=build_row_dispositions(
                 records, evaluation, value["row_dispositions"], value["responses"], captures))

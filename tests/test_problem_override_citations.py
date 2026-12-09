@@ -1,5 +1,7 @@
 """Override exports cite complete readings behind the current statement's searches."""
 
+from __future__ import annotations
+
 import copy
 import json
 import shutil
@@ -97,6 +99,17 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         directory = Path(manifest["destination"])
         return manifest, directory, json.loads((directory / "citations.json").read_text())
 
+    def export_legacy_citations(self, spec=None):
+        """Reconstruct historical v4 citation selection explicitly."""
+        from research_harness.problem_evidence import validate_override_citation_spec
+        records = self.store.snapshot()["records"]
+        files, manifest = problem_delivery.build_override_projection(records, self.artifacts,
+            problem_delivery.find_post_override(records), use_registry=True, citation_policy="legacy",
+            citation_spec=validate_override_citation_spec({} if spec is None else spec))
+        directory = self.root / "final/problem/exports" / problem_delivery.compute_export_digest(files)
+        problem_delivery.write_problem_export(self.store, records, files, manifest, directory)
+        return manifest, directory, json.loads(files["citations.json"])
+
     def build_incident(self, value_count, total_readings):
         for number in range(1, total_readings + 1):
             self.add_reading(number)
@@ -156,7 +169,7 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         render_all(self.store)
         self.assertTrue(promoted_dir.is_dir())
         self.assertTrue(directory.is_dir())
-        self.assertEqual(promoted["schema"], "exactory-problem-export-v4")
+        self.assertEqual(promoted["schema"], "exactory-problem-export-v5")
 
     def test_search_order_uses_disposition_formulation_time_then_work_id(self):
         for number in range(1, 8):
@@ -233,7 +246,7 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.assertEqual(self.store.snapshot(), before)
         self.assertFalse((self.root / "final/problem/exports").exists())
 
-    def test_versionless_search_work_uses_its_read_version_and_spec_can_select_v2(self):
+    def test_legacy_versionless_search_work_uses_its_read_version_and_spec_can_select_v2(self):
         first = self.add_reading(1)
         self.add_reading(1, version=2)
         second = self.add_reading(2)
@@ -242,19 +255,19 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.put("work", family, dict(records["work"][first["version_id"]], id=family, fulltexts=[]))
         self.record_value([second])
         self.record_search("family", [family])
-        _, _, citations = self.export_citations()
+        _, _, citations = self.export_legacy_citations()
         self.assertEqual([row["locator"] for row in citations], ["2601.00002v1", "2601.00001v1"])
-        manifest, _, citations = self.export_citations({"citations": {
+        manifest, _, citations = self.export_legacy_citations({"citations": {
             "versions": [{"work_id": family, "version_id": "arxiv:2601.00001v2"}], "first": [family]}})
         self.assertEqual([row["locator"] for row in citations], ["2601.00001v2", "2601.00002v1"])
         self.assertEqual(manifest["citation_counts"]["total"], 2)
         self.assertEqual(manifest["uncited_relevant_works"], [])
 
-    def test_two_read_versions_of_a_cited_family_use_one_citation_and_spec_selects_v2(self):
+    def test_legacy_two_read_versions_of_a_cited_family_use_one_citation_and_spec_selects_v2(self):
         self.add_reading(1)
         self.add_reading(1, version=2)
         self.record_value(self.items)
-        _, _, citations = self.export_citations({"citations": {"versions": [
+        _, _, citations = self.export_legacy_citations({"citations": {"versions": [
             {"work_id": "arxiv:2601.00001", "version_id": "arxiv:2601.00001v2"}]}})
         self.assertEqual([row["locator"] for row in citations], ["2601.00001v2"])
 
@@ -290,18 +303,18 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.assertEqual([row["locator"] for row in citations], ["2601.00001v1"])
         self.assertEqual(manifest["citation_counts"]["self_assessment"], 0)
 
-    def test_registry_and_arxiv_versions_keep_the_legacy_group_when_authors_change(self):
+    def test_legacy_registry_and_arxiv_versions_keep_the_legacy_group_when_authors_change(self):
         self.add_reading(1, note_id="read-020")
         second = self.add_reading(1, version=2, note_id="read-030")
         self.add_registry_reading("read-010", ["A. Researcher"])
         work = self.store.snapshot()["records"]["work"][second["version_id"]]
         self.put("work", second["version_id"], dict(work, authors=["Different Author"]))
         self.record_value(self.items)
-        manifest, _, citations = self.export_citations()
+        manifest, _, citations = self.export_legacy_citations()
         self.assertEqual([row["locator"] for row in citations], ["10.48550/arxiv.2601.00001"])
         self.assertEqual(manifest["citation_counts"]["total"], 1)
 
-    def test_search_reading_can_separate_ordinary_groups_without_losing_their_order(self):
+    def test_legacy_search_reading_can_separate_ordinary_groups_without_losing_their_order(self):
         first = self.add_reading(1, note_id="read-020")
         second = self.add_reading(1, version=2, note_id="read-010")
         registry = self.add_registry_reading("read-030", ["A. Researcher"])
@@ -309,43 +322,43 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.put("work", second["version_id"], dict(work, authors=["Different Author"]))
         self.record_value([first, registry])
         self.record_search("earlier-read-version", [second["version_id"]])
-        manifest, _, citations = self.export_citations()
+        manifest, _, citations = self.export_legacy_citations()
         self.assertEqual([row["locator"] for row in citations], [
             "2601.00001v2", "10.48550/arxiv.2601.00001"])
         self.assertEqual(manifest["citation_counts"]["value"], 2)
         self.assertEqual(manifest["citation_counts"]["total"], 2)
         self.assertEqual(len(problem_delivery.project_citations(self.store.snapshot()["records"], self.artifacts)), 1)
 
-    def test_changing_version_keeps_counts_and_references_aligned_with_the_work_slots(self):
+    def test_legacy_changing_version_keeps_counts_and_references_aligned_with_the_work_slots(self):
         self.add_reading(1, note_id="read-010")
         second = self.add_reading(1, version=2, note_id="read-030")
         self.add_registry_reading("read-020", ["Different Author"])
         work = self.store.snapshot()["records"]["work"][second["version_id"]]
         self.put("work", second["version_id"], dict(work, authors=["Different Author"]))
         self.record_value(self.items)
-        manifest, directory, citations = self.export_citations({"citations": {"versions": [
+        manifest, directory, citations = self.export_legacy_citations({"citations": {"versions": [
             {"work_id": "arxiv:2601.00001", "version_id": second["version_id"]}]}})
         self.assertEqual([row["locator"] for row in citations], ["2601.00001v2", "10.48550/arxiv.2601.00001"])
         self.assertEqual(manifest["citation_counts"]["total"], 2)
         self.assertEqual(manifest["citation_counts"]["included"], 2)
         self.assertEqual(len(json.loads((directory / "citation-refs.json").read_text())), 2)
 
-    def test_spec_can_choose_a_fully_read_version_outside_the_ordinary_reading_set(self):
+    def test_legacy_spec_can_choose_a_fully_read_version_outside_the_ordinary_reading_set(self):
         first = self.add_reading(1)
         self.add_reading(1, version=2)
         self.record_value([first])
-        _, _, citations = self.export_citations({"citations": {"versions": [
+        _, _, citations = self.export_legacy_citations({"citations": {"versions": [
             {"work_id": "arxiv:2601.00001", "version_id": "arxiv:2601.00001v2"}]}})
         self.assertEqual([row["locator"] for row in citations], ["2601.00001v2"])
 
-    def test_version_spec_can_use_any_family_represented_by_the_cited_work(self):
+    def test_legacy_version_spec_can_use_any_family_represented_by_the_cited_work(self):
         first = self.add_reading(1, note_id="read-020")
         second = self.add_reading(1, version=2, note_id="read-030")
         registry = self.add_registry_reading("read-010", ["A. Researcher"])
         work = self.store.snapshot()["records"]["work"][second["version_id"]]
         self.put("work", second["version_id"], dict(work, authors=["Different Author"]))
         self.record_value([first, registry])
-        manifest, directory, citations = self.export_citations({"citations": {"versions": [
+        manifest, directory, citations = self.export_legacy_citations({"citations": {"versions": [
             {"work_id": "arxiv:2601.00001", "version_id": second["version_id"]}]}})
         self.assertEqual([row["locator"] for row in citations], ["2601.00001v2"])
         self.assertEqual(manifest["citation_counts"]["total"], 1)
@@ -370,7 +383,7 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.assertEqual(self.store.snapshot(), before)
         self.assertFalse((self.root / "final/problem/exports").exists())
 
-    def test_shared_doi_fallback_respects_author_and_alias_guards(self):
+    def test_legacy_shared_doi_fallback_respects_author_and_alias_guards(self):
         first = self.add_reading(1)
         other = self.add_reading(2)
         records = self.store.snapshot()["records"]
@@ -380,11 +393,11 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.put("work", found, work)
         self.record_value([other])
         self.record_search("registry-work", [found])
-        _, _, citations = self.export_citations()
+        _, _, citations = self.export_legacy_citations()
         self.assertEqual([row["locator"] for row in citations], ["2601.00002v1", "2601.00001v1"])
         work["authors"] = ["Different Author"]
         self.put("work", found, work)
-        manifest, _, citations = self.export_citations()
+        manifest, _, citations = self.export_legacy_citations()
         self.assertEqual(len(citations), 1)
         self.assertEqual(manifest["uncited_relevant_works"], [{"work_id": found, "search_ids": ["registry-work"]}])
 
@@ -453,7 +466,7 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         self.add_reading(1)
         self.record_value()
         manifest, directory, _ = self.export_citations()
-        self.assertEqual(manifest["schema"], "exactory-problem-export-v4")
+        self.assertEqual(manifest["schema"], "exactory-problem-export-v5")
         original = {path.name: path.read_bytes() for path in directory.iterdir()}
         for name, spec in [("null-spec", None), ("array-spec", []), ("extra-field", {"extra": []})]:
             with self.subTest(name=name):
@@ -486,7 +499,7 @@ class OverrideCitationTests(OverrideCommandMixin, ProblemCase):
         old_digest = problem_delivery.compute_export_digest(files)
         result, directory, citations = self.export_citations()
         self.assertEqual(len(citations), 2)
-        self.assertEqual(result["schema"], "exactory-problem-export-v4")
+        self.assertEqual(result["schema"], "exactory-problem-export-v5")
         render_all(self.store)
         self.assertEqual({path.name: path.read_bytes() for path in stored.iterdir()}, files)
         self.assertEqual(problem_delivery.compute_export_digest(files), old_digest)

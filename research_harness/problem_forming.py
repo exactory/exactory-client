@@ -56,6 +56,57 @@ def validate_grounds(records, artifacts, values, *, required=False):
         strategy.evidence(records, artifacts, item["evidence"], required=required)
 
 
+def collect_ground_probe_ids(call):
+    """Return the set of native probe IDs named by forming-ground references."""
+    probe_ids = set()
+    grounds = call["question"]["places"] + call["inputs"]
+    grounds += [ground for form in call["forms"] for ground in form["grounds"]]
+    for ground in grounds:
+        for reference in ground["evidence"]:
+            strategy.evidence_fields(reference)
+            if (reference.get("kind") == "record" and reference["record_kind"] == "probe"
+                    and "origin" not in reference):
+                probe_ids.add(reference["id"])
+    return probe_ids
+
+
+def describe_ground_material(records, artifacts, call, *, origin=None):
+    """Validate forming grounds and describe their exact referenced material."""
+    from copy import deepcopy
+    from .evidence import digest
+    from .problem_forming_import import open_imported_record, project_imported_record
+
+    locations = [("/question/places", call["question"]["places"]), ("/inputs", call["inputs"])]
+    locations.extend(("/forms/" + str(index) + "/grounds", form["grounds"])
+                     for index, form in enumerate(call["forms"]))
+    material = []
+    for path, grounds in locations:
+        for index, ground in enumerate(grounds):
+            for evidence_index, reference in enumerate(ground["evidence"]):
+                strategy.evidence(records, artifacts, [reference])
+                saved = None
+                if reference.get("kind") == "record":
+                    if "origin" in reference:
+                        with open_imported_record(records, artifacts, reference) as (_, local, foreign):
+                            if reference["record_kind"] == "local_artifact":
+                                local.read(foreign["artifact"])
+                            saved = foreign
+                    else:
+                        kind, identifier = reference["record_kind"], reference["id"]
+                        saved = strategy.get_record(records, kind, identifier)
+                        if digest(saved) != reference["digest"]:
+                            read_record = getattr(records, "read_record", None)
+                            saved = None if read_record is None else read_record(kind, identifier, reference["digest"])
+                            if saved is None or digest(saved) != reference["digest"]:
+                                raise ResearchError("strategy_evidence_stale", strategy.STALE_EVIDENCE_MESSAGE,
+                                                    {"id": identifier})
+                material.append({"ground_path": path + "/" + str(index) + "/evidence/" + str(evidence_index),
+                    "reference": deepcopy(reference), "resolution_origin": reference.get("origin", origin),
+                    "record": None if saved is None else project_imported_record(saved),
+                    "record_digest": None if saved is None else digest(saved)})
+    return material
+
+
 def validate_checks(values):
     identifiers = []
     for check in strategy.items(values, "Planned checks", code="invalid_input"):

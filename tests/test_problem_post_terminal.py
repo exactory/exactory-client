@@ -79,6 +79,7 @@ class PostedProblemTests(delivery.ProblemDeliveryCase):
         changed = copy.deepcopy(records["problem_value"]["value-1"])
         changed.pop("recorded_revision")
         changed.pop("accounts_version")
+        changed.pop("account_delivery_version")
         changed["id"] = "value-after-post"
         changed["motivation"][0]["text"] = "The same bound also connects two finite constructions, which the source reads as two cases of one open question."
         self.mutate(self.load_problem_module().record_value, changed)
