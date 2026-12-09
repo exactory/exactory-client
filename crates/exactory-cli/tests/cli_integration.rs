@@ -353,3 +353,244 @@ async fn exercises_submit_verify_reconcile_draft_init_and_full_embedded_skill()
     assert_eq!(String::from_utf8(sha_out.stdout)?.trim().len(), 64);
     Ok(())
 }
+
+#[test]
+fn exercises_stage2_research_lab_cohort_and_draft_package_cli()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws = tempdir()?;
+    let root = ws.path();
+
+    // 1. Initialize v2 research store and verify status, next, record-check, and cohort status.
+    make_cli()?
+        .current_dir(root)
+        .args(["research", "init"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"revision\": 0"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["research", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"total_records\": 0"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["research", "record-check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"ready\": true"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["cohort", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"collections\""));
+
+    // Gate before records reports ready=false with exit 1.
+    make_cli()?
+        .current_dir(root)
+        .args(["research", "gate", "foundation"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"ready\": false"));
+
+    // 2. Exploratory probe with sealed unread output.
+    let probe_script = root.join("probe.sh");
+    std::fs::write(&probe_script, "#!/bin/sh\necho probe-value\n")?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "lab",
+            "probe",
+            "--id",
+            "p-cli",
+            "--question",
+            "smoke probe",
+            "--script",
+            probe_script.to_str().ok_or("bad path")?,
+            "--cycle-id",
+            "cyc-1",
+            "--program-path",
+            "probe.sh",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("research/sources/sealed/"));
+
+    // 3. Bind and run an admitted experiment.
+    let exp_dir = root.join("experiment");
+    std::fs::create_dir_all(&exp_dir)?;
+    std::fs::write(
+        exp_dir.join("eval.sh"),
+        "#!/bin/sh\necho '{\"metric\": 0.875}'\n",
+    )?;
+    let bind_file = root.join("bind.json");
+    std::fs::write(
+        &bind_file,
+        serde_json::to_vec(&json!({
+            "admission_id": "adm-cli",
+            "cycle_id": "cyc-1",
+            "script": "eval.sh",
+            "backend": "local",
+            "timeout_seconds": 15.0,
+            "seed": 11,
+            "interpreter": "sh"
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "research",
+            "bind-run",
+            "--file",
+            bind_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-bind-1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("binding_digest"));
+
+    // --check must be refused on lab run.
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "lab",
+            "run",
+            "eval.sh",
+            "--admission",
+            "adm-cli",
+            "--timeout",
+            "15",
+            "--seed",
+            "11",
+            "--check",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("check_unsupported"));
+
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "lab",
+            "run",
+            "eval.sh",
+            "--admission",
+            "adm-cli",
+            "--timeout",
+            "15",
+            "--seed",
+            "11",
+            "--request-id",
+            "cli-run-1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"ok\": true"))
+        .stdout(predicate::str::contains("0.875"));
+
+    // 4. Register bundle, select it, render output views, and build deterministic ZIP.
+    let bundle_file = root.join("bundle.json");
+    let digest = "a".repeat(64);
+    std::fs::write(
+        &bundle_file,
+        serde_json::to_vec(&json!({
+            "id": "b-cli",
+            "digest": digest,
+            "claims": [{"id": "c1", "statement": "verified metric 0.875"}],
+            "claim_evidence": []
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "research",
+            "bundle",
+            "--file",
+            bundle_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-bundle-1",
+        ])
+        .assert()
+        .success();
+
+    let sel_file = root.join("select.json");
+    std::fs::write(
+        &sel_file,
+        serde_json::to_vec(&json!({
+            "id": "active",
+            "bundle_id": "b-cli",
+            "digest": digest
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "research",
+            "select-bundle",
+            "--file",
+            sel_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-sel-1",
+        ])
+        .assert()
+        .success();
+
+    make_cli()?
+        .current_dir(root)
+        .args(["research", "export"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("final/SUMMARY.md"));
+
+    // Output-view write guard must now refuse writing into final/.
+    make_cli()?
+        .current_dir(root)
+        .args(["gate-check", "--write", "final/SUMMARY.md"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("guard-output-views"));
+
+    let out_zip = root.join("deposit.zip");
+    // --check refused on draft package.
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "draft",
+            "package",
+            "--output",
+            out_zip.to_str().ok_or("bad path")?,
+            "--check",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("check_unsupported"));
+
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "draft",
+            "package",
+            "--output",
+            out_zip.to_str().ok_or("bad path")?,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"mechanical_only\": true"));
+    assert!(out_zip.is_file());
+
+    // 5. colab-serve --once with empty directory writes RUNNER_ALIVE.
+    let colab_dir = tempdir()?;
+    make_cli()?
+        .env("EXACTORY_LAB_COLAB_DIR", colab_dir.path())
+        .args(["lab", "colab-serve", "--once"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"claimed\": []"));
+    assert!(colab_dir.path().join("RUNNER_ALIVE").is_file());
+    Ok(())
+}

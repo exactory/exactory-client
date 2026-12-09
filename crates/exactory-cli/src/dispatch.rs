@@ -5,6 +5,10 @@ use exactory_agent::provider::{ProviderKind, build_provider_from_env};
 use exactory_agent::repl::run_interactive_repl;
 use exactory_agent::session::AgentSession;
 use exactory_agent::tools::WorkspaceToolbox;
+use exactory_core::acquisition::{
+    CollectCohortOptions, FulltextOrigin, ResumeCohortOptions, acquire_work, collect_cohort,
+    import_fulltext_file, read_collection_status, resume_cohort,
+};
 use exactory_core::assets::{
     compute_constitution_sha256, extract_skill_description, find_embedded_skill,
     get_constitution_text, list_embedded_skills,
@@ -29,6 +33,11 @@ use exactory_core::draft::{
 use exactory_core::error::{
     CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK, EXIT_CODE_RESPONSE_ECHO_MISMATCH,
 };
+use exactory_core::execution::{
+    DEFAULT_COLAB_POLL_SECS, DEFAULT_STREAM_LIMIT_BYTES, ProbeOptions, RunBindingInput,
+    RunExperimentOptions, bind_experiment_run, run_admitted_experiment, run_exploratory_probe,
+    serve_colab_loop,
+};
 use exactory_core::fs_atomic::read_regular_file;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::{
@@ -37,7 +46,15 @@ use exactory_core::lab::{
     update_study_state,
 };
 use exactory_core::market::{MarketClient, Method};
+use exactory_core::package::build_deposit_package;
+use exactory_core::research::{
+    check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
+    compute_workspace_status, defer_source, evaluate_research_gate, put_named_record,
+    query_population, record_availability, record_literature_search, record_local_artifact,
+    record_reading, record_reading_batch, render_output_views, require_fulltext, resume_source,
+};
 use exactory_core::secret::SecretString;
+use exactory_core::store::{ResearchStore, find_research_workspace};
 use exactory_core::validation::{
     DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path, normalize_paper_identifier,
     parse_citations_json, parse_strict_json, split_math_statement, validate_evidence_url,
@@ -51,7 +68,8 @@ use serde_json::{Value, json};
 use crate::cli::{
     AddFormalStatementArgs, CheckCommand, CohortCommand, Command, DeclaredProblemStatus,
     DeriveCommand, DraftCommand, LabCommand, LabStateCommand, OnOff, PostChallengeArgs,
-    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProofClaim, SkillsCommand, SubmitArgs,
+    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProofClaim, ResearchCommand, SkillsCommand,
+    SubmitArgs,
 };
 
 pub struct RuntimeContext {
@@ -217,9 +235,10 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         Command::Doctor => dispatch_doctor(ctx),
         Command::Check { action } => dispatch_check(action).await,
         Command::Draft { action } => dispatch_draft(ctx, action).await,
-        Command::Cohort { action } => dispatch_cohort(action).await,
+        Command::Cohort { action } => dispatch_cohort(ctx, action).await,
         Command::Derive { action } => dispatch_derive(&ctx.cwd, action),
-        Command::Lab { action } => dispatch_lab(ctx, action),
+        Command::Lab { action } => dispatch_lab(ctx, action).await,
+        Command::Research { workspace, action } => dispatch_research(ctx, workspace, action).await,
         other => dispatch_market_command(ctx, other).await,
     }
 }
@@ -394,6 +413,7 @@ fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
             "cwd": ctx.cwd.display().to_string(),
             "has_study_json": ctx.cwd.join(".exactory/study.json").is_file(),
             "has_draft_json": ctx.cwd.join(".exactory/draft.json").is_file(),
+            "has_store_v2": ctx.cwd.join(".exactory/store-v2.json").is_file(),
             "is_legacy_v1_sqlite": legacy_sqlite,
         }
     });
@@ -603,10 +623,72 @@ async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResul
             }
             Ok(EXIT_CODE_OK)
         }
+        DraftCommand::Package {
+            output,
+            bundle,
+            includes,
+            workspace,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on draft package".into(),
+                ));
+            }
+            let ws = resolve_research_root(workspace, &ctx.cwd)?;
+            let summary = build_deposit_package(&ws, &output, bundle.as_deref(), &includes)?;
+            let val = serde_json::to_value(&summary).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(EXIT_CODE_OK)
+        }
     }
 }
 
-async fn dispatch_cohort(action: CohortCommand) -> CoreResult<i32> {
+fn resolve_research_root(explicit: Option<PathBuf>, cwd: &Path) -> CoreResult<PathBuf> {
+    match explicit {
+        Some(path) => Ok(path),
+        None => find_research_workspace(cwd),
+    }
+}
+
+fn read_json_payload_file(path: &Path) -> CoreResult<Value> {
+    let bytes = read_regular_file(path)?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| CoreError::Validation(format!("JSON file is invalid UTF-8: {e}")))?;
+    parse_strict_json(&raw, DEFAULT_JSON_MAX_DEPTH)
+}
+
+fn resolve_expected_revision(
+    workspace: &Path,
+    explicit: Option<u64>,
+    create: bool,
+) -> CoreResult<u64> {
+    if let Some(rev) = explicit {
+        return Ok(rev);
+    }
+    let store = ResearchStore::open(workspace, create)?;
+    Ok(store.load_snapshot()?.revision)
+}
+
+fn resolve_arxiv_base_and_pace() -> (String, u64) {
+    let base = std::env::var("EXACTORY_ARXIV_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_ARXIV_BASE_URL.to_string());
+    let default_pace = if base.contains("127.0.0.1") || base.contains("localhost") {
+        0
+    } else {
+        3000
+    };
+    let pace_ms = std::env::var("EXACTORY_ARXIV_PACE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default_pace);
+    (base, pace_ms)
+}
+
+async fn dispatch_cohort(ctx: &RuntimeContext, action: CohortCommand) -> CoreResult<i32> {
     match action {
         CohortCommand::Freeze {
             arxiv_id,
@@ -660,6 +742,75 @@ async fn dispatch_cohort(action: CohortCommand) -> CoreResult<i32> {
             print_json(&val)?;
             Ok(EXIT_CODE_OK)
         }
+        CohortCommand::Collect(args) => {
+            let ws = match args.workspace {
+                Some(path) => path,
+                None => find_research_workspace(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone()),
+            };
+            let (arxiv_base_url, pace_ms) = resolve_arxiv_base_and_pace();
+            let outcome = match (args.definition, args.resume) {
+                (Some(def_path), None) => {
+                    if args.recheck {
+                        return Err(CoreError::Usage(
+                            "--recheck can only be used with --resume".into(),
+                        ));
+                    }
+                    let def_val = read_json_payload_file(&def_path)?;
+                    let definition: CohortDefinition =
+                        serde_json::from_value(def_val).map_err(|e| {
+                            CoreError::Validation(format!("invalid cohort definition JSON: {e}"))
+                        })?;
+                    let expected_revision =
+                        resolve_expected_revision(&ws, args.expected_revision, true)?;
+                    collect_cohort(
+                        &ws,
+                        &CollectCohortOptions {
+                            definition,
+                            request_id: args.request_id,
+                            expected_revision,
+                            max_requests: args.max_requests,
+                            page_size: args.page_size,
+                            arxiv_base_url,
+                            pace_ms,
+                        },
+                    )
+                    .await?
+                }
+                (None, Some(collection_id)) => {
+                    let expected_revision =
+                        resolve_expected_revision(&ws, args.expected_revision, false)?;
+                    resume_cohort(
+                        &ws,
+                        &ResumeCohortOptions {
+                            collection_id,
+                            request_id: args.request_id,
+                            expected_revision,
+                            max_requests: args.max_requests,
+                            recheck: args.recheck,
+                            arxiv_base_url,
+                            pace_ms,
+                        },
+                    )
+                    .await?
+                }
+                _ => {
+                    return Err(CoreError::Usage(
+                        "pass exactly one of --definition or --resume".into(),
+                    ));
+                }
+            };
+            print_json(&outcome)?;
+            Ok(EXIT_CODE_OK)
+        }
+        CohortCommand::Status {
+            workspace,
+            collection_id,
+        } => {
+            let ws = resolve_research_root(workspace, &ctx.cwd)?;
+            let status = read_collection_status(&ws, collection_id.as_deref())?;
+            print_json(&status)?;
+            Ok(EXIT_CODE_OK)
+        }
     }
 }
 
@@ -682,7 +833,7 @@ fn dispatch_derive(cwd: &Path, action: DeriveCommand) -> CoreResult<i32> {
     }
 }
 
-fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i32> {
+async fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i32> {
     match action {
         LabCommand::Init {
             dir,
@@ -780,6 +931,368 @@ fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i32> {
             } else {
                 EXIT_CODE_ERROR
             })
+        }
+        LabCommand::Run(args) => {
+            if args.check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on lab run".into(),
+                ));
+            }
+            let ws = resolve_research_root(args.workspace, &ctx.cwd)?;
+            let request_id = args.request_id.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                format!("run-{}-{nanos}", args.admission)
+            });
+            let summary = run_admitted_experiment(
+                &ws,
+                &RunExperimentOptions {
+                    script: args.script,
+                    backend: args.backend,
+                    timeout_seconds: args.timeout,
+                    seed: args.seed,
+                    admission_id: args.admission,
+                    expected_revision: args.expected_revision,
+                    request_id,
+                    stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+                },
+            )
+            .await?;
+            print_json(&summary)?;
+            Ok(
+                if summary.get("ok").and_then(Value::as_bool) == Some(true) {
+                    EXIT_CODE_OK
+                } else {
+                    EXIT_CODE_ERROR
+                },
+            )
+        }
+        LabCommand::Probe(args) => {
+            if args.check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on lab probe".into(),
+                ));
+            }
+            let ws = resolve_research_root(args.workspace, &ctx.cwd)?;
+            let receipt = run_exploratory_probe(
+                &ws,
+                &ProbeOptions {
+                    id: args.id,
+                    question: args.question,
+                    script: args.script,
+                    inputs: args.inputs,
+                    output_dir: args.output_dir,
+                    timeout_seconds: args.timeout,
+                    observation: args.observation,
+                    cycle_id: args.cycle_id,
+                    program_path: args.program_path,
+                    read_outputs: args.read_outputs,
+                    stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+                },
+            )
+            .await?;
+            print_json(&receipt)?;
+            Ok(EXIT_CODE_OK)
+        }
+        LabCommand::ColabServe {
+            once,
+            poll,
+            dir,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on lab colab-serve".into(),
+                ));
+            }
+            let sync_root = match dir {
+                Some(path) => path,
+                None => std::env::var("EXACTORY_LAB_COLAB_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        CoreError::Usage("EXACTORY_LAB_COLAB_DIR is not set (or pass --dir)".into())
+                    })?,
+            };
+            let poll_secs = match poll {
+                Some(secs) => secs,
+                None => std::env::var("EXACTORY_LAB_COLAB_POLL")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(DEFAULT_COLAB_POLL_SECS),
+            };
+            let scan = serve_colab_loop(&sync_root, poll_secs, once).await?;
+            let val = serde_json::to_value(&scan).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
+async fn dispatch_research(
+    ctx: &RuntimeContext,
+    workspace: Option<PathBuf>,
+    action: ResearchCommand,
+) -> CoreResult<i32> {
+    if let ResearchCommand::Init { dir } = action {
+        let root = dir.or(workspace).unwrap_or_else(|| ctx.cwd.clone());
+        let store = ResearchStore::open(&root, true)?;
+        let snap = store.load_snapshot()?;
+        print_json(&json!({
+            "workspace": root.display().to_string(),
+            "revision": snap.revision,
+            "runtime": snap.runtime,
+        }))?;
+        return Ok(EXIT_CODE_OK);
+    }
+
+    let ws = resolve_research_root(workspace, &ctx.cwd)?;
+    match action {
+        ResearchCommand::Init { .. } => Ok(EXIT_CODE_OK),
+        ResearchCommand::Status => {
+            print_json(&compute_workspace_status(&ws)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Next => {
+            print_json(&compute_next_action(&ws)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Foundation { profile } => {
+            let report = compute_foundation_report(&ws, &profile)?;
+            print_json(&report)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Gate { action: gate_name } => {
+            let report = evaluate_research_gate(&ws, &gate_name)?;
+            print_json(&report)?;
+            Ok(
+                if report.get("ready").and_then(Value::as_bool) == Some(true) {
+                    EXIT_CODE_OK
+                } else {
+                    EXIT_CODE_ERROR
+                },
+            )
+        }
+        ResearchCommand::RecordCheck => {
+            let report = check_store_records(&ws)?;
+            print_json(&report)?;
+            Ok(
+                if report.get("ready").and_then(Value::as_bool) == Some(true) {
+                    EXIT_CODE_OK
+                } else {
+                    EXIT_CODE_ERROR
+                },
+            )
+        }
+        ResearchCommand::PopulationQuery {
+            terms,
+            limit,
+            cursor,
+        } => {
+            print_json(&query_population(&ws, &terms, limit, cursor)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Acquire {
+            provider,
+            identifier,
+            request_id,
+            expected_revision,
+        } => {
+            let rev = resolve_expected_revision(&ws, expected_revision, true)?;
+            let endpoints = build_registry_endpoints_from_env();
+            let out =
+                acquire_work(&ws, &provider, &identifier, &request_id, rev, &endpoints).await?;
+            print_json(&out)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::ImportFulltext(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let origin = FulltextOrigin {
+                saved_by: args.saved_by,
+                obtained_from: args.obtained_from,
+                obtained_at: args.obtained_at,
+                statement: args.statement,
+            };
+            let out = import_fulltext_file(
+                &ws,
+                &args.identifier,
+                &args.file,
+                &origin,
+                &args.request_id,
+                rev,
+            )?;
+            print_json(&out)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Search(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_literature_search(
+                &ws,
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Read(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_reading(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::ReadBatch(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_reading_batch(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::RequireFulltext(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&require_fulltext(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Availability(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_availability(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::DeferSource(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&defer_source(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::ResumeSource(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&resume_source(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Artifact {
+            id,
+            file,
+            media_type,
+            request_id,
+            expected_revision,
+        } => {
+            let rev = resolve_expected_revision(&ws, expected_revision, false)?;
+            print_json(&record_local_artifact(
+                &ws,
+                &id,
+                &file,
+                &media_type,
+                rev,
+                &request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Cycle(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&put_named_record(
+                &ws,
+                "cycle.record",
+                "cycle",
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::CyclePlan(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&put_named_record(
+                &ws,
+                "cycle_plan.record",
+                "cycle_plan",
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Admit(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&put_named_record(
+                &ws,
+                "execution.admit",
+                "execution_admission",
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::BindRun(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            let binding: RunBindingInput = serde_json::from_value(payload)
+                .map_err(|e| CoreError::Validation(format!("invalid run binding JSON: {e}")))?;
+            print_json(&bind_experiment_run(&ws, &binding, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Checkpoint(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&put_named_record(
+                &ws,
+                "checkpoint.record",
+                "checkpoint",
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::Bundle(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&put_named_record(
+                &ws,
+                "publication.bundle",
+                "publication_bundle",
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::SelectBundle(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&put_named_record(
+                &ws,
+                "publication.select",
+                "bundle_selection",
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ResearchCommand::CheckClaims { file } => {
+            let payload = read_json_payload_file(&file)?;
+            let report = check_claims_currency(&ws, &payload)?;
+            print_json(&report)?;
+            Ok(
+                if report.get("all_current").and_then(Value::as_bool) == Some(true) {
+                    EXIT_CODE_OK
+                } else {
+                    EXIT_CODE_ERROR
+                },
+            )
+        }
+        ResearchCommand::Export => {
+            print_json(&render_output_views(&ws)?)?;
+            Ok(EXIT_CODE_OK)
         }
     }
 }
@@ -1255,7 +1768,8 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         | Command::Draft { .. }
         | Command::Cohort { .. }
         | Command::Derive { .. }
-        | Command::Lab { .. } => Ok(EXIT_CODE_OK),
+        | Command::Lab { .. }
+        | Command::Research { .. } => Ok(EXIT_CODE_OK),
     }
 }
 

@@ -285,10 +285,17 @@ pub enum Command {
         #[command(subcommand)]
         action: DeriveCommand,
     },
-    /// Study workspace state, credentials presence, decisions, and Colab status
+    /// Study workspace state, experiments, probes, and Colab runner
     Lab {
         #[command(subcommand)]
         action: LabCommand,
+    },
+    /// Append-only v2 research store, literature, readings, gates, and claims
+    Research {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ResearchCommand,
     },
 
     // --- Market and math-section API commands (matching bin/exactory) ---
@@ -539,6 +546,19 @@ pub enum DraftCommand {
         #[arg(long)]
         check: bool,
     },
+    /// Build a deterministic offline deposit ZIP archive from the v2 research store
+    Package {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        bundle: Option<String>,
+        #[arg(long = "include")]
+        includes: Vec<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -580,6 +600,35 @@ pub enum CohortCommand {
         #[arg(long)]
         category: Option<String>,
     },
+    /// Collect or resume an arXiv cohort into the v2 research store
+    Collect(Box<CohortCollectArgs>),
+    /// Inspect recorded cohort collections and pending partitions
+    Status {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        collection_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CohortCollectArgs {
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long, conflicts_with = "resume")]
+    pub definition: Option<PathBuf>,
+    #[arg(long, conflicts_with = "definition")]
+    pub resume: Option<String>,
+    #[arg(long)]
+    pub request_id: String,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+    #[arg(long)]
+    pub max_requests: Option<usize>,
+    #[arg(long, default_value_t = 100)]
+    pub page_size: usize,
+    #[arg(long)]
+    pub recheck: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -633,6 +682,192 @@ pub enum LabCommand {
         #[arg(long, default_value_t = 180.0)]
         max_age: f64,
     },
+    /// Execute an admitted and bound experiment script with output sealing
+    Run(Box<LabRunArgs>),
+    /// Run an exploratory probe script (sealing unread outputs for cycle pre-plan probes)
+    Probe(Box<LabProbeArgs>),
+    /// Serve Colab shared-folder schema v2 experiment jobs
+    ColabServe {
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        poll: Option<f64>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct LabRunArgs {
+    pub script: String,
+    #[arg(long, default_value = "local")]
+    pub backend: String,
+    #[arg(long, default_value_t = 1800.0)]
+    pub timeout: f64,
+    #[arg(long, allow_hyphen_values = true)]
+    pub seed: Option<i64>,
+    #[arg(long)]
+    pub admission: String,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+    #[arg(long)]
+    pub request_id: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LabProbeArgs {
+    #[arg(long)]
+    pub id: String,
+    #[arg(long)]
+    pub question: String,
+    #[arg(long)]
+    pub script: PathBuf,
+    #[arg(long = "input")]
+    pub inputs: Vec<PathBuf>,
+    #[arg(long, default_value = ".")]
+    pub output_dir: String,
+    #[arg(long, default_value_t = 300.0)]
+    pub timeout: f64,
+    #[arg(long, default_value = "")]
+    pub observation: String,
+    #[arg(long)]
+    pub cycle_id: Option<String>,
+    #[arg(long)]
+    pub program_path: Option<String>,
+    #[arg(long = "read-output")]
+    pub read_outputs: Vec<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ResearchJsonMutationArgs {
+    #[arg(long)]
+    pub file: PathBuf,
+    #[arg(long)]
+    pub request_id: String,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct ResearchImportFulltextArgs {
+    #[arg(long)]
+    pub identifier: String,
+    #[arg(long)]
+    pub file: PathBuf,
+    #[arg(long)]
+    pub saved_by: String,
+    #[arg(long)]
+    pub obtained_from: String,
+    #[arg(long)]
+    pub obtained_at: String,
+    #[arg(long)]
+    pub statement: String,
+    #[arg(long)]
+    pub request_id: String,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ResearchCommand {
+    /// Initialize a v2 append-only research store (.exactory/store-v2.json)
+    Init {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Show revision, record counts, and active publication bundle
+    Status,
+    /// Suggest the next mechanical step for the research workspace
+    Next,
+    /// Compute literature foundation counts and readiness for a profile
+    Foundation {
+        #[arg(long, default_value = "research")]
+        profile: String,
+    },
+    /// Evaluate a named research gate
+    Gate { action: String },
+    /// Replay event log and verify every embedded artifact reference
+    RecordCheck,
+    /// Query stored works by case-insensitive substring terms
+    PopulationQuery {
+        #[arg(long = "term")]
+        terms: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<usize>,
+    },
+    /// Acquire work metadata from arXiv, Crossref, DataCite, or OpenAlex
+    Acquire {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        identifier: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Import a local supplied fulltext PDF or text file with provenance
+    ImportFulltext(Box<ResearchImportFulltextArgs>),
+    /// Record a literature search JSON file
+    Search(ResearchJsonMutationArgs),
+    /// Record a single seven-field reading JSON file
+    Read(ResearchJsonMutationArgs),
+    /// Record a batch of 1..=100 seven-field readings from a JSON file
+    ReadBatch(ResearchJsonMutationArgs),
+    /// Record a critical fulltext requirement from a JSON file
+    RequireFulltext(ResearchJsonMutationArgs),
+    /// Record terminal source availability evidence from a JSON file
+    Availability(ResearchJsonMutationArgs),
+    /// Record an authorized source deferral from a JSON file
+    DeferSource(ResearchJsonMutationArgs),
+    /// Resume an active source deferral from a JSON file
+    ResumeSource(ResearchJsonMutationArgs),
+    /// Store a local file in content-addressed storage and record local_artifact
+    Artifact {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        media_type: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Record a research cycle JSON object
+    Cycle(ResearchJsonMutationArgs),
+    /// Record a frozen cycle_plan JSON object
+    CyclePlan(ResearchJsonMutationArgs),
+    /// Record an execution_admission JSON object
+    Admit(ResearchJsonMutationArgs),
+    /// Bind an experiment script, backend, timeout, and seed to an admission
+    BindRun(ResearchJsonMutationArgs),
+    /// Record a checkpoint JSON object
+    Checkpoint(ResearchJsonMutationArgs),
+    /// Record a publication_bundle JSON object
+    Bundle(ResearchJsonMutationArgs),
+    /// Record a bundle_selection JSON object
+    SelectBundle(ResearchJsonMutationArgs),
+    /// Check claim dependencies against live store digests
+    CheckClaims {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Render final/ and intermediate/ views and write .exactory/output-views.json
+    Export,
 }
 
 #[derive(Debug, Subcommand)]
