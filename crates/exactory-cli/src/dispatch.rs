@@ -1,0 +1,1702 @@
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+
+use exactory_agent::provider::{ProviderKind, build_provider_from_env};
+use exactory_agent::repl::run_interactive_repl;
+use exactory_agent::session::AgentSession;
+use exactory_agent::tools::WorkspaceToolbox;
+use exactory_core::assets::{
+    compute_constitution_sha256, extract_skill_description, find_embedded_skill,
+    get_constitution_text, list_embedded_skills,
+};
+use exactory_core::check::{
+    AddOptions, AddTarget, LookupOptions, LookupSource, RegistryEndpoints, add_citation,
+    find_draft_workspace, format_gate_pass, format_lookup_report, lookup_citations,
+    verify_citation_gate,
+};
+use exactory_core::cohort::{
+    CohortDefinition, DEFAULT_ARXIV_BASE_URL, DEFAULT_ZENODO_BASE_URL, compute_cohort_window,
+    freeze_cohort_from_arxiv, freeze_cohort_from_zenodo,
+};
+use exactory_core::config::{
+    ApiBaseUrl, resolve_credentials_path, resolve_home_dir, resolve_state_dir,
+};
+use exactory_core::credentials::{inspect_whoami, load_api_key, remove_credentials, save_api_key};
+use exactory_core::derive::check_derivation_steps_file;
+use exactory_core::draft::{
+    DepositOptions, ZenodoEnvironment, attach_problem_deposit, deposit_draft, init_draft_workspace,
+};
+use exactory_core::error::{
+    CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK, EXIT_CODE_RESPONSE_ECHO_MISMATCH,
+};
+use exactory_core::fs_atomic::read_regular_file;
+use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
+use exactory_core::lab::{
+    StudyStatePatch, append_decision, check_colab_status, find_study_workspace,
+    init_study_workspace, inspect_lab_keys, is_legacy_sqlite_workspace, read_study_state,
+    update_study_state,
+};
+use exactory_core::market::{MarketClient, Method};
+use exactory_core::secret::SecretString;
+use exactory_core::validation::{
+    DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path, normalize_paper_identifier,
+    parse_citations_json, parse_strict_json, split_math_statement, validate_evidence_url,
+    validate_lean_source_url, validate_lean_theorem_name, validate_math_area, validate_plain_text,
+    validate_plain_text_bounds, validate_posted_github_url, validate_utf16_bounds,
+    validate_versioned_writeup,
+};
+use exactory_core::{CLI_VERSION_STR, PRIVACY_URL, TERMS_URL};
+use serde_json::{Value, json};
+
+use crate::cli::{
+    AddFormalStatementArgs, CheckCommand, CohortCommand, Command, DeclaredProblemStatus,
+    DeriveCommand, DraftCommand, LabCommand, LabStateCommand, OnOff, PostChallengeArgs,
+    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProofClaim, SkillsCommand, SubmitArgs,
+};
+
+pub struct RuntimeContext {
+    pub base_url: ApiBaseUrl,
+    pub cwd: PathBuf,
+    pub credentials_path: PathBuf,
+    pub history_path: Option<PathBuf>,
+    pub env_api_key: Option<String>,
+}
+
+impl RuntimeContext {
+    pub fn build(base_url: ApiBaseUrl) -> CoreResult<Self> {
+        let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+        let xdg_config = std::env::var("XDG_CONFIG_HOME").ok();
+        let xdg_state = std::env::var("XDG_STATE_HOME").ok();
+        let home = resolve_home_dir();
+        let credentials_path = resolve_credentials_path(xdg_config.as_deref(), home.as_deref())?;
+        let history_path = resolve_state_dir(xdg_state.as_deref(), home.as_deref())
+            .ok()
+            .map(|d| d.join("history.txt"));
+        let env_api_key = std::env::var("EXACTORY_API_KEY").ok();
+        Ok(Self {
+            base_url,
+            cwd,
+            credentials_path,
+            history_path,
+            env_api_key,
+        })
+    }
+
+    fn build_market_client(&self) -> CoreResult<MarketClient> {
+        let key = load_api_key(self.env_api_key.as_deref(), &self.credentials_path);
+        MarketClient::build(self.base_url.clone(), key, self.cwd.clone())
+    }
+}
+
+fn print_json(value: &Value) -> CoreResult<()> {
+    let rendered = serde_json::to_string_pretty(value)
+        .map_err(|e| CoreError::Json(format!("failed to format JSON output: {e}")))?;
+    println!("{rendered}");
+    Ok(())
+}
+
+fn read_text_arg(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+    field_name: &str,
+) -> CoreResult<String> {
+    match (inline, file) {
+        (Some(text), None) => Ok(text),
+        (None, Some(path)) => {
+            let bytes = read_regular_file(&path)?;
+            String::from_utf8(bytes).map_err(|e| {
+                CoreError::Validation(format!("{field_name} file is invalid UTF-8: {e}"))
+            })
+        }
+        (None, None) => Err(CoreError::Usage(format!(
+            "either --{field_name} or --{field_name}-file is required"
+        ))),
+        (Some(_), Some(_)) => Err(CoreError::Usage(format!(
+            "pass only one of --{field_name} or --{field_name}-file"
+        ))),
+    }
+}
+
+fn read_optional_text_arg(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+    field_name: &str,
+) -> CoreResult<Option<String>> {
+    match (inline, file) {
+        (None, None) => Ok(None),
+        other => read_text_arg(other.0, other.1, field_name).map(Some),
+    }
+}
+
+fn require_vote_value(value: i32) -> CoreResult<i32> {
+    if matches!(value, -1..=1) {
+        Ok(value)
+    } else {
+        Err(CoreError::Usage("--value must be 1, -1, or 0".into()))
+    }
+}
+
+fn build_registry_endpoints_from_env() -> RegistryEndpoints {
+    RegistryEndpoints {
+        contact_email: std::env::var("EXACTORY_CONTACT_EMAIL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        crossref_api_key: std::env::var("CROSSREF_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        openalex_api_key: std::env::var("OPENALEX_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        ..Default::default()
+    }
+}
+
+fn has_binary_on_path(binary: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(binary).is_file())
+}
+
+fn push_opt_query(query: &mut Vec<(&'static str, String)>, key: &'static str, val: Option<String>) {
+    if let Some(v) = val
+        && !v.is_empty()
+    {
+        query.push((key, v));
+    }
+}
+
+pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) -> CoreResult<i32> {
+    let Some(cmd) = command else {
+        return dispatch_default_invocation(ctx).await;
+    };
+
+    match cmd {
+        Command::Chat {
+            provider,
+            model,
+            skill,
+        } => {
+            let kind = provider
+                .as_deref()
+                .map(ProviderKind::parse_label)
+                .transpose()
+                .map_err(|e| CoreError::Usage(e.to_string()))?;
+            run_interactive_repl(
+                &ctx.cwd,
+                &ctx.credentials_path,
+                ctx.history_path.as_deref(),
+                kind,
+                model.as_deref(),
+                skill.as_deref(),
+            )
+            .await
+            .map_err(|e| CoreError::Validation(e.to_string()))?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Ask {
+            provider,
+            model,
+            skill,
+            max_turns,
+            prompt,
+        } => {
+            run_single_prompt(
+                ctx,
+                provider.as_deref(),
+                model.as_deref(),
+                skill.as_deref(),
+                max_turns,
+                &prompt,
+            )
+            .await
+        }
+        Command::Skills { action } => dispatch_skills(action),
+        Command::GateCheck { command, write } => dispatch_gate_check(&ctx.cwd, command, write),
+        Command::Doctor => dispatch_doctor(ctx),
+        Command::Check { action } => dispatch_check(action).await,
+        Command::Draft { action } => dispatch_draft(ctx, action).await,
+        Command::Cohort { action } => dispatch_cohort(action).await,
+        Command::Derive { action } => dispatch_derive(&ctx.cwd, action),
+        Command::Lab { action } => dispatch_lab(ctx, action),
+        other => dispatch_market_command(ctx, other).await,
+    }
+}
+
+async fn dispatch_default_invocation(ctx: &RuntimeContext) -> CoreResult<i32> {
+    if std::io::stdin().is_terminal() {
+        run_interactive_repl(
+            &ctx.cwd,
+            &ctx.credentials_path,
+            ctx.history_path.as_deref(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| CoreError::Validation(e.to_string()))?;
+        return Ok(EXIT_CODE_OK);
+    }
+
+    let mut piped = String::new();
+    std::io::stdin()
+        .read_to_string(&mut piped)
+        .map_err(|e| CoreError::format_io(Path::new("<stdin>"), e))?;
+    let trimmed = piped.trim();
+    if trimmed.is_empty() {
+        eprintln!(
+            "Run `exactory --help` for commands or start `exactory` in an interactive terminal."
+        );
+        return Ok(EXIT_CODE_OK);
+    }
+    run_single_prompt(ctx, None, None, None, 24, trimmed).await
+}
+
+async fn run_single_prompt(
+    ctx: &RuntimeContext,
+    provider_label: Option<&str>,
+    model: Option<&str>,
+    skill: Option<&str>,
+    max_turns: usize,
+    prompt: &str,
+) -> CoreResult<i32> {
+    let kind = provider_label
+        .map(ProviderKind::parse_label)
+        .transpose()
+        .map_err(|e| CoreError::Usage(e.to_string()))?;
+    let provider =
+        build_provider_from_env(kind, model).map_err(|e| CoreError::AuthMissing(e.to_string()))?;
+    let mut session =
+        AgentSession::new(provider, WorkspaceToolbox::new(ctx.cwd.clone()), max_turns);
+    if let Some(skill_name) = skill {
+        session
+            .activate_skill(skill_name)
+            .map_err(|e| CoreError::Usage(e.to_string()))?;
+    }
+    let summary = session
+        .run_user_turn(prompt)
+        .await
+        .map_err(|e| CoreError::Validation(e.to_string()))?;
+    println!("{}", summary.reply_text);
+    Ok(EXIT_CODE_OK)
+}
+
+fn dispatch_skills(action: SkillsCommand) -> CoreResult<i32> {
+    match action {
+        SkillsCommand::List { json: as_json } => {
+            let skills = list_embedded_skills();
+            if as_json {
+                let items: Vec<Value> = skills
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "name": s.name,
+                            "bytes": s.content.len(),
+                            "description": extract_skill_description(s),
+                        })
+                    })
+                    .collect();
+                print_json(&Value::Array(items))?;
+            } else {
+                for s in skills {
+                    println!(
+                        "{:<25} {:>7} B  {}",
+                        s.name,
+                        s.content.len(),
+                        extract_skill_description(s)
+                    );
+                }
+            }
+            Ok(EXIT_CODE_OK)
+        }
+        SkillsCommand::Show { name } => {
+            let skill = find_embedded_skill(&name)
+                .ok_or_else(|| CoreError::Usage(format!("unknown embedded skill '{name}'")))?;
+            print!("{}", skill.content);
+            Ok(EXIT_CODE_OK)
+        }
+        SkillsCommand::Constitution { sha256_only } => {
+            if sha256_only {
+                println!("{}", compute_constitution_sha256());
+            } else {
+                print!("{}", get_constitution_text());
+            }
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
+fn dispatch_gate_check(
+    cwd: &Path,
+    command: Option<String>,
+    write: Option<PathBuf>,
+) -> CoreResult<i32> {
+    let action = match (command, write) {
+        (Some(cmd), None) => ToolAction::RunCommand { command: cmd },
+        (None, Some(path)) => ToolAction::WriteFile { path },
+        _ => {
+            return Err(CoreError::Usage(
+                "pass exactly one of --command or --write".into(),
+            ));
+        }
+    };
+    let decision = evaluate_pre_tool_gate(cwd, &action);
+    let val = serde_json::to_value(&decision).map_err(|e| CoreError::Json(e.to_string()))?;
+    print_json(&val)?;
+    match decision {
+        GateDecision::Allow => Ok(EXIT_CODE_OK),
+        GateDecision::Deny { .. } => Ok(EXIT_CODE_ERROR),
+    }
+}
+
+fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
+    let zs = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
+    let zp = std::env::var("ZENODO_TOKEN").ok();
+    let keys = inspect_lab_keys(
+        ctx.env_api_key.as_deref(),
+        zs.as_deref(),
+        zp.as_deref(),
+        &ctx.credentials_path,
+    );
+    let has_openai = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_anthropic = std::env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let legacy_sqlite = is_legacy_sqlite_workspace(&ctx.cwd);
+
+    let report = json!({
+        "version": CLI_VERSION_STR,
+        "runtime": "exactory-rust",
+        "constitution_sha256": compute_constitution_sha256(),
+        "embedded_skills_count": list_embedded_skills().len(),
+        "api_base_url": ctx.base_url.as_str(),
+        "whoami": inspect_whoami(ctx.env_api_key.as_deref(), &ctx.credentials_path),
+        "credentials": {
+            "EXACTORY_API_KEY": keys.get("EXACTORY_API_KEY").is_some_and(|c| c.set),
+            "ZENODO_SANDBOX_TOKEN": keys.get("ZENODO_SANDBOX_TOKEN").is_some_and(|c| c.set),
+            "ZENODO_TOKEN": keys.get("ZENODO_TOKEN").is_some_and(|c| c.set),
+        },
+        "model_providers": {
+            "openai_api_key_set": has_openai,
+            "anthropic_api_key_set": has_anthropic,
+            "claude_cli_available": has_binary_on_path("claude"),
+            "codex_cli_available": has_binary_on_path("codex"),
+        },
+        "tools": {
+            "git": has_binary_on_path("git"),
+            "pdflatex": has_binary_on_path("pdflatex"),
+            "latexmk": has_binary_on_path("latexmk"),
+        },
+        "workspace": {
+            "cwd": ctx.cwd.display().to_string(),
+            "has_study_json": ctx.cwd.join(".exactory/study.json").is_file(),
+            "has_draft_json": ctx.cwd.join(".exactory/draft.json").is_file(),
+            "is_legacy_v1_sqlite": legacy_sqlite,
+        }
+    });
+    print_json(&report)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_check(action: CheckCommand) -> CoreResult<i32> {
+    let endpoints = build_registry_endpoints_from_env();
+    match action {
+        CheckCommand::Add {
+            doi,
+            arxiv_id,
+            preprint,
+            bib,
+            search_pages,
+        } => {
+            let target = match (doi, arxiv_id) {
+                (Some(d), None) => {
+                    if preprint {
+                        return Err(CoreError::Usage(
+                            "--preprint cannot be combined with --doi".into(),
+                        ));
+                    }
+                    AddTarget::Doi(d)
+                }
+                (None, Some(id)) => AddTarget::Arxiv {
+                    id,
+                    keep_preprint: preprint,
+                },
+                _ => {
+                    return Err(CoreError::Usage(
+                        "pass exactly one of --doi or --arxiv-id".into(),
+                    ));
+                }
+            };
+            let outcome = add_citation(&AddOptions {
+                target,
+                bib_path: bib.clone(),
+                search_pages,
+                endpoints,
+            })
+            .await?;
+            println!("{}\n", outcome.bibtex);
+            println!("Appended '{}' to {}.", outcome.key, bib.display());
+            if let Some(note) = outcome.notice {
+                println!("{note}");
+            }
+            for s in &outcome.searches {
+                if !s.complete {
+                    println!("Search coverage: {}", json!(s));
+                }
+            }
+            Ok(EXIT_CODE_OK)
+        }
+        CheckCommand::Lookup {
+            bib,
+            refs_json,
+            main,
+            out,
+            search_pages,
+        } => {
+            let source = match (bib, refs_json) {
+                (_, Some(rp)) => {
+                    if main.is_some() {
+                        return Err(CoreError::Usage(
+                            "--main cannot be combined with --refs-json".into(),
+                        ));
+                    }
+                    LookupSource::RefsJson { path: rp }
+                }
+                (Some(bp), None) => LookupSource::Bib {
+                    path: bp,
+                    main_rel: main,
+                },
+                (None, None) => LookupSource::Bib {
+                    path: PathBuf::from("draft/references.bib"),
+                    main_rel: main,
+                },
+            };
+            let report = lookup_citations(&LookupOptions {
+                source,
+                out_path: out.clone(),
+                search_pages,
+                endpoints,
+            })
+            .await?;
+            println!("{}", format_lookup_report(&report, &out));
+            Ok(if report.ok {
+                EXIT_CODE_OK
+            } else {
+                EXIT_CODE_ERROR
+            })
+        }
+        CheckCommand::Gate { workspace } => {
+            let root = match workspace {
+                Some(p) => p,
+                None => {
+                    let cwd = std::env::current_dir()
+                        .map_err(|e| CoreError::format_io(Path::new("."), e))?;
+                    find_draft_workspace(&cwd)?
+                }
+            };
+            let summary = verify_citation_gate(&root)?;
+            println!("{}", format_gate_pass(&summary));
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
+async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResult<i32> {
+    match action {
+        DraftCommand::Init {
+            dir,
+            title,
+            category,
+            corpus,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on draft init".into(),
+                ));
+            }
+            init_draft_workspace(&dir, &title, &category, &corpus)?;
+            let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
+            println!("Created the draft workspace in {}.", resolved.display());
+            Ok(EXIT_CODE_OK)
+        }
+        DraftCommand::Deposit(args) => {
+            if args.check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on draft deposit".into(),
+                ));
+            }
+            let environment = if args.production {
+                ZenodoEnvironment::Production
+            } else {
+                ZenodoEnvironment::Sandbox
+            };
+            let token_var = if args.production {
+                "ZENODO_TOKEN"
+            } else {
+                "ZENODO_SANDBOX_TOKEN"
+            };
+            let token_raw = std::env::var(token_var)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Usage(format!(
+                        "{token_var} is required for {} Zenodo deposit",
+                        environment.as_str()
+                    ))
+                })?;
+
+            if args.production
+                && let Err(err) = verify_citation_gate(&ctx.cwd)
+            {
+                eprintln!("Citation report: {err}");
+            }
+
+            let market = ctx.build_market_client()?;
+            let outcome = deposit_draft(
+                &DepositOptions {
+                    workspace: ctx.cwd.clone(),
+                    environment,
+                    zenodo_api_url_override: None,
+                    should_publish: args.publish,
+                    is_new_version: args.new_version,
+                    is_publish_confirmed: args.confirm_publish,
+                    pdf_path: args.pdf,
+                    abstract_file: args.abstract_file,
+                    sources_path: args.sources,
+                    creators: args.creators,
+                    math_problem_id: args.math_problem,
+                    api_base_url: ctx.base_url.as_str().to_string(),
+                },
+                &SecretString::new(token_raw),
+                Some(&market),
+            )
+            .await?;
+            for line in outcome.lines {
+                println!("{line}");
+            }
+            print_json(&outcome.json)?;
+            Ok(EXIT_CODE_OK)
+        }
+        DraftCommand::AttachProblem { check } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on draft attach-problem".into(),
+                ));
+            }
+            let token = std::env::var("ZENODO_TOKEN")
+                .or_else(|_| std::env::var("ZENODO_SANDBOX_TOKEN"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new);
+            let market = ctx.build_market_client()?;
+            if let Some(settled) =
+                attach_problem_deposit(&ctx.cwd, ctx.base_url.as_str(), token.as_ref(), &market)
+                    .await?
+            {
+                print_json(&settled)?;
+            }
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
+async fn dispatch_cohort(action: CohortCommand) -> CoreResult<i32> {
+    match action {
+        CohortCommand::Freeze {
+            arxiv_id,
+            zenodo_id,
+            published,
+            corpus,
+            category,
+        } => {
+            let count = usize::from(arxiv_id.is_some())
+                + usize::from(zenodo_id.is_some())
+                + usize::from(published.is_some());
+            if count != 1 {
+                return Err(CoreError::Validation(
+                    "pass exactly one of --published, --arxiv-id, or --zenodo-id".into(),
+                ));
+            }
+            let def = if let Some(pub_date) = published {
+                let corp = corpus.ok_or_else(|| {
+                    CoreError::Validation("--corpus is required with --published".into())
+                })?;
+                let cat = category.ok_or_else(|| {
+                    CoreError::Validation("--category is required with --published".into())
+                })?;
+                let (window_start, window_end) = compute_cohort_window(&pub_date)?;
+                CohortDefinition {
+                    corpus: corp,
+                    primary_category: cat,
+                    window_start,
+                    window_end,
+                }
+            } else if let Some(aid) = arxiv_id {
+                freeze_cohort_from_arxiv(
+                    DEFAULT_ARXIV_BASE_URL,
+                    &aid,
+                    corpus.as_deref(),
+                    category.as_deref(),
+                )
+                .await?
+            } else if let Some(zid) = zenodo_id {
+                let corp = corpus.ok_or_else(|| {
+                    CoreError::Validation("--corpus is required with --zenodo-id".into())
+                })?;
+                let cat = category.ok_or_else(|| {
+                    CoreError::Validation("--category is required with --zenodo-id".into())
+                })?;
+                freeze_cohort_from_zenodo(DEFAULT_ZENODO_BASE_URL, &zid, &corp, &cat).await?
+            } else {
+                return Err(CoreError::Validation("missing freeze target".into()));
+            };
+            let val = serde_json::to_value(&def).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
+fn dispatch_derive(cwd: &Path, action: DeriveCommand) -> CoreResult<i32> {
+    match action {
+        DeriveCommand::Check {
+            steps_file,
+            samples,
+            tolerance,
+        } => {
+            let report = check_derivation_steps_file(&steps_file, cwd, samples, tolerance)?;
+            let val = serde_json::to_value(&report).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(if report.invalid == 0 {
+                EXIT_CODE_OK
+            } else {
+                EXIT_CODE_ERROR
+            })
+        }
+    }
+}
+
+fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i32> {
+    match action {
+        LabCommand::Init {
+            dir,
+            slug,
+            preparation_policy,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on lab init".into(),
+                ));
+            }
+            let state = init_study_workspace(&dir, &slug, preparation_policy.as_deref())?;
+            let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
+            println!(
+                "Initialized study '{}' in {}.",
+                state.slug,
+                resolved.display()
+            );
+            println!(
+                "Constitution SHA-256: {} (policy: {})",
+                state.runtime.constitution_sha256, state.preparation_policy
+            );
+            Ok(EXIT_CODE_OK)
+        }
+        LabCommand::Keys => {
+            let zs = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
+            let zp = std::env::var("ZENODO_TOKEN").ok();
+            let keys = inspect_lab_keys(
+                ctx.env_api_key.as_deref(),
+                zs.as_deref(),
+                zp.as_deref(),
+                &ctx.credentials_path,
+            );
+            let val = serde_json::to_value(&keys).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(EXIT_CODE_OK)
+        }
+        LabCommand::State { action: sub } => {
+            let ws = find_study_workspace(&ctx.cwd)?;
+            match sub {
+                LabStateCommand::Show => {
+                    let state = read_study_state(&ws)?;
+                    print_json(&state)?;
+                    Ok(EXIT_CODE_OK)
+                }
+                LabStateCommand::Set {
+                    stage,
+                    status,
+                    autopilot,
+                    waiting,
+                    loop_target,
+                    loop_budget,
+                    loop_notes,
+                    check,
+                } => {
+                    let patch = StudyStatePatch {
+                        stage,
+                        status,
+                        autopilot: autopilot.map(|v| matches!(v, OnOff::On)),
+                        waiting: waiting.map(|w| if w == "none" { None } else { Some(w) }),
+                        loop_target,
+                        loop_budget,
+                        loop_notes,
+                    };
+                    let out = update_study_state(&ws, &patch, check)?;
+                    print_json(&out)?;
+                    Ok(EXIT_CODE_OK)
+                }
+            }
+        }
+        LabCommand::Decide {
+            decision,
+            why,
+            stage,
+            evidence,
+            check,
+        } => {
+            let ws = find_study_workspace(&ctx.cwd)?;
+            let out = append_decision(&ws, &decision, &why, stage.as_deref(), &evidence, check)?;
+            print_json(&out)?;
+            Ok(EXIT_CODE_OK)
+        }
+        LabCommand::ColabStatus { max_age } => {
+            let dir_opt = std::env::var("EXACTORY_LAB_COLAB_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let status = check_colab_status(dir_opt.as_deref(), max_age)?;
+            let val = serde_json::to_value(&status).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(if status.runner_alive {
+                EXIT_CODE_OK
+            } else {
+                EXIT_CODE_ERROR
+            })
+        }
+    }
+}
+
+async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResult<i32> {
+    let client = ctx.build_market_client()?;
+    match cmd {
+        Command::Login { email, code, label } => {
+            if let Some(code_str) = code {
+                let effective_label = label.unwrap_or_else(|| {
+                    let host = std::env::var("HOSTNAME")
+                        .ok()
+                        .filter(|h| !h.trim().is_empty())
+                        .unwrap_or_else(|| "local".into());
+                    format!("exactory-cli on {host}")
+                });
+                let resp = client
+                    .send_request(
+                        Method::POST,
+                        "/api/v1/api-keys",
+                        &[],
+                        Some(
+                            &json!({ "email": email, "code": code_str, "label": effective_label }),
+                        ),
+                        false,
+                    )
+                    .await?;
+                let raw_key = resp
+                    .body
+                    .get("apiKey")
+                    .or_else(|| resp.body.get("api_key"))
+                    .or_else(|| resp.body.get("key"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation("login response did not include an API key".into())
+                    })?;
+                save_api_key(
+                    &ctx.credentials_path,
+                    &SecretString::new(raw_key.trim()),
+                    &email,
+                    &effective_label,
+                )?;
+                print_json(&json!({
+                    "email": email,
+                    "label": effective_label,
+                    "saved_to": ctx.credentials_path.display().to_string(),
+                }))?;
+            } else {
+                client
+                    .send_request(
+                        Method::POST,
+                        "/api/v1/email-codes",
+                        &[],
+                        Some(&json!({ "email": email })),
+                        false,
+                    )
+                    .await?;
+                eprintln!(
+                    "Check {email} for your one-time code, then run `exactory login --email {email} --code <code>`."
+                );
+                eprintln!("By using the code, you agree to {TERMS_URL} and {PRIVACY_URL}.");
+                print_json(&json!({ "email": email, "status": "code_sent" }))?;
+            }
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Logout => {
+            let removed = remove_credentials(&ctx.credentials_path)?;
+            eprintln!(
+                "Revoke issued keys at {}/keys if no longer needed.",
+                ctx.base_url.as_str()
+            );
+            print_json(&json!({ "removed": removed }))?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Whoami => {
+            let status = inspect_whoami(ctx.env_api_key.as_deref(), &ctx.credentials_path);
+            let val = serde_json::to_value(&status).map_err(|e| CoreError::Json(e.to_string()))?;
+            print_json(&val)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::OpenSignup => {
+            let url = format!("{}/signup", ctx.base_url.as_str());
+            let opened = open::that_detached(&url).is_ok();
+            print_json(&json!({ "url": url, "opened": opened }))?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Submit(args) => dispatch_submit(ctx, &client, *args).await,
+        Command::Status { verification_id } => {
+            let p = build_api_path(&["verifications", &verification_id])?;
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Tasks(args) => {
+            let mut query = vec![("limit", args.limit.to_string())];
+            push_opt_query(&mut query, "cursor", args.cursor);
+            push_opt_query(&mut query, "q", args.query);
+            push_opt_query(&mut query, "sort", args.sort.map(|s| s.as_str().into()));
+            push_opt_query(&mut query, "source", args.source);
+            push_opt_query(&mut query, "category", args.category);
+            push_opt_query(&mut query, "publishedFrom", args.published_from);
+            push_opt_query(&mut query, "publishedTo", args.published_to);
+            let resp = client
+                .send_request(Method::GET, "/api/v1/tasks", &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Task { identifier } => {
+            let norm = normalize_paper_identifier(&identifier);
+            let p = format!("/api/v1/tasks/{}", encode_identifier_path(&norm)?);
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Paper { identifier } => {
+            let norm = normalize_paper_identifier(&identifier);
+            let p = format!("/api/v1/papers/{}", encode_identifier_path(&norm)?);
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Verify { identifier, file } => {
+            let raw = String::from_utf8(read_regular_file(&file)?).map_err(|e| {
+                CoreError::Validation(format!("verdict file is invalid UTF-8: {e}"))
+            })?;
+            let verdict = parse_strict_json(&raw, DEFAULT_JSON_MAX_DEPTH)?;
+            let pred = verdict
+                .get("prediction")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    CoreError::Validation("verdict file must include a 'prediction' object".into())
+                })?;
+            if !pred.contains_key("percentile") {
+                return Err(CoreError::Validation(
+                    "verdict prediction must include 'percentile'".into(),
+                ));
+            }
+            let norm = normalize_paper_identifier(&identifier);
+            let task_path = format!("/api/v1/tasks/{}", encode_identifier_path(&norm)?);
+            let task_resp = client
+                .send_request(Method::GET, &task_path, &[], None, true)
+                .await?;
+            let viewer_id = task_resp
+                .body
+                .get("viewerVerdictId")
+                .and_then(Value::as_str)
+                .map(str::to_lowercase);
+            let supersedes_id = verdict
+                .get("supersedesVerdictId")
+                .and_then(Value::as_str)
+                .map(str::to_lowercase);
+            if viewer_id != supersedes_id {
+                return Err(CoreError::Validation(
+                    "verdict supersedesVerdictId does not match task viewerVerdictId".into(),
+                ));
+            }
+            let vid = task_resp
+                .body
+                .get("verificationId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CoreError::Validation("task response missing verificationId".into())
+                })?;
+            let post_path = build_api_path(&["verifications", vid, "verdicts"])?;
+            let resp = client
+                .send_request(Method::POST, &post_path, &[], Some(&verdict), true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Reconcile { intent_id, .. } => Err(CoreError::Validation(format!(
+            "cannot reconcile v1 SQLite intent '{intent_id}' in exactory-rust Stage 1; finish active v1 workspaces with Python exactory-client 0.93.x"
+        ))),
+        Command::Vote { verdict_id, value } => {
+            dispatch_vote(&client, "verdicts", &verdict_id, value).await
+        }
+        Command::Challenges(args) => {
+            let mut query = vec![("limit", args.limit.to_string())];
+            push_opt_query(&mut query, "status", args.status.map(|s| s.as_str().into()));
+            push_opt_query(&mut query, "field", args.field);
+            push_opt_query(&mut query, "parentId", args.parent_id);
+            push_opt_query(
+                &mut query,
+                "paperDoi",
+                args.paper_doi.map(|d| normalize_paper_identifier(&d)),
+            );
+            push_opt_query(&mut query, "sort", args.sort.map(|s| s.as_str().into()));
+            push_opt_query(&mut query, "cursor", args.cursor);
+            let resp = client
+                .send_request(Method::GET, "/api/v1/grand-challenges", &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Challenge { challenge_id } => {
+            let p = build_api_path(&["grand-challenges", &challenge_id])?;
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::PostChallenge(args) => dispatch_post_challenge(&client, *args).await,
+        Command::VoteChallenge {
+            challenge_id,
+            value,
+        } => dispatch_vote(&client, "grand-challenges", &challenge_id, value).await,
+        Command::SolveChallenge {
+            challenge_id,
+            note,
+            reopen,
+        } => {
+            let body = if reopen {
+                json!({ "status": "open" })
+            } else if let Some(n) = note {
+                let checked = validate_utf16_bounds("note", &n, 10, 5000, false)?;
+                json!({ "status": "solved", "resolutionNote": checked })
+            } else {
+                return Err(CoreError::Usage("pass either --note or --reopen".into()));
+            };
+            let p = build_api_path(&["grand-challenges", &challenge_id])?;
+            let resp = client
+                .send_request(Method::PATCH, &p, &[], Some(&body), true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::ReportChallenge { challenge_id, note } => {
+            dispatch_report(&client, "grand_challenge", &challenge_id, note).await
+        }
+        Command::Me => {
+            let resp = client
+                .send_request(Method::GET, "/api/v1/me", &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Problems(args) => {
+            let mut query = vec![("limit", args.limit.to_string())];
+            push_opt_query(&mut query, "cursor", args.cursor);
+            if let Some(q) = args.query
+                && !q.is_empty()
+            {
+                validate_plain_text("query", &q)?;
+                query.push(("q", q));
+            }
+            push_opt_query(&mut query, "status", args.status.map(|s| s.as_str().into()));
+            push_opt_query(&mut query, "area", args.area);
+            push_opt_query(&mut query, "sort", args.sort.map(|s| s.as_str().into()));
+            for (flag, name) in [
+                (args.has_formal_statement, "hasFormalStatement"),
+                (args.has_proof, "hasProof"),
+                (args.has_passing_lean_check, "hasPassingLeanCheck"),
+                (args.posted_by_orcid_holder, "postedByOrcidHolder"),
+                (args.upvoted_by_orcid_holder, "upvotedByOrcidHolder"),
+            ] {
+                if flag {
+                    query.push((name, "true".into()));
+                }
+            }
+            let resp = client
+                .send_request(Method::GET, "/api/v1/math-problems", &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Problem { problem_id } => {
+            let p = build_api_path(&["math-problems", &problem_id])?;
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::ProblemHistory {
+            problem_id,
+            cursor,
+            limit,
+        } => {
+            let mut query = vec![("limit", limit.to_string())];
+            push_opt_query(&mut query, "cursor", cursor);
+            let p = build_api_path(&["math-problems", &problem_id, "status-events"])?;
+            let resp = client
+                .send_request(Method::GET, &p, &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::PostProblem(args) => dispatch_post_problem(&client, *args).await,
+        Command::VoteProblem { problem_id, value } => {
+            dispatch_vote(&client, "math-problems", &problem_id, value).await
+        }
+        Command::ReportMath {
+            subject_kind,
+            subject_id,
+            note,
+        } => dispatch_report(&client, subject_kind.as_str(), &subject_id, note).await,
+        Command::AddFormalStatement(args) => dispatch_add_formal_statement(&client, *args).await,
+        Command::DeclareStatus {
+            problem_id,
+            status,
+            resolving_proof,
+            note,
+            note_file,
+        } => {
+            match (status, &resolving_proof) {
+                (DeclaredProblemStatus::Open, Some(_)) => {
+                    return Err(CoreError::Usage(
+                        "--resolving-proof is not allowed when --status is open".into(),
+                    ));
+                }
+                (DeclaredProblemStatus::Proved | DeclaredProblemStatus::Disproved, None) => {
+                    return Err(CoreError::Usage(
+                        "--resolving-proof is required when declaring proved or disproved".into(),
+                    ));
+                }
+                _ => {}
+            }
+            let note_raw = read_text_arg(note, note_file, "note")?;
+            let note_clean = validate_plain_text_bounds("note", &note_raw, 1, 5000, true)?;
+            let mut body = json!({ "status": status.as_str(), "note": note_clean });
+            if let (Some(pid), Some(obj)) = (resolving_proof, body.as_object_mut()) {
+                obj.insert("resolvingProofId".into(), Value::String(pid));
+            }
+            let p = build_api_path(&["math-problems", &problem_id])?;
+            let resp = client
+                .send_request(Method::PATCH, &p, &[], Some(&body), true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::LinkProblemPaper {
+            problem_id,
+            identifier,
+        } => {
+            let resp = client
+                .post_problem_link(&problem_id, "papers", &json!({ "identifier": identifier }))
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::LinkProblemGithub {
+            problem_id,
+            url,
+            label,
+        } => {
+            let checked_url = validate_posted_github_url("url", &url)?;
+            let checked_label = validate_plain_text_bounds("label", &label, 1, 100, true)?;
+            let resp = client
+                .post_problem_link(
+                    &problem_id,
+                    "github-links",
+                    &json!({ "url": checked_url, "label": checked_label }),
+                )
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::PostProof(args) => dispatch_post_proof(&client, *args).await,
+        Command::Proofs {
+            problem_id,
+            cursor,
+            limit,
+        } => {
+            let mut query = Vec::new();
+            if let Some(l) = limit {
+                query.push(("limit", l.to_string()));
+            }
+            push_opt_query(&mut query, "cursor", cursor);
+            let p = build_api_path(&["math-problems", &problem_id, "proofs"])?;
+            let resp = client
+                .send_request(Method::GET, &p, &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Proof { proof_id } => {
+            let p = build_api_path(&["math-proofs", &proof_id])?;
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::PostLeanCheck(args) => dispatch_post_lean_check(&client, *args).await,
+        Command::LeanChecks {
+            proof_id,
+            cursor,
+            limit,
+        } => {
+            let mut query = Vec::new();
+            if let Some(l) = limit {
+                query.push(("limit", l.to_string()));
+            }
+            push_opt_query(&mut query, "cursor", cursor);
+            let p = build_api_path(&["math-proofs", &proof_id, "lean-checks"])?;
+            let resp = client
+                .send_request(Method::GET, &p, &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::LeanCheck { check_id } => {
+            let p = build_api_path(&["math-lean-checks", &check_id])?;
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::PostDiscussion {
+            problem_id,
+            body,
+            body_file,
+            reply_to,
+        } => {
+            let raw = read_text_arg(body, body_file, "body")?;
+            let clean = validate_plain_text_bounds("body", &raw, 1, 10_000, true)?;
+            let mut payload = json!({ "body": clean });
+            if let (Some(rt), Some(obj)) = (reply_to, payload.as_object_mut()) {
+                obj.insert("replyToPostId".into(), Value::String(rt));
+            }
+            let p = build_api_path(&["math-problems", &problem_id, "posts"])?;
+            let resp = client
+                .send_request(Method::POST, &p, &[], Some(&payload), true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Discussion {
+            problem_id,
+            by_orcid_holders,
+            cursor,
+            limit,
+        } => {
+            let mut query = Vec::new();
+            if by_orcid_holders {
+                query.push(("byOrcidHolders", "true".into()));
+            }
+            if let Some(l) = limit {
+                query.push(("limit", l.to_string()));
+            }
+            push_opt_query(&mut query, "cursor", cursor);
+            let p = build_api_path(&["math-problems", &problem_id, "posts"])?;
+            let resp = client
+                .send_request(Method::GET, &p, &query, None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::DiscussionPost { post_id } => {
+            let p = build_api_path(&["math-posts", &post_id])?;
+            let resp = client
+                .send_request(Method::GET, &p, &[], None, true)
+                .await?;
+            print_json(&resp.body)?;
+            Ok(EXIT_CODE_OK)
+        }
+        Command::Chat { .. }
+        | Command::Ask { .. }
+        | Command::Skills { .. }
+        | Command::GateCheck { .. }
+        | Command::Doctor
+        | Command::Check { .. }
+        | Command::Draft { .. }
+        | Command::Cohort { .. }
+        | Command::Derive { .. }
+        | Command::Lab { .. } => Ok(EXIT_CODE_OK),
+    }
+}
+
+async fn dispatch_submit(
+    ctx: &RuntimeContext,
+    client: &MarketClient,
+    args: SubmitArgs,
+) -> CoreResult<i32> {
+    let id_count = usize::from(args.arxiv_id.is_some())
+        + usize::from(args.doi.is_some())
+        + usize::from(args.url.is_some());
+    if id_count != 1 {
+        return Err(CoreError::Usage(
+            "pass exactly one of --arxiv-id, --doi, or --url".into(),
+        ));
+    }
+    if args.challenges.len() > 3 || args.math_problems.len() > 3 {
+        return Err(CoreError::Usage(
+            "at most 3 --challenge and 3 --math-problem values are allowed".into(),
+        ));
+    }
+    if let Ok(draft_root) = find_draft_workspace(&ctx.cwd)
+        && let Err(err) = verify_citation_gate(&draft_root)
+    {
+        eprintln!("Citation report: {err}");
+    }
+
+    let mut payload = serde_json::Map::new();
+    if let Some(a) = args.arxiv_id {
+        payload.insert("arxivId".into(), Value::String(a));
+    } else if let Some(d) = args.doi {
+        payload.insert("doi".into(), Value::String(d));
+    } else if let Some(u) = args.url {
+        payload.insert("url".into(), Value::String(u));
+    }
+    if !args.challenges.is_empty() {
+        payload.insert("grandChallengeIds".into(), json!(args.challenges));
+    }
+    if !args.math_problems.is_empty() {
+        payload.insert("mathProblemIds".into(), json!(args.math_problems));
+    }
+
+    let resp = client
+        .send_request(
+            Method::POST,
+            "/api/v1/verifications",
+            &[],
+            Some(&Value::Object(payload)),
+            true,
+        )
+        .await?;
+    if resp.status == 200 {
+        eprintln!("Note: duplicate open verification returned (HTTP 200).");
+    }
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_vote(
+    client: &MarketClient,
+    collection: &str,
+    id: &str,
+    value: i32,
+) -> CoreResult<i32> {
+    let checked = require_vote_value(value)?;
+    let p = build_api_path(&[collection, id, "vote"])?;
+    let resp = if checked == 0 {
+        client
+            .send_request(Method::DELETE, &p, &[], None, true)
+            .await?
+    } else {
+        client
+            .send_request(
+                Method::PUT,
+                &p,
+                &[],
+                Some(&json!({ "value": checked })),
+                true,
+            )
+            .await?
+    };
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_report(
+    client: &MarketClient,
+    subject_kind: &str,
+    subject_id: &str,
+    note: Option<String>,
+) -> CoreResult<i32> {
+    let mut payload = json!({ "subjectKind": subject_kind, "subjectId": subject_id });
+    if let (Some(n), Some(obj)) = (note, payload.as_object_mut()) {
+        let checked = validate_plain_text_bounds("note", &n, 1, 1000, true)?;
+        obj.insert("note".into(), Value::String(checked));
+    }
+    let resp = client
+        .send_request(Method::POST, "/api/v1/reports", &[], Some(&payload), true)
+        .await?;
+    if resp.status == 200 {
+        eprintln!("Note: existing report returned (HTTP 200).");
+    }
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_post_challenge(
+    client: &MarketClient,
+    args: PostChallengeArgs,
+) -> CoreResult<i32> {
+    if args.paper_dois.len() > 20 {
+        return Err(CoreError::Usage(
+            "at most 20 --paper-doi entries are allowed".into(),
+        ));
+    }
+    let title = validate_utf16_bounds("title", &args.title, 8, 200, true)?;
+    let field = validate_utf16_bounds("field", &args.field, 2, 100, true)?;
+    let ps = validate_utf16_bounds(
+        "problemStatement",
+        &read_text_arg(
+            args.problem_statement,
+            args.problem_statement_file,
+            "problem-statement",
+        )?,
+        200,
+        20_000,
+        true,
+    )?;
+    let cs = validate_utf16_bounds(
+        "currentState",
+        &read_text_arg(args.current_state, args.current_state_file, "current-state")?,
+        100,
+        10_000,
+        true,
+    )?;
+    let rc = validate_utf16_bounds(
+        "resolutionCriteria",
+        &read_text_arg(
+            args.resolution_criteria,
+            args.resolution_criteria_file,
+            "resolution-criteria",
+        )?,
+        50,
+        5000,
+        true,
+    )?;
+    let citations_raw = String::from_utf8(read_regular_file(&args.citations_file)?)
+        .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
+    let citations = parse_citations_json(&citations_raw)?;
+
+    let mut payload = json!({
+        "title": title,
+        "field": field,
+        "problemStatement": ps,
+        "currentState": cs,
+        "resolutionCriteria": rc,
+        "citations": citations,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(pid) = args.parent_id {
+            obj.insert("parentId".into(), Value::String(pid));
+        }
+        if !args.paper_dois.is_empty() {
+            let normalized: Vec<String> = args
+                .paper_dois
+                .iter()
+                .map(|d| normalize_paper_identifier(d))
+                .collect();
+            obj.insert("paperDois".into(), json!(normalized));
+        }
+    }
+    let resp = client
+        .send_request(
+            Method::POST,
+            "/api/v1/grand-challenges",
+            &[],
+            Some(&payload),
+            true,
+        )
+        .await?;
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> CoreResult<i32> {
+    if args.papers.len() > 10 {
+        return Err(CoreError::Usage(
+            "at most 10 --paper values are allowed".into(),
+        ));
+    }
+    if args.github_links.len() > 20 || !args.github_links.len().is_multiple_of(2) {
+        return Err(CoreError::Usage(
+            "at most 10 --github-link URL LABEL pairs are allowed".into(),
+        ));
+    }
+
+    let title = validate_plain_text_bounds("title", &args.title, 8, 200, true)?;
+    let area = validate_math_area(&args.area)?;
+    let stmt_raw = read_text_arg(args.statement, args.statement_file, "statement")?;
+    let (statement, statement_details) = split_math_statement(&stmt_raw)?;
+    let motivation = validate_plain_text_bounds(
+        "motivation",
+        &read_text_arg(args.motivation, args.motivation_file, "motivation")?,
+        100,
+        10_000,
+        true,
+    )?;
+    let current_state = validate_plain_text_bounds(
+        "currentState",
+        &read_text_arg(args.current_state, args.current_state_file, "current-state")?,
+        100,
+        10_000,
+        true,
+    )?;
+    let resolution_criteria = validate_plain_text_bounds(
+        "resolutionCriteria",
+        &read_text_arg(
+            args.resolution_criteria,
+            args.resolution_criteria_file,
+            "resolution-criteria",
+        )?,
+        50,
+        5000,
+        true,
+    )?;
+    let changes_opt = match read_optional_text_arg(
+        args.changes_if_resolved,
+        args.changes_if_resolved_file,
+        "changes-if-resolved",
+    )? {
+        Some(raw) => Some(validate_plain_text_bounds(
+            "changesIfResolved",
+            &raw,
+            100,
+            5000,
+            true,
+        )?),
+        None => None,
+    };
+    let citations_raw = String::from_utf8(read_regular_file(&args.citations_file)?)
+        .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
+    let citations = parse_citations_json(&citations_raw)?;
+
+    let mut payload = json!({
+        "title": title,
+        "area": area,
+        "statement": statement,
+        "motivation": motivation,
+        "currentState": current_state,
+        "resolutionCriteria": resolution_criteria,
+        "citations": citations,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(details) = statement_details {
+            obj.insert("statementDetails".into(), Value::String(details));
+        }
+        if let Some(changes) = changes_opt {
+            obj.insert("changesIfResolved".into(), Value::String(changes));
+        }
+        if !args.papers.is_empty() {
+            obj.insert("paperIdentifiers".into(), json!(args.papers));
+        }
+        if !args.github_links.is_empty() {
+            let mut links = Vec::new();
+            for pair in args.github_links.as_chunks::<2>().0 {
+                let url = validate_posted_github_url("github-link url", &pair[0])?;
+                let label =
+                    validate_plain_text_bounds("github-link label", &pair[1], 1, 100, true)?;
+                links.push(json!({ "url": url, "label": label }));
+            }
+            obj.insert("githubLinks".into(), Value::Array(links));
+        }
+    }
+
+    let (resp, is_echo_ok) = client.post_math_problem(&payload).await?;
+    print_json(&resp.body)?;
+    if !is_echo_ok {
+        eprintln!("Warning: server response did not echo the exact changesIfResolved text.");
+        return Ok(EXIT_CODE_RESPONSE_ECHO_MISMATCH);
+    }
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_add_formal_statement(
+    client: &MarketClient,
+    args: AddFormalStatementArgs,
+) -> CoreResult<i32> {
+    if args.proof_targets.len() > 20 || args.disproof_targets.len() > 20 {
+        return Err(CoreError::Usage(
+            "at most 20 proof targets and 20 disproof targets are allowed".into(),
+        ));
+    }
+    let lean_url = validate_lean_source_url("lean-url", &args.lean_url)?;
+    let mut payload = json!({
+        "leanUrl": lean_url,
+        "proofTargets": args.proof_targets,
+        "disproofTargets": args.disproof_targets,
+    });
+    if let Some(note_raw) = read_optional_text_arg(args.note, args.note_file, "note")? {
+        let checked = validate_plain_text_bounds("note", &note_raw, 0, 2000, true)?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("note".into(), Value::String(checked));
+        }
+    }
+    let p = build_api_path(&["math-problems", &args.problem_id, "formal-statements"])?;
+    let resp = client
+        .send_request(Method::POST, &p, &[], Some(&payload), true)
+        .await?;
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_post_proof(client: &MarketClient, args: PostProofArgs) -> CoreResult<i32> {
+    if args.writeup.is_none() && args.lean_url.is_none() {
+        return Err(CoreError::Usage(
+            "at least one of --writeup or --lean-url is required".into(),
+        ));
+    }
+    let summary_raw = read_text_arg(args.summary, args.summary_file, "summary")?;
+    let summary = validate_plain_text_bounds("summary", &summary_raw, 100, 20_000, true)?;
+    let stmt_opt = read_optional_text_arg(args.statement, args.statement_file, "statement")?;
+
+    let lean_obj = match args.claim {
+        ProofClaim::Partial => {
+            if stmt_opt.is_none() {
+                return Err(CoreError::Usage(
+                    "--statement or --statement-file is required for partial claim".into(),
+                ));
+            }
+            if args.formal_statement_version.is_some() {
+                return Err(CoreError::Usage(
+                    "--formal-statement-version is not allowed for partial claim".into(),
+                ));
+            }
+            match (args.lean_url, args.lean_theorem) {
+                (Some(url), Some(thm)) => Some(json!({
+                    "url": validate_lean_source_url("lean-url", &url)?,
+                    "theorem": validate_lean_theorem_name(&thm)?,
+                })),
+                (None, None) => None,
+                _ => {
+                    return Err(CoreError::Usage(
+                        "--lean-url and --lean-theorem must be provided together for partial claim"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        ProofClaim::Proves | ProofClaim::Disproves => {
+            if stmt_opt.is_some() {
+                return Err(CoreError::Usage(
+                    "--statement is only allowed for partial claims".into(),
+                ));
+            }
+            if args.lean_theorem.is_some() {
+                return Err(CoreError::Usage(
+                    "--lean-theorem is only allowed for partial claims".into(),
+                ));
+            }
+            match (args.lean_url, args.formal_statement_version) {
+                (Some(url), Some(ver)) => Some(json!({
+                    "url": validate_lean_source_url("lean-url", &url)?,
+                    "formalStatementVersion": ver,
+                })),
+                (None, None) => None,
+                _ => {
+                    return Err(CoreError::Usage(
+                        "--lean-url and --formal-statement-version must be provided together"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    };
+
+    let mut payload = json!({
+        "claim": args.claim.as_str(),
+        "method": args.method.as_str(),
+        "summary": summary,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(st) = stmt_opt {
+            let checked = validate_plain_text_bounds("statement", &st, 20, 5000, true)?;
+            obj.insert("resultStatement".into(), Value::String(checked));
+        }
+        if let Some(wu) = args.writeup {
+            obj.insert(
+                "writeup".into(),
+                Value::String(validate_versioned_writeup(&wu)?),
+            );
+        }
+        if let Some(lean) = lean_obj {
+            obj.insert("lean".into(), lean);
+        }
+        if let Some(sup) = args.supersedes {
+            obj.insert("supersedesProofId".into(), Value::String(sup));
+        }
+    }
+
+    let p = build_api_path(&["math-problems", &args.problem_id, "proofs"])?;
+    let resp = client
+        .send_request(Method::POST, &p, &[], Some(&payload), true)
+        .await?;
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}
+
+async fn dispatch_post_lean_check(
+    client: &MarketClient,
+    args: PostLeanCheckArgs,
+) -> CoreResult<i32> {
+    if args.axioms.len() > 20 {
+        return Err(CoreError::Usage(
+            "at most 20 --axiom values are allowed".into(),
+        ));
+    }
+    let tool = validate_plain_text_bounds("tool", &args.tool, 1, 200, true)?;
+    let toolchain =
+        validate_plain_text_bounds("lean-toolchain", &args.lean_toolchain, 1, 100, true)?;
+    let evidence_url = validate_evidence_url("evidence-url", &args.evidence_url)?;
+    let mut payload = json!({
+        "outcome": args.outcome.as_str(),
+        "tool": tool,
+        "leanToolchain": toolchain,
+        "axioms": args.axioms,
+        "evidenceUrl": evidence_url,
+    });
+    if let Some(excerpt_path) = args.output_excerpt_file {
+        let raw = String::from_utf8(read_regular_file(&excerpt_path)?)
+            .map_err(|e| CoreError::Validation(format!("excerpt file is invalid UTF-8: {e}")))?;
+        let checked = validate_plain_text_bounds("outputExcerpt", &raw, 0, 20_000, false)?;
+        if !checked.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("outputExcerpt".into(), Value::String(checked));
+        }
+    }
+    let p = build_api_path(&["math-proofs", &args.proof_id, "lean-checks"])?;
+    let resp = client
+        .send_request(Method::POST, &p, &[], Some(&payload), true)
+        .await?;
+    print_json(&resp.body)?;
+    Ok(EXIT_CODE_OK)
+}

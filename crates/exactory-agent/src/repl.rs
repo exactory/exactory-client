@@ -146,7 +146,9 @@ fn handle_slash_command(
             println!("  /skill <name>     Activate a workflow skill for this session");
             println!("  /keys             Show credential presence (never prints values)");
             println!("  /status           Show active provider, model, skill, and token totals");
-            println!("  /gates <command>  Test a shell command against in-process fail-closed gates");
+            println!(
+                "  /gates <command>  Test a shell command against in-process fail-closed gates"
+            );
             println!("  /clear            Clear conversation history");
             println!("  /exit             Quit interactive session");
         }

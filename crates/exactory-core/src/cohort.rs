@@ -34,9 +34,9 @@ pub fn compute_cohort_window(published: &str) -> CoreResult<(String, String)> {
             "published date must start with YYYY-MM (got '{published}')"
         )));
     }
-    let year: i32 = prefix[0..4].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid publication year in '{published}'"))
-    })?;
+    let year: i32 = prefix[0..4]
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("invalid publication year in '{published}'")))?;
     let month: u32 = prefix[5..7].parse().map_err(|_| {
         CoreError::Validation(format!("invalid publication month in '{published}'"))
     })?;

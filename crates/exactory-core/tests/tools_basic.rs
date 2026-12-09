@@ -59,15 +59,15 @@ async fn computes_cohort_windows_including_leap_years_and_remote_feeds()
         .mount(&server)
         .await;
 
-    let zenodo_def =
-        freeze_cohort_from_zenodo(&server.uri(), "12345", "zenodo", "math.CO").await?;
+    let zenodo_def = freeze_cohort_from_zenodo(&server.uri(), "12345", "zenodo", "math.CO").await?;
     assert_eq!(zenodo_def.window_start, "2025-02-01");
     assert_eq!(zenodo_def.window_end, "2025-07-31");
     Ok(())
 }
 
 #[test]
-fn checks_derivation_steps_complex_math_and_depth_limit() -> Result<(), Box<dyn std::error::Error>> {
+fn checks_derivation_steps_complex_math_and_depth_limit() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = tempdir()?;
     std::fs::create_dir(dir.path().join(".exactory"))?;
     let steps = dir.path().join("steps.json");
@@ -149,11 +149,23 @@ fn manages_lab_v2_workspace_keys_decisions_and_colab() -> Result<(), Box<dyn std
     assert_eq!(updated["autopilot"], false);
     assert!(updated["waiting"].is_null());
 
-    let dec = append_decision(dir.path(), "scope fixed", "strong baseline", None, "note.md", false)?;
+    let dec = append_decision(
+        dir.path(),
+        "scope fixed",
+        "strong baseline",
+        None,
+        "note.md",
+        false,
+    )?;
     assert_eq!(dec["stage"], "literature");
     assert!(dir.path().join(".exactory/decisions.jsonl").is_file());
 
-    let keys = inspect_lab_keys(Some("secret_tok"), None, Some("z_tok"), &dir.path().join("none.json"));
+    let keys = inspect_lab_keys(
+        Some("secret_tok"),
+        None,
+        Some("z_tok"),
+        &dir.path().join("none.json"),
+    );
     assert!(keys["EXACTORY_API_KEY"].set);
     assert!(!keys["ZENODO_SANDBOX_TOKEN"].set);
     assert!(keys["ZENODO_TOKEN"].set);
@@ -165,7 +177,10 @@ fn manages_lab_v2_workspace_keys_decisions_and_colab() -> Result<(), Box<dyn std
     let now_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
-    std::fs::write(colab_dir.path().join("RUNNER_ALIVE"), format!("{now_epoch}"))?;
+    std::fs::write(
+        colab_dir.path().join("RUNNER_ALIVE"),
+        format!("{now_epoch}"),
+    )?;
     assert!(check_colab_status(Some(colab_dir.path()), 180.0)?.runner_alive);
     Ok(())
 }

@@ -285,7 +285,10 @@ fn check_protected_file_write(abs_path: &Path) -> Option<GateDecision> {
     if is_math_search_registry_path(abs_path) {
         return Some(GateDecision::Deny {
             rule: "guard-attack-files".into(),
-            reason: format!("protected math-search registry path: {}", abs_path.display()),
+            reason: format!(
+                "protected math-search registry path: {}",
+                abs_path.display()
+            ),
         });
     }
     if let Some(tree_root) = find_managed_search_root(abs_path)
@@ -330,8 +333,9 @@ fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     if !inventory.is_file() {
         return Some(GateDecision::Deny {
             rule: "enforce-unit-flow".into(),
-            reason: "units/INVENTORY.md is missing; create unit inventory before editing unit files"
-                .into(),
+            reason:
+                "units/INVENTORY.md is missing; create unit inventory before editing unit files"
+                    .into(),
         });
     }
 
@@ -358,7 +362,11 @@ fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
         let expected = compute_sha256_hex(&unit_bytes);
         let recorded = serde_json::from_slice::<Value>(&check_bytes)
             .ok()
-            .and_then(|v| v.get("unit_sha256").and_then(Value::as_str).map(str::to_string));
+            .and_then(|v| {
+                v.get("unit_sha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
         if recorded.as_deref() != Some(expected.as_str()) {
             return Some(GateDecision::Deny {
                 rule: "enforce-unit-flow".into(),
@@ -641,19 +649,17 @@ fn check_decision_log_command(cwd: &Path, tokens: &[String]) -> Option<GateDecis
     };
 
     let log_path = study_root.join(".exactory/decisions.jsonl");
-    let count = fs::read_to_string(&log_path)
-        .ok()
-        .map_or(0, |raw| {
-            raw.lines()
-                .filter(|line| {
-                    serde_json::from_str::<Value>(line)
-                        .ok()
-                        .and_then(|v| v.get("stage").and_then(Value::as_str).map(str::to_string))
-                        .as_deref()
-                        == Some(stage_to_check.as_str())
-                })
-                .count()
-        });
+    let count = fs::read_to_string(&log_path).ok().map_or(0, |raw| {
+        raw.lines()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|v| v.get("stage").and_then(Value::as_str).map(str::to_string))
+                    .as_deref()
+                    == Some(stage_to_check.as_str())
+            })
+            .count()
+    });
 
     if count == 0 {
         return Some(GateDecision::Deny {
@@ -711,8 +717,20 @@ fn check_shell_command_gate(cwd: &Path, command: &str) -> GateDecision {
     let has_write_op = tokens.iter().any(|tok| {
         matches!(
             tok.as_str(),
-            ">" | ">>" | ">|" | ">!" | "&>" | ">&" | "&>>" | ">>&" | "<>" | "tee" | "cp" | "mv"
-                | "rm" | "truncate" | "dd"
+            ">" | ">>"
+                | ">|"
+                | ">!"
+                | "&>"
+                | ">&"
+                | "&>>"
+                | ">>&"
+                | "<>"
+                | "tee"
+                | "cp"
+                | "mv"
+                | "rm"
+                | "truncate"
+                | "dd"
         )
     }) || (tokens.iter().any(|t| t == "sed")
         && tokens.iter().any(|t| t.starts_with("-i")));
@@ -739,9 +757,9 @@ fn check_shell_command_gate(cwd: &Path, command: &str) -> GateDecision {
 #[must_use]
 pub fn evaluate_pre_tool_gate(cwd: &Path, action: &ToolAction) -> GateDecision {
     match action {
-        ToolAction::ReadFile { .. }
-        | ToolAction::ListDir { .. }
-        | ToolAction::LoadSkill { .. } => GateDecision::Allow,
+        ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
+            GateDecision::Allow
+        }
         ToolAction::WriteFile { path }
         | ToolAction::EditFile { path }
         | ToolAction::DeleteFile { path } => {
@@ -805,9 +823,7 @@ pub fn evaluate_post_tool_hooks(cwd: &Path, action: &ToolAction) -> PostToolOutc
         outcome.advisories = inspect_bibtex_advisories(&raw);
     }
 
-    if is_write_create
-        && ext.as_deref() == Some("tex")
-        && abs.starts_with(draft_root.join("draft"))
+    if is_write_create && ext.as_deref() == Some("tex") && abs.starts_with(draft_root.join("draft"))
     {
         let auth_path = draft_root.join(".exactory").join("authorship.json");
         if write_atomic_bytes(&auth_path, b"{\"written_by_exactory\": true}\n", false).is_ok() {
@@ -822,7 +838,8 @@ fn inspect_bibtex_advisories(raw: &str) -> Vec<String> {
     let mut findings = Vec::new();
     let entries = parse_bibtex(raw);
     if !raw.trim().is_empty() && entries.is_empty() {
-        findings.push("references.bib is non-empty but contains zero parseable BibTeX entries".into());
+        findings
+            .push("references.bib is non-empty but contains zero parseable BibTeX entries".into());
         return findings;
     }
 

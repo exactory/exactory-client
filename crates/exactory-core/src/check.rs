@@ -7,9 +7,9 @@ use std::time::Duration;
 use chrono::Utc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use regex::Regex;
 use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -147,8 +147,13 @@ pub struct CitationReport {
 
 #[derive(Debug, Clone)]
 pub enum LookupSource {
-    Bib { path: PathBuf, main_rel: Option<String> },
-    RefsJson { path: PathBuf },
+    Bib {
+        path: PathBuf,
+        main_rel: Option<String>,
+    },
+    RefsJson {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -249,7 +254,10 @@ pub fn parse_bibtex(raw: &str) -> Vec<BibEntry> {
         while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
             i += 1;
         }
-        let entry_type: String = chars[type_start..i].iter().collect::<String>().to_ascii_lowercase();
+        let entry_type: String = chars[type_start..i]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
         while i < len && chars[i].is_whitespace() {
             i += 1;
         }
@@ -322,9 +330,7 @@ fn parse_bibtex_fields(raw: &str) -> BTreeMap<String, String> {
             break;
         }
         let name_start = i;
-        while i < len
-            && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-' | ':'))
-        {
+        while i < len && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-' | ':')) {
             i += 1;
         }
         let field_name: String = chars[name_start..i]
@@ -392,7 +398,11 @@ fn parse_bibtex_fields(raw: &str) -> BTreeMap<String, String> {
             while i < len && chars[i] != ',' {
                 i += 1;
             }
-            chars[start..i].iter().collect::<String>().trim().to_string()
+            chars[start..i]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string()
         };
 
         if !field_name.is_empty() {
@@ -415,8 +425,10 @@ fn parse_bibtex_fields(raw: &str) -> BTreeMap<String, String> {
 pub fn clean_doi(raw: &str) -> String {
     static PREFIX_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let trimmed = raw.trim();
-    let stripped = compile_regex(&PREFIX_RE, r"(?i)^https?://(?:dx\.)?doi\.org/")
-        .map_or_else(|| trimmed.to_string(), |re| re.replace(trimmed, "").to_string());
+    let stripped = compile_regex(&PREFIX_RE, r"(?i)^https?://(?:dx\.)?doi\.org/").map_or_else(
+        || trimmed.to_string(),
+        |re| re.replace(trimmed, "").to_string(),
+    );
     stripped.trim().trim_end_matches('.').to_string()
 }
 
@@ -451,13 +463,21 @@ pub fn extract_entry_arxiv_id(entry: &BibEntry) -> String {
         .get("archiveprefix")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let eprint = entry.fields.get("eprint").map(String::as_str).unwrap_or("").trim();
+    let eprint = entry
+        .fields
+        .get("eprint")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
 
     if archive_prefix.contains("arxiv") && !eprint.is_empty() {
         return eprint.to_string();
     }
     let new_re = compile_regex(&NEW_RE, r"\b([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?)\b");
-    let old_re = compile_regex(&OLD_RE, r"\b([a-z-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v[0-9]+)?)\b");
+    let old_re = compile_regex(
+        &OLD_RE,
+        r"\b([a-z-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v[0-9]+)?)\b",
+    );
     let mentions_arxiv = !archive_prefix.is_empty()
         || ["eprint", "url", "doi", "journal", "note", "howpublished"]
             .iter()
@@ -490,8 +510,10 @@ pub fn extract_entry_arxiv_id(entry: &BibEntry) -> String {
 
 fn strip_html_tags(raw: &str) -> String {
     static TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    compile_regex(&TAG_RE, r"<[^>]+>")
-        .map_or_else(|| raw.to_string(), |re| re.replace_all(raw, " ").to_string())
+    compile_regex(&TAG_RE, r"<[^>]+>").map_or_else(
+        || raw.to_string(),
+        |re| re.replace_all(raw, " ").to_string(),
+    )
 }
 
 fn transliterate_special_chars(raw: &str) -> String {
@@ -659,7 +681,11 @@ fn parse_entry_authors(entry: &BibEntry) -> (Vec<String>, bool) {
             continue;
         }
         if let Some((last, first)) = raw.split_once(',') {
-            normalized.push(format!("{} {}", first.trim(), last.trim()).trim().to_string());
+            normalized.push(
+                format!("{} {}", first.trim(), last.trim())
+                    .trim()
+                    .to_string(),
+            );
         } else {
             normalized.push(raw.trim().to_string());
         }
@@ -690,9 +716,7 @@ fn match_single_author(left: &str, right: &str) -> bool {
             return true;
         }
         let given_match = lg.iter().zip(rg.iter()).all(|(a, b)| {
-            a == b
-                || (a.len() == 1 && b.starts_with(a))
-                || (b.len() == 1 && a.starts_with(b))
+            a == b || (a.len() == 1 && b.starts_with(a)) || (b.len() == 1 && a.starts_with(b))
         });
         if given_match {
             return true;
@@ -733,7 +757,12 @@ fn extract_year_from_str(raw: &str) -> Option<i32> {
 }
 
 fn build_check_client(endpoints: &RegistryEndpoints) -> CoreResult<Client> {
-    let ua = match endpoints.contact_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let ua = match endpoints
+        .contact_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(email) => format!("exactory-check/{CLI_VERSION_STR} (mailto:{email})"),
         None => format!("exactory-check/{CLI_VERSION_STR}"),
     };
@@ -831,18 +860,24 @@ fn parse_crossref_work(msg: &Value) -> RegistryRecord {
         })
         .unwrap_or_default();
 
-    let year = ["published-print", "published-online", "published", "issued", "created"]
-        .iter()
-        .find_map(|key| {
-            msg.get(*key)?
-                .get("date-parts")?
-                .as_array()?
-                .first()?
-                .as_array()?
-                .first()?
-                .as_i64()
-                .map(|y| y as i32)
-        });
+    let year = [
+        "published-print",
+        "published-online",
+        "published",
+        "issued",
+        "created",
+    ]
+    .iter()
+    .find_map(|key| {
+        msg.get(*key)?
+            .get("date-parts")?
+            .as_array()?
+            .first()?
+            .as_array()?
+            .first()?
+            .as_i64()
+            .map(|y| y as i32)
+    });
 
     RegistryRecord {
         source: "crossref".into(),
@@ -850,10 +885,18 @@ fn parse_crossref_work(msg: &Value) -> RegistryRecord {
         titles,
         authors,
         year,
-        doi: msg.get("DOI").and_then(Value::as_str).unwrap_or("").to_string(),
+        doi: msg
+            .get("DOI")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         arxiv_id: String::new(),
         published_doi: String::new(),
-        work_type: msg.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+        work_type: msg
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         venue: msg
             .get("container-title")
             .and_then(Value::as_array)
@@ -861,10 +904,26 @@ fn parse_crossref_work(msg: &Value) -> RegistryRecord {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        volume: msg.get("volume").and_then(Value::as_str).unwrap_or("").to_string(),
-        issue: msg.get("issue").and_then(Value::as_str).unwrap_or("").to_string(),
-        pages: msg.get("page").and_then(Value::as_str).unwrap_or("").to_string(),
-        publisher: msg.get("publisher").and_then(Value::as_str).unwrap_or("").to_string(),
+        volume: msg
+            .get("volume")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        issue: msg
+            .get("issue")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        pages: msg
+            .get("page")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        publisher: msg
+            .get("publisher")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         primary_class: String::new(),
     }
 }
@@ -893,7 +952,9 @@ fn parse_datacite_work(data: &Value) -> RegistryRecord {
                     } else {
                         c.get("name").and_then(Value::as_str).map(|s| {
                             if let Some((last, first)) = s.split_once(',') {
-                                format!("{} {}", first.trim(), last.trim()).trim().to_string()
+                                format!("{} {}", first.trim(), last.trim())
+                                    .trim()
+                                    .to_string()
                             } else {
                                 s.trim().to_string()
                             }
@@ -909,8 +970,15 @@ fn parse_datacite_work(data: &Value) -> RegistryRecord {
         registry_title,
         titles,
         authors,
-        year: attrs.get("publicationYear").and_then(Value::as_i64).map(|y| y as i32),
-        doi: attrs.get("doi").and_then(Value::as_str).unwrap_or("").to_string(),
+        year: attrs
+            .get("publicationYear")
+            .and_then(Value::as_i64)
+            .map(|y| y as i32),
+        doi: attrs
+            .get("doi")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         arxiv_id: String::new(),
         published_doi: String::new(),
         work_type: attrs
@@ -919,11 +987,19 @@ fn parse_datacite_work(data: &Value) -> RegistryRecord {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        venue: attrs.get("publisher").and_then(Value::as_str).unwrap_or("").to_string(),
+        venue: attrs
+            .get("publisher")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         volume: String::new(),
         issue: String::new(),
         pages: String::new(),
-        publisher: attrs.get("publisher").and_then(Value::as_str).unwrap_or("").to_string(),
+        publisher: attrs
+            .get("publisher")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         primary_class: String::new(),
     }
 }
@@ -984,7 +1060,10 @@ fn parse_arxiv_record(xml: &str, requested_id: &str) -> Option<RegistryRecord> {
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "author" => {
-                    let trimmed = current_author.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let trimmed = current_author
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     if !trimmed.is_empty() {
                         authors.push(trimmed);
                     }
@@ -1031,7 +1110,15 @@ enum FetchOutcome {
 async fn fetch_by_doi(client: &Client, ep: &RegistryEndpoints, doi: &str) -> FetchOutcome {
     let encoded = encode_uri_component(doi);
     let cr_url = format!("{}/works/{encoded}", ep.crossref_base.trim_end_matches('/'));
-    match fetch_with_retry(client, &cr_url, "application/json", None, ep.default_pace_ms).await {
+    match fetch_with_retry(
+        client,
+        &cr_url,
+        "application/json",
+        None,
+        ep.default_pace_ms,
+    )
+    .await
+    {
         Some((200, body)) => {
             if let Ok(val) = serde_json::from_str::<Value>(&body)
                 && let Some(msg) = val.get("message")
@@ -1046,7 +1133,15 @@ async fn fetch_by_doi(client: &Client, ep: &RegistryEndpoints, doi: &str) -> Fet
         }
         Some((404, _)) => {
             let dc_url = format!("{}/dois/{encoded}", ep.datacite_base.trim_end_matches('/'));
-            match fetch_with_retry(client, &dc_url, "application/json", None, ep.default_pace_ms).await {
+            match fetch_with_retry(
+                client,
+                &dc_url,
+                "application/json",
+                None,
+                ep.default_pace_ms,
+            )
+            .await
+            {
                 Some((200, body)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&body)
                         && let Some(data) = val.get("data")
@@ -1089,7 +1184,12 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
         ep.pubmed_base.trim_end_matches('/'),
         encode_uri_component(pmid)
     );
-    if let Some(email) = ep.contact_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(email) = ep
+        .contact_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         url.push_str("&tool=exactory-check&email=");
         url.push_str(&encode_uri_component(email));
     }
@@ -1104,7 +1204,11 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
             if item.get("error").is_some() {
                 return FetchOutcome::NotFound;
             }
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let authors = item
                 .get("authors")
                 .and_then(Value::as_array)
@@ -1121,7 +1225,11 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
             FetchOutcome::Found(Box::new(RegistryRecord {
                 source: "pubmed".into(),
                 registry_title: title.clone(),
-                titles: if title.is_empty() { vec![] } else { vec![title] },
+                titles: if title.is_empty() {
+                    vec![]
+                } else {
+                    vec![title]
+                },
                 authors,
                 year,
                 doi: String::new(),
@@ -1163,7 +1271,10 @@ fn compare_entry_with_record(entry: &BibEntry, rec: &RegistryRecord) -> (String,
         );
     }
     if let (Some(bib_year), Some(reg_year)) = (
-        entry.fields.get("year").and_then(|y| extract_year_from_str(y)),
+        entry
+            .fields
+            .get("year")
+            .and_then(|y| extract_year_from_str(y)),
         rec.year,
     ) && bib_year != reg_year
     {
@@ -1227,8 +1338,14 @@ async fn search_by_title(
         };
 
         let header_ref = auth_header.as_ref().map(|(k, v)| (*k, v.as_str()));
-        let Some((200, body)) =
-            fetch_with_retry(client, &url, "application/json", header_ref, ep.default_pace_ms).await
+        let Some((200, body)) = fetch_with_retry(
+            client,
+            &url,
+            "application/json",
+            header_ref,
+            ep.default_pace_ms,
+        )
+        .await
         else {
             termination = "network_error".into();
             break;
@@ -1241,14 +1358,28 @@ async fn search_by_title(
 
         let (items, next_c, total) = if provider == "crossref" {
             let msg = val.get("message").unwrap_or(&Value::Null);
-            let arr = msg.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-            let nc = msg.get("next-cursor").and_then(Value::as_str).map(str::to_string);
+            let arr = msg
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let nc = msg
+                .get("next-cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let tot = msg.get("total-results").and_then(Value::as_u64);
             (arr, nc, tot)
         } else {
             let meta = val.get("meta").unwrap_or(&Value::Null);
-            let arr = val.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-            let nc = meta.get("next_cursor").and_then(Value::as_str).map(str::to_string);
+            let arr = val
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let nc = meta
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let tot = meta.get("count").and_then(Value::as_u64);
             (arr, nc, tot)
         };
@@ -1266,14 +1397,22 @@ async fn search_by_title(
             if provider == "crossref" {
                 records.push(parse_crossref_work(item));
             } else {
-                let t = item.get("display_name").or_else(|| item.get("title")).and_then(Value::as_str).unwrap_or("").to_string();
+                let t = item
+                    .get("display_name")
+                    .or_else(|| item.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let authors = item
                     .get("authorships")
                     .and_then(Value::as_array)
                     .map(|a| {
                         a.iter()
                             .filter_map(|au| {
-                                au.get("author")?.get("display_name")?.as_str().map(str::to_string)
+                                au.get("author")?
+                                    .get("display_name")?
+                                    .as_str()
+                                    .map(str::to_string)
                             })
                             .collect()
                     })
@@ -1283,11 +1422,18 @@ async fn search_by_title(
                     registry_title: t.clone(),
                     titles: if t.is_empty() { vec![] } else { vec![t] },
                     authors,
-                    year: item.get("publication_year").and_then(Value::as_i64).map(|y| y as i32),
+                    year: item
+                        .get("publication_year")
+                        .and_then(Value::as_i64)
+                        .map(|y| y as i32),
                     doi: clean_doi(item.get("doi").and_then(Value::as_str).unwrap_or("")),
                     arxiv_id: String::new(),
                     published_doi: String::new(),
-                    work_type: item.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+                    work_type: item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     venue: String::new(),
                     volume: String::new(),
                     issue: String::new(),
@@ -1324,7 +1470,10 @@ async fn search_by_title(
     let continuation = if complete {
         None
     } else {
-        Some(format!("exactory check lookup --search-pages {}", max_pages * 2))
+        Some(format!(
+            "exactory check lookup --search-pages {}",
+            max_pages * 2
+        ))
     };
     let cov = SearchCoverage {
         provider: provider.into(),
@@ -1411,14 +1560,19 @@ fn strip_latex_ignored_regions(raw: &str) -> String {
     static URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let mut text = raw.to_string();
-    if let Some(re) = compile_regex(&COMMENT_ENV_RE, r"(?s)\\begin\{comment\}.*?\\end\{comment\}") {
+    if let Some(re) = compile_regex(
+        &COMMENT_ENV_RE,
+        r"(?s)\\begin\{comment\}.*?\\end\{comment\}",
+    ) {
         text = re.replace_all(&text, "\n").to_string();
     }
     if let Some(re) = compile_regex(&VERB_RE, r"\\verb\*?([^\s])[^\n]*?[^\n]") {
         let _ = re; // Keep simple per-line comment & verb stripping below.
     }
-    if let Some(re) = compile_regex(&URL_RE, r"\\(?:url|nolinkurl)\{[^}]*\}|\\href\{[^}]*\}\{[^}]*\}")
-    {
+    if let Some(re) = compile_regex(
+        &URL_RE,
+        r"\\(?:url|nolinkurl)\{[^}]*\}|\\href\{[^}]*\}\{[^}]*\}",
+    ) {
         text = re.replace_all(&text, " ").to_string();
     }
 
@@ -1457,7 +1611,10 @@ fn strip_latex_ignored_regions(raw: &str) -> String {
     out_lines.join("\n")
 }
 
-fn discover_tex_files(bib_dir: &Path, main_rel: Option<&str>) -> CoreResult<(Option<String>, Vec<PathBuf>)> {
+fn discover_tex_files(
+    bib_dir: &Path,
+    main_rel: Option<&str>,
+) -> CoreResult<(Option<String>, Vec<PathBuf>)> {
     if let Some(rel) = main_rel {
         let candidate = bib_dir.join(rel);
         if !candidate.is_file() {
@@ -1618,7 +1775,10 @@ fn find_prior_art_warnings(rel_path: &str, cleaned: &str) -> Vec<PriorArtFinding
     static HAS_CITE_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let body = compile_regex(&ABSTRACT_RE, r"(?s)\\begin\{abstract\}.*?\\end\{abstract\}")
-        .map_or_else(|| cleaned.to_string(), |re| re.replace_all(cleaned, "").to_string());
+        .map_or_else(
+            || cleaned.to_string(),
+            |re| re.replace_all(cleaned, "").to_string(),
+        );
     let Some(prior_re) = compile_regex(
         &PRIOR_RE,
         r"(?i)\b(?:classical|well-known|established|previously|prior\s+(?:work|studies)|earlier\s+(?:work|studies)|(?:has|have)\s+been\s+(?:studied|proposed|reported|shown|demonstrated|treated|derived)|(?:is|are)\s+(?:well\s+)?known|not\s+new)\b",
@@ -1746,7 +1906,9 @@ fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
 
 pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationReport> {
     if options.search_pages == 0 {
-        return Err(CoreError::Usage("--search-pages must be a positive integer".into()));
+        return Err(CoreError::Usage(
+            "--search-pages must be a positive integer".into(),
+        ));
     }
 
     let (entries, bib_sha256, manuscript) = match &options.source {
@@ -1762,7 +1924,10 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
             let raw = String::from_utf8_lossy(&bytes);
             let parsed = parse_bibtex(&raw);
             let keys: Vec<String> = parsed.iter().map(|e| e.key.clone()).collect();
-            let bib_dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let bib_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let ms = scan_manuscript(bib_dir, main_rel.as_deref(), &keys)?;
             (parsed, digest, ms)
         }
@@ -1863,13 +2028,13 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
         manuscript,
     };
 
-    let mut cache_json = serde_json::to_string_pretty(&cache)
-        .map_err(|e| CoreError::Json(e.to_string()))?;
+    let mut cache_json =
+        serde_json::to_string_pretty(&cache).map_err(|e| CoreError::Json(e.to_string()))?;
     cache_json.push('\n');
     write_atomic_bytes(&cache_path, cache_json.as_bytes(), false)?;
 
-    let mut report_json = serde_json::to_string_pretty(&report)
-        .map_err(|e| CoreError::Json(e.to_string()))?;
+    let mut report_json =
+        serde_json::to_string_pretty(&report).map_err(|e| CoreError::Json(e.to_string()))?;
     report_json.push('\n');
     write_atomic_bytes(&options.out_path, report_json.as_bytes(), false)?;
 
@@ -1902,11 +2067,21 @@ async fn resolve_entry_cascade(
                 return (st, det, Vec::new(), Some(*rec));
             }
             FetchOutcome::NetworkError => {
-                return ("network_error".into(), "DOI registry lookup failed".into(), Vec::new(), None);
+                return (
+                    "network_error".into(),
+                    "DOI registry lookup failed".into(),
+                    Vec::new(),
+                    None,
+                );
             }
             FetchOutcome::NotFound => {
                 if arxiv_id.is_empty() && pmid.is_empty() && title.trim().is_empty() {
-                    return ("not_found".into(), format!("DOI '{doi}' not found"), Vec::new(), None);
+                    return (
+                        "not_found".into(),
+                        format!("DOI '{doi}' not found"),
+                        Vec::new(),
+                        None,
+                    );
                 }
             }
         }
@@ -1919,11 +2094,21 @@ async fn resolve_entry_cascade(
                 return (st, det, Vec::new(), Some(*rec));
             }
             FetchOutcome::NetworkError => {
-                return ("network_error".into(), "arXiv lookup failed".into(), Vec::new(), None);
+                return (
+                    "network_error".into(),
+                    "arXiv lookup failed".into(),
+                    Vec::new(),
+                    None,
+                );
             }
             FetchOutcome::NotFound => {
                 if pmid.is_empty() && title.trim().is_empty() {
-                    return ("not_found".into(), format!("arXiv ID '{arxiv_id}' not found"), Vec::new(), None);
+                    return (
+                        "not_found".into(),
+                        format!("arXiv ID '{arxiv_id}' not found"),
+                        Vec::new(),
+                        None,
+                    );
                 }
             }
         }
@@ -1936,24 +2121,40 @@ async fn resolve_entry_cascade(
                 return (st, det, Vec::new(), Some(*rec));
             }
             FetchOutcome::NetworkError => {
-                return ("network_error".into(), "PubMed lookup failed".into(), Vec::new(), None);
+                return (
+                    "network_error".into(),
+                    "PubMed lookup failed".into(),
+                    Vec::new(),
+                    None,
+                );
             }
             FetchOutcome::NotFound => {
                 if title.trim().is_empty() {
-                    return ("not_found".into(), format!("PMID '{pmid}' not found"), Vec::new(), None);
+                    return (
+                        "not_found".into(),
+                        format!("PMID '{pmid}' not found"),
+                        Vec::new(),
+                        None,
+                    );
                 }
             }
         }
     }
 
     if title.trim().is_empty() {
-        return ("no_query".into(), "entry has no DOI, arXiv ID, PMID, or title".into(), Vec::new(), None);
+        return (
+            "no_query".into(),
+            "entry has no DOI, arXiv ID, PMID, or title".into(),
+            Vec::new(),
+            None,
+        );
     }
 
     let mut searches = Vec::new();
     let mut near_miss: Option<(String, String)> = None;
     for provider in ["crossref", "openalex"] {
-        let (recs, mut cov) = search_by_title(client, ep, provider, title, None, search_pages).await;
+        let (recs, mut cov) =
+            search_by_title(client, ep, provider, title, None, search_pages).await;
         for rec in recs {
             let (st, det) = compare_entry_with_record(entry, &rec);
             if matches!(st.as_str(), "verified" | "year_mismatch") {
@@ -1970,16 +2171,34 @@ async fn resolve_entry_cascade(
         searches.push(cov);
     }
 
-    if searches.iter().all(|s| s.termination_reason == "network_error") {
-        return ("network_error".into(), "all title searches failed with network errors".into(), searches, None);
+    if searches
+        .iter()
+        .all(|s| s.termination_reason == "network_error")
+    {
+        return (
+            "network_error".into(),
+            "all title searches failed with network errors".into(),
+            searches,
+            None,
+        );
     }
     if searches.iter().any(|s| !s.complete) {
-        return ("search_incomplete".into(), "title search did not exhaust available pages".into(), searches, None);
+        return (
+            "search_incomplete".into(),
+            "title search did not exhaust available pages".into(),
+            searches,
+            None,
+        );
     }
     if let Some((st, det)) = near_miss {
         return (st, det, searches, None);
     }
-    ("unresolved".into(), "no matching record found in Crossref or OpenAlex".into(), searches, None)
+    (
+        "unresolved".into(),
+        "no matching record found in Crossref or OpenAlex".into(),
+        searches,
+        None,
+    )
 }
 
 fn escape_bibtex_text(raw: &str) -> String {
@@ -1999,7 +2218,12 @@ fn generate_citation_key(rec: &RegistryRecord, existing: &HashSet<String>) -> Co
     let family = rec
         .authors
         .first()
-        .and_then(|a| normalize_title_for_match(a).split_whitespace().last().map(str::to_string))
+        .and_then(|a| {
+            normalize_title_for_match(a)
+                .split_whitespace()
+                .last()
+                .map(str::to_string)
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "anon".into());
     let year_part = rec.year.map_or_else(String::new, |y| y.to_string());
@@ -2062,10 +2286,16 @@ fn render_bibtex_entry(key: &str, rec: &RegistryRecord, arxiv_eprint: Option<&st
         lines.push(format!("  year = {{{y}}},"));
     }
     if !rec.volume.is_empty() {
-        lines.push(format!("  volume = {{{}}},", escape_bibtex_text(&rec.volume)));
+        lines.push(format!(
+            "  volume = {{{}}},",
+            escape_bibtex_text(&rec.volume)
+        ));
     }
     if !rec.issue.is_empty() {
-        lines.push(format!("  number = {{{}}},", escape_bibtex_text(&rec.issue)));
+        lines.push(format!(
+            "  number = {{{}}},",
+            escape_bibtex_text(&rec.issue)
+        ));
     }
     if !rec.pages.is_empty() {
         lines.push(format!("  pages = {{{}}},", escape_bibtex_text(&rec.pages)));
@@ -2091,7 +2321,9 @@ fn render_bibtex_entry(key: &str, rec: &RegistryRecord, arxiv_eprint: Option<&st
 
 pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome> {
     if options.search_pages == 0 {
-        return Err(CoreError::Usage("--search-pages must be a positive integer".into()));
+        return Err(CoreError::Usage(
+            "--search-pages must be a positive integer".into(),
+        ));
     }
     let client = build_check_client(&options.endpoints)?;
     let existing_raw = if options.bib_path.exists() {
@@ -2142,10 +2374,14 @@ pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome
             let preprint = match fetch_by_arxiv(&client, &options.endpoints, &base_id).await {
                 FetchOutcome::Found(rec) => *rec,
                 FetchOutcome::NotFound => {
-                    return Err(CoreError::Validation(format!("arXiv '{base_id}' not found")));
+                    return Err(CoreError::Validation(format!(
+                        "arXiv '{base_id}' not found"
+                    )));
                 }
                 FetchOutcome::NetworkError => {
-                    return Err(CoreError::Network(format!("failed to fetch arXiv '{base_id}'")));
+                    return Err(CoreError::Network(format!(
+                        "failed to fetch arXiv '{base_id}'"
+                    )));
                 }
             };
             if !preprint.published_doi.is_empty()
@@ -2165,7 +2401,10 @@ pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome
                     Vec::new(),
                 )
             } else if !preprint.published_doi.is_empty()
-                && !preprint.published_doi.to_ascii_lowercase().starts_with("10.48550/")
+                && !preprint
+                    .published_doi
+                    .to_ascii_lowercase()
+                    .starts_with("10.48550/")
                 && let FetchOutcome::Found(mut pub_rec) =
                     fetch_by_doi(&client, &options.endpoints, &preprint.published_doi).await
                 && is_published_upgrade_valid(&preprint, &pub_rec, false)
@@ -2216,7 +2455,11 @@ pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome
     let key = generate_citation_key(&record, &existing_keys)?;
     let bibtex = render_bibtex_entry(&key, &record, arxiv_eprint.as_deref());
 
-    if let Some(parent) = options.bib_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = options
+        .bib_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
     }
     let mut updated = existing_raw;
@@ -2336,8 +2579,13 @@ pub fn verify_citation_gate(workspace: &Path) -> CoreResult<GatePassSummary> {
 
     let parsed_bib = parse_bibtex(&String::from_utf8_lossy(&bib_bytes));
     let bib_keys: Vec<String> = parsed_bib.iter().map(|e| e.key.clone()).collect();
-    let live_ms = scan_manuscript(&workspace.join("draft"), report.manuscript.main.as_deref(), &bib_keys)?;
-    if report.manuscript.main != live_ms.main || report.manuscript.tex_sha256 != live_ms.tex_sha256 {
+    let live_ms = scan_manuscript(
+        &workspace.join("draft"),
+        report.manuscript.main.as_deref(),
+        &bib_keys,
+    )?;
+    if report.manuscript.main != live_ms.main || report.manuscript.tex_sha256 != live_ms.tex_sha256
+    {
         return Err(CoreError::Validation(
             "citation-check.json is stale: manuscript .tex files changed".into(),
         ));
@@ -2430,7 +2678,10 @@ pub fn format_lookup_report(report: &CitationReport, out_path: &Path) -> String 
                 lines.push(format!("[incomplete] {}: {}", entry.key, entry.detail));
             }
             _ => {
-                lines.push(format!("[blocking] {}: {} ({})", entry.key, entry.status, entry.detail));
+                lines.push(format!(
+                    "[blocking] {}: {} ({})",
+                    entry.key, entry.status, entry.detail
+                ));
             }
         }
     }

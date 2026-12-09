@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use reqwest::Client;
+pub use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
-use reqwest::{Client, Method};
 use serde_json::Value;
 use tracing::debug;
 use url::Url;
@@ -20,8 +21,7 @@ use crate::secret::SecretString;
 use crate::validation::build_api_path;
 
 const MARKET_TIMEOUT_SECS: u64 = 30;
-const AUTH_MISSING_ERR_MSG: &str =
-    "EXACTORY_API_KEY is not set and no credentials file was found. Run `exactory login --email <your email>` or set EXACTORY_API_KEY.";
+const AUTH_MISSING_ERR_MSG: &str = "EXACTORY_API_KEY is not set and no credentials file was found. Run `exactory login --email <your email>` or set EXACTORY_API_KEY.";
 
 #[derive(Debug, Clone)]
 pub struct MarketResponse {
@@ -53,7 +53,8 @@ impl MarketClient {
         cwd: PathBuf,
     ) -> CoreResult<Self> {
         let user_agent = format!("exactory-client/{CLI_VERSION_STR}");
-        let client = build_no_redirect_client(&user_agent, Duration::from_secs(MARKET_TIMEOUT_SECS))?;
+        let client =
+            build_no_redirect_client(&user_agent, Duration::from_secs(MARKET_TIMEOUT_SECS))?;
         Ok(Self {
             base_url,
             api_key,
@@ -76,16 +77,17 @@ impl MarketClient {
         requires_auth: bool,
     ) -> CoreResult<MarketResponse> {
         let is_read = method == Method::GET || method == Method::HEAD;
-        let is_login_endpoint =
-            api_path == "/api/v1/email-codes" || api_path == "/api/v1/api-keys";
+        let is_login_endpoint = api_path == "/api/v1/email-codes" || api_path == "/api/v1/api-keys";
         if !is_read && !is_login_endpoint {
             let gate_name = resolve_public_write_gate(&method, api_path);
             let public_action = format!("{method} {api_path}");
             check_public_write_override_guard(&self.cwd, gate_name, &public_action)?;
         }
 
-        let mut url = Url::parse(&format!("{}{}", self.base_url.as_str(), api_path))
-            .map_err(|e| CoreError::Validation(format!("invalid API URL path '{api_path}': {e}")))?;
+        let mut url =
+            Url::parse(&format!("{}{}", self.base_url.as_str(), api_path)).map_err(|e| {
+                CoreError::Validation(format!("invalid API URL path '{api_path}': {e}"))
+            })?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in query {
@@ -142,7 +144,12 @@ impl MarketClient {
                 .and_then(|v| v.get("message").or_else(|| v.get("error")))
                 .and_then(Value::as_str)
                 .map_or_else(
-                    || status.canonical_reason().unwrap_or("request failed").to_string(),
+                    || {
+                        status
+                            .canonical_reason()
+                            .unwrap_or("request failed")
+                            .to_string()
+                    },
                     str::to_string,
                 );
             let detail = truncate_error_body(&raw_text, DEFAULT_ERROR_BODY_MAX_CHARS);
@@ -170,7 +177,13 @@ impl MarketClient {
 
     pub async fn post_math_problem(&self, payload: &Value) -> CoreResult<(MarketResponse, bool)> {
         let response = self
-            .send_request(Method::POST, "/api/v1/math-problems", &[], Some(payload), true)
+            .send_request(
+                Method::POST,
+                "/api/v1/math-problems",
+                &[],
+                Some(payload),
+                true,
+            )
             .await?;
         let is_echo_ok = match payload.get("changesIfResolved") {
             Some(sent) => response.body.get("changesIfResolved") == Some(sent),
@@ -196,7 +209,9 @@ impl MarketClient {
                 detail,
                 message,
                 ..
-            }) => Err(CoreError::RemovedProblemLink(format!("{message}: {detail}"))),
+            }) => Err(CoreError::RemovedProblemLink(format!(
+                "{message}: {detail}"
+            ))),
             Err(other) => Err(other),
         }
     }

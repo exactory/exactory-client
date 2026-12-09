@@ -36,7 +36,9 @@ pub fn compute_file_hashes(path: &Path) -> CoreResult<FileHashes> {
     let mut total_bytes: u64 = 0;
 
     loop {
-        let read_count = file.read(&mut buf).map_err(|e| CoreError::format_io(path, e))?;
+        let read_count = file
+            .read(&mut buf)
+            .map_err(|e| CoreError::format_io(path, e))?;
         if read_count == 0 {
             break;
         }
@@ -88,7 +90,10 @@ pub fn ensure_private_dir(path: &Path) -> CoreResult<()> {
 }
 
 pub fn write_atomic_bytes(path: &Path, bytes: &[u8], is_writable: bool) -> CoreResult<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

@@ -4,7 +4,9 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use reqwest::Method;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -254,7 +256,10 @@ pub fn build_deposit_metadata(
     };
     paragraphs.push(format!("<p>{}</p>", escape_html_text(&disclosure)));
 
-    let creator_entries: Vec<Value> = creators.iter().map(|name| json!({ "name": name })).collect();
+    let creator_entries: Vec<Value> = creators
+        .iter()
+        .map(|name| json!({ "name": name }))
+        .collect();
     let mut meta = json!({
         "upload_type": "publication",
         "publication_type": "preprint",
@@ -284,10 +289,7 @@ pub fn build_deposit_metadata(
 fn load_draft_title(workspace: &Path) -> CoreResult<String> {
     let path = workspace.join(".exactory").join("draft.json");
     if !path.exists() {
-        return Err(CoreError::Usage(format!(
-            "missing {}",
-            path.display()
-        )));
+        return Err(CoreError::Usage(format!("missing {}", path.display())));
     }
     let bytes = read_regular_file(&path)?;
     let raw = String::from_utf8(bytes)
@@ -371,8 +373,9 @@ fn load_problem_journal(workspace: &Path) -> CoreResult<Option<ProblemDepositJou
         return Ok(None);
     }
     let bytes = read_regular_file(&path)?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| CoreError::Validation(format!("problem-deposit.json is invalid UTF-8: {e}")))?;
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        CoreError::Validation(format!("problem-deposit.json is invalid UTF-8: {e}"))
+    })?;
     let val = parse_strict_json(&raw, DEFAULT_JSON_MAX_DEPTH)?;
     let journal: ProblemDepositJournal = serde_json::from_value(val)
         .map_err(|e| CoreError::Validation(format!("invalid problem-deposit.json: {e}")))?;
@@ -531,7 +534,11 @@ fn validate_deposition_answer(
 ) -> CoreResult<()> {
     let actual_id = answer
         .get("id")
-        .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_string))
+        })
         .ok_or_else(|| CoreError::Validation("Zenodo response missing deposition id".into()))?;
     if actual_id != expected_id.to_string() {
         return Err(CoreError::Validation(format!(
@@ -558,7 +565,8 @@ fn require_journal_origin_match(
     current_api_url: &str,
 ) -> CoreResult<()> {
     if journal.environment == "production"
-        && journal.math_problem.api_url.trim_end_matches('/') != current_api_url.trim_end_matches('/')
+        && journal.math_problem.api_url.trim_end_matches('/')
+            != current_api_url.trim_end_matches('/')
     {
         return Err(CoreError::Validation(format!(
             "problem-deposit.json api_url '{}' does not match current EXACTORY_API_URL '{}'",
@@ -590,7 +598,9 @@ pub async fn deposit_draft(
     }
 
     if options.creators.is_empty() {
-        return Err(CoreError::Usage("at least one --creator is required".into()));
+        return Err(CoreError::Usage(
+            "at least one --creator is required".into(),
+        ));
     }
 
     let validated_problem_id = match &options.math_problem_id {
@@ -635,8 +645,8 @@ pub async fn deposit_draft(
                     &options.workspace.join(".exactory/problem-deposit.json"),
                     &journal,
                 )?;
-                let out_val = serde_json::to_value(&journal)
-                    .map_err(|e| CoreError::Json(e.to_string()))?;
+                let out_val =
+                    serde_json::to_value(&journal).map_err(|e| CoreError::Json(e.to_string()))?;
                 return Ok(DepositOutcome {
                     lines: Vec::new(),
                     json: out_val,
@@ -652,9 +662,8 @@ pub async fn deposit_draft(
 
     let title = load_draft_title(&options.workspace)?;
     let pdf_path = resolve_pdf_path(&options.workspace, options.pdf_path.as_deref())?;
-    let abs_bytes = read_regular_file(&options.abstract_file).map_err(|e| {
-        CoreError::Usage(format!("cannot read abstract file: {e}"))
-    })?;
+    let abs_bytes = read_regular_file(&options.abstract_file)
+        .map_err(|e| CoreError::Usage(format!("cannot read abstract file: {e}")))?;
     let abstract_raw = String::from_utf8(abs_bytes)
         .map_err(|e| CoreError::Usage(format!("abstract file is not valid UTF-8: {e}")))?;
     let abstract_text = abstract_raw.trim();
@@ -664,12 +673,12 @@ pub async fn deposit_draft(
 
     if let Some(ref pid) = validated_problem_id {
         let mc = market_client.ok_or_else(|| {
-            CoreError::AuthMissing(
-                "EXACTORY_API_KEY is required when using --math-problem".into(),
-            )
+            CoreError::AuthMissing("EXACTORY_API_KEY is required when using --math-problem".into())
         })?;
         let prob_path = build_api_path(&["math-problems", pid])?;
-        let resp = mc.send_request(Method::GET, &prob_path, &[], None, true).await?;
+        let resp = mc
+            .send_request(Method::GET, &prob_path, &[], None, true)
+            .await?;
         let is_removed = resp.body.get("removed").and_then(Value::as_bool);
         if is_removed != Some(false) {
             return Err(CoreError::Validation(format!(
@@ -699,7 +708,9 @@ pub async fn deposit_draft(
     let created = if options.is_new_version {
         let deposit_path = options.workspace.join(".exactory/deposit.json");
         let prior_bytes = read_regular_file(&deposit_path).map_err(|e| {
-            CoreError::Validation(format!("--new-version requires .exactory/deposit.json: {e}"))
+            CoreError::Validation(format!(
+                "--new-version requires .exactory/deposit.json: {e}"
+            ))
         })?;
         let prior: DepositState = serde_json::from_slice(&prior_bytes)
             .map_err(|e| CoreError::Validation(format!("invalid .exactory/deposit.json: {e}")))?;
@@ -822,8 +833,8 @@ pub async fn deposit_draft(
         if let Some(files_obj) = files_entry.as_object_mut() {
             files_obj.insert("default_preview".into(), Value::String("paper.pdf".into()));
         }
-        let rdm_payload = serde_json::to_vec(&rdm_doc)
-            .map_err(|e| CoreError::Json(e.to_string()))?;
+        let rdm_payload =
+            serde_json::to_vec(&rdm_doc).map_err(|e| CoreError::Json(e.to_string()))?;
         let _ = zenodo
             .send_request(
                 &rdm_url,
@@ -845,21 +856,23 @@ pub async fn deposit_draft(
     };
     save_json_readonly(&options.workspace.join(".exactory/deposit.json"), &state)?;
 
-    let mut journal_opt = validated_problem_id.as_ref().map(|pid| ProblemDepositJournal {
-        operation_id: format!("direct-{deposition_id}-{}", Utc::now().timestamp()),
-        environment: options.environment.as_str().into(),
-        base_url: base_api_str.to_string(),
-        path: "direct".into(),
-        settled: !options.should_publish,
-        attached: false,
-        math_problem: ProblemRef {
-            problem_id: pid.clone(),
-            api_url: options.api_base_url.trim_end_matches('/').to_string(),
-        },
-        deposition_id,
-        draft_url: draft_html_url.clone(),
-        doi: None,
-    });
+    let mut journal_opt = validated_problem_id
+        .as_ref()
+        .map(|pid| ProblemDepositJournal {
+            operation_id: format!("direct-{deposition_id}-{}", Utc::now().timestamp()),
+            environment: options.environment.as_str().into(),
+            base_url: base_api_str.to_string(),
+            path: "direct".into(),
+            settled: !options.should_publish,
+            attached: false,
+            math_problem: ProblemRef {
+                problem_id: pid.clone(),
+                api_url: options.api_base_url.trim_end_matches('/').to_string(),
+            },
+            deposition_id,
+            draft_url: draft_html_url.clone(),
+            doi: None,
+        });
     if let Some(ref journal) = journal_opt {
         save_json_readonly(
             &options.workspace.join(".exactory/problem-deposit.json"),
@@ -961,7 +974,9 @@ pub async fn attach_problem_deposit(
 
     if !journal.settled {
         let token = zenodo_token.ok_or_else(|| {
-            CoreError::Usage("Zenodo token is required to settle an unsettled deposit journal".into())
+            CoreError::Usage(
+                "Zenodo token is required to settle an unsettled deposit journal".into(),
+            )
         })?;
         let base_api_url = Url::parse(journal.base_url.trim_end_matches('/'))
             .map_err(|e| CoreError::Validation(format!("invalid journal base_url: {e}")))?;

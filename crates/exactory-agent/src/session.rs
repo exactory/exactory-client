@@ -1,5 +1,7 @@
 use exactory_core::CLI_VERSION_STR;
-use exactory_core::assets::{compute_constitution_sha256, find_embedded_skill, list_embedded_skills};
+use exactory_core::assets::{
+    compute_constitution_sha256, find_embedded_skill, list_embedded_skills,
+};
 
 use crate::provider::{ChatMessage, ModelProvider, TokenUsage};
 use crate::tools::WorkspaceToolbox;
@@ -55,8 +57,8 @@ impl AgentSession {
     }
 
     pub fn activate_skill(&mut self, name: &str) -> AgentResult<usize> {
-        let skill = find_embedded_skill(name)
-            .ok_or_else(|| AgentError::UnknownSkill(name.to_string()))?;
+        let skill =
+            find_embedded_skill(name).ok_or_else(|| AgentError::UnknownSkill(name.to_string()))?;
         self.active_skill = Some(skill.name.to_string());
         Ok(skill.content.len())
     }

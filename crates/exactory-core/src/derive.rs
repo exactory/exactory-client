@@ -302,9 +302,7 @@ fn tokenize_expression(input: &str) -> Result<Vec<Token>, String> {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
                 i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 tokens.push(Token::Ident(input[start..i].to_string()));
@@ -573,7 +571,10 @@ fn evaluate_ast(expr: &Expr, vars: &BTreeMap<String, f64>) -> Result<NumVal, Str
 fn evaluate_builtin_call(name: &str, args: &[NumVal]) -> Result<NumVal, String> {
     let require_arity = |expected: usize| -> Result<(), String> {
         if args.len() != expected {
-            return Err(format!("{name} expects {expected} argument(s), got {}", args.len()));
+            return Err(format!(
+                "{name} expects {expected} argument(s), got {}",
+                args.len()
+            ));
         }
         Ok(())
     };
@@ -627,7 +628,9 @@ fn evaluate_builtin_call(name: &str, args: &[NumVal]) -> Result<NumVal, String> 
         "atan2" => {
             require_arity(2)?;
             Ok(NumVal::Real(
-                args[0].require_real(name)?.atan2(args[1].require_real(name)?),
+                args[0]
+                    .require_real(name)?
+                    .atan2(args[1].require_real(name)?),
             ))
         }
         "pow" => {
@@ -639,7 +642,9 @@ fn evaluate_builtin_call(name: &str, args: &[NumVal]) -> Result<NumVal, String> 
         "hypot" => {
             require_arity(2)?;
             Ok(NumVal::Real(
-                args[0].require_real(name)?.hypot(args[1].require_real(name)?),
+                args[0]
+                    .require_real(name)?
+                    .hypot(args[1].require_real(name)?),
             ))
         }
         "abs" => {
@@ -713,7 +718,12 @@ fn build_sample_points(
     points
 }
 
-fn check_single_step(step: &Value, index: usize, samples: usize, tolerance: f64) -> DerivationStepResult {
+fn check_single_step(
+    step: &Value,
+    index: usize,
+    samples: usize,
+    tolerance: f64,
+) -> DerivationStepResult {
     let default_label = format!("step-{}", index + 1);
     let Some(obj) = step.as_object() else {
         return DerivationStepResult {
@@ -837,7 +847,10 @@ fn check_single_step(step: &Value, index: usize, samples: usize, tolerance: f64)
         }
         compared_count += 1;
         let diff = left.sub(right).compute_magnitude();
-        let scale = left.compute_magnitude().max(right.compute_magnitude()).max(1.0);
+        let scale = left
+            .compute_magnitude()
+            .max(right.compute_magnitude())
+            .max(1.0);
         if diff > tolerance * scale + ABSOLUTE_TOLERANCE {
             return DerivationStepResult {
                 label,
@@ -912,7 +925,11 @@ pub fn check_derivation_steps_file(
         let mut rendered = serde_json::to_string_pretty(&report)
             .map_err(|e| CoreError::Json(format!("failed to serialize derivation report: {e}")))?;
         rendered.push('\n');
-        write_atomic_bytes(&meta_dir.join("derivation-check.json"), rendered.as_bytes(), false)?;
+        write_atomic_bytes(
+            &meta_dir.join("derivation-check.json"),
+            rendered.as_bytes(),
+            false,
+        )?;
     }
 
     Ok(report)

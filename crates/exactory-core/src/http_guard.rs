@@ -44,14 +44,15 @@ pub async fn send_same_origin_request(
     let is_read_method = method == Method::GET || method == Method::HEAD;
 
     for hop in 0..=MAX_REDIRECT_HOPS_COUNT {
-        let mut req = client.request(method.clone(), current_url.clone()).headers(headers.clone());
+        let mut req = client
+            .request(method.clone(), current_url.clone())
+            .headers(headers.clone());
         if let Some(payload) = &body {
             req = req.body(payload.clone());
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(format!("request to {} failed: {e}", current_url.path())))?;
+        let response = req.send().await.map_err(|e| {
+            CoreError::Network(format!("request to {} failed: {e}", current_url.path()))
+        })?;
 
         let status = response.status();
         if !is_redirect_status(status) {

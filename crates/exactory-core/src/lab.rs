@@ -227,14 +227,16 @@ pub fn find_study_workspace(start: &Path) -> CoreResult<PathBuf> {
 }
 
 pub fn is_legacy_sqlite_workspace(workspace: &Path) -> bool {
-    workspace.join(".exactory").join("research.sqlite3").exists()
+    workspace
+        .join(".exactory")
+        .join("research.sqlite3")
+        .exists()
 }
 
 pub fn read_study_state(workspace: &Path) -> CoreResult<Value> {
     let path = workspace.join(".exactory").join("study.json");
     let bytes = read_regular_file(&path)?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| CoreError::Json(format!("invalid study.json: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| CoreError::Json(format!("invalid study.json: {e}")))
 }
 
 pub fn update_study_state(
@@ -339,7 +341,9 @@ pub fn append_decision(
         None => state
             .get("stage")
             .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::Validation("study.json missing 'stage'; pass --stage".into()))?
+            .ok_or_else(|| {
+                CoreError::Validation("study.json missing 'stage'; pass --stage".into())
+            })?
             .to_string(),
     };
 
@@ -357,8 +361,9 @@ pub fn append_decision(
 
     let log_path = workspace.join(".exactory").join("decisions.jsonl");
     let mut existing = if log_path.exists() {
-        String::from_utf8(read_regular_file(&log_path)?)
-            .map_err(|e| CoreError::Validation(format!("decisions.jsonl is not valid UTF-8: {e}")))?
+        String::from_utf8(read_regular_file(&log_path)?).map_err(|e| {
+            CoreError::Validation(format!("decisions.jsonl is not valid UTF-8: {e}"))
+        })?
     } else {
         String::new()
     };

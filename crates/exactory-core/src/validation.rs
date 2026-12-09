@@ -42,13 +42,14 @@ pub fn is_js_whitespace(ch: char) -> bool {
             | '\u{0020}'
             | '\u{00a0}'
             | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+            | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -178,20 +179,27 @@ pub fn parse_citations_json(raw: &str) -> CoreResult<Vec<CitationEntry>> {
                 "citations[{idx}] must have exact keys 'citation' and 'locator'"
             )));
         }
-        let citation_raw = obj
-            .get("citation")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                CoreError::Validation(format!("citations[{idx}].citation must be a string"))
-            })?;
+        let citation_raw = obj.get("citation").and_then(Value::as_str).ok_or_else(|| {
+            CoreError::Validation(format!("citations[{idx}].citation must be a string"))
+        })?;
         let locator_raw = obj.get("locator").and_then(Value::as_str).ok_or_else(|| {
             CoreError::Validation(format!("citations[{idx}].locator must be a string"))
         })?;
 
-        let citation =
-            validate_plain_text_bounds(&format!("citations[{idx}].citation"), citation_raw, 10, 1000, true)?;
-        let locator =
-            validate_plain_text_bounds(&format!("citations[{idx}].locator"), locator_raw, 0, 500, true)?;
+        let citation = validate_plain_text_bounds(
+            &format!("citations[{idx}].citation"),
+            citation_raw,
+            10,
+            1000,
+            true,
+        )?;
+        let locator = validate_plain_text_bounds(
+            &format!("citations[{idx}].locator"),
+            locator_raw,
+            0,
+            500,
+            true,
+        )?;
         validate_citation_locator(&format!("citations[{idx}].locator"), &locator)?;
         entries.push(CitationEntry { citation, locator });
     }
@@ -236,9 +244,7 @@ fn validate_citation_locator(field: &str, locator: &str) -> CoreResult<()> {
 pub fn validate_math_area(raw: &str) -> CoreResult<String> {
     let trimmed = trim_js_whitespace(raw);
     if !trimmed.to_ascii_lowercase().starts_with("math.") {
-        return Err(CoreError::Validation(
-            "area must start with 'math.'".into(),
-        ));
+        return Err(CoreError::Validation("area must start with 'math.'".into()));
     }
     Ok(raw.to_string())
 }
@@ -291,10 +297,7 @@ pub fn validate_posted_github_url(field: &str, raw: &str) -> CoreResult<String> 
     let after_host = normalized_slashes
         .strip_prefix("https://github.com/")
         .unwrap_or("");
-    let path_only = after_host
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
+    let path_only = after_host.split(['?', '#']).next().unwrap_or("");
     let mut stack: Vec<&str> = Vec::new();
     for seg in path_only.split('/') {
         let lower = seg.to_ascii_lowercase();
@@ -374,7 +377,8 @@ pub fn validate_lean_theorem_name(raw: &str) -> CoreResult<String> {
                 "invalid start character in lean theorem segment '{atom}'"
             )));
         }
-        if !chars.all(|c| c.is_alphabetic() || c.is_numeric() || matches!(c, '_' | '\'' | '!' | '?'))
+        if !chars
+            .all(|c| c.is_alphabetic() || c.is_numeric() || matches!(c, '_' | '\'' | '!' | '?'))
         {
             return Err(CoreError::Validation(format!(
                 "invalid character in lean theorem segment '{atom}'"

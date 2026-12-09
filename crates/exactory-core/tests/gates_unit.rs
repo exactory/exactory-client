@@ -92,7 +92,14 @@ fn enforces_output_views_attack_records_decision_log_and_unit_flow()
         ),
         GateDecision::Deny { .. }
     ));
-    append_decision(ws.path(), "proceed", "context loaded", Some("initiate"), "", false)?;
+    append_decision(
+        ws.path(),
+        "proceed",
+        "context loaded",
+        Some("initiate"),
+        "",
+        false,
+    )?;
     assert_eq!(
         evaluate_pre_tool_gate(
             ws.path(),
@@ -145,15 +152,12 @@ fn enforces_output_views_attack_records_decision_log_and_unit_flow()
 }
 
 #[test]
-fn runs_post_tool_advisories_authorship_and_autopilot_cap()
--> Result<(), Box<dyn std::error::Error>> {
+fn runs_post_tool_advisories_authorship_and_autopilot_cap() -> Result<(), Box<dyn std::error::Error>>
+{
     let ws = tempdir()?;
     init_draft_workspace(ws.path(), "Draft", "cs.AI", "arxiv")?;
     let bib = ws.path().join("draft/references.bib");
-    std::fs::write(
-        &bib,
-        "@article{dup, title={A}}\n@article{dup, title={B}}\n",
-    )?;
+    std::fs::write(&bib, "@article{dup, title={A}}\n@article{dup, title={B}}\n")?;
     let bib_out = evaluate_post_tool_hooks(ws.path(), &ToolAction::WriteFile { path: bib });
     assert!(!bib_out.advisories.is_empty());
 

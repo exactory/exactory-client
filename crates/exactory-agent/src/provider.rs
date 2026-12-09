@@ -695,7 +695,11 @@ pub fn build_provider_from_env(
                 .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into());
             let model = model_override
                 .map(str::to_string)
-                .or_else(|| std::env::var("EXACTORY_OPENAI_MODEL").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    std::env::var("EXACTORY_OPENAI_MODEL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.into());
             Ok(Box::new(OpenAiProvider::build(
                 base,

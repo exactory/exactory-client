@@ -16,7 +16,6 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 exactory-agent = { path = "../exactory-agent" }
 exactory-core = { path = "../exactory-core" }

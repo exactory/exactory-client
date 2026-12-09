@@ -15,19 +15,35 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 #[test]
 fn guards_zenodo_origin_and_builds_authorship_metadata() -> Result<(), Box<dyn std::error::Error>> {
     let base = Url::parse("https://zenodo.org/api")?;
-    assert!(is_inside_zenodo_api(&base, &Url::parse("https://zenodo.org/api/deposit/depositions")?));
-    assert!(!is_inside_zenodo_api(&base, &Url::parse("https://zenodo.org/other")?));
-    assert!(!is_inside_zenodo_api(&base, &Url::parse("https://evil.example/api/deposit")?));
+    assert!(is_inside_zenodo_api(
+        &base,
+        &Url::parse("https://zenodo.org/api/deposit/depositions")?
+    ));
+    assert!(!is_inside_zenodo_api(
+        &base,
+        &Url::parse("https://zenodo.org/other")?
+    ));
+    assert!(!is_inside_zenodo_api(
+        &base,
+        &Url::parse("https://evil.example/api/deposit")?
+    ));
 
     let meta_ai = build_deposit_metadata(
         "A <Test> Title",
         "First paragraph.\n\nSecond paragraph.",
         &["Shiroshita, Ryosuke".into()],
         true,
-        Some(("123e4567-e89b-12d3-a456-426614174000", "https://www.exactory.ai")),
+        Some((
+            "123e4567-e89b-12d3-a456-426614174000",
+            "https://www.exactory.ai",
+        )),
     );
     assert_eq!(meta_ai["keywords"], json!(["Written by exactory.ai"]));
-    assert!(meta_ai["description"].as_str().is_some_and(|d| d.contains("written by exactory.ai")));
+    assert!(
+        meta_ai["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("written by exactory.ai"))
+    );
     assert_eq!(
         meta_ai["related_identifiers"][0]["identifier"],
         "https://www.exactory.ai/math/123e4567-e89b-12d3-a456-426614174000"
@@ -77,7 +93,9 @@ async fn deposits_publishes_and_attaches_problem_via_wiremock()
 
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/math-problems/{problem_id}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": problem_id, "removed": false})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id": problem_id, "removed": false})),
+        )
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -110,7 +128,10 @@ async fn deposits_publishes_and_attaches_problem_via_wiremock()
         .await;
     Mock::given(method("PUT"))
         .and(path("/api/records/4242/draft"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": {"default_preview": "paper.pdf"}})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"files": {"default_preview": "paper.pdf"}})),
+        )
         .mount(&server)
         .await;
     Mock::given(method("POST"))

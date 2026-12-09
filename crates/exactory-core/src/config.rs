@@ -135,12 +135,18 @@ mod tests {
         assert_eq!(url.as_str(), "https://www.exactory.ai");
         let local = ApiBaseUrl::parse("http://127.0.0.1:8080///")?;
         assert_eq!(local.as_str(), "http://127.0.0.1:8080");
-        assert!(local.has_same_origin(&Url::parse("http://127.0.0.1:8080/api/v1/me").map_err(
-            |e| CoreError::Usage(e.to_string())
-        )?));
-        assert!(!local.has_same_origin(&Url::parse("https://127.0.0.1:8080/api/v1/me").map_err(
-            |e| CoreError::Usage(e.to_string())
-        )?));
+        assert!(
+            local.has_same_origin(
+                &Url::parse("http://127.0.0.1:8080/api/v1/me")
+                    .map_err(|e| CoreError::Usage(e.to_string()))?
+            )
+        );
+        assert!(
+            !local.has_same_origin(
+                &Url::parse("https://127.0.0.1:8080/api/v1/me")
+                    .map_err(|e| CoreError::Usage(e.to_string()))?
+            )
+        );
         Ok(())
     }
 
