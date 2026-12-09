@@ -13,17 +13,22 @@ submit continues.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import sys
+import tempfile
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from html.parser import HTMLParser
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from research_harness.citation_report import report_citation_gate
@@ -254,7 +259,8 @@ def _send_request(method: str, path: str, body: dict | None = None, *,
     that did not go out, a send whose outcome is unknown, and an answer that did not arrive in full
     or whose body is not JSON. A write whose outcome the command cannot confirm ends with the caller's
     `unconfirmed_write_advice_msg` when provided, or the origin's check-first advice otherwise."""
-    if not is_read_method(method) and path not in ("/api/v1/email-codes", "/api/v1/api-keys"):
+    if (not is_read_method(method) and path not in ("/api/v1/email-codes", "/api/v1/api-keys")
+            and (method, path) != ("POST", "/api/v1/math-problems/preflight")):
         from research_harness.automatic_overrides import check_public_write
         parts = path.split("/")
         gate = None
@@ -1011,6 +1017,629 @@ def _split_statement_details(text: str) -> tuple[str, str | None]:
     return (parts[0], parts[1]) if len(parts) == 2 else (text, None)
 
 
+# This versioned CLI contract must be deployed by the web service before this client is released.
+_MATH_PREFLIGHT_PROTOCOL = "exactory-math-render-preflight-v1"
+_MATH_RECEIPT_PROTOCOL = "exactory-math-submission-receipt-v1"
+_MATH_RENDERER = {"tokenizer": "exactory-math-text-v1", "katex_version": "0.18.4",
+                  "options": {"throwOnError": False, "maxSize": 10, "trust": False}}
+_MATH_RENDERED_FIELDS = ("statement", "statementDetails", "motivation", "currentState", "resolutionCriteria")
+_MATH_COMPARISON_FIELDS = ("id", "title", "statement", "statementDetails", "area", "status", "removed",
+                           "motivation", "currentState", "resolutionCriteria", "changesIfResolved", "citations")
+
+
+def _math_json(value) -> str:
+    """Canonical JSON also distinguishes booleans from numbers in comparisons."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def _math_payload_digest(payload: dict) -> str:
+    return hashlib.sha256(_math_json(payload).encode("utf-8")).hexdigest()
+
+
+def _math_formulas(text: str) -> list[dict]:
+    """Check a server manifest against the v1 dollar tokenizer, using UTF-16 offsets."""
+    pattern = re.compile(r"\$\$([^$]+)\$\$|\$([^$\n]+)\$")
+    formulas, position = [], 0
+    while True:
+        match = pattern.search(text, position)
+        if match is None:
+            return formulas
+        display = match.group(1) is not None
+        expression = match.group(1) if display else match.group(2)
+        trimmed = expression.strip(JAVASCRIPT_TRIM_CHARACTERS)
+        if not trimmed or (not display and trimmed != expression):
+            position = match.start() + 1
+            continue
+        formulas.append({"tex": trimmed, "display": display,
+                         "start": count_utf16_units(text[:match.start()]),
+                         "end": count_utf16_units(text[:match.end()])})
+        position = match.end()
+
+
+def _validate_math_preflight(report, payload: dict) -> None:
+    """A v1 report declares every rendered field, including absent optional fields."""
+    required_text = ("title", "area", "statement", "motivation", "currentState", "resolutionCriteria")
+    if (not isinstance(payload, dict) or any(not isinstance(payload.get(field), str) for field in required_text)
+            or not isinstance(payload.get("citations"), list)
+            or any(field in payload and not isinstance(payload[field], str)
+                   for field in ("statementDetails", "changesIfResolved"))):
+        raise ValueError("The submitted payload must be an object with the required text and citation fields.")
+    if not isinstance(report, dict) or report.get("protocol") != _MATH_PREFLIGHT_PROTOCOL:
+        raise ValueError("The preflight report has an unsupported protocol.")
+    _math_json(report)
+    if report.get("unsupported_fields") != [] or report.get("valid") is not True or report.get("errors") != []:
+        raise ValueError("Preflight refused the supplied content: " + _math_json({
+            "unsupported_fields": report.get("unsupported_fields"), "errors": report.get("errors"),
+            "valid": report.get("valid")}))
+    if _math_json(report.get("renderer")) != _math_json(_MATH_RENDERER):
+        raise ValueError("The preflight renderer metadata is incompatible with this client.")
+    declared, entries = report.get("math_fields"), report.get("fields")
+    supported = set(_MATH_RENDERED_FIELDS) | {"changesIfResolved"}
+    if (not isinstance(declared, list) or any(not isinstance(field, str) for field in declared)
+            or len(set(declared)) != len(declared) or not set(_MATH_RENDERED_FIELDS).issubset(declared)
+            or not set(declared).issubset(supported) or not isinstance(entries, dict)
+            or set(entries) != set(declared)
+            or ("changesIfResolved" in payload and "changesIfResolved" not in declared)):
+        raise ValueError("The preflight report has incomplete declared field coverage.")
+    for field in declared:
+        expected = {"present": field in payload, "formulas": _math_formulas(payload.get(field, ""))}
+        if _math_json(entries[field]) != _math_json(expected):
+            raise ValueError(f"The preflight manifest does not cover the submitted {field} exactly.")
+
+
+def _sync_math_directory(path: Path) -> None:
+    directory = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _write_math_receipt(path: Path, receipt: dict) -> None:
+    """Replace a private receipt atomically and sync both its bytes and directory entry."""
+    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(_math_json(receipt) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        _sync_math_directory(path.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _prepare_math_receipt(path_arg: str | None, body: dict, report: dict) -> tuple[Path, dict]:
+    base = os.environ.get("XDG_STATE_HOME", "").strip()
+    state = Path(base) if base else Path.home() / ".local" / "state"
+    path = (Path(path_arg).expanduser() if path_arg else
+            state / "exactory" / "math-posts" / (uuid4().hex + ".json")).absolute()
+    receipt = {"protocol": _MATH_RECEIPT_PROTOCOL, "origin": get_origin(_API_BASE_URL),
+               "payload": body, "payload_sha256": _math_payload_digest(body), "preflight": report,
+               "renderer": report["renderer"], "submission_state": "outcome_unknown", "public_id": None,
+               "creation_response": None, "verification": {"status": "not_run"}}
+    try:
+        missing, existing = [], path.parent
+        while not existing.exists():
+            missing.append(existing)
+            existing = existing.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        # Existence does not prove durability after an earlier failed fsync. Include every parent
+        # through the filesystem anchor on every attempt, before reserving the receipt or sending POST.
+        for directory in (path.parent, *path.parent.parents):
+            _sync_math_directory(directory)
+        # Reserve a new path exclusively. Reusing an uncertain or completed receipt could hide a duplicate post.
+        descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(descriptor)
+        _write_math_receipt(path, receipt)
+    except OSError as error:
+        _exit_with_error(f"Cannot prepare submission receipt {path}: {error}. No creation request was sent.")
+    return path, receipt
+
+
+def _math_retry_advice(public_id: str, path: Path, *, allow_binding: bool = False) -> str:
+    command = "exactory verify-problem " + shlex.quote(public_id) + " --receipt-file " + shlex.quote(str(path))
+    binding = (f" If the receipt still has no public ID, bind the reported ID and verify only:"
+               f" {command} --bind-public-id" if allow_binding else "")
+    return (f"The problem already exists with public ID {public_id}. Do not post the problem again."
+            f" Receipt: {path}. Retry verification only: {command}" + binding)
+
+
+def _math_css_hides(style: str) -> bool:
+    style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+    return re.search(r"(?:^|[;{])\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
+                     r"|content-visibility\s*:\s*hidden|opacity\s*:\s*[+-]?(?:0+(?:\.0+)?|\.0+)"
+                     r"(?:e[+-]?[0-9]+)?%?)"
+                     r"\s*(?:!important\s*)?(?:[;}]|$)", style, re.IGNORECASE) is not None
+
+
+def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool = False) -> bool:
+    """Offline CSS contract: visibility declarations must have supported, visible literal values.
+
+    There is no computed cascade, variable substitution, function evaluation or animation here.
+    Offsets, constrained dimensions, paint, clipping and compositing require browser resolution.
+    Strict descendants of katex-html may use the span classes and em properties observed in the
+    KaTeX 0.18.4 fixtures, bounded to maxSize for dimensions. Each offset property has an
+    independent L1 ancestor bound: 6em for top, 2em for vertical-align and 1em for lateral offsets.
+    Nonzero top requires a direct vlist row. Required containers and their ancestors stay strict.
+    Empty inline struts additionally constrain vertical alignment to their own positive height.
+    Neither layout exception applies to embedded rules, paint, clipping or compositing.
+    Other properties need an explicit literal contract below. Unknown properties, escapes and
+    malformed declarations require browser resolution. Custom property definitions are inert
+    here because no supported declaration accepts variable substitution.
+    """
+    style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+    if any(char in style for char in "\\@{}") or _math_css_hides(style):
+        return True
+    literals = {"display": {"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+                            "flow-root", "contents", "table", "inline-table", "table-row", "table-cell", "list-item"},
+                "visibility": {"visible"}, "content-visibility": {"visible"},
+                "animation": {"none"}, "animation-name": {"none"}, "transition": {"none"},
+                "transition-property": {"none"}, "all": set(),
+                "overflow": {"visible"}, "overflow-x": {"visible"}, "overflow-y": {"visible"},
+                "position": {"static"}, "box-sizing": {"border-box", "content-box"},
+                "white-space": {"normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"},
+                "font-style": {"normal", "italic", "oblique"},
+                "text-align": {"left", "right", "center", "justify", "start", "end"}}
+    number = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?"
+    length_units = r"(?:em|rem|ex|ch|px|pt|pc|in|cm|mm|q|vh|vw|vmin|vmax|%)"
+    geometry = {"height", "min-width", "width", "top", "vertical-align", "margin-top", "margin-right",
+                "margin-left", "margin-bottom", "padding-left", "border-bottom-width"}
+    signed_geometry = {"top", "vertical-align", "margin-top", "margin-right", "margin-left", "margin-bottom"}
+    # Rounded above the maximum L1 sums in all 20 genuine KaTeX 0.18.4 fixtures.
+    offset_limits = {"top": 6, "vertical-align": 2, "margin-left": 1, "margin-right": 1,
+                     "padding-left": 1, "padding-right": 1}
+    # Exact class sets matter: arbitrary descendants do not inherit a geometry exception.
+    katex_geometry = {
+        (): {"top", "margin-left", "margin-right"},
+        ("arraycolsep",): {"width"}, ("frac-line",): {"border-bottom-width"},
+        ("hide-tail",): {"height", "min-width"},
+        ("delimcenter", "mclose"): {"top"}, ("delimcenter", "mopen"): {"top"},
+        ("mop", "op-symbol", "small-op"): {"position", "top"},
+        ("mord",): {"padding-left"}, ("mathnormal", "mord"): {"margin-right"},
+        ("mathnormal", "mord", "mtight"): {"margin-right"},
+        ("mspace",): {"margin-right"}, ("pstrut",): {"height"},
+        ("svg-align",): {"top"}, ("vlist",): {"height"},
+    }
+    classes = tuple(sorted((katex_layout.attributes.get("class") or "").split())) if katex_layout else ()
+    allowed_geometry = (katex_geometry.get(classes, set())
+                        if katex_layout and katex_layout.tag == "span" else set())
+    layout_seen = set()
+    strut_layout = {}
+    for declaration in style.split(";"):
+        if not declaration.strip():
+            continue
+        name, separator, value = declaration.partition(":")
+        if not separator or not re.fullmatch(r"[a-zA-Z-]+", name.strip()):
+            return True
+        name = name.strip().lower()
+        value = re.sub(r"\s*!important\s*$", "", value.strip(), flags=re.IGNORECASE).strip().lower()
+        if name.startswith("--"):
+            continue
+        if name in ("opacity", "font-size", "zoom", "line-height"):
+            if name == "line-height" and value == "normal":
+                continue
+            units = length_units + "?" if name in ("font-size", "line-height") else r"%?"
+            match = re.fullmatch("([+]?" + number + ")" + units, value)
+            if match is None or not 0 < float(match.group(1)) < float("inf"):
+                return True
+            if (katex_layout or katex_strut) and name == "opacity":
+                if float(match.group(1)) < (100 if value.endswith("%") else 1):
+                    return True
+        elif katex_strut and name in ("height", "vertical-align"):
+            match = re.fullmatch("([+-]?" + number + ")em", value)
+            if match is None or name in strut_layout:
+                return True
+            size = float(match.group(1))
+            limit = offset_limits.get(name, _MATH_RENDERER["options"]["maxSize"])
+            if not -limit <= size <= limit:
+                return True
+            strut_layout[name] = size
+        elif katex_layout and (name in geometry or name == "position"):
+            if name not in allowed_geometry:
+                return True
+            if classes in ((), ("svg-align",)) and (katex_layout.parent is None
+                    or katex_layout.parent.tag != "span"
+                    or (katex_layout.parent.attributes.get("class") or "").split() != ["vlist"]):
+                return True
+            if name == "position":
+                if value != "relative":
+                    return True
+                continue
+            match = re.fullmatch(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em", value)
+            if match is None or name in layout_seen:
+                return True
+            size, limit = float(match.group(1)), offset_limits.get(name, _MATH_RENDERER["options"]["maxSize"])
+            if not (-limit if name in signed_geometry else 0) <= size <= limit:
+                return True
+            if name == "top" and classes not in ((), ("svg-align",)) and size != 0:
+                return True
+            layout_seen.add(name)
+        elif name == "font-weight":
+            if value not in ("normal", "bold", "bolder", "lighter") and not re.fullmatch(r"[1-9][0-9]{0,2}", value):
+                return True
+        elif name not in literals or value not in literals[name]:
+            return True
+    if strut_layout:
+        height = strut_layout.get("height", 0)
+        if not (height > 0 and -height <= strut_layout.get("vertical-align", 0) <= 0):
+            return True
+    if katex_layout:
+        offset_l1 = dict.fromkeys(offset_limits, 0.0)
+        inside = False
+        for ancestor in reversed(list(katex_layout.ancestors())):
+            inside = inside or ancestor.has_class("katex-html")
+            if not inside:
+                continue
+            ancestor_style = re.sub(r"/\*.*?\*/", "", ancestor.attributes.get("style") or "", flags=re.DOTALL)
+            for match in re.finditer(r"(?:^|;)\s*(" + "|".join(offset_limits) + r")\s*:\s*"
+                                     r"([+-]?" + number + r")em\s*"
+                                     r"(?:!important\s*)?(?=;|$)", ancestor_style, re.IGNORECASE):
+                name = match.group(1).lower()
+                # Leading padding, trailing margins and opposite signs never cancel.
+                offset_l1[name] += abs(float(match.group(2)))
+                if offset_l1[name] > offset_limits[name]:
+                    return True
+    return False
+
+
+def _math_stylesheet_unverifiable(sheet: str) -> bool:
+    """Only flat embedded rules with supported declarations are resolved offline.
+
+    Without selector/cascade evaluation, every active rule must satisfy the contract, including
+    unused rules. At-rules (including imports), nesting and escaped CSS require browser resolution.
+    Linked sheets have no trusted URL/class-name exemption and are checked separately.
+    """
+    sheet = re.sub(r"/\*.*?\*/", "", sheet, flags=re.DOTALL)
+    if "@" in sheet or "\\" in sheet:
+        return True
+    position = 0
+    for rule in re.finditer(r"[^{}]+\{([^{}]*)\}", sheet):
+        if sheet[position:rule.start()].strip() or _math_css_unverifiable(rule.group(1)):
+            return True
+        position = rule.end()
+    return bool(sheet[position:].strip())
+
+
+class _MathHtmlElement:
+    def __init__(self, tag: str, attributes: dict, parent=None):
+        self.tag, self.attributes, self.parent = tag, attributes, parent
+        self.children = []
+
+    def has_class(self, name: str) -> bool:
+        return name in (self.attributes.get("class") or "").split()
+
+    def ancestors(self):
+        node = self
+        while node is not None:
+            yield node
+            node = node.parent
+
+    def visible(self) -> bool:
+        for node in self.ancestors():
+            attributes = node.attributes
+            if (node.tag in ("script", "style", "template", "noscript", "textarea", "title", "head")
+                    or "hidden" in attributes or "inert" in attributes
+                    or ("data-placeholder" in attributes and attributes["data-placeholder"] != "false")
+                    or any(node.has_class(name) for name in
+                           ("hidden", "sr-only", "visually-hidden", "invisible", "d-none", "display-none", "opacity-0"))
+                    or _math_css_hides(attributes.get("style") or "")):
+                return False
+        return True
+
+    def has_presentation(self) -> bool:
+        """Find visible glyphs, SVG geometry, or explicit KaTeX spacing and rule layout."""
+        if not self.visible():
+            return False
+        if self.tag == "path" and (self.attributes.get("d") or "").strip():
+            return True
+        if self.tag in ("line", "rect", "circle", "ellipse", "polygon", "polyline") and any(
+                self.attributes.get(name) for name in ("x2", "width", "r", "rx", "points")):
+            return True
+        if any(self.has_class(name) for name in ("mspace", "rule", "hline")):
+            dimensions = re.findall(r"(?:width|margin-right|border-(?:right|top|bottom)-width)\s*:\s*"
+                                    r"([+-]?(?:[0-9]*\.)?[0-9]+)(?:em|ex|px|pt)",
+                                    self.attributes.get("style") or "")
+            if any(float(value) != 0 for value in dimensions):
+                return True
+        for child in self.children:
+            if isinstance(child, str):
+                if any(not char.isspace() and unicodedata.category(char) not in ("Cf", "Cc") for char in child):
+                    return True
+            elif child.has_presentation():
+                return True
+        return False
+
+    def text(self, *, field_owner=None) -> str:
+        if field_owner is not None and "data-math-field" in self.attributes and self is not field_owner:
+            return ""
+        return "".join(child if isinstance(child, str) else child.text(field_owner=field_owner)
+                       for child in self.children if isinstance(child, str) or child.visible())
+
+
+class _MathPageParser(HTMLParser):
+    """Read elements rather than serialized scripts or escaped HTML examples."""
+    _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+                  "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _MathHtmlElement("document", {})
+        self.current = self.root
+        self.elements = []
+
+    def handle_starttag(self, tag, attrs):
+        node = _MathHtmlElement(tag, dict(attrs), self.current)
+        self.current.children.append(node)
+        self.elements.append(node)
+        if tag not in self._VOID_TAGS:
+            self.current = node
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self._VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        for node in self.current.ancestors():
+            if node.tag == tag:
+                self.current = node.parent or self.root
+                break
+
+    def handle_data(self, data):
+        self.current.children.append(data)
+
+
+def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
+    parser = _MathPageParser()
+    parser.feed(page)
+    parser.close()
+    nodes = [node for node in parser.elements if node.visible()]
+    errors = []
+    # Styles in inert/raw-text content do not participate in the page's CSS. Head styles do.
+    active = [node for node in parser.elements if not any(
+        ancestor.tag in ("template", "noscript", "script", "textarea", "title") for ancestor in node.ancestors())]
+    if any(node.tag == "link" and "stylesheet" in (node.attributes.get("rel") or "").lower().split()
+           for node in active):
+        errors.append("The public page has an unresolved linked stylesheet; visibility cannot be verified. "
+                      "The offline CSS contract requires resolved embedded CSS, not trusted sheet names or URLs.")
+    identity_nodes = {node for node in active if "data-math-problem-id" in node.attributes}
+    identity_ancestors = {ancestor for node in identity_nodes for ancestor in node.ancestors()}
+    # Include hidden descendants even when other glyphs still supply visible presentation.
+    evidence = [node for node in active if node in identity_ancestors
+                or any(ancestor in identity_nodes for ancestor in node.ancestors())]
+    required = {node for node in active if "data-math-problem-id" in node.attributes
+                or "data-math-field" in node.attributes or node.has_class("katex") or node.has_class("katex-display")}
+    strict_ancestors = {ancestor for node in required for ancestor in node.ancestors()}
+    layout_nodes = {node for node in evidence if node not in strict_ancestors
+                    and node.parent is not None
+                    and any(ancestor.has_class("katex-html") for ancestor in node.parent.ancestors())}
+    struts = {node for node in layout_nodes if node.tag == "span"
+              and (node.attributes.get("class") or "").split() == ["katex-strut"]}
+    svg_sizes = [re.fullmatch(r"([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em",
+                              (node.attributes.get(name) or "").strip())
+                 for node in layout_nodes if node.tag == "svg" for name in ("width", "height")]
+    if (any(size is None or not 0 < float(size.group(1)) < float("inf") for size in svg_sizes)
+            or any(node.children for node in struts)
+            or any(node.tag == "style" and _math_stylesheet_unverifiable(node.text()) for node in active)
+            or any(_math_css_unverifiable(node.attributes.get("style") or "",
+                                         katex_layout=node if node in layout_nodes else None,
+                                         katex_strut=node in struts)
+                for node in evidence)):
+        errors.append("The public page has unsupported or hiding CSS; visibility cannot be verified. "
+                      "The offline CSS contract requires supported literal visibility declarations.")
+    identities = [node for node in nodes if "data-math-problem-id" in node.attributes]
+    if len(identities) != 1 or identities[0].attributes["data-math-problem-id"] != public_id:
+        return errors + ["The public page identity is absent or does not match the retained public ID."]
+    identity = identities[0]
+    try:
+        renderer = json.loads(identity.attributes.get("data-math-renderer", ""))
+    except ValueError:
+        renderer = None
+    if _math_json(renderer) != _math_json(receipt["renderer"]):
+        errors.append("The public page renderer metadata is absent or incompatible with preflight.")
+    scoped = [node for node in nodes if identity in node.ancestors()]
+    annotations = [node for node in scoped if node.tag == "annotation"
+                   and node.attributes.get("encoding") == "application/x-tex"]
+    # KaTeX's visual presentation is aria-hidden to prevent duplicate screen-reader output.
+    presentations = [node for node in parser.elements if node.has_class("katex-html")
+                     and node.visible()]
+    titles = [node for node in scoped if node.tag == "h1"]
+    if not any(node.text().strip() == receipt["payload"]["title"] for node in titles):
+        errors.append("The public page has no matching visible title.")
+    for node in nodes:
+        if node.has_class("katex-error"):
+            field = next((ancestor.attributes["data-math-field"] for ancestor in node.ancestors()
+                          if "data-math-field" in ancestor.attributes), "unknown field")
+            errors.append(f"{field}: katex-error expression {node.text()}; diagnostic {node.attributes.get('title', '')}")
+    for field, entry in receipt["preflight"]["fields"].items():
+        if not entry["present"]:
+            continue
+        containers = [node for node in scoped if node.attributes.get("data-math-field") == field]
+        if len(containers) != 1:
+            errors.append(f"{field}: expected one visible data-math-field container, found {len(containers)}.")
+            continue
+        container = containers[0]
+        formulas = []
+        for node in scoped:
+            if not node.has_class("katex") or container not in node.ancestors():
+                continue
+            owner = next((ancestor for ancestor in node.ancestors()
+                          if "data-math-field" in ancestor.attributes), None)
+            if owner is not container:
+                continue
+            formula_annotations = [candidate for candidate in annotations if node in candidate.ancestors()
+                                   and any(ancestor.tag == "math" for ancestor in candidate.ancestors())
+                                   and any(ancestor.has_class("katex-mathml") for ancestor in candidate.ancestors())]
+            if len(formula_annotations) != 1:
+                errors.append(f"{field}: a rendered formula has no unique TeX annotation.")
+                continue
+            formula_presentations = [candidate for candidate in presentations if node in candidate.ancestors()]
+            if len(formula_presentations) != 1 or not formula_presentations[0].has_presentation():
+                errors.append(f"{field}: a formula has no visible KaTeX presentation.")
+                continue
+            display = any(ancestor.has_class("katex-display") for ancestor in node.ancestors())
+            formulas.append({"tex": formula_annotations[0].text(), "display": display})
+        expected = [{"tex": formula["tex"], "display": formula["display"]} for formula in entry["formulas"]]
+        if formulas != expected:
+            errors.append(f"{field}: ordered rendered formulas or display modes differ from preflight.")
+        if receipt["payload"][field] and not (formulas or any(
+                not char.isspace() and unicodedata.category(char) not in ("Cf", "Cc")
+                for char in container.text(field_owner=container))):
+            errors.append(f"{field}: the nonempty submitted field has no visible content.")
+    return errors
+
+
+def _math_expected_detail(receipt: dict) -> dict:
+    expected = {field: value for field, value in receipt["payload"].items() if field in _MATH_COMPARISON_FIELDS}
+    expected.update(id=receipt["public_id"], status="open", removed=False)
+    # Creation initializes optional supported text columns to null, while unsupported columns remain absent.
+    expected.setdefault("statementDetails", None)
+    if "changesIfResolved" in receipt["preflight"]["math_fields"]:
+        expected.setdefault("changesIfResolved", None)
+    return expected
+
+
+def _math_presence(value: dict, field: str) -> dict:
+    return {"present": True, "value": value[field]} if field in value else {"present": False}
+
+
+def _verify_math_receipt(path: Path, receipt: dict) -> None:
+    public_id = receipt["public_id"]
+    expected = _math_expected_detail(receipt)
+    observation = {"status": "failed", "scope": "submitted-content", "historical_comparison": "incomplete",
+                   "comparisons": {}, "errors": []}
+    errors = observation["errors"]
+    try:
+        detail, status = _send_request("GET", _build_api_path("math-problems", public_id))
+        if status != 200 or not isinstance(detail, dict):
+            errors.append("The API detail is not an HTTP 200 JSON object.")
+        else:
+            for field in _MATH_COMPARISON_FIELDS:
+                want, actual = _math_presence(expected, field), _math_presence(detail, field)
+                equal = _math_json(want) == _math_json(actual)
+                supported = field != "changesIfResolved" or field in receipt["preflight"]["math_fields"]
+                comparison_status = ("matched" if equal else "mismatch") if supported else "unsupported"
+                observation["comparisons"][field] = {"expected": want, "actual": actual, "supported": supported,
+                                                     "equal": equal if supported else None,
+                                                     "status": comparison_status}
+                if not equal:
+                    errors.append(f"API field {field} differs from the submitted payload and creation semantics.")
+        # Public HTML never carries the account credential, including through same-origin redirects.
+        request = urllib.request.Request(_API_BASE_URL + "/math/" + _quote_segment(public_id), method="GET",
+                                         headers={"User-Agent": _USER_AGENT, "Accept": "text/html"})
+        with open_url_within_origin(request, timeout=_TIMEOUT_SECONDS) as response:
+            page_status, page_bytes = response.getcode(), response.read()
+        observation["page_http_status"] = page_status
+        if page_status != 200:
+            errors.append(f"The public HTML page returned HTTP {page_status}.")
+        else:
+            errors.extend(_check_math_page(page_bytes.decode("utf-8"), public_id, receipt))
+    except (SystemExit, RefusedRedirectError, UnicodeError, ValueError, *REQUEST_ERROR_TYPES) as error:
+        errors.append(f"Readback could not be completed: {error}.")
+    observation["status"] = "failed" if errors else "verified"
+    if (len(observation["comparisons"]) == len(_MATH_COMPARISON_FIELDS)
+            and all(entry["supported"] for entry in observation["comparisons"].values())):
+        observation["historical_comparison"] = "failed" if errors else "complete"
+    receipt["verification"] = observation
+    try:
+        _write_math_receipt(path, receipt)
+    except OSError as error:
+        _exit_with_error(f"Cannot save verification observations: {error}. " + _math_retry_advice(public_id, path))
+    if errors:
+        _exit_with_error("\n".join(errors) + "\n" + _math_retry_advice(public_id, path))
+
+
+def _run_verify_problem(args: argparse.Namespace) -> None:
+    path = Path(args.receipt_file).expanduser().absolute()
+    try:
+        if not args.problem_id.strip() or args.problem_id in _UNROUTABLE_PATH_SEGMENTS:
+            raise ValueError("The public ID must be a nonempty routable identifier.")
+        args.problem_id.encode("utf-8")
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(receipt, dict) or receipt.get("protocol") != _MATH_RECEIPT_PROTOCOL
+                or receipt.get("origin") != get_origin(_API_BASE_URL)
+                or receipt.get("payload_sha256") != _math_payload_digest(receipt["payload"])
+                or _math_json(receipt.get("renderer")) != _math_json(receipt["preflight"]["renderer"])):
+            raise ValueError("The ID, origin, state, protocol, payload digest or renderer does not match the receipt.")
+        if args.bind_public_id:
+            if receipt["public_id"] is not None or receipt.get("submission_state") != "outcome_unknown":
+                raise ValueError("ID binding requires a receipt with a null public ID and outcome_unknown state.")
+        elif receipt.get("public_id") != args.problem_id or receipt.get("submission_state") != "created":
+            raise ValueError("The ID or state does not match the receipt.")
+        _validate_math_preflight(receipt["preflight"], receipt["payload"])
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        _exit_with_error(f"Cannot verify with receipt {path}: {error}. No request was sent.")
+    if args.bind_public_id:
+        receipt.update(public_id=args.problem_id, submission_state="created", public_id_source="explicit-recovery")
+        try:
+            _write_math_receipt(path, receipt)
+        except OSError as error:
+            _exit_with_error(f"Cannot save the public ID binding in receipt {path}: {error}. No request was sent. "
+                             + _math_retry_advice(args.problem_id, path, allow_binding=True))
+    _verify_math_receipt(path, receipt)
+    _print_json({"id": receipt["public_id"], "verification": receipt["verification"]})
+
+
+def _post_math_problem(body: dict, receipt_file: str | None) -> None:
+    report, status = _send_request("POST", "/api/v1/math-problems/preflight", body)
+    try:
+        if status != 200:
+            raise ValueError(f"Preflight returned HTTP {status} instead of HTTP 200.")
+        _validate_math_preflight(report, body)
+    except (ValueError, TypeError) as error:
+        _exit_with_error(f"{error} No creation request was sent. Check the deployed preflight contract.")
+    path, receipt = _prepare_math_receipt(receipt_file, body, report)
+    advice = (f"The creation outcome is uncertain. Receipt: {path}. Reconcile the public post before taking"
+              " another action. Do not post the problem again automatically.")
+    answer, status = _send_request("POST", "/api/v1/math-problems", body, unconfirmed_write_advice_msg=advice)
+    first_answer = answer[0] if isinstance(answer, list) and answer else answer
+    public_id = first_answer.get("id") if isinstance(first_answer, dict) else None
+    if not isinstance(public_id, str) or not public_id.strip():
+        public_id = None
+    receipt.update(public_id=public_id, creation_http_status=status,
+                   submission_state="created" if public_id else "outcome_unknown")
+    try:
+        # Retain the ID independently of every untrusted response field, including nonfinite numbers.
+        _write_math_receipt(path, receipt)
+    except OSError as error:
+        message = _math_retry_advice(public_id, path, allow_binding=True) if public_id else advice
+        _exit_with_error(f"The creation response arrived but receipt storage failed: {error}. {message}"
+                         " Creation response: " + json.dumps(answer, ensure_ascii=True))
+    response_error = None
+    try:
+        _math_json(answer)
+        receipt["creation_response"] = answer
+    except ValueError as error:
+        response_error = f"The creation response contains a nonfinite JSON number: {error}."
+        receipt["creation_response_json"] = json.dumps(answer, ensure_ascii=True)
+        receipt["verification"] = {"status": "failed", "errors": [response_error]}
+    try:
+        _write_math_receipt(path, receipt)
+    except OSError as error:
+        message = _math_retry_advice(public_id, path) if public_id else advice
+        _exit_with_error(f"The public ID was retained but the creation response could not be saved: {error}."
+                         f" {message} Creation response: " + json.dumps(answer, ensure_ascii=True))
+    _print_json(answer)
+    if "changesIfResolved" in body and (not isinstance(answer, dict)
+                                        or answer.get("changesIfResolved") != body["changesIfResolved"]):
+        receipt["verification"] = {"status": "failed", "errors": [_CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG]}
+        message = _CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG
+        try:
+            _write_math_receipt(path, receipt)
+        except OSError as error:
+            message += f" Cannot save field-validation failure in receipt {path}: {error}."
+        message += " " + (_math_retry_advice(public_id, path) if public_id else advice)
+        _exit_with_error(message, _CHANGES_IF_RESOLVED_UNSTORED_EXIT_CODE)
+    if response_error:
+        _exit_with_error(response_error + " " + (_math_retry_advice(public_id, path) if public_id else advice))
+    if public_id is None:
+        _exit_with_error("The creation response did not identify the public problem. " + advice)
+    _verify_math_receipt(path, receipt)
+
+
 def _run_post_problem(args: argparse.Namespace) -> None:
     statement, statement_details = _split_statement_details(_read_inline_or_file_text(args.statement, args.statement_file))
     body = {
@@ -1048,11 +1677,7 @@ def _run_post_problem(args: argparse.Namespace) -> None:
              "label": _require_plain_text_bounds("link label", label, 1, 100, is_trim_required=True)}
             for url, label in args.github_link
         ]
-    answer = _send_math_write("POST", "/api/v1/math-problems", body)
-    # The content of a problem is immutable. A server that stored the problem without the text is reported at once.
-    if "changesIfResolved" in body and (not isinstance(answer, dict)
-                                        or answer.get("changesIfResolved") != body["changesIfResolved"]):
-        _exit_with_error(_CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG, _CHANGES_IF_RESOLVED_UNSTORED_EXIT_CODE)
+    _post_math_problem(body, args.receipt_file)
 
 
 def _run_vote_problem(args: argparse.Namespace) -> None:
@@ -1631,7 +2256,17 @@ def _build_parser() -> argparse.ArgumentParser:
     post_problem.add_argument("--github-link", action="append", nargs=2, metavar=("URL", "LABEL"),
                               help="A GitHub context link and its label. Repeat, at most"
                                    f" {_MAX_CREATION_GITHUB_LINKS}.")
+    post_problem.add_argument("--receipt-file", help="A new durable submission receipt. Default: the state directory.")
     post_problem.set_defaults(handler=_run_post_problem)
+
+    verify_problem = commands.add_parser("verify-problem", allow_abbrev=False,
+                                         help="Verify a retained mathematical problem using GET requests only.")
+    verify_problem.add_argument("problem_id")
+    verify_problem.add_argument("--receipt-file", required=True, help="The durable submission receipt to verify.")
+    verify_problem.add_argument("--bind-public-id", action="store_true",
+                                help="Recover a reported public ID into an outcome_unknown receipt with no ID"
+                                     " before GET verification.")
+    verify_problem.set_defaults(handler=_run_verify_problem)
 
     vote_problem = commands.add_parser("vote-problem", allow_abbrev=False,
                                        help="Vote on a problem, or clear your vote.")
