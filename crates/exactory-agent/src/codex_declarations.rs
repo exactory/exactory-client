@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::{AgentError, AgentResult};
 
 pub const CODEX_INPUT_CONTRACT: &str = "observed-exec-rollout-v1";
+pub const OUTPUT_GUARD_CONTRACT: &str = "provider-output-guard-v1";
 pub const DELIVERED_INSTRUCTIONS_ID: &str = "request.instructions";
 pub const MODEL_LISTING_HEADER: &str =
     "Available model overrides (optional; inherited parent model is preferred):\n";
@@ -24,7 +25,31 @@ pub const CODEX_CLEAN_ENV_KEYS: &[&str] = &[
     "TMPDIR",
     "CODEX_HOME",
 ];
-pub const CLAUDE_CLEAN_ENV_KEYS: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR"];
+pub const CLAUDE_CLEAN_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TMPDIR",
+    "CLAUDE_CONFIG_DIR",
+];
+
+pub const CLAUDE_ISOLATION_FLAGS: &[&str] = &[
+    "-p",
+    "--safe-mode",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "{\"mcpServers\":{}}",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--permission-prompts",
+    "none",
+    "--output-format",
+    "text",
+];
 
 pub const CODEX_EXEC_CONTROLS: &[&str] = &[
     "project_doc_max_bytes=0",
@@ -476,6 +501,11 @@ pub fn find_and_read_rollout(thread_id: &str, codex_home: &Path) -> AgentResult<
         }
         let parsed: Value = serde_json::from_str(line)
             .map_err(|e| AgentError::InvalidResponse(format!("invalid rollout JSON line: {e}")))?;
+        if !parsed.is_object() {
+            return Err(AgentError::InvalidResponse(
+                "rollout JSON line must be an object".into(),
+            ));
+        }
         events.push(parsed);
     }
     Ok(events)
@@ -522,8 +552,7 @@ pub fn inspect_codex_rollout(input: &RolloutCheckInput<'_>) -> RolloutInspection
             }
             Some("turn_context") => {
                 if let Some(want_model) = input.expected_model
-                    && let Some(got_model) = event.pointer("/payload/model").and_then(Value::as_str)
-                    && got_model != want_model
+                    && event.pointer("/payload/model").and_then(Value::as_str) != Some(want_model)
                 {
                     issues.insert("turn_model".to_string());
                 }
@@ -727,34 +756,43 @@ pub fn format_unverified_reasons(
 /// When `output_text` is valid JSON, string leaf values are inspected directly so JSON string quotes do not bypass detection.
 #[must_use]
 pub fn find_unquoted_leaked_emails(output_text: &str, allowed_source_text: &str) -> Vec<String> {
-    let allowed_lower = allowed_source_text.to_ascii_lowercase();
-    let mut found = BTreeSet::new();
-    if let Ok(parsed) = serde_json::from_str::<Value>(output_text.trim()) {
-        collect_emails_from_json(&parsed, &allowed_lower, &mut found);
+    let mut allowed_tokens = BTreeSet::new();
+    if let Ok(parsed_src) = serde_json::from_str::<Value>(allowed_source_text.trim()) {
+        extract_emails_from_json(&parsed_src, &mut allowed_tokens);
     } else {
-        collect_emails_from_str(output_text, &allowed_lower, &mut found);
+        extract_emails_from_str(allowed_source_text, &mut allowed_tokens);
     }
-    found.into_iter().collect()
+    let mut emitted_tokens = BTreeSet::new();
+    if let Ok(parsed_out) = serde_json::from_str::<Value>(output_text.trim()) {
+        extract_emails_from_json(&parsed_out, &mut emitted_tokens);
+    } else {
+        extract_emails_from_str(output_text, &mut emitted_tokens);
+    }
+    emitted_tokens
+        .difference(&allowed_tokens)
+        .cloned()
+        .collect()
 }
 
-fn collect_emails_from_json(value: &Value, allowed_lower: &str, found: &mut BTreeSet<String>) {
+fn extract_emails_from_json(value: &Value, found: &mut BTreeSet<String>) {
     match value {
-        Value::String(text) => collect_emails_from_str(text, allowed_lower, found),
+        Value::String(text) => extract_emails_from_str(text, found),
         Value::Array(items) => {
             for item in items {
-                collect_emails_from_json(item, allowed_lower, found);
+                extract_emails_from_json(item, found);
             }
         }
         Value::Object(map) => {
-            for val in map.values() {
-                collect_emails_from_json(val, allowed_lower, found);
+            for (key, val) in map {
+                extract_emails_from_str(key, found);
+                extract_emails_from_json(val, found);
             }
         }
         _ => {}
     }
 }
 
-fn collect_emails_from_str(text: &str, allowed_lower: &str, found: &mut BTreeSet<String>) {
+fn extract_emails_from_str(text: &str, found: &mut BTreeSet<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     for (at_idx, &b) in bytes.iter().enumerate() {
@@ -772,10 +810,7 @@ fn collect_emails_from_str(text: &str, allowed_lower: &str, found: &mut BTreeSet
         let local = text[left..at_idx].trim_matches('.');
         let domain = text[at_idx + 1..right].trim_matches(|c| c == '.' || c == '-');
         if is_plausible_email(local, domain) {
-            let candidate = format!("{local}@{domain}").to_ascii_lowercase();
-            if !allowed_lower.contains(&candidate) {
-                found.insert(candidate);
-            }
+            found.insert(format!("{local}@{domain}").to_ascii_lowercase());
         }
     }
 }

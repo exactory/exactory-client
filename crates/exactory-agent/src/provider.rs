@@ -1,7 +1,9 @@
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -19,8 +21,8 @@ use tokio::process::Command;
 use tracing::debug;
 
 use crate::codex_declarations::{
-    CLAUDE_CLEAN_ENV_KEYS, CODEX_CLEAN_ENV_KEYS, CODEX_EXEC_CONTROLS, CODEX_INPUT_CONTRACT,
-    RolloutCheckInput, find_and_read_rollout, inspect_codex_rollout,
+    CLAUDE_CLEAN_ENV_KEYS, CLAUDE_ISOLATION_FLAGS, CODEX_CLEAN_ENV_KEYS, CODEX_EXEC_CONTROLS,
+    CODEX_INPUT_CONTRACT, RolloutCheckInput, find_and_read_rollout, inspect_codex_rollout,
 };
 use crate::{AgentError, AgentResult};
 
@@ -612,12 +614,69 @@ impl SubprocessCliProvider {
     }
 }
 
+static CANARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn build_canary_nonce() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let digest = compute_sha256_hex(format!("canary:{}:{nanos}", std::process::id()).as_bytes());
+    let seq = CANARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let digest =
+        compute_sha256_hex(format!("canary:{}:{nanos}:{seq}", std::process::id()).as_bytes());
     format!("EXCLUDED_PROJECT_{}", &digest[..16])
+}
+
+async fn run_subprocess_with_stdin(
+    binary: &str,
+    mut cmd: Command,
+    stdin_bytes: &[u8],
+) -> AgentResult<Output> {
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AgentError::Network(format!("failed to invoke {binary}: {e}")))?;
+    let mut stdin_opt = child.stdin.take();
+    let payload = stdin_bytes.to_vec();
+    let write_fut = async {
+        if let Some(mut stdin) = stdin_opt.take() {
+            if let Err(err) = stdin.write_all(&payload).await
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(AgentError::Network(format!("failed to write stdin: {err}")));
+            }
+            if let Err(err) = stdin.shutdown().await
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(AgentError::Network(format!("failed to close stdin: {err}")));
+            }
+        }
+        Ok(())
+    };
+    let wait_fut = async {
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| AgentError::Network(format!("failed to await {binary}: {e}")))
+    };
+    let (write_res, wait_res) =
+        tokio::time::timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS), async {
+            tokio::join!(write_fut, wait_fut)
+        })
+        .await
+        .map_err(|_| AgentError::Network(format!("{binary} subprocess timed out")))?;
+    let output = wait_res?;
+    if !output.status.success() {
+        let err_text = String::from_utf8_lossy(&output.stderr);
+        return Err(AgentError::ProviderHttp {
+            status: output.status.code().unwrap_or(1) as u16,
+            message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
+        });
+    }
+    write_res?;
+    Ok(output)
 }
 
 fn apply_clean_env(cmd: &mut Command, keys: &[&str]) {
@@ -629,29 +688,48 @@ fn apply_clean_env(cmd: &mut Command, keys: &[&str]) {
     }
 }
 
-fn parse_codex_jsonl_stdout(stdout: &str) -> (Option<String>, Vec<String>, Option<TokenUsage>) {
+struct ParsedCodexStdout {
+    thread_id: Option<String>,
+    messages: Vec<String>,
+    usage: Option<TokenUsage>,
+    usage_count: usize,
+    has_malformed_lines: bool,
+}
+
+fn parse_codex_jsonl_stdout(stdout: &str) -> ParsedCodexStdout {
     let mut thread_ids = Vec::new();
     let mut messages = Vec::new();
     let mut usage = None;
+    let mut usage_count = 0usize;
+    let mut has_malformed_lines = false;
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            has_malformed_lines = true;
             continue;
         };
+        if !event.is_object() {
+            has_malformed_lines = true;
+            continue;
+        }
         match event.get("type").and_then(Value::as_str) {
             Some("thread.started") => {
                 if let Some(id) = event.get("thread_id").and_then(Value::as_str) {
                     thread_ids.push(id.to_string());
+                } else {
+                    has_malformed_lines = true;
                 }
             }
             Some("item.completed") => {
-                if event.pointer("/item/type").and_then(Value::as_str) == Some("agent_message")
-                    && let Some(text) = event.pointer("/item/text").and_then(Value::as_str)
-                {
-                    messages.push(text.to_string());
+                if event.pointer("/item/type").and_then(Value::as_str) == Some("agent_message") {
+                    if let Some(text) = event.pointer("/item/text").and_then(Value::as_str) {
+                        messages.push(text.to_string());
+                    } else {
+                        has_malformed_lines = true;
+                    }
                 }
             }
             Some("turn.completed") => {
@@ -662,17 +740,26 @@ fn parse_codex_jsonl_stdout(stdout: &str) -> (Option<String>, Vec<String>, Optio
                         input_tokens,
                         output_tokens,
                     });
+                    usage_count += 1;
+                } else {
+                    has_malformed_lines = true;
                 }
             }
             _ => {}
         }
     }
-    let unique_thread = if thread_ids.len() == 1 {
+    let thread_id = if thread_ids.len() == 1 {
         thread_ids.into_iter().next()
     } else {
         None
     };
-    (unique_thread, messages, usage)
+    ParsedCodexStdout {
+        thread_id,
+        messages,
+        usage,
+        usage_count,
+        has_malformed_lines,
+    }
 }
 
 fn build_unavailable_context_evidence(excluded_controls: &[String], issue: &str) -> Value {
@@ -749,38 +836,7 @@ impl ModelProvider for SubprocessCliProvider {
                 ));
             }
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AgentError::Network(format!("failed to invoke {}: {e}", self.binary)))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(transcript.as_bytes())
-                .await
-                .map_err(|e| AgentError::Network(format!("failed to write stdin: {e}")))?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|e| AgentError::Network(format!("failed to close stdin: {e}")))?;
-        }
-        let output = tokio::time::timeout(
-            Duration::from_secs(PROVIDER_TIMEOUT_SECS),
-            child.wait_with_output(),
-        )
-        .await
-        .map_err(|_| AgentError::Network(format!("{} subprocess timed out", self.binary)))?
-        .map_err(|e| AgentError::Network(format!("failed to await {}: {e}", self.binary)))?;
-
-        if !output.status.success() {
-            let err_text = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentError::ProviderHttp {
-                status: output.status.code().unwrap_or(1) as u16,
-                message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
-            });
-        }
+        let output = run_subprocess_with_stdin(&self.binary, cmd, transcript.as_bytes()).await?;
 
         Ok(ProviderTurn {
             text: String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -811,9 +867,13 @@ impl ModelProvider for SubprocessCliProvider {
                 fs::write(&instructions_path, system_prompt).map_err(|e| {
                     AgentError::Io(format!("failed to write review instructions: {e}"))
                 })?;
-                let instructions_json =
-                    serde_json::to_string(&instructions_path.display().to_string())
-                        .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
+                let instructions_str = instructions_path.to_str().ok_or_else(|| {
+                    AgentError::InvalidResponse(
+                        "review instructions directory path is not valid UTF-8".into(),
+                    )
+                })?;
+                let instructions_json = serde_json::to_string(instructions_str)
+                    .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
 
                 let mut cmd = Command::new(&self.binary);
                 apply_clean_env(&mut cmd, CODEX_CLEAN_ENV_KEYS);
@@ -848,47 +908,18 @@ impl ModelProvider for SubprocessCliProvider {
                     &format!("model_instructions_file={instructions_json}"),
                     "-",
                 ]);
-                cmd.stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-
-                let mut child = cmd.spawn().map_err(|e| {
-                    AgentError::Network(format!("failed to invoke {}: {e}", self.binary))
-                })?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(user_packet.as_bytes())
-                        .await
-                        .map_err(|e| AgentError::Network(format!("failed to write stdin: {e}")))?;
-                    stdin
-                        .shutdown()
-                        .await
-                        .map_err(|e| AgentError::Network(format!("failed to close stdin: {e}")))?;
-                }
-                let output = tokio::time::timeout(
-                    Duration::from_secs(PROVIDER_TIMEOUT_SECS),
-                    child.wait_with_output(),
-                )
-                .await
-                .map_err(|_| AgentError::Network(format!("{} subprocess timed out", self.binary)))?
-                .map_err(|e| {
-                    AgentError::Network(format!("failed to await {}: {e}", self.binary))
-                })?;
-
-                if !output.status.success() {
-                    let err_text = String::from_utf8_lossy(&output.stderr);
-                    return Err(AgentError::ProviderHttp {
-                        status: output.status.code().unwrap_or(1) as u16,
-                        message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
-                    });
-                }
+                let output =
+                    run_subprocess_with_stdin(&self.binary, cmd, user_packet.as_bytes()).await?;
 
                 let stdout_text = String::from_utf8_lossy(&output.stdout);
-                let (thread_id_opt, messages, usage) = parse_codex_jsonl_stdout(&stdout_text);
+                let parsed = parse_codex_jsonl_stdout(&stdout_text);
+                let is_strictly_completed = !parsed.has_malformed_lines
+                    && parsed.messages.len() == 1
+                    && parsed.usage_count == 1;
                 let mut all_excluded = excluded_controls.to_vec();
                 all_excluded.push(canary);
 
-                let context_evidence = match (thread_id_opt, codex_home) {
+                let mut context_evidence = match (parsed.thread_id, codex_home) {
                     (Some(thread_id), Some(ch_path)) => {
                         match find_and_read_rollout(&thread_id, &ch_path) {
                             Ok(events) => {
@@ -903,7 +934,7 @@ impl ModelProvider for SubprocessCliProvider {
                                     excluded_controls: &all_excluded,
                                 });
                                 let msg_values = Value::Array(
-                                    messages.iter().cloned().map(Value::String).collect(),
+                                    parsed.messages.iter().cloned().map(Value::String).collect(),
                                 );
                                 let expected_out_digest =
                                     compute_canonical_digest(&msg_values).unwrap_or_default();
@@ -931,13 +962,28 @@ impl ModelProvider for SubprocessCliProvider {
                         "input_record_unavailable",
                     ),
                 };
+                if !is_strictly_completed && let Some(obj) = context_evidence.as_object_mut() {
+                    obj.insert("input_verified".into(), Value::Bool(false));
+                    let issues_val = obj
+                        .entry("issues")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = issues_val.as_array_mut()
+                        && !arr.iter().any(|v| v.as_str() == Some("incomplete_turn"))
+                    {
+                        arr.push(Value::String("incomplete_turn".into()));
+                    }
+                }
 
                 Ok(ReviewTurn {
                     turn: ProviderTurn {
-                        text: messages.join("\n").trim().to_string(),
+                        text: parsed.messages.join("\n").trim().to_string(),
                         tool_calls: Vec::new(),
-                        usage,
-                        stop_reason: "completed".into(),
+                        usage: parsed.usage,
+                        stop_reason: if is_strictly_completed {
+                            "completed".into()
+                        } else {
+                            "incomplete".into()
+                        },
                     },
                     context_evidence: Some(context_evidence),
                 })
@@ -947,48 +993,10 @@ impl ModelProvider for SubprocessCliProvider {
                 let mut cmd = Command::new(&self.binary);
                 apply_clean_env(&mut cmd, CLAUDE_CLEAN_ENV_KEYS);
                 cmd.current_dir(work_dir.path())
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .args([
-                        "-p",
-                        "--model",
-                        &self.model,
-                        "--output-format",
-                        "text",
-                        "--no-session-persistence",
-                        "--tools",
-                        "",
-                    ]);
-                let mut child = cmd.spawn().map_err(|e| {
-                    AgentError::Network(format!("failed to invoke {}: {e}", self.binary))
-                })?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(transcript.as_bytes())
-                        .await
-                        .map_err(|e| AgentError::Network(format!("failed to write stdin: {e}")))?;
-                    stdin
-                        .shutdown()
-                        .await
-                        .map_err(|e| AgentError::Network(format!("failed to close stdin: {e}")))?;
-                }
-                let output = tokio::time::timeout(
-                    Duration::from_secs(PROVIDER_TIMEOUT_SECS),
-                    child.wait_with_output(),
-                )
-                .await
-                .map_err(|_| AgentError::Network(format!("{} subprocess timed out", self.binary)))?
-                .map_err(|e| {
-                    AgentError::Network(format!("failed to await {}: {e}", self.binary))
-                })?;
-                if !output.status.success() {
-                    let err_text = String::from_utf8_lossy(&output.stderr);
-                    return Err(AgentError::ProviderHttp {
-                        status: output.status.code().unwrap_or(1) as u16,
-                        message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
-                    });
-                }
+                    .args(CLAUDE_ISOLATION_FLAGS)
+                    .args(["--model", &self.model]);
+                let output =
+                    run_subprocess_with_stdin(&self.binary, cmd, transcript.as_bytes()).await?;
                 Ok(ReviewTurn {
                     turn: ProviderTurn {
                         text: String::from_utf8_lossy(&output.stdout).trim().to_string(),

@@ -171,6 +171,26 @@ fn detects_leaked_emails_in_json_and_plain_text_while_allowing_source_emails() {
         find_unquoted_leaked_emails(leaked_json, source),
         vec!["private.user@example.org".to_string()]
     );
+    // Leaked email placed in a JSON object key must be caught.
+    assert_eq!(
+        find_unquoted_leaked_emails(r#"{"key.leak@example.org": "ok"}"#, source),
+        vec!["key.leak@example.org".to_string()]
+    );
+    // Token boundaries: alice.bob@example.org must not mask bob@example.org.
+    assert_eq!(
+        find_unquoted_leaked_emails(
+            "bob@example.org",
+            "alice.bob@example.org user@example.org.au"
+        ),
+        vec!["bob@example.org".to_string()]
+    );
+    assert_eq!(
+        find_unquoted_leaked_emails(
+            "user@example.org",
+            "alice.bob@example.org user@example.org.au"
+        ),
+        vec!["user@example.org".to_string()]
+    );
 }
 
 #[cfg(unix)]
@@ -346,5 +366,39 @@ async fn unverified_context_evidence_withholds_route_verification_credit()
     let snap = store.load_snapshot()?;
     let state = exactory_core::review::assess_route_state(&snap, "rt-codex")?;
     assert_eq!(state["context_status"], "unverified", "probe={recorded}");
+
+    // Omitting or supplying malformed context_evidence on codex_cli_v1 must also fail closed.
+    for (idx, extra) in [
+        json!({}),
+        json!({"context_evidence": {}}),
+        json!({"context_evidence": {"input_verified": "true"}}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut p = json!({
+            "id": format!("pr-mal-{idx}"),
+            "route_id": "rt-codex",
+            "status": "completed",
+            "allowed_control": "allow-1",
+            "evidence_control": "evid-1",
+            "excluded_sources_checked": exactory_core::review::EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "observed_text": "allow-1 evid-1",
+            "request": {"tools": [], "store": false, "previous_response_id": null},
+        });
+        if let (Some(dst), Some(src)) = (p.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let rev = store.load_snapshot()?.revision;
+        exactory_core::review::record_route_probe(dir.path(), p, rev, &format!("req-mal-{idx}"))?;
+        let st = exactory_core::review::assess_route_state(&store.load_snapshot()?, "rt-codex")?;
+        assert_eq!(
+            st["context_status"], "unverified",
+            "case {idx} must fail closed"
+        );
+    }
     Ok(())
 }

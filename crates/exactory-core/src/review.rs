@@ -390,7 +390,18 @@ pub fn register_review_route(
     )
 }
 
-fn classify_probe_status(probe: &Value, route_digest: &str) -> &'static str {
+fn is_context_evidence_verified(record: &Value, route_adapter: Option<&str>) -> bool {
+    match record.get("context_evidence") {
+        Some(evidence) => evidence.get("input_verified") == Some(&Value::Bool(true)),
+        None => route_adapter != Some("codex_cli_v1"),
+    }
+}
+
+fn classify_probe_status(
+    probe: &Value,
+    route_digest: &str,
+    route_adapter: Option<&str>,
+) -> &'static str {
     let excluded_controls = probe
         .get("excluded_controls")
         .and_then(Value::as_array)
@@ -447,10 +458,7 @@ fn classify_probe_status(probe: &Value, route_digest: &str) -> &'static str {
         .is_some_and(Vec::is_empty);
     let store_false = req.get("store").and_then(Value::as_bool) == Some(false);
     let no_prev = req.get("previous_response_id").is_none_or(Value::is_null);
-    let context_ok = probe
-        .pointer("/context_evidence/input_verified")
-        .and_then(Value::as_bool)
-        != Some(false);
+    let context_ok = is_context_evidence_verified(probe, route_adapter);
     if tools_empty && store_false && no_prev && context_ok {
         "verified_for_route"
     } else {
@@ -504,6 +512,10 @@ pub fn record_route_probe(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let route_adapter = route
+                .get("adapter")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             check_and_admit_call_budget(tx, "review.route_probe", &id)?;
 
             let request_digest =
@@ -517,8 +529,11 @@ pub fn record_route_probe(
                 Value::String(CLI_VERSION_STR.into()),
             );
             probe_rec.insert("recorded_revision".into(), json!(rev));
-            let classification =
-                classify_probe_status(&Value::Object(probe_rec.clone()), &route_digest);
+            let classification = classify_probe_status(
+                &Value::Object(probe_rec.clone()),
+                &route_digest,
+                route_adapter.as_deref(),
+            );
             probe_rec.insert(
                 "context_status".into(),
                 Value::String(classification.into()),
@@ -556,6 +571,7 @@ fn evaluate_route_state_from_maps(
         .get("route_digest")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let route_adapter = route.get("adapter").and_then(Value::as_str);
 
     let mut retired_at_rev: Option<u64> = None;
     for ev in context_events.values() {
@@ -590,7 +606,7 @@ fn evaluate_route_state_from_maps(
     let chosen = match route_probes.last().copied() {
         None => None,
         Some(latest) => {
-            let latest_status = classify_probe_status(latest, route_digest);
+            let latest_status = classify_probe_status(latest, route_digest, route_adapter);
             let latest_blank = latest
                 .get("observed_text")
                 .and_then(Value::as_str)
@@ -614,7 +630,9 @@ fn evaluate_route_state_from_maps(
         }
     };
 
-    let status = chosen.map_or("unverified", |p| classify_probe_status(p, route_digest));
+    let status = chosen.map_or("unverified", |p| {
+        classify_probe_status(p, route_digest, route_adapter)
+    });
     Ok(json!({
         "route_id": route_id,
         "route_digest": route_digest,
@@ -1058,6 +1076,7 @@ fn find_active_stop<'a>(
 }
 
 fn compute_assignment_attempts(
+    routes: &BTreeMap<String, Value>,
     attempts: &BTreeMap<String, Value>,
     refusals: &BTreeMap<String, Value>,
     assignment_id: &str,
@@ -1065,12 +1084,16 @@ fn compute_assignment_attempts(
     let mut completed: Vec<Value> = attempts
         .values()
         .filter(|a| {
+            let route_adapter = a
+                .get("route_id")
+                .and_then(Value::as_str)
+                .and_then(|rid| routes.get(rid))
+                .and_then(|r| r.get("adapter"))
+                .and_then(Value::as_str);
             a.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
                 && a.get("origin").and_then(Value::as_str) == Some("instrumented")
                 && a.get("status").and_then(Value::as_str) == Some("completed")
-                && a.pointer("/context_evidence/input_verified")
-                    .and_then(Value::as_bool)
-                    != Some(false)
+                && is_context_evidence_verified(a, route_adapter)
         })
         .cloned()
         .collect();
@@ -1161,8 +1184,9 @@ pub fn record_review_run(
                 )));
             }
             let route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
+            let routes = tx.list_kind("review_route");
             let route_state = evaluate_route_state_from_maps(
-                &tx.list_kind("review_route"),
+                &routes,
                 &tx.list_kind("review_route_probe"),
                 &tx.list_kind("review_context_event"),
                 route_id,
@@ -1189,7 +1213,7 @@ pub fn record_review_run(
                 )));
             }
             let (accepted, refused) =
-                compute_assignment_attempts(&attempts, &refusals, &assignment_id);
+                compute_assignment_attempts(&routes, &attempts, &refusals, &assignment_id);
             if !accepted.is_empty() {
                 return Err(CoreError::Validation(format!(
                     "review_resampling_forbidden: assignment '{assignment_id}' already has a completed attempt"
@@ -1382,8 +1406,9 @@ pub fn record_output_correction(
                     "unknown review_assignment '{assignment_id}'"
                 )));
             }
+            let routes = tx.list_kind("review_route");
             let route_state = evaluate_route_state_from_maps(
-                &tx.list_kind("review_route"),
+                &routes,
                 &tx.list_kind("review_route_probe"),
                 &tx.list_kind("review_context_event"),
                 &route_id,
@@ -1397,6 +1422,7 @@ pub fn record_output_correction(
                 )));
             }
             let (accepted, refused) = compute_assignment_attempts(
+                &routes,
                 &tx.list_kind("review_attempt"),
                 &tx.list_kind("review_output_refusal"),
                 &assignment_id,
@@ -1511,9 +1537,11 @@ pub fn assess_assignment_state(snapshot: &StoreSnapshot, assignment_id: &str) ->
         }
     }
 
+    let routes = snapshot.list_kind("review_route");
     let attempts = snapshot.list_kind("review_attempt");
     let refusals = snapshot.list_kind("review_output_refusal");
-    let (accepted, refused) = compute_assignment_attempts(&attempts, &refusals, assignment_id);
+    let (accepted, refused) =
+        compute_assignment_attempts(&routes, &attempts, &refusals, assignment_id);
     let refused_ids: Vec<String> = refused
         .iter()
         .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))

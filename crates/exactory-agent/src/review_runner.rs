@@ -9,7 +9,7 @@ use exactory_core::store::ResearchStore;
 use serde_json::{Map, Value, json};
 
 use crate::codex_declarations::{
-    CODEX_INPUT_CONTRACT, find_unquoted_leaked_emails, format_unverified_reasons,
+    OUTPUT_GUARD_CONTRACT, find_unquoted_leaked_emails, format_unverified_reasons,
 };
 use crate::provider::ModelProvider;
 use crate::{AgentError, AgentResult};
@@ -29,6 +29,7 @@ fn merge_email_leak_guard(
     mut context_evidence: Option<Value>,
     output_text: &str,
     allowed_source_text: &str,
+    is_completed: bool,
     has_excluded_control: bool,
     has_control_mismatch: bool,
 ) -> (Option<Value>, Option<Vec<String>>) {
@@ -36,7 +37,7 @@ fn merge_email_leak_guard(
     if !leaked_emails.is_empty() {
         let mut ev = context_evidence.unwrap_or_else(|| {
             json!({
-                "input_contract": CODEX_INPUT_CONTRACT,
+                "input_contract": OUTPUT_GUARD_CONTRACT,
                 "input_verified": false,
                 "issues": [],
             })
@@ -59,7 +60,8 @@ fn merge_email_leak_guard(
     }
 
     let reasons = context_evidence.as_ref().map(|ev| {
-        if ev.get("input_verified").and_then(Value::as_bool) == Some(true)
+        if is_completed
+            && ev.get("input_verified").and_then(Value::as_bool) == Some(true)
             && !has_excluded_control
             && !has_control_mismatch
         {
@@ -75,7 +77,12 @@ fn merge_email_leak_guard(
                     .collect()
             })
             .unwrap_or_default();
-        format_unverified_reasons(true, &issues, has_excluded_control, has_control_mismatch)
+        format_unverified_reasons(
+            is_completed,
+            &issues,
+            has_excluded_control,
+            has_control_mismatch,
+        )
     });
 
     (context_evidence, reasons)
@@ -118,11 +125,13 @@ pub async fn probe_review_route_live(
                 .map(|_| Value::String(src.clone()))
         })
         .collect();
+    let is_completed = turn.stop_reason == "completed";
     let has_control_mismatch = !turn.text.contains(&allowed) || !turn.text.contains(&evidence);
     let (context_evidence, unverified_reasons) = merge_email_leak_guard(
         review_turn.context_evidence,
         &turn.text,
         &user_prompt,
+        is_completed,
         !leaked.is_empty(),
         has_control_mismatch,
     );
@@ -130,7 +139,7 @@ pub async fn probe_review_route_live(
     let mut payload = json!({
         "id": probe_id,
         "route_id": route_id,
-        "status": "completed",
+        "status": if is_completed { "completed" } else { "incomplete" },
         "allowed_control": allowed,
         "evidence_control": evidence,
         "excluded_tokens": Value::Object(excluded_tokens),
@@ -184,10 +193,12 @@ pub async fn run_review_assignment_live(
         .await?;
     let turn = review_turn.turn;
 
+    let is_completed = turn.stop_reason == "completed";
     let (context_evidence, unverified_reasons) = merge_email_leak_guard(
         review_turn.context_evidence,
         &turn.text,
         &packet_text,
+        is_completed,
         false,
         false,
     );
@@ -205,7 +216,7 @@ pub async fn run_review_assignment_live(
     let mut payload = json!({
         "id": invocation_id,
         "assignment_id": assignment_id,
-        "status": "completed",
+        "status": if is_completed { "completed" } else { "incomplete" },
         "output": output_ref,
         "usage": turn.usage.map(|u| json!({
             "input_tokens": u.input_tokens,
