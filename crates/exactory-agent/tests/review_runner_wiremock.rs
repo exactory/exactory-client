@@ -114,3 +114,51 @@ async fn probes_route_and_executes_blind_review_with_zero_tools()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn persists_failed_probe_record_on_provider_over_limit_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(413).set_body_string("maximum context length exceeded"))
+        .mount(&server)
+        .await;
+
+    let provider = OpenAiProvider::build(
+        server.uri(),
+        "gpt-6-astra".to_string(),
+        SecretString::new("sk_test_only"),
+    )?;
+    let ws = tempdir()?;
+    let store = ResearchStore::open(ws.path(), true)?;
+    let rt = register_review_route(
+        ws.path(),
+        json!({
+            "id": "rt-fail",
+            "adapter": "openai_responses_v1",
+            "model": provider.model_name(),
+            "endpoint": format!("{}/v1/responses", server.uri()),
+            "configuration": {}
+        }),
+        0,
+        "req-rt-fail",
+    )?;
+    let rev = rt["revision"].as_u64().ok_or("no rev")?;
+
+    let err = probe_review_route_live(ws.path(), &provider, "rt-fail", "p-fail", rev, "req-p-fail")
+        .await
+        .err()
+        .ok_or("expected provider error")?;
+    assert!(err.to_string().contains("413"));
+
+    let snap = store.load_snapshot()?;
+    let probe = snap
+        .get_record("review_route_probe", "p-fail")
+        .ok_or("expected persisted failed probe record")?;
+    assert_eq!(probe["status"], "failed");
+    assert_eq!(probe["capacity_credit"], 0);
+    assert_eq!(probe["send_count"], 1);
+    assert_eq!(probe["transport_error"]["kind"], "input_over_limit");
+    Ok(())
+}

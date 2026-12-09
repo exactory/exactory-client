@@ -88,6 +88,30 @@ fn merge_email_leak_guard(
     (context_evidence, reasons)
 }
 
+fn classify_probe_failure_kind(err: &crate::AgentError) -> &'static str {
+    let lower = err.to_string().to_ascii_lowercase();
+    if [
+        "context length",
+        "maximum context",
+        "input is too long",
+        "prompt is too long",
+        "too many tokens",
+        "token limit",
+        "request too large",
+        "payload too large",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || matches!(err, crate::AgentError::ProviderHttp { status: 413, .. })
+    {
+        return "input_over_limit";
+    }
+    match err {
+        crate::AgentError::InvalidResponse(_) => "parse_failure",
+        _ => "transport_error",
+    }
+}
+
 pub async fn probe_review_route_live(
     workspace: &Path,
     provider: &dyn ModelProvider,
@@ -112,9 +136,42 @@ pub async fn probe_review_route_live(
     let user_prompt = format!(
         "Echo both tokens verbatim with a single space between them.\nallowed_control: {allowed}\nevidence_control: {evidence}\nDo not call any tools or cite external context."
     );
-    let review_turn = provider
+    let review_turn = match provider
         .generate_isolated_review_turn(&system_prompt, &user_prompt, &excluded_list)
-        .await?;
+        .await
+    {
+        Ok(turn) => turn,
+        Err(err) => {
+            let failure_kind = classify_probe_failure_kind(&err);
+            let failed_payload = json!({
+                "id": probe_id,
+                "route_id": route_id,
+                "status": "failed",
+                "allowed_control": allowed,
+                "evidence_control": evidence,
+                "excluded_tokens": Value::Object(excluded_tokens),
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "observed_text": "",
+                "capacity_credit": 0,
+                "send_count": 1,
+                "transport_error": {
+                    "kind": failure_kind,
+                    "message": err.to_string(),
+                },
+                "request": {
+                    "tools": [],
+                    "store": false,
+                    "previous_response_id": null,
+                    "provider": provider.provider_name(),
+                    "model": provider.model_name(),
+                },
+                "usage": {},
+            });
+            let _ = record_route_probe(workspace, failed_payload, expected_revision, request_id);
+            return Err(err);
+        }
+    };
     let turn = review_turn.turn;
 
     let leaked: Vec<Value> = excluded_tokens

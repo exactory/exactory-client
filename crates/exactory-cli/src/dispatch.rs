@@ -7,8 +7,8 @@ use exactory_agent::review_runner::{probe_review_route_live, run_review_assignme
 use exactory_agent::session::AgentSession;
 use exactory_agent::tools::WorkspaceToolbox;
 use exactory_core::acquisition::{
-    CollectCohortOptions, FulltextOrigin, ResumeCohortOptions, acquire_work, collect_cohort,
-    import_fulltext_file, read_collection_status, resume_cohort,
+    CollectCohortOptions, FulltextImportOptions, FulltextOrigin, ResumeCohortOptions, acquire_work,
+    collect_cohort, import_fulltext_file_with_options, read_collection_status, resume_cohort,
 };
 use exactory_core::assets::{
     compute_constitution_sha256, extract_skill_description, find_embedded_skill,
@@ -59,12 +59,12 @@ use exactory_core::openness::{export_openness_packet, record_problem_openness};
 use exactory_core::package::build_deposit_package;
 use exactory_core::problem::{
     add_problem_area, assess_problem_post_readiness, carry_problem_objections,
-    export_problem_bundle, init_problem_workspace, record_form_outcome, record_forming_call,
-    record_problem_assessment, record_problem_attempt, record_problem_candidate,
-    record_problem_candidate_transfer, record_problem_decision, record_problem_post_external,
-    record_problem_post_fact, record_problem_posted, record_problem_report,
-    record_problem_search_step, record_problem_slate, record_problem_statement,
-    record_problem_value,
+    export_problem_bundle_with_kind, init_problem_workspace, preview_problem_value,
+    record_form_outcome, record_forming_call, record_problem_assessment, record_problem_attempt,
+    record_problem_candidate, record_problem_candidate_transfer, record_problem_decision,
+    record_problem_post_external, record_problem_post_fact, record_problem_posted,
+    record_problem_report, record_problem_search_step, record_problem_slate,
+    record_problem_statement, record_problem_value,
 };
 use exactory_core::research::{
     check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
@@ -1167,13 +1167,18 @@ async fn dispatch_research(
                 obtained_at: args.obtained_at,
                 statement: args.statement,
             };
-            let out = import_fulltext_file(
+            let out = import_fulltext_file_with_options(
                 &ws,
                 &args.identifier,
                 &args.file,
                 &origin,
                 &args.request_id,
                 rev,
+                FulltextImportOptions {
+                    check_only: args.check,
+                    ocr: args.ocr,
+                    visual_inspection_required: args.visual_inspection_required,
+                },
             )?;
             print_json(&out)?;
             Ok(EXIT_CODE_OK)
@@ -1667,7 +1672,15 @@ fn dispatch_problem(
             )?)?;
             Ok(EXIT_CODE_OK)
         }
-        ProblemCommand::Value(args) => run_mut(args, record_problem_value),
+        ProblemCommand::Value { mutation, check } => {
+            if check {
+                let payload = read_json_payload_file(&mutation.file)?;
+                print_json(&preview_problem_value(&ws, &payload)?)?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                run_mut(mutation, record_problem_value)
+            }
+        }
         ProblemCommand::Assessment(args) => run_mut(args, record_problem_assessment),
         ProblemCommand::Decision(args) => run_mut(args, record_problem_decision),
         ProblemCommand::Posted(args) => run_mut(args, record_problem_posted),
@@ -1686,8 +1699,12 @@ fn dispatch_problem(
                 },
             )
         }
-        ProblemCommand::Export { destination } => {
-            print_json(&export_problem_bundle(&ws, destination.as_deref())?)?;
+        ProblemCommand::Export { destination, kind } => {
+            print_json(&export_problem_bundle_with_kind(
+                &ws,
+                destination.as_deref(),
+                &kind,
+            )?)?;
             Ok(EXIT_CODE_OK)
         }
     }

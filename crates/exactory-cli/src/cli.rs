@@ -800,6 +800,15 @@ pub struct ResearchImportFulltextArgs {
     pub request_id: String,
     #[arg(long)]
     pub expected_revision: Option<u64>,
+    /// Validate the local file without mutating the store
+    #[arg(long)]
+    pub check: bool,
+    /// Record that OCR extraction was used or requested
+    #[arg(long)]
+    pub ocr: bool,
+    /// Record that visual inspection of the supplied file is required
+    #[arg(long)]
+    pub visual_inspection_required: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1062,7 +1071,13 @@ pub enum ProblemCommand {
         accept_gaps: bool,
     },
     /// Record a v2 structured problem value case (accounts_version = 2)
-    Value(ResearchJsonMutationArgs),
+    Value {
+        #[command(flatten)]
+        mutation: ResearchJsonMutationArgs,
+        /// Preview validation and forming evidence without mutating the store
+        #[arg(long)]
+        check: bool,
+    },
     /// Record a 13-item rubric self-assessment
     Assessment(ResearchJsonMutationArgs),
     /// Record a post, revise, or withdraw decision
@@ -1083,6 +1098,9 @@ pub enum ProblemCommand {
     Export {
         #[arg(long)]
         destination: Option<PathBuf>,
+        /// Export bundle kind ('problem' or 'problem-override')
+        #[arg(long, default_value = "problem")]
+        kind: String,
     },
 }
 
