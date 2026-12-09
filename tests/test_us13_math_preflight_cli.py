@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shlex
 import stat
 import tempfile
 import unittest
@@ -75,6 +76,7 @@ def public_html(body, public_id=PUBLIC_ID):
         if not entry["present"]:
             continue
         page.append(f'<section data-math-field="{field}">')
+        page.append(html.escape(re.sub(r"\$\$[^$]+\$\$|\$[^$\n]+\$", "", body[field])))
         for formula in entry["formulas"]:
             if formula["display"]:
                 page.append('<span class="katex-display">')
@@ -86,6 +88,14 @@ def public_html(body, public_id=PUBLIC_ID):
                 page.append('</span>')
         page.append('</section>')
     return ''.join(page) + '</main>'
+
+
+def page_with_attribute(page, target, attribute):
+    if attribute.startswith('class="') and 'class="' in target:
+        replacement = target[:-1] + " " + attribute[len('class="'):]
+    else:
+        replacement = target + " " + attribute + " "
+    return page.replace(target, replacement, 1)
 
 
 class _FakeResponse(io.BytesIO):
@@ -317,6 +327,52 @@ class TestMathPreflightCli(unittest.TestCase):
             self.run_cli(self.argv(), 1)
         self.assertEqual(self.creation_count(), 0)
 
+    def test_new_receipt_ancestors_are_all_durable_before_creation(self):
+        fsync = self.cli.os.fsync
+        for use_default in (False, True):
+            with self.subTest(use_default=use_default):
+                self.receipt = self.root / "new" / "nested" / "receipts" / "receipt.json"
+                parent = (self.root / "state" / "exactory" / "math-posts" if use_default
+                          else self.receipt.parent)
+                directories = [parent, parent.parent, parent.parent.parent, self.root]
+                synced = set()
+
+                def sync(descriptor):
+                    info = os.fstat(descriptor)
+                    if stat.S_ISDIR(info.st_mode):
+                        synced.add((info.st_dev, info.st_ino))
+                    return fsync(descriptor)
+
+                def answer(request, timeout=None):
+                    if request.get_method() == "POST" and request.full_url.endswith("/math-problems"):
+                        for directory in directories:
+                            info = directory.stat()
+                            self.assertIn((info.st_dev, info.st_ino), synced, str(directory))
+                        for directory in directories[:-1]:
+                            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                    return self.answer(request, timeout)
+
+                with patch.object(self.cli.os, "fsync", side_effect=sync), patch.object(
+                        self.cli, "open_url_within_origin", answer):
+                    self.run_cli(self.argv(receipt=not use_default))
+
+    def test_ancestor_sync_failure_prevents_creation(self):
+        self.receipt = self.root / "new" / "nested" / "receipt.json"
+        fsync = self.cli.os.fsync
+        existing = self.root.stat()
+
+        def sync(descriptor):
+            info = os.fstat(descriptor)
+            if (info.st_dev, info.st_ino) == (existing.st_dev, existing.st_ino):
+                raise OSError("ancestor sync failed")
+            return fsync(descriptor)
+
+        with patch.object(self.cli.os, "fsync", side_effect=sync):
+            _, err = self.run_cli(self.argv(), 1)
+        self.assertIn("ancestor sync failed", err)
+        self.assertIn("No creation request was sent", err)
+        self.assertEqual(self.creation_count(), 0)
+
     def test_receipt_failure_after_creation_reports_id_and_prohibits_reposting(self):
         replace = self.cli.os.replace
         def fail_id_update(source, destination):
@@ -328,6 +384,113 @@ class TestMathPreflightCli(unittest.TestCase):
         self.assertIn(PUBLIC_ID, err)
         self.assertIn("Do not post", err)
         self.assertIn("verify-problem", err)
+        self.assertEqual(self.creation_count(), 1)
+
+    def test_first_id_write_failure_advertises_durable_get_only_binding(self):
+        self.receipt = self.root / "receipt with spaces.json"
+        replace = self.cli.os.replace
+
+        def fail_id_update(source, destination):
+            if json.loads(Path(source).read_text()).get("public_id"):
+                raise OSError("ID storage failed")
+            return replace(source, destination)
+
+        with patch.object(self.cli.os, "replace", side_effect=fail_id_update):
+            _, err = self.run_cli(self.argv(), 1)
+        saved = json.loads(self.receipt.read_text())
+        self.assertIsNone(saved["public_id"])
+        self.assertEqual(saved["submission_state"], "outcome_unknown")
+        command = ("exactory verify-problem " + PUBLIC_ID + " --receipt-file " +
+                   shlex.quote(str(self.receipt)) + " --bind-public-id")
+        self.assertIn(command, err)
+        start = len(self.sent)
+        self.retry(1)
+        self.assertEqual(len(self.sent), start)
+        argv = shlex.split(command)[1:]
+        with patch.object(self.cli.os, "replace", side_effect=OSError("binding storage failed")):
+            _, err = self.run_cli(argv, 1)
+        self.assertIn("binding storage failed", err)
+        self.assertEqual(json.loads(self.receipt.read_text()), saved)
+        self.assertEqual(len(self.sent), start)
+
+        events = []
+        fsync = self.cli.os.fsync
+
+        def sync(descriptor):
+            events.append("directory" if stat.S_ISDIR(os.fstat(descriptor).st_mode) else "file")
+            return fsync(descriptor)
+
+        def answer(request, timeout=None):
+            self.assertEqual(request.get_method(), "GET")
+            bound = json.loads(self.receipt.read_text())
+            self.assertEqual(bound["public_id"], PUBLIC_ID)
+            self.assertEqual(bound["submission_state"], "created")
+            self.assertIsNone(bound["creation_response"])
+            self.assertEqual(events[-2:], ["file", "directory"])
+            return self.answer(request, timeout)
+
+        with patch.object(self.cli.os, "fsync", side_effect=sync), patch.object(
+                self.cli, "open_url_within_origin", answer):
+            self.run_cli(argv)
+        self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"], "verified")
+        start = len(self.sent)
+        self.run_cli(argv, 1)
+        self.retry(1, "another-id")
+        self.assertEqual(len(self.sent), start)
+        self.retry()
+        self.assertEqual(self.creation_count(), 1)
+
+    def test_public_id_binding_rejects_ineligible_or_invalid_receipts_without_requests(self):
+        self.run_cli(self.argv())
+        original = json.loads(self.receipt.read_text())
+        mutations = [{"public_id": PUBLIC_ID, "submission_state": "created"},
+                     {"public_id": "another-id", "submission_state": "outcome_unknown"},
+                     {"public_id": None, "submission_state": "created"},
+                     {"public_id": None, "submission_state": "rejected"},
+                     {"public_id": None, "submission_state": "outcome_unknown", "origin": "https://elsewhere.test"},
+                     {"public_id": None, "submission_state": "outcome_unknown", "payload_sha256": "wrong"},
+                     {"public_id": None, "submission_state": "outcome_unknown", "renderer": {}}]
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                saved = dict(original, **mutation)
+                self.receipt.write_text(json.dumps(saved))
+                start = len(self.sent)
+                _, err = self.run_cli(["verify-problem", PUBLIC_ID, "--receipt-file", str(self.receipt),
+                                       "--bind-public-id"], 1)
+                self.assertIn("No request was sent", err)
+                self.assertEqual(len(self.sent), start)
+                self.assertEqual(json.loads(self.receipt.read_text()), saved)
+
+    def test_public_id_binding_rejects_unroutable_ids_before_changing_receipt(self):
+        self.run_cli(self.argv())
+        saved = json.loads(self.receipt.read_text())
+        saved.update(public_id=None, submission_state="outcome_unknown", creation_response=None)
+        self.receipt.write_text(json.dumps(saved))
+        for public_id in ("", ".", "..", " \t", "\ud800"):
+            with self.subTest(public_id=repr(public_id)):
+                self.receipt.write_text(json.dumps(saved))
+                start = len(self.sent)
+                self.run_cli(["verify-problem", public_id, "--receipt-file", str(self.receipt),
+                              "--bind-public-id"], 1)
+                self.assertEqual(len(self.sent), start)
+                self.assertEqual(json.loads(self.receipt.read_text()), saved)
+
+    def test_defensive_field_failure_is_saved_with_default_receipt_and_retry_advice(self):
+        out, err = self.run_cli(self.argv("--changes-if-resolved", "x" * 100, receipt=False), 4)
+        self.assertEqual(json.loads(out), self.creation)
+        self.assertIn(self.cli._CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG, err)
+        receipts = list((self.root / "state" / "exactory" / "math-posts").glob("*.json"))
+        self.assertEqual(len(receipts), 1)
+        self.receipt = receipts[0]
+        saved = json.loads(self.receipt.read_text())
+        self.assertEqual(saved["public_id"], PUBLIC_ID)
+        self.assertEqual(saved["verification"]["status"], "failed")
+        self.assertIn(self.cli._CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG, saved["verification"]["errors"])
+        command = "exactory verify-problem " + PUBLIC_ID + " --receipt-file " + shlex.quote(str(self.receipt))
+        self.assertIn(command, err)
+        self.assertIn("Do not post", err)
+        self.assertTrue(all(request.get_method() == "POST" for request in self.sent))
+        self.retry()
         self.assertEqual(self.creation_count(), 1)
 
     def test_receipt_is_durable_before_stdout_even_when_output_pipe_breaks(self):
@@ -392,6 +555,65 @@ class TestMathPreflightCli(unittest.TestCase):
             self.html_change = lambda page: page.replace(
                 '<span class="katex-html" aria-hidden="true">rendered</span>', presentation)
             self.retry(1)
+
+    def test_css_hidden_identity_field_and_formula_ancestors_are_unverifiable(self):
+        self.run_cli(self.argv())
+        attributes = ['style="opacity:0"', 'style="opacity: 0.0 !important"',
+                      'style="color:red; opacity:0.000;"', 'style="opacity:.0"',
+                      'style="opacity:0%"', 'style="opacity:-0.00e+2%"']
+        attributes += ['class="' + name + '"' for name in
+                       ("hidden", "sr-only", "visually-hidden", "invisible", "d-none", "display-none", "opacity-0")]
+        targets = ('<main ', '<section data-math-field="motivation"', '<span class="katex-display"')
+        for attribute in attributes:
+            for target in targets:
+                with self.subTest(attribute=attribute, target=target):
+                    self.html_change = lambda page: ('<div ' + attribute + '>' + page + '</div>'
+                        if target == '<main ' else page_with_attribute(page, target, attribute))
+                    self.retry(1)
+                    self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"], "failed")
+        self.assertEqual(self.creation_count(), 1)
+
+    def test_nonzero_opacity_and_unrelated_classes_remain_visible(self):
+        self.run_cli(self.argv())
+        for opacity in ("0.5", "0.01", ".25", "1", "0.5%", ".1%", "0.5e-1"):
+            with self.subTest(opacity=opacity):
+                self.html_change = lambda page: page.replace(
+                    '<main ', '<main class="not-hidden invisible-label" style="opacity:' + opacity + '" ', 1)
+                self.retry()
+
+    def test_stylesheet_hiding_rules_are_reported_as_unverifiable(self):
+        self.run_cli(self.argv())
+        for target in ('<main ', '<section data-math-field="motivation"', '<span class="katex-display"'):
+            for rule in ("display: none", "visibility: hidden", "opacity: 0", "opacity: 0.00 !important",
+                         "opacity:.0", "opacity:0%", "opacity:-0.00e+2%"):
+                with self.subTest(target=target, rule=rule):
+                    self.html_change = lambda page: ('<style>.concealed {' + rule + '}</style>' +
+                        page_with_attribute(page, target, 'class="concealed"'))
+                    _, err = self.retry(1)
+                    self.assertIn("visibility cannot be verified", err)
+
+    def test_nonempty_fields_require_visible_content_inside_their_containers(self):
+        self.run_cli(self.argv())
+        for field in ("statement", "motivation", "currentState", "resolutionCriteria"):
+            for content in ("", " \n\t", "\u200b\u2060", '<span hidden>hidden text</span>',
+                            '<script>script text</script>', '<style>.example {color:red}</style>'):
+                with self.subTest(field=field, content=content):
+                    self.html_change = lambda page: re.sub(
+                        r'(<section data-math-field="' + field + r'">).*?(</section>)',
+                        lambda match: match.group(1) + content + match.group(2), page, flags=re.S)
+                    _, err = self.retry(1)
+                    self.assertIn(field, err)
+                    self.assertIn("visible content", err)
+
+    def test_empty_plain_text_hydration_shell_is_unverifiable(self):
+        argv = self.argv()
+        argv[argv.index("--statement") + 1] = "s" * 60
+        self.html_change = lambda page: re.sub(r'(<section data-math-field="[^"]+">).*?(</section>)',
+            lambda match: match.group(1) + match.group(2), page, flags=re.S)
+        _, err = self.run_cli(argv, 1)
+        for field in ("statement", "motivation", "currentState", "resolutionCriteria"):
+            self.assertIn(field + ":", err)
+        self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"], "failed")
 
     def test_sibling_fields_with_identical_formulas_are_verified_independently(self):
         argv = self.argv(expression="x")

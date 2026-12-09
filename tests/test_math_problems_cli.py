@@ -337,7 +337,8 @@ class TestPostProblemChangesIfResolved(_MathCliTestCase):
                 stdout_text, stderr_text = self.run_cli(
                     self.build_post_problem_argv("--changes-if-resolved", self._TEXT), expected_exit_code=4)
                 self.assertEqual(json.loads(stdout_text), answer)
-                self.assertEqual(stderr_text, _cli._CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG + "\n")
+                self.assertTrue(stderr_text.startswith(_cli._CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG + " "))
+                self.assertIn("exactory verify-problem " + _PROBLEM_ID + " --receipt-file ", stderr_text)
                 self.assertIn("is posted under the id of the answer above", stderr_text)
                 self.assertIn("Do not post the problem again.", stderr_text)
                 self.assertEqual(self.list_sent_requests(), _POST_PROBLEM_REQUESTS[:2])

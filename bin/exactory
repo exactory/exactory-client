@@ -1087,6 +1087,14 @@ def _validate_math_preflight(report, payload: dict) -> None:
             raise ValueError(f"The preflight manifest does not cover the submitted {field} exactly.")
 
 
+def _sync_math_directory(path: Path) -> None:
+    directory = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _write_math_receipt(path: Path, receipt: dict) -> None:
     """Replace a private receipt atomically and sync both its bytes and directory entry."""
     descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
@@ -1096,11 +1104,7 @@ def _write_math_receipt(path: Path, receipt: dict) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        directory = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_math_directory(path.parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -1116,7 +1120,15 @@ def _prepare_math_receipt(path_arg: str | None, body: dict, report: dict) -> tup
                "renderer": report["renderer"], "submission_state": "outcome_unknown", "public_id": None,
                "creation_response": None, "verification": {"status": "not_run"}}
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        missing, existing = [], path.parent
+        while not existing.exists():
+            missing.append(existing)
+            existing = existing.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        # Sync from the leaf through the first existing parent so every new entry is durable.
+        for directory in missing + [existing]:
+            _sync_math_directory(directory)
         # Reserve a new path exclusively. Reusing an uncertain or completed receipt could hide a duplicate post.
         descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(descriptor)
@@ -1126,10 +1138,20 @@ def _prepare_math_receipt(path_arg: str | None, body: dict, report: dict) -> tup
     return path, receipt
 
 
-def _math_retry_advice(public_id: str, path: Path) -> str:
+def _math_retry_advice(public_id: str, path: Path, *, allow_binding: bool = False) -> str:
     command = "exactory verify-problem " + shlex.quote(public_id) + " --receipt-file " + shlex.quote(str(path))
+    binding = (f" If the receipt still has no public ID, bind the reported ID and verify only:"
+               f" {command} --bind-public-id" if allow_binding else "")
     return (f"The problem already exists with public ID {public_id}. Do not post the problem again."
-            f" Receipt: {path}. Retry verification only: {command}")
+            f" Receipt: {path}. Retry verification only: {command}" + binding)
+
+
+def _math_css_hides(style: str) -> bool:
+    style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+    return re.search(r"(?:^|[;{])\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
+                     r"|content-visibility\s*:\s*hidden|opacity\s*:\s*[+-]?(?:0+(?:\.0+)?|\.0+)"
+                     r"(?:e[+-]?[0-9]+)?%?)"
+                     r"\s*(?:!important\s*)?(?:[;}]|$)", style, re.IGNORECASE) is not None
 
 
 class _MathHtmlElement:
@@ -1152,9 +1174,9 @@ class _MathHtmlElement:
             if (node.tag in ("script", "style", "template", "noscript", "head")
                     or "hidden" in attributes or "inert" in attributes
                     or ("data-placeholder" in attributes and attributes["data-placeholder"] != "false")
-                    or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
-                                 r"|content-visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)",
-                                 attributes.get("style") or "", re.IGNORECASE)):
+                    or any(node.has_class(name) for name in
+                           ("hidden", "sr-only", "visually-hidden", "invisible", "d-none", "display-none", "opacity-0"))
+                    or _math_css_hides(attributes.get("style") or "")):
                 return False
         return True
 
@@ -1225,6 +1247,9 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
     parser.close()
     nodes = [node for node in parser.elements if node.visible()]
     errors = []
+    # The static parser cannot establish the stylesheet cascade or computed visibility.
+    if any(node.tag == "style" and _math_css_hides(node.text()) for node in parser.elements):
+        errors.append("The public page contains stylesheet hiding rules; visibility cannot be verified.")
     identities = [node for node in nodes if "data-math-problem-id" in node.attributes]
     if len(identities) != 1 or identities[0].attributes["data-math-problem-id"] != public_id:
         return ["The public page identity is absent or does not match the retained public ID."]
@@ -1280,6 +1305,10 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
         expected = [{"tex": formula["tex"], "display": formula["display"]} for formula in entry["formulas"]]
         if formulas != expected:
             errors.append(f"{field}: ordered rendered formulas or display modes differ from preflight.")
+        if receipt["payload"][field] and not (formulas or any(
+                not char.isspace() and unicodedata.category(char) not in ("Cf", "Cc")
+                for char in container.text())):
+            errors.append(f"{field}: the nonempty submitted field has no visible content.")
     return errors
 
 
@@ -1346,16 +1375,30 @@ def _verify_math_receipt(path: Path, receipt: dict) -> None:
 def _run_verify_problem(args: argparse.Namespace) -> None:
     path = Path(args.receipt_file).expanduser().absolute()
     try:
+        if not args.problem_id.strip() or args.problem_id in _UNROUTABLE_PATH_SEGMENTS:
+            raise ValueError("The public ID must be a nonempty routable identifier.")
+        args.problem_id.encode("utf-8")
         receipt = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(receipt, dict) or receipt.get("protocol") != _MATH_RECEIPT_PROTOCOL
-                or receipt.get("public_id") != args.problem_id or receipt.get("origin") != get_origin(_API_BASE_URL)
-                or receipt.get("submission_state") != "created"
+                or receipt.get("origin") != get_origin(_API_BASE_URL)
                 or receipt.get("payload_sha256") != _math_payload_digest(receipt["payload"])
                 or _math_json(receipt.get("renderer")) != _math_json(receipt["preflight"]["renderer"])):
             raise ValueError("The ID, origin, state, protocol, payload digest or renderer does not match the receipt.")
+        if args.bind_public_id:
+            if receipt["public_id"] is not None or receipt.get("submission_state") != "outcome_unknown":
+                raise ValueError("ID binding requires a receipt with a null public ID and outcome_unknown state.")
+        elif receipt.get("public_id") != args.problem_id or receipt.get("submission_state") != "created":
+            raise ValueError("The ID or state does not match the receipt.")
         _validate_math_preflight(receipt["preflight"], receipt["payload"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         _exit_with_error(f"Cannot verify with receipt {path}: {error}. No request was sent.")
+    if args.bind_public_id:
+        receipt.update(public_id=args.problem_id, submission_state="created", public_id_source="explicit-recovery")
+        try:
+            _write_math_receipt(path, receipt)
+        except OSError as error:
+            _exit_with_error(f"Cannot save the public ID binding in receipt {path}: {error}. No request was sent. "
+                             + _math_retry_advice(args.problem_id, path, allow_binding=True))
     _verify_math_receipt(path, receipt)
     _print_json({"id": receipt["public_id"], "verification": receipt["verification"]})
 
@@ -1382,7 +1425,7 @@ def _post_math_problem(body: dict, receipt_file: str | None) -> None:
         # Retain the ID independently of every untrusted response field, including nonfinite numbers.
         _write_math_receipt(path, receipt)
     except OSError as error:
-        message = _math_retry_advice(public_id, path) if public_id else advice
+        message = _math_retry_advice(public_id, path, allow_binding=True) if public_id else advice
         _exit_with_error(f"The creation response arrived but receipt storage failed: {error}. {message}"
                          " Creation response: " + json.dumps(answer, ensure_ascii=True))
     response_error = None
@@ -1402,7 +1445,14 @@ def _post_math_problem(body: dict, receipt_file: str | None) -> None:
     _print_json(answer)
     if "changesIfResolved" in body and (not isinstance(answer, dict)
                                         or answer.get("changesIfResolved") != body["changesIfResolved"]):
-        _exit_with_error(_CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG, _CHANGES_IF_RESOLVED_UNSTORED_EXIT_CODE)
+        receipt["verification"] = {"status": "failed", "errors": [_CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG]}
+        message = _CHANGES_IF_RESOLVED_UNSTORED_ERR_MSG
+        try:
+            _write_math_receipt(path, receipt)
+        except OSError as error:
+            message += f" Cannot save field-validation failure in receipt {path}: {error}."
+        message += " " + (_math_retry_advice(public_id, path) if public_id else advice)
+        _exit_with_error(message, _CHANGES_IF_RESOLVED_UNSTORED_EXIT_CODE)
     if response_error:
         _exit_with_error(response_error + " " + (_math_retry_advice(public_id, path) if public_id else advice))
     if public_id is None:
@@ -2033,6 +2083,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                          help="Verify a retained mathematical problem using GET requests only.")
     verify_problem.add_argument("problem_id")
     verify_problem.add_argument("--receipt-file", required=True, help="The durable submission receipt to verify.")
+    verify_problem.add_argument("--bind-public-id", action="store_true",
+                                help="Recover a reported public ID into an outcome_unknown receipt with no ID"
+                                     " before GET verification.")
     verify_problem.set_defaults(handler=_run_verify_problem)
 
     vote_problem = commands.add_parser("vote-problem", allow_abbrev=False,
