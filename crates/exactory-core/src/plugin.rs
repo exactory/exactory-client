@@ -48,12 +48,12 @@ const CODEX_HOOKS_DESCRIPTION: &str = "Codex hook definitions for the shared nat
 #[cfg(target_os = "macos")]
 const UNIX_O_NOFOLLOW_FLAG: i32 = 0x0100;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_O_NOFOLLOW_FLAG: i32 = 0o0100_000;
+const UNIX_O_NOFOLLOW_FLAG: i32 = 0o100_000;
 #[cfg(all(
     target_os = "linux",
     not(any(target_arch = "aarch64", target_arch = "arm"))
 ))]
-const UNIX_O_NOFOLLOW_FLAG: i32 = 0o0400_000;
+const UNIX_O_NOFOLLOW_FLAG: i32 = 0o400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginHost {
