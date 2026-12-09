@@ -594,3 +594,220 @@ fn exercises_stage2_research_lab_cohort_and_draft_package_cli()
     assert!(colab_dir.path().join("RUNNER_ALIVE").is_file());
     Ok(())
 }
+
+#[test]
+fn exercises_stage3_review_and_problem_cli_commands() -> Result<(), Box<dyn std::error::Error>> {
+    let ws = tempdir()?;
+    let root = ws.path();
+
+    // Initialize open-problem workspace via `exactory problem init`.
+    let init_file = root.join("problem_init.json");
+    std::fs::write(
+        &init_file,
+        serde_json::to_vec(&json!({
+            "slug": "cli-open-prob",
+            "area": "math.CO",
+            "field": "combinatorics",
+            "authors": ["author-1"]
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "problem",
+            "init",
+            "--file",
+            init_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-pinit",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("cli-open-prob"));
+
+    // Readiness starts at milestone "exploration" (exit 1 until post-ready).
+    make_cli()?
+        .current_dir(root)
+        .args(["problem", "readiness"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"milestone\": \"exploration\""));
+
+    // Configure review budget, register route, probe route, assess route state.
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "review",
+            "budget",
+            "--max-calls",
+            "5",
+            "--reason",
+            "cli smoke",
+            "--request-id",
+            "cli-bud",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"max_calls\": 5"));
+
+    let route_file = root.join("route.json");
+    std::fs::write(
+        &route_file,
+        serde_json::to_vec(&json!({
+            "id": "rt-cli",
+            "adapter": "openai_responses_v1",
+            "model": "gpt-6-astra",
+            "endpoint": "https://api.openai.com/v1/responses",
+            "configuration": {}
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "review",
+            "route",
+            "--file",
+            route_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-rt",
+        ])
+        .assert()
+        .success();
+
+    let probe_file = root.join("probe.json");
+    std::fs::write(
+        &probe_file,
+        serde_json::to_vec(&json!({
+            "id": "pr-cli",
+            "route_id": "rt-cli",
+            "status": "completed",
+            "allowed_control": "a1",
+            "evidence_control": "e1",
+            "observed_text": "a1 e1",
+            "excluded_sources_checked": [
+                "author_history",
+                "prior_assessments",
+                "startup_memory",
+                "project_instructions",
+                "hooks",
+                "shared_cache",
+                "tool_context",
+                "fork_resume"
+            ],
+            "excluded_controls": [],
+            "request": {"tools": [], "store": false}
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "review",
+            "probe",
+            "--file",
+            probe_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-pr",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("verified_for_route"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["review", "route-assess", "--route-id", "rt-cli"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "\"identity_arm_masking\": \"not_established\"",
+        ));
+
+    // Create blind assignment and check series exit code (3 = handoff when unrun) and --check refusal.
+    let asg_file = root.join("asg.json");
+    std::fs::write(
+        &asg_file,
+        serde_json::to_vec(&json!({
+            "id": "asg-cli",
+            "route_id": "rt-cli",
+            "dossier_id": "problem",
+            "role": "bar",
+            "reviewer_id": "rev-1",
+            "author_id": "author-1",
+            "context": {}
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "review",
+            "assignment",
+            "--file",
+            asg_file.to_str().ok_or("bad path")?,
+            "--request-id",
+            "cli-asg",
+        ])
+        .assert()
+        .success();
+
+    make_cli()?
+        .current_dir(root)
+        .args(["review", "series", "--assignment-id", "asg-cli", "--check"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("check_unsupported"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["review", "series", "--assignment-id", "asg-cli"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("\"state\": \"handoff\""));
+
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "review",
+            "strategy-packet",
+            "--role",
+            "bar",
+            "--reviewer-id",
+            "rev-1",
+            "--check",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("check_unsupported"));
+
+    make_cli()?
+        .current_dir(root)
+        .args([
+            "review",
+            "strategy-packet",
+            "--role",
+            "bar",
+            "--reviewer-id",
+            "rev-1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("exactory-problem-review-v5"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn keeps_remote_problem_id_lookup_working_alongside_subcommands()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/math-problems/prob-987"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "prob-987"})))
+        .mount(&server)
+        .await;
+    make_cli()?
+        .env("EXACTORY_API_URL", server.uri())
+        .env("EXACTORY_API_KEY", "exk_live")
+        .args(["problem", "prob-987"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("prob-987"));
+    Ok(())
+}

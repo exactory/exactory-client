@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use exactory_agent::provider::{ProviderKind, build_provider_from_env};
 use exactory_agent::repl::run_interactive_repl;
+use exactory_agent::review_runner::{probe_review_route_live, run_review_assignment_live};
 use exactory_agent::session::AgentSession;
 use exactory_agent::tools::WorkspaceToolbox;
 use exactory_core::acquisition::{
@@ -46,12 +47,29 @@ use exactory_core::lab::{
     update_study_state,
 };
 use exactory_core::market::{MarketClient, Method};
+use exactory_core::openness::{export_openness_packet, record_problem_openness};
 use exactory_core::package::build_deposit_package;
+use exactory_core::problem::{
+    add_problem_area, assess_problem_post_readiness, carry_problem_objections,
+    export_problem_bundle, init_problem_workspace, record_form_outcome, record_forming_call,
+    record_problem_assessment, record_problem_attempt, record_problem_candidate,
+    record_problem_candidate_transfer, record_problem_decision, record_problem_post_external,
+    record_problem_post_fact, record_problem_posted, record_problem_report,
+    record_problem_search_step, record_problem_slate, record_problem_statement,
+    record_problem_value,
+};
 use exactory_core::research::{
     check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
     compute_workspace_status, defer_source, evaluate_research_gate, put_named_record,
     query_population, record_availability, record_literature_search, record_local_artifact,
     record_reading, record_reading_batch, render_output_views, require_fulltext, resume_source,
+};
+use exactory_core::review::{
+    assess_assignment_state, assess_route_state, build_strategy_packet, compute_budget_usage,
+    create_review_assignment, evaluate_review_series, record_imported_review_attempt,
+    record_output_correction, record_output_refusal, record_review_adjudication,
+    record_review_context_event, record_review_run, record_route_probe, record_value_review,
+    register_review_route, request_or_release_review_stop, set_review_budget,
 };
 use exactory_core::secret::SecretString;
 use exactory_core::store::{ResearchStore, find_research_workspace};
@@ -68,8 +86,8 @@ use serde_json::{Value, json};
 use crate::cli::{
     AddFormalStatementArgs, CheckCommand, CohortCommand, Command, DeclaredProblemStatus,
     DeriveCommand, DraftCommand, LabCommand, LabStateCommand, OnOff, PostChallengeArgs,
-    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProofClaim, ResearchCommand, SkillsCommand,
-    SubmitArgs,
+    PostLeanCheckArgs, PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand,
+    ReviewCommand, SkillsCommand, SubmitArgs,
 };
 
 pub struct RuntimeContext {
@@ -239,6 +257,26 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         Command::Derive { action } => dispatch_derive(&ctx.cwd, action),
         Command::Lab { action } => dispatch_lab(ctx, action).await,
         Command::Research { workspace, action } => dispatch_research(ctx, workspace, action).await,
+        Command::Review { workspace, action } => dispatch_review(ctx, workspace, action).await,
+        Command::Problem {
+            problem_id: None,
+            workspace,
+            action: Some(action),
+        } => dispatch_problem(ctx, workspace, action),
+        Command::Problem {
+            problem_id: Some(_),
+            action: Some(_),
+            ..
+        } => Err(CoreError::Usage(
+            "pass either a remote problem ID or a local problem subcommand, not both".into(),
+        )),
+        Command::Problem {
+            problem_id: None,
+            action: None,
+            ..
+        } => Err(CoreError::Usage(
+            "pass a remote problem ID or a local subcommand (run `exactory problem --help`)".into(),
+        )),
         other => dispatch_market_command(ctx, other).await,
     }
 }
@@ -1297,6 +1335,351 @@ async fn dispatch_research(
     }
 }
 
+async fn dispatch_review(
+    ctx: &RuntimeContext,
+    workspace: Option<PathBuf>,
+    action: ReviewCommand,
+) -> CoreResult<i32> {
+    let ws = resolve_research_root(workspace, &ctx.cwd)?;
+    match action {
+        ReviewCommand::Budget {
+            max_calls,
+            unlimited,
+            reason,
+            request_id,
+            expected_revision,
+        } => {
+            if max_calls.is_none() && !unlimited && reason.is_none() {
+                let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
+                print_json(&compute_budget_usage(&snap))?;
+                return Ok(EXIT_CODE_OK);
+            }
+            let effective_reason = reason.ok_or_else(|| {
+                CoreError::Usage("--reason is required when updating review budget".into())
+            })?;
+            let req_id = request_id.ok_or_else(|| {
+                CoreError::Usage("--request-id is required when updating review budget".into())
+            })?;
+            let rev = resolve_expected_revision(&ws, expected_revision, false)?;
+            let limit = if unlimited { None } else { max_calls };
+            print_json(&set_review_budget(
+                &ws,
+                limit,
+                &effective_reason,
+                rev,
+                &req_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Route(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&register_review_route(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Probe(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let out = if args.execute {
+                let route_id = args.route_id.ok_or_else(|| {
+                    CoreError::Usage("--route-id is required with --execute".into())
+                })?;
+                let probe_id = args
+                    .id
+                    .ok_or_else(|| CoreError::Usage("--id is required with --execute".into()))?;
+                let kind = args
+                    .provider
+                    .as_deref()
+                    .map(ProviderKind::parse_label)
+                    .transpose()
+                    .map_err(|e| CoreError::Usage(e.to_string()))?;
+                let provider = build_provider_from_env(kind, args.model.as_deref())
+                    .map_err(|e| CoreError::AuthMissing(e.to_string()))?;
+                probe_review_route_live(
+                    &ws,
+                    provider.as_ref(),
+                    &route_id,
+                    &probe_id,
+                    rev,
+                    &args.request_id,
+                )
+                .await
+                .map_err(|e| CoreError::Validation(e.to_string()))?
+            } else {
+                let file = args
+                    .file
+                    .ok_or_else(|| CoreError::Usage("pass --file <PATH> or --execute".into()))?;
+                let payload = read_json_payload_file(&file)?;
+                record_route_probe(&ws, payload, rev, &args.request_id)?
+            };
+            print_json(&out)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::RouteAssess { route_id } => {
+            let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
+            print_json(&assess_route_state(&snap, &route_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::StrategyPacket {
+            dossier_id,
+            role,
+            reviewer_id,
+            context_file,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on review strategy-packet".into(),
+                ));
+            }
+            let context = match context_file {
+                Some(path) => read_json_payload_file(&path)?,
+                None => json!({}),
+            };
+            let pkt =
+                build_strategy_packet(&ws, dossier_id.as_deref(), &role, &reviewer_id, context)?;
+            print_json(&pkt)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Assignment(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&create_review_assignment(
+                &ws,
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Run(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let out = if args.execute {
+                let asg_id = args.assignment_id.ok_or_else(|| {
+                    CoreError::Usage("--assignment-id is required with --execute".into())
+                })?;
+                let inv_id = args
+                    .id
+                    .ok_or_else(|| CoreError::Usage("--id is required with --execute".into()))?;
+                let kind = args
+                    .provider
+                    .as_deref()
+                    .map(ProviderKind::parse_label)
+                    .transpose()
+                    .map_err(|e| CoreError::Usage(e.to_string()))?;
+                let provider = build_provider_from_env(kind, args.model.as_deref())
+                    .map_err(|e| CoreError::AuthMissing(e.to_string()))?;
+                run_review_assignment_live(
+                    &ws,
+                    provider.as_ref(),
+                    &asg_id,
+                    &inv_id,
+                    rev,
+                    &args.request_id,
+                )
+                .await
+                .map_err(|e| CoreError::Validation(e.to_string()))?
+            } else {
+                let file = args
+                    .file
+                    .ok_or_else(|| CoreError::Usage("pass --file <PATH> or --execute".into()))?;
+                let payload = read_json_payload_file(&file)?;
+                record_review_run(&ws, payload, rev, &args.request_id)?
+            };
+            print_json(&out)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Attempt(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_imported_review_attempt(
+                &ws,
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Refusal(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_output_refusal(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::OutputCorrection(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_output_correction(
+                &ws,
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Context(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_review_context_event(
+                &ws,
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::ValueReview(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_value_review(&ws, payload, rev, &args.request_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Adjudication(args) => {
+            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let payload = read_json_payload_file(&args.file)?;
+            print_json(&record_review_adjudication(
+                &ws,
+                payload,
+                rev,
+                &args.request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::State { assignment_id } => {
+            let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
+            print_json(&assess_assignment_state(&snap, &assignment_id)?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Stop {
+            file,
+            request_id,
+            expected_revision,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on review stop".into(),
+                ));
+            }
+            let rev = resolve_expected_revision(&ws, expected_revision, false)?;
+            let payload = read_json_payload_file(&file)?;
+            print_json(&request_or_release_review_stop(
+                &ws,
+                payload,
+                rev,
+                &request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ReviewCommand::Series {
+            assignment_id,
+            check,
+        } => {
+            if check {
+                return Err(CoreError::Validation(
+                    "check_unsupported: --check is not supported on review series".into(),
+                ));
+            }
+            let (code, doc) = evaluate_review_series(&ws, &assignment_id)?;
+            print_json(&doc)?;
+            Ok(code)
+        }
+    }
+}
+
+fn dispatch_problem(
+    ctx: &RuntimeContext,
+    workspace: Option<PathBuf>,
+    action: ProblemCommand,
+) -> CoreResult<i32> {
+    if let ProblemCommand::Init {
+        dir,
+        file,
+        request_id,
+        expected_revision,
+    } = action
+    {
+        let root = dir.or(workspace).unwrap_or_else(|| ctx.cwd.clone());
+        let rev = resolve_expected_revision(&root, expected_revision, true)?;
+        let payload = read_json_payload_file(&file)?;
+        print_json(&init_problem_workspace(&root, payload, rev, &request_id)?)?;
+        return Ok(EXIT_CODE_OK);
+    }
+
+    let ws = resolve_research_root(workspace, &ctx.cwd)?;
+    let run_mut = |args: crate::cli::ResearchJsonMutationArgs,
+                   func: fn(&Path, Value, u64, &str) -> CoreResult<Value>|
+     -> CoreResult<i32> {
+        let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+        let payload = read_json_payload_file(&args.file)?;
+        print_json(&func(&ws, payload, rev, &args.request_id)?)?;
+        Ok(EXIT_CODE_OK)
+    };
+
+    match action {
+        ProblemCommand::Init { .. } => Ok(EXIT_CODE_OK),
+        ProblemCommand::Area(args) => run_mut(args, add_problem_area),
+        ProblemCommand::Forming(args) => run_mut(args, record_forming_call),
+        ProblemCommand::FormOutcome(args) => run_mut(args, record_form_outcome),
+        ProblemCommand::Candidate(args) => run_mut(args, record_problem_candidate),
+        ProblemCommand::CandidateTransfer(args) => run_mut(args, record_problem_candidate_transfer),
+        ProblemCommand::Slate(args) => run_mut(args, record_problem_slate),
+        ProblemCommand::ObjectionsCarry(args) => run_mut(args, carry_problem_objections),
+        ProblemCommand::Statement(args) => run_mut(args, record_problem_statement),
+        ProblemCommand::Attempt(args) => run_mut(args, record_problem_attempt),
+        ProblemCommand::Openness {
+            assignment_id,
+            request_id,
+            expected_revision,
+        } => {
+            let rev = resolve_expected_revision(&ws, expected_revision, false)?;
+            print_json(&record_problem_openness(
+                &ws,
+                &assignment_id,
+                rev,
+                &request_id,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ProblemCommand::OpennessExport {
+            spec,
+            destination,
+            accept_gaps,
+        } => {
+            let spec_val = read_json_payload_file(&spec)?;
+            print_json(&export_openness_packet(
+                &ws,
+                spec_val,
+                destination.as_deref(),
+                accept_gaps,
+            )?)?;
+            Ok(EXIT_CODE_OK)
+        }
+        ProblemCommand::Value(args) => run_mut(args, record_problem_value),
+        ProblemCommand::Assessment(args) => run_mut(args, record_problem_assessment),
+        ProblemCommand::Decision(args) => run_mut(args, record_problem_decision),
+        ProblemCommand::Posted(args) => run_mut(args, record_problem_posted),
+        ProblemCommand::PostExternal(args) => run_mut(args, record_problem_post_external),
+        ProblemCommand::PostFact(args) => run_mut(args, record_problem_post_fact),
+        ProblemCommand::Report(args) => run_mut(args, record_problem_report),
+        ProblemCommand::SearchStep(args) => run_mut(args, record_problem_search_step),
+        ProblemCommand::Readiness => {
+            let report = assess_problem_post_readiness(&ws)?;
+            print_json(&report)?;
+            Ok(
+                if report.get("ready").and_then(Value::as_bool) == Some(true) {
+                    EXIT_CODE_OK
+                } else {
+                    EXIT_CODE_ERROR
+                },
+            )
+        }
+        ProblemCommand::Export { destination } => {
+            print_json(&export_problem_bundle(&ws, destination.as_deref())?)?;
+            Ok(EXIT_CODE_OK)
+        }
+    }
+}
+
 async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResult<i32> {
     let client = ctx.build_market_client()?;
     match cmd {
@@ -1567,7 +1950,11 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
             print_json(&resp.body)?;
             Ok(EXIT_CODE_OK)
         }
-        Command::Problem { problem_id } => {
+        Command::Problem {
+            problem_id: Some(problem_id),
+            action: None,
+            ..
+        } => {
             let p = build_api_path(&["math-problems", &problem_id])?;
             let resp = client
                 .send_request(Method::GET, &p, &[], None, true)
@@ -1769,7 +2156,9 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         | Command::Cohort { .. }
         | Command::Derive { .. }
         | Command::Lab { .. }
-        | Command::Research { .. } => Ok(EXIT_CODE_OK),
+        | Command::Research { .. }
+        | Command::Review { .. }
+        | Command::Problem { .. } => Ok(EXIT_CODE_OK),
     }
 }
 

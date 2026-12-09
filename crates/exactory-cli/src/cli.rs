@@ -297,6 +297,13 @@ pub enum Command {
         #[command(subcommand)]
         action: ResearchCommand,
     },
+    /// Independent blind review engine (routes, probes, assignments, stops, adjudications)
+    Review {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ReviewCommand,
+    },
 
     // --- Market and math-section API commands (matching bin/exactory) ---
     /// Request an email login code or exchange it for a saved API key
@@ -372,8 +379,16 @@ pub enum Command {
     Me,
     /// List open mathematical problems
     Problems(Box<ProblemsArgs>),
-    /// Read a mathematical problem by ID
-    Problem { problem_id: String },
+    /// Read a mathematical problem by ID, or manage a local v2 open-problem workspace
+    Problem {
+        /// Remote mathematical problem ID on exactory.ai
+        problem_id: Option<String>,
+        /// Local v2 research workspace path (for workspace subcommands)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<ProblemCommand>,
+    },
     /// Read status history for a mathematical problem
     ProblemHistory {
         problem_id: String,
@@ -868,6 +883,198 @@ pub enum ResearchCommand {
     },
     /// Render final/ and intermediate/ views and write .exactory/output-views.json
     Export,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewProbeArgs {
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[arg(long)]
+    pub execute: bool,
+    #[arg(long)]
+    pub route_id: Option<String>,
+    #[arg(long)]
+    pub id: Option<String>,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub request_id: String,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewRunArgs {
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[arg(long)]
+    pub execute: bool,
+    #[arg(long)]
+    pub assignment_id: Option<String>,
+    #[arg(long)]
+    pub id: Option<String>,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub request_id: String,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReviewCommand {
+    /// Inspect or update the store-wide independent review call budget
+    Budget {
+        #[arg(long, conflicts_with = "unlimited")]
+        max_calls: Option<u64>,
+        #[arg(long, conflicts_with = "max_calls")]
+        unlimited: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Register an immutable review model route
+    Route(ResearchJsonMutationArgs),
+    /// Record or execute a live zero-tool route isolation probe
+    Probe(Box<ReviewProbeArgs>),
+    /// Assess verified, contaminated, or retired state for a route
+    RouteAssess {
+        #[arg(long)]
+        route_id: String,
+    },
+    /// Build a blinded review packet without writing to the store
+    StrategyPacket {
+        #[arg(long)]
+        dossier_id: Option<String>,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        reviewer_id: String,
+        #[arg(long)]
+        context_file: Option<PathBuf>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Create an immutable blind review assignment on a verified active route
+    Assignment(ResearchJsonMutationArgs),
+    /// Record or execute a live zero-tool blind review invocation
+    Run(Box<ReviewRunArgs>),
+    /// Record an imported (non-instrumented) review attempt
+    Attempt(ResearchJsonMutationArgs),
+    /// Record an immutable review output refusal against one of the 20 contract checks
+    Refusal(ResearchJsonMutationArgs),
+    /// Record a budgeted output correction after all completed attempts were refused
+    OutputCorrection(ResearchJsonMutationArgs),
+    /// Record a contamination, observation, or route_retired context event
+    Context(ResearchJsonMutationArgs),
+    /// Record a value_review (persisting review_output_refusal on contract error)
+    ValueReview(ResearchJsonMutationArgs),
+    /// Record an independent review_adjudication
+    Adjudication(ResearchJsonMutationArgs),
+    /// Inspect readiness, selected attempt, and obligations for an assignment
+    State {
+        #[arg(long)]
+        assignment_id: String,
+    },
+    /// Request, upgrade, or release a durable review stop boundary
+    Stop {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Evaluate terminal or waiting series state for an assignment (exits 0, 3, or 4)
+    Series {
+        #[arg(long)]
+        assignment_id: String,
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProblemCommand {
+    /// Initialize a local v2 open-problem workspace (.exactory/store-v2.json)
+    Init {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Register an additional math.* area before slate or result assignments begin
+    Area(ResearchJsonMutationArgs),
+    /// Record a forming call
+    Forming(ResearchJsonMutationArgs),
+    /// Record an outcome and disposition for a formed item
+    FormOutcome(ResearchJsonMutationArgs),
+    /// Append an immutable open-problem candidate
+    Candidate(ResearchJsonMutationArgs),
+    /// Transfer a candidate to a destination workspace
+    CandidateTransfer(ResearchJsonMutationArgs),
+    /// Record a candidate slate partitioning every current candidate
+    Slate(ResearchJsonMutationArgs),
+    /// Carry bar and slate objections from a foreign workspace at an exact revision
+    ObjectionsCarry(ResearchJsonMutationArgs),
+    /// Record an immutable problem statement and update current selection
+    Statement(ResearchJsonMutationArgs),
+    /// Record a solver or literature attempt on the current statement
+    Attempt(ResearchJsonMutationArgs),
+    /// Record an audited schema-2/v7 openness finding from a ready native_math assignment
+    Openness {
+        #[arg(long)]
+        assignment_id: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Build and optionally export a schema-2 openness review packet with gap forecast
+    OpennessExport {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        destination: Option<PathBuf>,
+        #[arg(long)]
+        accept_gaps: bool,
+    },
+    /// Record a v2 structured problem value case (accounts_version = 2)
+    Value(ResearchJsonMutationArgs),
+    /// Record a 13-item rubric self-assessment
+    Assessment(ResearchJsonMutationArgs),
+    /// Record a post, revise, or withdraw decision
+    Decision(ResearchJsonMutationArgs),
+    /// Record a verified publication under final/problem/exports/
+    Posted(ResearchJsonMutationArgs),
+    /// Record an external (gate-bypassed) problem post
+    PostExternal(ResearchJsonMutationArgs),
+    /// Attach a sourced post-publication fact to an existing problem post
+    PostFact(ResearchJsonMutationArgs),
+    /// Record a closing problem report once no forms remain open
+    Report(ResearchJsonMutationArgs),
+    /// Record a post-slate search continuation step
+    SearchStep(ResearchJsonMutationArgs),
+    /// Report current milestone, post readiness, and unresolved obligations
+    Readiness,
+    /// Export the problem statement, value, readiness, and manifest under final/problem/exports/
+    Export {
+        #[arg(long)]
+        destination: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
