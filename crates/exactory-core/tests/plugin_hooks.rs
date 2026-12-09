@@ -38,14 +38,21 @@ fn make_managed_search_root(ws: &Path) -> Result<std::path::PathBuf, Box<dyn Err
     let attack_root = ws.join("attack");
     fs::create_dir_all(&attack_root)?;
     let init_spec = json!({
-        "objective": "Prove demo lemma",
-        "claim": {
-            "kind": "named",
+        "schema_version": 1,
+        "original_claim": {
             "statement": "For all n >= 1, P(n)",
-            "name": "demo_lemma"
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": ["A1"],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "demo_lemma"}
         },
-        "policy": "reviewed",
-        "budget": { "max_moves": 24, "max_runs": 10 }
+        "assumption_ids": ["A1"],
+        "root_obligation": "obligation-000001",
+        "root_attack_slug": "demo",
+        "requested_outcome": "proof",
+        "proof_policy": "reviewed",
+        "required_deliverables": ["proof.tex"],
+        "resource_policy": {"max_total_moves": 24, "max_total_runs": 10, "max_workers": 1}
     });
     let init_req = SearchCommandRequest {
         command: "init",
@@ -177,9 +184,7 @@ fn fixes_autopilot_resume_from_pause_off_by_one_and_zero_cap() -> Result<(), Box
     let counter_raw = fs::read_to_string(ws.path().join(".exactory/autopilot_count"))?;
     assert_eq!(counter_raw.trim(), "1");
     let resumed_second = evaluate_autopilot_stop(ws.path(), 2, true, false);
-    assert!(
-        matches!(resumed_second, StopDecision::Block { ref reason } if reason.contains("2/2"))
-    );
+    assert!(matches!(resumed_second, StopDecision::Block { ref reason } if reason.contains("2/2")));
 
     // Zero cap pauses immediately on resume instead of advancing.
     let zero_ws = tempdir()?;
@@ -206,14 +211,14 @@ fn formats_bibtex_advisories_and_preserves_pretty_authorship() -> Result<(), Box
     assert_eq!(four.len(), 4);
     assert!(four.iter().all(|line| !line.contains("more")));
 
-    // 5 findings collapse to 3 plus "and 2 more", with invalid UTF-8 tolerated lossily.
-    let mut five_bytes = b"@article{dup, title={A \xff}}\n@article{dup, title={B}}\n@article{c, title={C}}\n@article{d, title={D}}\n".to_vec();
-    five_bytes.extend_from_slice(b"@article{e, title={E}}\n");
-    fs::write(&bib, &five_bytes)?;
-    let five = evaluate_references_edit_hook(ws.path(), &bib);
-    assert_eq!(five.len(), 4);
-    assert!(five[0].contains("duplicate"));
-    assert!(five[3].contains("and 2 more"));
+    // 1 duplicate finding + 5 missing-ID findings = 6 total -> first 3 plus "and 3 more", with invalid UTF-8 tolerated lossily.
+    let mut six_bytes = b"@article{dup, title={A \xff}}\n@article{dup, title={B}}\n@article{c, title={C}}\n@article{d, title={D}}\n".to_vec();
+    six_bytes.extend_from_slice(b"@article{e, title={E}}\n");
+    fs::write(&bib, &six_bytes)?;
+    let six = evaluate_references_edit_hook(ws.path(), &bib);
+    assert_eq!(six.len(), 4);
+    assert!(six[0].contains("duplicate"));
+    assert!(six[3].contains("and 3 more"));
 
     // Pretty authorship JSON preserves existing extra fields and tightens writable mode.
     let tex = ws.path().join("draft/main.tex");
@@ -537,8 +542,12 @@ fn records_attack_activity_and_runs_in_process_math_resume_and_stop() -> Result<
         None,
         &resume_in,
     );
-    let resume_json: Value =
-        serde_json::from_str(resume_resp.stdout.as_deref().ok_or("missing resume stdout")?)?;
+    let resume_json: Value = serde_json::from_str(
+        resume_resp
+            .stdout
+            .as_deref()
+            .ok_or("missing resume stdout")?,
+    )?;
     let ctx = resume_json["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .ok_or("missing additionalContext")?;
@@ -586,7 +595,11 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
     assert!(repo.path().join("hooks/hooks.json").is_file());
     assert!(repo.path().join("codex/hooks.json").is_file());
     assert!(repo.path().join("hooks.json").is_file());
-    assert!(repo.path().join("codex/skills/demo-skill/SKILL.md").is_file());
+    assert!(
+        repo.path()
+            .join("codex/skills/demo-skill/SKILL.md")
+            .is_file()
+    );
 
     // Zero python3 references in any generated hook manifest.
     for rel in ["hooks/hooks.json", "codex/hooks.json", "hooks.json"] {
@@ -616,5 +629,166 @@ fn generates_and_checks_all_host_manifests_and_codex_skills() -> Result<(), Box<
         r#"{"name":"exactory","version":"0.0.0"}"#,
     )?;
     assert!(generate_plugin_files(repo.path(), true).is_err());
+    Ok(())
+}
+
+#[test]
+fn blocks_security_review_shell_path_symlink_and_comment_bypasses() -> Result<(), Box<dyn Error>> {
+    let ws = tempdir()?;
+    let attack_root = make_managed_search_root(ws.path())?;
+    let attack_ws = attack_root.join("demo");
+    fs::create_dir_all(attack_ws.join("units/1"))?;
+    fs::write(attack_ws.join("problem.json"), b"{}")?;
+    fs::write(attack_ws.join("journal.jsonl"), b"")?;
+
+    // Finding #1: malicious export PATH prefix must not be stripped.
+    let path_bypass = evaluate_pre_tool_gate(
+        ws.path(),
+        &ToolAction::RunCommand {
+            command: "export PATH=x && rm -rf attack/.search && y=:\"$PATH\"; ls".into(),
+        },
+    );
+    assert!(matches!(path_bypass, GateDecision::Deny { .. }));
+
+    // Finding #7: globs, braces, sed w-command, directory targets, and local ./exactory.
+    let managed_bypasses = [
+        "rm attack/.searc?/tree.json",
+        "rm attack/demo/journal.json?",
+        "rm attack/demo/journal.{jsonl,bak}",
+        "sed -n 'w attack/.search/tree.json' attack/demo/problem.json",
+        "cp /tmp/check-unit.json attack/demo/units/1",
+        "rm -r attack/demo/units",
+        "mv -tattack/demo/units /tmp/FINISHED.json",
+        "./exactory math status demo",
+    ];
+    for cmd in managed_bypasses {
+        let decision = evaluate_pre_tool_gate(
+            ws.path(),
+            &ToolAction::RunCommand {
+                command: cmd.into(),
+            },
+        );
+        assert!(
+            matches!(decision, GateDecision::Deny { .. }),
+            "expected managed deny for: {cmd}"
+        );
+    }
+
+    // Finding #8 & #9: wrapper option args with heredoc, subshell tee, sh -ce, rm .exactory.
+    init_study_workspace(ws.path(), "sec-study", None)?;
+    let exp_bypasses = [
+        "timeout 10s ./run.sh <<'EOF'\nsudo id\nEOF",
+        "env -u FOO $'\\x62\\x61\\x73\\x68' <<'EOF'\nsudo id\nEOF",
+        "(tee .exactory/study.json)",
+        "env -i tee .exactory/study.json",
+        "sh -ce 'echo x > .exactory/study.json'",
+        "rm .exactory/study.json",
+    ];
+    for cmd in exp_bypasses {
+        let decision = evaluate_experiment_exec_gate(ws.path(), cmd);
+        assert!(
+            matches!(decision, GateDecision::Deny { .. }),
+            "expected experiment deny for: {cmd}"
+        );
+    }
+
+    // Finding #10: apostrophe inside shell comment must not disable guards or block echo ok.
+    assert_eq!(
+        evaluate_experiment_exec_gate(ws.path(), "echo ok # don't fail"),
+        GateDecision::Allow
+    );
+    assert!(matches!(
+        evaluate_decision_log_gate(ws.path(), "exactory-lab state set --status done # don't"),
+        GateDecision::Deny { .. }
+    ));
+
+    // Finding #17: second segment of compound command is still checked.
+    exactory_core::lab::append_decision(
+        ws.path(),
+        "proceed",
+        "initiate ok",
+        Some("initiate"),
+        "",
+        false,
+    )?;
+    assert!(matches!(
+        evaluate_decision_log_gate(
+            ws.path(),
+            "exactory-lab state set --stage initiate --status done && exactory-lab state set --stage experiment --status done",
+        ),
+        GateDecision::Deny { .. }
+    ));
+
+    // Finding #20: zsh glob qualifier parentheses rejected in read-only fallback.
+    assert!(!exactory_core::gates::is_read_only_fallback_action(
+        &ToolAction::RunCommand {
+            command: "ls /tmp(e:'id':)".into(),
+        }
+    ));
+
+    // Finding #6: symlink parent followed by `..` resolves to actual kernel destination.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(ws.path().join(".exactory/sub"))?;
+        fs::create_dir_all(ws.path().join("safe"))?;
+        symlink(ws.path().join(".exactory/sub"), ws.path().join("safe/link"))?;
+        let traversal = ws.path().join("safe/link/../study.json");
+        assert!(matches!(
+            evaluate_pre_tool_gate(ws.path(), &ToolAction::WriteFile { path: traversal }),
+            GateDecision::Deny { .. }
+        ));
+    }
+
+    // Finding #12: duplicate Stop delivery_id is idempotent and does not double-increment.
+    let stop_payload = json!({
+        "cwd": ws.path(),
+        "session_id": "sess-1",
+        "delivery_id": "deliv-123",
+        "stop_hook_active": true
+    })
+    .to_string();
+    let r1 = execute_plugin_hook(
+        PluginHost::Claude,
+        HookEvent::Stop,
+        HookTarget::ContinueAttack,
+        None,
+        &stop_payload,
+    );
+    let r2 = execute_plugin_hook(
+        PluginHost::Claude,
+        HookEvent::Stop,
+        HookTarget::ContinueAttack,
+        None,
+        &stop_payload,
+    );
+    assert_eq!(r1.stdout, r2.stdout);
+
+    // Finding #21: non-string CommandLine fails closed on Antigravity PreToolUse.
+    let non_str = execute_plugin_hook(
+        PluginHost::Antigravity,
+        HookEvent::PreToolUse,
+        HookTarget::GuardAttackFiles,
+        None,
+        &json!({
+            "cwd": ws.path(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": 42 } }
+        })
+        .to_string(),
+    );
+    assert_eq!(non_str.exit_code, 0);
+    let non_str_json: Value =
+        serde_json::from_str(non_str.stdout.as_deref().ok_or("missing stdout")?)?;
+    assert_eq!(non_str_json["decision"], "deny");
+
+    // Finding #29: Claude SessionStart message points to README.md, not codex/README.md.
+    let claude_start = execute_plugin_hook(
+        PluginHost::Claude,
+        HookEvent::SessionStart,
+        HookTarget::SessionStart,
+        Some(ws.path()),
+        "{}",
+    );
+    let claude_text = claude_start.stdout.ok_or("missing claude start")?;
+    assert!(!claude_text.contains("codex/README.md"));
     Ok(())
 }

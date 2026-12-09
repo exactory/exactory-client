@@ -1,0 +1,104 @@
+{
+  "exactory": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity post-tool-use check-references-edit",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "write_file|edit_file"
+      },
+      {
+        "hooks": [
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity post-tool-use record-paper-authorship",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "write_file"
+      },
+      {
+        "hooks": [
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity post-tool-use record-attack-activity",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "write_file|edit_file|run_command"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity pre-invocation flush-advisories",
+        "timeout": 10,
+        "type": "command"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity pre-tool-use guard-attack-files",
+            "timeout": 30,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      },
+      {
+        "hooks": [
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity pre-tool-use guard-experiment-exec",
+            "timeout": 15,
+            "type": "command"
+          },
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity pre-tool-use enforce-decision-log",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command"
+      },
+      {
+        "hooks": [
+          {
+            "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"[exactory] The Exactory plugin was updated during this session; start a new session.\"}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity pre-tool-use enforce-unit-flow",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "write_file|edit_file"
+      }
+    ],
+    "SessionStart": [
+      {
+        "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity session-start session-start",
+        "timeout": 10,
+        "type": "command"
+      },
+      {
+        "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity session-start resume-attack",
+        "timeout": 30,
+        "type": "command"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity stop continue-autopilot",
+        "timeout": 30,
+        "type": "command"
+      },
+      {
+        "command": "[ -x \"./bin/exactory-hook\" ] || { printf '%s\\n' '[exactory] The Exactory plugin was updated during this session; start a new session.' >&2; printf '%s\\n' '{}'; exit 0; }; exec \"./bin/exactory-hook\" antigravity stop continue-attack",
+        "timeout": 30,
+        "type": "command"
+      }
+    ]
+  }
+}

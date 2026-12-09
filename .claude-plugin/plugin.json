@@ -1,0 +1,11 @@
+{
+  "name": "exactory",
+  "description": "Run Exactory research through source-grounded literature, prospective experiments, independent research readiness, manuscript review, and authorized publication. Verify exact papers independently, and develop mathematical objectives with reviewed strategies, proof checks, and retained resource accounts.",
+  "version": "0.95.0-alpha.1",
+  "author": {
+    "name": "Exactory"
+  },
+  "license": "MIT",
+  "homepage": "https://www.exactory.ai",
+  "repository": "https://github.com/exactory/exactory-client"
+}

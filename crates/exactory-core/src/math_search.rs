@@ -1791,6 +1791,64 @@ fn apply_operation(
             state.execution_status = "needs_replan".into();
             Ok(json!({"execution_status": "needs_replan"}))
         }
+        "hook-stop" => {
+            let is_stop_hook_active = spec
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if matches!(state.execution_status.as_str(), "ended" | "resolved") {
+                return Ok(json!({
+                    "decision": {"kind": "allow", "reason": ""},
+                    "stop_count": state.stop_count,
+                }));
+            }
+            if state.execution_status == "paused" {
+                if state.stop_count >= MAX_STOP_COUNT && !is_stop_hook_active {
+                    state.stop_count = 0;
+                    state.execution_status = "needs_replan".into();
+                } else {
+                    return Ok(json!({
+                        "decision": {"kind": "allow", "reason": ""},
+                        "stop_count": state.stop_count,
+                    }));
+                }
+            }
+            let next = compute_next_action(state);
+            let next_action = next
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("replan");
+            if matches!(next_action, "ended" | "resolved") {
+                return Ok(json!({
+                    "decision": {"kind": "allow", "reason": ""},
+                    "stop_count": state.stop_count,
+                }));
+            }
+            state.stop_count += 1;
+            if state.stop_count >= MAX_STOP_COUNT {
+                state.execution_status = "paused".into();
+                return Ok(json!({
+                    "decision": {
+                        "kind": "summary_then_stop",
+                        "reason": format!(
+                            "Objective '{}' reached the {MAX_STOP_COUNT}-stop limit and paused. Summarize current progress once and stop.",
+                            state.objective_id
+                        ),
+                    },
+                    "stop_count": state.stop_count,
+                }));
+            }
+            Ok(json!({
+                "decision": {
+                    "kind": "continue",
+                    "reason": format!(
+                        "Objective '{}' stop {}/{MAX_STOP_COUNT}: next action is '{next_action}'. Continue the math-solver search or pause explicitly via `exactory math search pause`.",
+                        state.objective_id, state.stop_count
+                    ),
+                },
+                "stop_count": state.stop_count,
+            }))
+        }
         "replan" => {
             let made_progress = spec
                 .get("made_progress")

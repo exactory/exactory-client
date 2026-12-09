@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+INVOKED_NAME=$(basename -- "$0")
+
+SCRIPT_PATH="$0"
+LINK_HOPS=0
+while :; do
+  case "$SCRIPT_PATH" in
+    -*) SCRIPT_PATH="./$SCRIPT_PATH" ;;
+  esac
+  [ -L "$SCRIPT_PATH" ] || break
+  LINK_HOPS=$((LINK_HOPS + 1))
+  if [ "$LINK_HOPS" -gt 40 ]; then
+    printf '%s\n' '[exactory] Too many symbolic links while resolving wrapper path.' >&2
+    exit 127
+  fi
+  SCRIPT_LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
+  LINK_TARGET=$(readlink "$SCRIPT_PATH")
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH="$LINK_TARGET" ;;
+    *) SCRIPT_PATH="${SCRIPT_LINK_DIR%/}/$LINK_TARGET" ;;
+  esac
+done
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
+PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+RESOLVE_STATUS=1
+if [ -f "$SCRIPT_DIR/_resolve_exactory.sh" ] && [ -r "$SCRIPT_DIR/_resolve_exactory.sh" ]; then
+  set +e
+  . "$SCRIPT_DIR/_resolve_exactory.sh"
+  RESOLVE_STATUS=$?
+  set -e
+fi
+
+if [ "$RESOLVE_STATUS" -eq 0 ] && [ -n "${EXACTORY_RESOLVED_BIN:-}" ]; then
+  EXACTORY_INVOKED_AS="$INVOKED_NAME" EXACTORY_PLUGIN_ROOT="$PLUGIN_ROOT" exec "$EXACTORY_RESOLVED_BIN" "$@"
+fi
+
+printf '[exactory] Native exactory binary not found. Run "%s/scripts/install.sh", build with "cargo build --release --bin exactory", or set EXACTORY_BIN.\n' "$PLUGIN_ROOT" >&2
+exit 127

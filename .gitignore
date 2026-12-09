@@ -6,4 +6,5 @@ __pycache__/
 
 # Rust build artifacts
 /target/
+/bin/exactory-native
 

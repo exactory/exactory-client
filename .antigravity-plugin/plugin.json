@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "exactory",
+  "displayName": "Exactory",
+  "version": "0.95.0-alpha.1",
+  "description": "Write and verify research papers, run research studies, and solve mathematical propositions with Exactory.",
+  "logo": "media/exactory-mark.svg",
+  "suggestedPrompts": [
+    "Set up Exactory in this session.",
+    "Evaluate my research paper.",
+    "Resume my mathematical attack."
+  ],
+  "keywords": [
+    "research",
+    "papers",
+    "verification",
+    "citations",
+    "mathematics",
+    "ai-science"
+  ],
+  "author": {
+    "name": "Exactory",
+    "url": "https://www.exactory.ai"
+  },
+  "homepage": "https://www.exactory.ai",
+  "repository": "https://github.com/exactory/exactory-client",
+  "license": "MIT"
+}

@@ -18,6 +18,7 @@ pub mod market;
 pub mod math_search;
 pub mod openness;
 pub mod package;
+pub mod plugin;
 pub mod problem;
 pub mod research;
 pub mod review;

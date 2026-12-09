@@ -41,7 +41,59 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release binary
         run: cargo build --release --locked --bin exactory
-      - name: Smoke test binary
+      - name: Smoke test binary and generated plugin files
+        shell: bash
         run: |
+          set -euo pipefail
           ./target/release/exactory --version
           ./target/release/exactory doctor
+          ./target/release/exactory plugin generate --root . --check
+          sh -n bin/_resolve_exactory.sh bin/exactory bin/exactory-hook scripts/install.sh
+          EXACTORY_BIN="$PWD/target/release/exactory" ./bin/exactory-check --version
+      - name: Smoke test plugin hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EXACTORY_BIN="$PWD/target/release/exactory"
+          tmp_study="$(mktemp -d)"
+          trap 'rm -rf "$tmp_study"' EXIT
+          ./target/release/exactory lab init --dir "$tmp_study" --slug smoke >/dev/null
+          ag_pre="$(printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"echo ok"}}}\n' "$PWD" | ./bin/exactory-hook antigravity pre-tool-use guard-experiment-exec)"
+          case "$ag_pre" in
+            *'"decision"'*'"deny"'*)
+              echo "Unexpected antigravity pre-tool-use denial: $ag_pre" >&2
+              exit 1
+              ;;
+            *'"decision"'*'"allow"'*) ;;
+            *)
+              echo "Expected antigravity pre-tool-use allow decision, got: $ag_pre" >&2
+              exit 1
+              ;;
+          esac
+          ag_deny="$(printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"sudo id"}}}\n' "$tmp_study" | ./bin/exactory-hook antigravity pre-tool-use guard-experiment-exec)"
+          case "$ag_deny" in
+            *'"decision"'*'"deny"'*) ;;
+            *)
+              echo "Expected antigravity pre-tool-use deny decision, got: $ag_deny" >&2
+              exit 1
+              ;;
+          esac
+          printf '{"cwd":"%s"}\n' "$PWD" | ./bin/exactory-hook antigravity session-start session-start >/dev/null
+          for host in codex claude; do
+            hook_out="$(printf '{"cwd":"%s","tool_name":"Bash","tool_input":{"command":"echo ok"}}\n' "$PWD" | ./bin/exactory-hook "$host" pre-tool-use guard-experiment-exec)"
+            case "$hook_out" in
+              *'"decision"'*'"block"'*|*'"permissionDecision"'*'"deny"'*)
+                echo "Unexpected ${host} pre-tool-use denial: $hook_out" >&2
+                exit 1
+                ;;
+            esac
+            hook_deny="$(printf '{"cwd":"%s","tool_name":"Bash","tool_input":{"command":"sudo id"}}\n' "$tmp_study" | ./bin/exactory-hook "$host" pre-tool-use guard-experiment-exec)"
+            case "$hook_deny" in
+              *'"permissionDecision"'*'"deny"'*) ;;
+              *)
+                echo "Expected ${host} pre-tool-use deny decision, got: $hook_deny" >&2
+                exit 1
+                ;;
+            esac
+            printf '{"cwd":"%s"}\n' "$PWD" | ./bin/exactory-hook "$host" session-start session-start >/dev/null
+          done
