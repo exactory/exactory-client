@@ -1155,14 +1155,15 @@ def _math_css_hides(style: str) -> bool:
                      r"\s*(?:!important\s*)?(?:[;}]|$)", style, re.IGNORECASE) is not None
 
 
-def _math_css_unverifiable(style: str, *, katex_strut: bool = False) -> bool:
+def _math_css_unverifiable(style: str, *, katex_layout: bool = False, katex_strut: bool = False) -> bool:
     """Offline CSS contract: visibility declarations must have supported, visible literal values.
 
     There is no computed cascade, variable substitution, function evaluation or animation here.
-    Offsets, constrained dimensions, paint, clipping and compositing require browser resolution,
-    even when their individual values appear harmless. Only empty inline KaTeX struts may set
-    height and vertical alignment, bounded by the renderer's maxSize and their own height. They
-    cannot contain text or wrap required content. This exception never applies to embedded rules.
+    Offsets, constrained dimensions, paint, clipping and compositing require browser resolution.
+    Strict descendants of katex-html may use KaTeX's inline geometry with finite numeric literals
+    bounded to maxSize em, 100px or 100%. Required containers and all their ancestors stay strict.
+    Empty inline struts additionally constrain vertical alignment to their own positive height.
+    Neither layout exception applies to embedded rules, paint, clipping or compositing.
     Other properties need an explicit literal contract below. Unknown properties, escapes and
     malformed declarations require browser resolution. Custom property definitions are inert
     here because no supported declaration accepts variable substitution.
@@ -1182,6 +1183,11 @@ def _math_css_unverifiable(style: str, *, katex_strut: bool = False) -> bool:
                 "text-align": {"left", "right", "center", "justify", "start", "end"}}
     number = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?"
     length_units = r"(?:em|rem|ex|ch|px|pt|pc|in|cm|mm|q|vh|vw|vmin|vmax|%)"
+    geometry = {"height", "min-width", "width", "top", "vertical-align", "margin-top", "margin-right",
+                "margin-left", "margin-bottom", "padding-left", "border-bottom-width"}
+    signed_geometry = {"top", "vertical-align", "margin-top", "margin-right", "margin-left", "margin-bottom"}
+    geometry_limits = {"em": _MATH_RENDERER["options"]["maxSize"], "px": 100, "%": 100}
+    layout_seen = set()
     strut_layout = {}
     for declaration in style.split(";"):
         if not declaration.strip():
@@ -1200,6 +1206,9 @@ def _math_css_unverifiable(style: str, *, katex_strut: bool = False) -> bool:
             match = re.fullmatch("([+]?" + number + ")" + units, value)
             if match is None or not 0 < float(match.group(1)) < float("inf"):
                 return True
+            if (katex_layout or katex_strut) and name == "opacity":
+                if float(match.group(1)) < (100 if value.endswith("%") else 1):
+                    return True
         elif katex_strut and name in ("height", "vertical-align"):
             match = re.fullmatch("([+-]?" + number + ")em", value)
             if match is None or name in strut_layout:
@@ -1208,6 +1217,16 @@ def _math_css_unverifiable(style: str, *, katex_strut: bool = False) -> bool:
             if not -_MATH_RENDERER["options"]["maxSize"] <= size <= _MATH_RENDERER["options"]["maxSize"]:
                 return True
             strut_layout[name] = size
+        elif katex_layout and name in geometry:
+            match = re.fullmatch(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(em|px|%)", value)
+            if match is None or name in layout_seen:
+                return True
+            size, limit = float(match.group(1)), geometry_limits[match.group(2)]
+            if not (-limit if name in signed_geometry else 0) <= size <= limit:
+                return True
+            layout_seen.add(name)
+        elif katex_layout and name == "position" and value == "relative":
+            continue
         elif name == "font-weight":
             if value not in ("normal", "bold", "bolder", "lighter") and not re.fullmatch(r"[1-9][0-9]{0,2}", value):
                 return True
@@ -1341,12 +1360,21 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
                       "The offline CSS contract requires resolved embedded CSS, not trusted sheet names or URLs.")
     identity_nodes = {node for node in active if "data-math-problem-id" in node.attributes}
     identity_ancestors = {ancestor for node in identity_nodes for ancestor in node.ancestors()}
-    evidence = [node for node in nodes if node in identity_ancestors
+    # Include hidden descendants even when other glyphs still supply visible presentation.
+    evidence = [node for node in active if node in identity_ancestors
                 or any(ancestor in identity_nodes for ancestor in node.ancestors())]
-    if (any(node.tag == "style" and _math_stylesheet_unverifiable(node.text()) for node in active)
-            or any(_math_css_unverifiable(node.attributes.get("style") or "", katex_strut=(
-                node.tag == "span" and node.has_class("strut") and not node.children
-                and any(ancestor.has_class("katex-html") for ancestor in node.ancestors())))
+    required = {node for node in active if "data-math-problem-id" in node.attributes
+                or "data-math-field" in node.attributes or node.has_class("katex") or node.has_class("katex-display")}
+    strict_ancestors = {ancestor for node in required for ancestor in node.ancestors()}
+    layout_nodes = {node for node in evidence if node not in strict_ancestors
+                    and node.parent is not None
+                    and any(ancestor.has_class("katex-html") for ancestor in node.parent.ancestors())}
+    struts = {node for node in layout_nodes if node.has_class("strut") or node.has_class("katex-strut")}
+    if (any(node.children for node in struts)
+            or any(node.tag == "style" and _math_stylesheet_unverifiable(node.text()) for node in active)
+            or any(_math_css_unverifiable(node.attributes.get("style") or "",
+                                         katex_layout=node in layout_nodes and node not in struts,
+                                         katex_strut=node in struts)
                 for node in evidence)):
         errors.append("The public page has unsupported or hiding CSS; visibility cannot be verified. "
                       "The offline CSS contract requires supported literal visibility declarations.")

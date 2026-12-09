@@ -30,6 +30,369 @@ HISTORICAL = (r"\big\langle Q_\sigma,\ \big\llbracket F_\sigma F_\sigma^{\mathsf
 CORRECTED = HISTORICAL.replace(r"\big\llbracket", r"\llbracket").replace(r"\big\rrbracket", r"\rrbracket")
 
 
+# Unmodified KaTeX 0.18.4 output captured with node -e in apps/web.
+# Options from apps/web/src/app/math-text.tsx: displayMode, throwOnError: false, maxSize: 10.
+# Keep both modes as literal fixtures so these tests need no Node or KaTeX installation.
+KATEX_0184_HTML = {
+    ('x', False): (
+        '<span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi></mrow><annotation '
+        'encoding="application/x-tex">x</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.4306em;"></span><span class="mord mathnormal">x</span></span></span></span>'
+    ),
+    ('x', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" '
+        'display="block"><semantics><mrow><mi>x</mi></mrow><annotation '
+        'encoding="application/x-tex">x</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.4306em;"></span><span class="mord '
+        'mathnormal">x</span></span></span></span></span>'
+    ),
+    ('f', False): (
+        '<span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi></mrow><annotation '
+        'encoding="application/x-tex">f</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.8889em;vertical-align:-0.1944em;"></span><span class="mord mathnormal" '
+        'style="margin-right:0.1076em;">f</span></span></span></span>'
+    ),
+    ('f', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" '
+        'display="block"><semantics><mrow><mi>f</mi></mrow><annotation '
+        'encoding="application/x-tex">f</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.8889em;vertical-align:-0.1944em;"></span><span class="mord mathnormal" '
+        'style="margin-right:0.1076em;">f</span></span></span></span></span>'
+    ),
+    ('x+1', False): (
+        '<span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML">'
+        '<semantics><mrow><mi>x</mi><mo>+</mo><mn>1</mn></mrow><annotation '
+        'encoding="application/x-tex">x+1</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.6667em;vertical-align:-0.0833em;"></span><span class="mord '
+        'mathnormal">x</span><span class="mspace" style="margin-right:0.2222em;"></span><span '
+        'class="mbin">+</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span '
+        'class="katex-base"><span class="katex-strut" style="height:0.6444em;"></span><span '
+        'class="mord">1</span></span></span></span>'
+    ),
+    ('x+1', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" '
+        'display="block"><semantics><mrow><mi>x</mi><mo>+</mo><mn>1</mn></mrow><annotation '
+        'encoding="application/x-tex">x+1</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.6667em;vertical-align:-0.0833em;"></span><span class="mord '
+        'mathnormal">x</span><span class="mspace" style="margin-right:0.2222em;"></span><span '
+        'class="mbin">+</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span '
+        'class="katex-base"><span class="katex-strut" style="height:0.6444em;"></span><span '
+        'class="mord">1</span></span></span></span></span>'
+    ),
+    ('x^2', False): (
+        '<span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML">'
+        '<semantics><mrow><msup><mi>x</mi><mn>2</mn></msup></mrow><annotation '
+        'encoding="application/x-tex">x^2</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.8141em;"></span><span class="mord"><span class="mord mathnormal">x</span><span '
+        'class="msupsub"><span class="vlist-t"><span class="vlist-r"><span class="vlist" '
+        'style="height:0.8141em;"><span style="top:-3.063em;margin-right:0.05em;"><span class="pstrut" '
+        'style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord '
+        'mtight">2</span></span></span></span></span></span></span></span></span></span></span>'
+    ),
+    ('x^2', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" '
+        'display="block"><semantics><mrow><msup><mi>x</mi><mn>2</mn></msup></mrow><annotation '
+        'encoding="application/x-tex">x^2</annotation></semantics></math></span><span class="katex-html" '
+        'aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.8641em;"></span><span class="mord"><span class="mord mathnormal">x</span><span '
+        'class="msupsub"><span class="vlist-t"><span class="vlist-r"><span class="vlist" '
+        'style="height:0.8641em;"><span style="top:-3.113em;margin-right:0.05em;"><span class="pstrut" '
+        'style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord '
+        'mtight">2</span></span></span></span></span></span></span></span></span></span></span></span>'
+    ),
+    ('\\frac{1}{2}', False): (
+        '<span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML">'
+        '<semantics><mrow><mfrac><mn>1</mn><mn>2</mn></mfrac></mrow><annotation '
+        'encoding="application/x-tex">\\frac{1}{2}</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:1.1901em;vertical-align:-0.345em;"></span><span class="mord"><span class="mopen '
+        'nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span '
+        'class="vlist-r"><span class="vlist" style="height:0.8451em;"><span style="top:-2.655em;"><span '
+        'class="pstrut" style="height:3em;"></span><span class="katex-sizing reset-size6 size3 '
+        'mtight"><span class="mord mtight"><span class="mord mtight">2</span></span></span></span><span '
+        'style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" '
+        'style="border-bottom-width:0.04em;"></span></span><span style="top:-3.394em;"><span '
+        'class="pstrut" style="height:3em;"></span><span class="katex-sizing reset-size6 size3 '
+        'mtight"><span class="mord mtight"><span class="mord '
+        'mtight">1</span></span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.345em;"><span></span></span></span></span></span><span class="mclose '
+        'nulldelimiter"></span></span></span></span></span>'
+    ),
+    ('\\frac{1}{2}', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" '
+        'display="block"><semantics><mrow><mfrac><mn>1</mn><mn>2</mn></mfrac></mrow><annotation '
+        'encoding="application/x-tex">\\frac{1}{2}</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:2.0074em;vertical-align:-0.686em;"></span><span class="mord"><span class="mopen '
+        'nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span '
+        'class="vlist-r"><span class="vlist" style="height:1.3214em;"><span style="top:-2.314em;"><span '
+        'class="pstrut" style="height:3em;"></span><span class="mord"><span '
+        'class="mord">2</span></span></span><span style="top:-3.23em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="frac-line" style="border-bottom-'
+        'width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span '
+        'class="mord">1</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.686em;"><span></span></span></span></span></span><span class="mclose '
+        'nulldelimiter"></span></span></span></span></span></span>'
+    ),
+    ('\\sum_{k=1}^{n} \\sqrt{a_k}', False): (
+        '<span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML">'
+        '<semantics><mrow><msubsup><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></msubs'
+        'up><msqrt><msub><mi>a</mi><mi>k</mi></msub></msqrt></mrow><annotation '
+        'encoding="application/x-tex">\\sum_{k=1}^{n} '
+        '\\sqrt{a_k}</annotation></semantics></math></span><span class="katex-html" aria-'
+        'hidden="true"><span class="katex-base"><span class="katex-strut" style="height:1.119em;vertical-'
+        'align:-0.3147em;"></span><span class="mop"><span class="mop op-symbol small-op" '
+        'style="position:relative;top:0em;">∑</span><span class="msupsub"><span class="vlist-t '
+        'vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.8043em;"><span '
+        'style="top:-2.4003em;margin-left:0em;margin-right:0.05em;"><span class="pstrut" '
+        'style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord mtight"><span class="mord mathnormal mtight" style="margin-'
+        'right:0.0315em;">k</span><span class="mrel mtight">=</span><span class="mord '
+        'mtight">1</span></span></span></span><span style="top:-3.2029em;margin-right:0.05em;"><span '
+        'class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 '
+        'mtight"><span class="mord mtight"><span class="mord mathnormal '
+        'mtight">n</span></span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.2997em;"><span></span></span></span></span></span></span><span class="mspace" '
+        'style="margin-right:0.1667em;"></span><span class="mord sqrt"><span class="vlist-t '
+        'vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.7253em;"><span class="svg-'
+        'align" style="top:-3em;"><span class="pstrut" style="height:3em;"></span><span class="mord" '
+        'style="padding-left:0.833em;"><span class="mord"><span class="mord mathnormal">a</span><span '
+        'class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:0.3361em;"><span style="top:-2.55em;margin-left:0em;margin-right:0.05em;"><span '
+        'class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 '
+        'mtight"><span class="mord mathnormal mtight" style="margin-'
+        'right:0.0315em;">k</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.15em;"><span></span></span></span></span></span></span></span></span><span '
+        'style="top:-2.6853em;"><span class="pstrut" style="height:3em;"></span><span class="hide-tail" '
+        'style="min-width:0.853em;height:1.08em;"><svg xmlns="http://www.w3.org/2000/svg" width="400em" '
+        'height="1.08em" viewBox="0 0 400000 1080" preserveAspectRatio="xMinYMin slice"><path d="M95,702\n'
+        'c-2.7,0,-7.17,-2.7,-13.5,-8c-5.8,-5.3,-9.5,-10,-9.5,-14\n'
+        'c0,-2,0.3,-3.3,1,-4c1.3,-2.7,23.83,-20.7,67.5,-54\n'
+        'c44.2,-33.3,65.8,-50.3,66.5,-51c1.3,-1.3,3,-2,5,-2c4.7,0,8.7,3.3,12,10\n'
+        's173,378,173,378c0.7,0,35.3,-71,104,-213c68.7,-142,137.5,-285,206.5,-429\n'
+        'c69,-144,104.5,-217.7,106.5,-221\nl0 -0\nc5.3,-9.3,12,-14,20,-14\nH400000v40H845.2724\n'
+        's-225.272,467,-225.272,467s-235,486,-235,486c-2.7,4.7,-9,7,-19,7\n'
+        'c-6,0,-10,-1,-12,-3s-194,-422,-194,-422s-65,47,-65,47z\nM834 '
+        '80h400000v40h-400000z"/></svg></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.3147em;"><span></span></span></span></span></span></span></span></span>'
+    ),
+    ('\\sum_{k=1}^{n} \\sqrt{a_k}', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><munderover><mo>∑</m'
+        'o><mrow><mi>k</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><msqrt><msub><mi>a</mi><mi>k'
+        '</mi></msub></msqrt></mrow><annotation encoding="application/x-tex">\\sum_{k=1}^{n} '
+        '\\sqrt{a_k}</annotation></semantics></math></span><span class="katex-html" aria-'
+        'hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:2.9535em;vertical-align:-1.3021em;"></span><span class="mop op-limits"><span '
+        'class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:1.6514em;"><span style="top:-1.8479em;margin-left:0em;"><span class="pstrut" '
+        'style="height:3.05em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord mtight"><span class="mord mathnormal mtight" style="margin-'
+        'right:0.0315em;">k</span><span class="mrel mtight">=</span><span class="mord '
+        'mtight">1</span></span></span></span><span style="top:-3.05em;"><span class="pstrut" '
+        'style="height:3.05em;"></span><span><span class="mop op-symbol large-'
+        'op">∑</span></span></span><span style="top:-4.3em;margin-left:0em;"><span class="pstrut" '
+        'style="height:3.05em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord mtight"><span class="mord mathnormal '
+        'mtight">n</span></span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:1.3021em;"><span></span></span></span></span></span><span class="mspace" '
+        'style="margin-right:0.1667em;"></span><span class="mord sqrt"><span class="vlist-t '
+        'vlist-t2"><span class="vlist-r"><span class="vlist" style="height:0.7742em;"><span class="svg-'
+        'align" style="top:-3em;"><span class="pstrut" style="height:3em;"></span><span class="mord" '
+        'style="padding-left:0.833em;"><span class="mord"><span class="mord mathnormal">a</span><span '
+        'class="msupsub"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:0.3361em;"><span style="top:-2.55em;margin-left:0em;margin-right:0.05em;"><span '
+        'class="pstrut" style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 '
+        'mtight"><span class="mord mathnormal mtight" style="margin-'
+        'right:0.0315em;">k</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.15em;"><span></span></span></span></span></span></span></span></span><span '
+        'style="top:-2.7342em;"><span class="pstrut" style="height:3em;"></span><span class="hide-tail" '
+        'style="min-width:0.853em;height:1.08em;"><svg xmlns="http://www.w3.org/2000/svg" width="400em" '
+        'height="1.08em" viewBox="0 0 400000 1080" preserveAspectRatio="xMinYMin slice"><path d="M95,702\n'
+        'c-2.7,0,-7.17,-2.7,-13.5,-8c-5.8,-5.3,-9.5,-10,-9.5,-14\n'
+        'c0,-2,0.3,-3.3,1,-4c1.3,-2.7,23.83,-20.7,67.5,-54\n'
+        'c44.2,-33.3,65.8,-50.3,66.5,-51c1.3,-1.3,3,-2,5,-2c4.7,0,8.7,3.3,12,10\n'
+        's173,378,173,378c0.7,0,35.3,-71,104,-213c68.7,-142,137.5,-285,206.5,-429\n'
+        'c69,-144,104.5,-217.7,106.5,-221\nl0 -0\nc5.3,-9.3,12,-14,20,-14\nH400000v40H845.2724\n'
+        's-225.272,467,-225.272,467s-235,486,-235,486c-2.7,4.7,-9,7,-19,7\n'
+        'c-6,0,-10,-1,-12,-3s-194,-422,-194,-422s-65,47,-65,47z\nM834 '
+        '80h400000v40h-400000z"/></svg></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.2658em;"><span></span></span></span></span></span></span></span></span></span>'
+    ),
+    ('\\binom{n}{k}', False): (
+        '<span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo fence="true">(</mo><mfrac '
+        'linethickness="0px"><mi>n</mi><mi>k</mi></mfrac><mo fence="true">)</mo></mrow><annotation '
+        'encoding="application/x-tex">\\binom{n}{k}</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:1.2em;vertical-align:-0.35em;"></span><span class="mord"><span class="mopen '
+        'delimcenter" style="top:0em;"><span class="delimsizing size1">(</span></span><span '
+        'class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:0.7454em;"><span style="top:-2.355em;"><span class="pstrut" '
+        'style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord mtight"><span class="mord mathnormal mtight" style="margin-'
+        'right:0.0315em;">k</span></span></span></span><span style="top:-3.144em;"><span class="pstrut" '
+        'style="height:2.7em;"></span><span class="katex-sizing reset-size6 size3 mtight"><span '
+        'class="mord mtight"><span class="mord mathnormal '
+        'mtight">n</span></span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.345em;"><span></span></span></span></span></span><span class="mclose '
+        'delimcenter" style="top:0em;"><span class="delimsizing '
+        'size1">)</span></span></span></span></span></span>'
+    ),
+    ('\\binom{n}{k}', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mo '
+        'fence="true">(</mo><mfrac linethickness="0px"><mi>n</mi><mi>k</mi></mfrac><mo '
+        'fence="true">)</mo></mrow><annotation '
+        'encoding="application/x-tex">\\binom{n}{k}</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:2.4em;vertical-align:-0.95em;"></span><span class="mord"><span class="mopen '
+        'delimcenter" style="top:0em;"><span class="delimsizing size3">(</span></span><span '
+        'class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:1.1076em;"><span style="top:-2.314em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord mathnormal" style="margin-'
+        'right:0.0315em;">k</span></span></span><span style="top:-3.677em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">n</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.686em;"><span></span></span></span></span></span><span class="mclose '
+        'delimcenter" style="top:0em;"><span class="delimsizing '
+        'size3">)</span></span></span></span></span></span></span>'
+    ),
+    ('\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', False): (
+        '<span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo fence="true">(</mo><mtable '
+        'rowspacing="0.16em" columnalign="center center" columnspacing="1em"><mtr><mtd><mstyle '
+        'scriptlevel="0" displaystyle="false"><mi>a</mi></mstyle></mtd><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>b</mi></mstyle></mtd></mtr><mtr><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>c</mi></mstyle></mtd><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>d</mi></mstyle></mtd></mtr></mtable><mo '
+        'fence="true">)</mo></mrow><annotation encoding="application/x-tex">\\begin{pmatrix} a &amp; b \\\\ '
+        'c &amp; d \\end{pmatrix}</annotation></semantics></math></span><span class="katex-html" aria-'
+        'hidden="true"><span class="katex-base"><span class="katex-strut" style="height:2.4em;vertical-'
+        'align:-0.95em;"></span><span class="minner"><span class="mopen delimcenter" '
+        'style="top:0em;"><span class="delimsizing size3">(</span></span><span class="mord"><span '
+        'class="mtable"><span class="col-align-c"><span class="vlist-t vlist-t2"><span '
+        'class="vlist-r"><span class="vlist" style="height:1.45em;"><span style="top:-3.61em;"><span '
+        'class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">a</span></span></span><span style="top:-2.41em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">c</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.95em;"><span></span></span></span></span></span><span class="arraycolsep" '
+        'style="width:0.5em;"></span><span class="arraycolsep" style="width:0.5em;"></span><span '
+        'class="col-align-c"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:1.45em;"><span style="top:-3.61em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">b</span></span></span><span style="top:-2.41em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">d</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.95em;"><span></span></span></span></span></span></span></span><span '
+        'class="mclose delimcenter" style="top:0em;"><span class="delimsizing '
+        'size3">)</span></span></span></span></span></span>'
+    ),
+    ('\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mo '
+        'fence="true">(</mo><mtable rowspacing="0.16em" columnalign="center center" '
+        'columnspacing="1em"><mtr><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>a</mi></mstyle></mtd><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>b</mi></mstyle></mtd></mtr><mtr><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>c</mi></mstyle></mtd><mtd><mstyle scriptlevel="0" '
+        'displaystyle="false"><mi>d</mi></mstyle></mtd></mtr></mtable><mo '
+        'fence="true">)</mo></mrow><annotation encoding="application/x-tex">\\begin{pmatrix} a &amp; b \\\\ '
+        'c &amp; d \\end{pmatrix}</annotation></semantics></math></span><span class="katex-html" aria-'
+        'hidden="true"><span class="katex-base"><span class="katex-strut" style="height:2.4em;vertical-'
+        'align:-0.95em;"></span><span class="minner"><span class="mopen delimcenter" '
+        'style="top:0em;"><span class="delimsizing size3">(</span></span><span class="mord"><span '
+        'class="mtable"><span class="col-align-c"><span class="vlist-t vlist-t2"><span '
+        'class="vlist-r"><span class="vlist" style="height:1.45em;"><span style="top:-3.61em;"><span '
+        'class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">a</span></span></span><span style="top:-2.41em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">c</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.95em;"><span></span></span></span></span></span><span class="arraycolsep" '
+        'style="width:0.5em;"></span><span class="arraycolsep" style="width:0.5em;"></span><span '
+        'class="col-align-c"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" '
+        'style="height:1.45em;"><span style="top:-3.61em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">b</span></span></span><span style="top:-2.41em;"><span class="pstrut" '
+        'style="height:3em;"></span><span class="mord"><span class="mord '
+        'mathnormal">d</span></span></span></span><span class="vlist-s">\u200b</span></span><span '
+        'class="vlist-r"><span class="vlist" '
+        'style="height:0.95em;"><span></span></span></span></span></span></span></span><span '
+        'class="mclose delimcenter" style="top:0em;"><span class="delimsizing '
+        'size3">)</span></span></span></span></span></span></span>'
+    ),
+    ('\\mathbb{R}', False): (
+        '<span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="double-'
+        'struck">R</mi></mrow><annotation '
+        'encoding="application/x-tex">\\mathbb{R}</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.6889em;"></span><span class="mord mathbb">R</span></span></span></span>'
+    ),
+    ('\\mathbb{R}', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi '
+        'mathvariant="double-struck">R</mi></mrow><annotation '
+        'encoding="application/x-tex">\\mathbb{R}</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.6889em;"></span><span class="mord mathbb">R</span></span></span></span></span>'
+    ),
+    ('\\text{if } n \\ge 1', False): (
+        '<span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML">'
+        '<semantics><mrow><mtext>if\xa0</mtext><mi>n</mi><mo>≥</mo><mn>1</mn></mrow><annotation '
+        'encoding="application/x-tex">\\text{if } n \\ge 1</annotation></semantics></math></span><span '
+        'class="katex-html" aria-hidden="true"><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.8304em;vertical-align:-0.136em;"></span><span class="mord text"><span '
+        'class="mord">if\xa0</span></span><span class="mord mathnormal">n</span><span class="mspace" '
+        'style="margin-right:0.2778em;"></span><span class="mrel">≥</span><span class="mspace" '
+        'style="margin-right:0.2778em;"></span></span><span class="katex-base"><span class="katex-strut" '
+        'style="height:0.6444em;"></span><span class="mord">1</span></span></span></span>'
+    ),
+    ('\\text{if } n \\ge 1', True): (
+        '<span class="katex-display"><span class="katex"><span class="katex-mathml"><math '
+        'xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mtext>if\xa0</mtext><m'
+        'i>n</mi><mo>≥</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\\text{if } n \\ge '
+        '1</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span '
+        'class="katex-base"><span class="katex-strut" style="height:0.8304em;vertical-'
+        'align:-0.136em;"></span><span class="mord text"><span class="mord">if\xa0</span></span><span '
+        'class="mord mathnormal">n</span><span class="mspace" style="margin-right:0.2778em;"></span><span'
+        ' class="mrel">≥</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span '
+        'class="katex-base"><span class="katex-strut" style="height:0.6444em;"></span><span '
+        'class="mord">1</span></span></span></span></span>'
+    ),
+}
+
 def fixture_formulas(text):
     """Produce transport fixtures, independently of the CLI's report validator."""
     formulas, position = [], 0
@@ -939,6 +1302,136 @@ class TestMathPreflightCli(unittest.TestCase):
                 with patch("research_harness.automatic_overrides.check_public_write", side_effect=RuntimeError("gate applied")):
                     with self.assertRaisesRegex(RuntimeError, "gate applied"):
                         self.cli._send_request(method, path, {})
+
+
+class TestMathPageKatexCompatibility(unittest.TestCase):
+    def setUp(self):
+        self.cli = _load_cli()
+
+    def page_for(self, tex="x", display=True):
+        delimiter = "$$" if display else "$"
+        body = {"title": "KaTeX compatibility", "statement": delimiter + tex + delimiter}
+        receipt = {"payload": body, "renderer": RENDERER, "preflight": preflight_report(body)}
+        page = (f'<main data-math-problem-id="{PUBLIC_ID}" '
+                f'data-math-renderer="{html.escape(json.dumps(RENDERER), quote=True)}">'
+                f'<h1>{body["title"]}</h1><section data-math-field="statement">' +
+                KATEX_0184_HTML[tex, display] + '</section></main>')
+        return page, receipt
+
+    def assert_css_rejected(self, page, receipt):
+        errors = self.cli._check_math_page(page, PUBLIC_ID, receipt)
+        self.assertTrue(any("visibility cannot be verified" in error for error in errors), errors)
+
+    def wrap_target(self, page, target, attribute):
+        start = page.index(target)
+        tag = re.match(r"<([a-z]+)", target).group(1)
+        depth = 0
+        for match in re.finditer(r"</?" + tag + r"\b[^>]*>", page[start:]):
+            depth += -1 if match.group().startswith("</") else 1
+            if depth == 0:
+                end = start + match.end()
+                return page[:start] + '<span ' + attribute + '>' + page[start:end] + '</span>' + page[end:]
+        self.fail("The controlled fixture has no closing tag for " + target)
+
+    def test_real_katex_0184_inline_and_display_output_is_verified(self):
+        for tex, display in KATEX_0184_HTML:
+            with self.subTest(tex=tex, display=display):
+                page, receipt = self.page_for(tex, display)
+                self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+
+    def test_twelve_positioning_and_color_masking_controls_still_fail_closed(self):
+        page, receipt = self.page_for()
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        for declaration in ("position:relative;left:-100000px", "color:#fff;background-color:#fff"):
+            for target in ('<main ', '<section data-math-field="statement"', '<span class="katex-display"'):
+                for embedded in (False, True):
+                    with self.subTest(declaration=declaration, target=target, embedded=embedded):
+                        # Put the attack on an ancestor, not on the protected container itself.
+                        attribute = ('class="concealed"' if embedded else 'style="' + declaration + '"')
+                        changed = self.wrap_target(page, target, attribute)
+                        if embedded:
+                            changed = '<style>.concealed{' + declaration + '}</style>' + changed
+                        self.assert_css_rejected(changed, receipt)
+
+    def test_hiding_css_inside_real_katex_layout_still_fails_closed(self):
+        page, receipt = self.page_for("x^2")
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        declarations = (
+            "display:none", "visibility:hidden", "visibility:collapse", "content-visibility:hidden",
+            "opacity:0", "opacity:.5", "opacity:99%", "opacity:NaN", "opacity:infinity", "opacity:inherit",
+            "opacity:calc(1)", "opacity:var(--alpha)", "color:transparent", "color:#fff;background:#fff",
+            "background-color:white", "-webkit-text-fill-color:transparent", "fill:transparent",
+            "position:fixed;top:-100000px", "position:absolute;left:-100000px",
+            "position:relative;left:-100000px", "left:-100000px", "right:-100000px", "top:-100000px",
+            "height:calc(1em)", "width:var(--width)", "clip:rect(0,0,0,0)", "clip-path:inset(100%)",
+            "transform:scale(0)", "filter:opacity(0)", "overflow:hidden", "height:100000em",
+            "top:-11em", "margin-left:-101px", "width:101%", "height:1e999em", "width:NaNem",
+            "height:-1em", "min-width:-1px", "border-bottom-width:-1em", "padding-left:-1em",
+            "top:-+1em", "height:1em;height:2em",
+        )
+        for declaration in declarations:
+            for target in ('<span class="msupsub"', '<span class="mord mathnormal"'):
+                with self.subTest(declaration=declaration, target=target):
+                    changed = page_with_attribute(page, target, 'style="' + declaration + '"')
+                    self.assert_css_rejected(changed, receipt)
+
+    def test_bounded_inline_geometry_is_only_allowed_inside_katex_html(self):
+        page, receipt = self.page_for("x^2")
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        declarations = ("height:1em", "min-width:1em", "width:50%", "top:-1em", "vertical-align:-1px",
+                        "margin-top:1em", "margin-right:.1em", "margin-left:-.1em", "margin-bottom:1px",
+                        "padding-left:.5em", "border-bottom-width:.04em", "position:relative")
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                changed = page_with_attribute(page, '<span class="msupsub"', 'style="' + declaration + '"')
+                self.assertEqual(self.cli._check_math_page(changed, PUBLIC_ID, receipt), [])
+                # The presentation root itself and its MathML sibling never receive the exception.
+                for target in ('<span class="katex-html"', '<span class="katex-mathml"'):
+                    self.assert_css_rejected(page_with_attribute(page, target, 'style="' + declaration + '"'), receipt)
+                self.assert_css_rejected('<style>.msupsub{' + declaration + '}</style>' + page, receipt)
+
+    def test_content_cannot_claim_a_strut_opacity_exception(self):
+        page, receipt = self.page_for()
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        for name in ("strut", "katex-strut"):
+            with self.subTest(name=name):
+                changed = page.replace('class="mord mathnormal"', 'class="' + name + '" style="opacity:.5"')
+                self.assert_css_rejected(changed, receipt)
+
+    def test_internal_svg_descendants_cannot_reduce_opacity(self):
+        page, receipt = self.page_for(r"\sum_{k=1}^{n} \sqrt{a_k}")
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        for target in ("<svg ", "<path "):
+            with self.subTest(target=target):
+                self.assert_css_rejected(page_with_attribute(page, target, 'style="opacity:.5"'), receipt)
+
+    def test_required_containers_and_all_ancestors_stay_strict_even_inside_katex_html(self):
+        page, receipt = self.page_for()
+        page = '<span class="katex-html">' + page + '</span>'
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        targets = ('<main ', '<section data-math-field="statement"', '<span class="katex-display"',
+                   '<span class="katex"')
+        for target in targets:
+            for ancestor in (False, True):
+                for declaration in ("height:1em", "top:-1em", "margin-right:.1em", "position:relative"):
+                    with self.subTest(target=target, ancestor=ancestor, declaration=declaration):
+                        attribute = 'style="' + declaration + '"'
+                        if ancestor:
+                            changed = self.wrap_target(page, target, attribute)
+                        else:
+                            changed = page_with_attribute(page, target, attribute)
+                        self.assert_css_rejected(changed, receipt)
+
+    def test_real_katex_preserves_active_and_inactive_stylesheet_checks(self):
+        page, receipt = self.page_for()
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        for sheet in ('<style>.mord{top:calc(-100000px)}</style>',
+                      '<style>.mord{height:var(--height)}</style>',
+                      '<link rel="stylesheet" href="/katex.min.css">'):
+            with self.subTest(sheet=sheet):
+                self.assert_css_rejected(sheet + page, receipt)
+                self.assertEqual(self.cli._check_math_page('<template>' + sheet + '</template>' + page,
+                                                          PUBLIC_ID, receipt), [])
 
 
 if __name__ == "__main__":
