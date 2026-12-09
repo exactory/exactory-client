@@ -84,7 +84,11 @@ impl StoreSnapshot {
     pub fn list_kind(&self, kind: &str) -> BTreeMap<String, Value> {
         self.records
             .get(kind)
-            .map(|m| m.iter().map(|(k, r)| (k.clone(), r.value.clone())).collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, r)| (k.clone(), r.value.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -105,7 +109,11 @@ impl StoreTx {
     pub fn list_kind(&self, kind: &str) -> BTreeMap<String, Value> {
         self.records
             .get(kind)
-            .map(|m| m.iter().map(|(k, r)| (k.clone(), r.value.clone())).collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, r)| (k.clone(), r.value.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -122,16 +130,13 @@ impl StoreTx {
         }
         check_json_depth(&value, MAX_STORED_DEPTH)?;
         let digest = compute_canonical_digest(&value)?;
-        self.records
-            .entry(kind.to_string())
-            .or_default()
-            .insert(
-                key.to_string(),
-                StoredRecord {
-                    value: value.clone(),
-                    digest,
-                },
-            );
+        self.records.entry(kind.to_string()).or_default().insert(
+            key.to_string(),
+            StoredRecord {
+                value: value.clone(),
+                digest,
+            },
+        );
         self.changes.push(StoreChange {
             kind: kind.to_string(),
             key: key.to_string(),
@@ -233,7 +238,11 @@ impl ArtifactStore {
         })
     }
 
-    fn load_and_verify_bytes(&self, artifact: &ArtifactRef, expected_dir: &str) -> CoreResult<Vec<u8>> {
+    fn load_and_verify_bytes(
+        &self,
+        artifact: &ArtifactRef,
+        expected_dir: &str,
+    ) -> CoreResult<Vec<u8>> {
         validate_sha256_hex(&artifact.sha256)?;
         let expected_rel = format!("{expected_dir}/{}", artifact.sha256);
         if artifact.path != expected_rel {
@@ -265,9 +274,7 @@ fn validate_media_type(media_type: &str) -> CoreResult<()> {
     if left.is_empty()
         || right.is_empty()
         || right.contains('/')
-        || !media_type
-            .chars()
-            .all(|c| ('\x20'..='\x7e').contains(&c))
+        || !media_type.chars().all(|c| ('\x20'..='\x7e').contains(&c))
     {
         return Err(CoreError::Validation(format!(
             "invalid media_type '{media_type}'"
@@ -371,7 +378,10 @@ impl ResearchStore {
 
     pub fn read_committed_request(&self, request_id: &str) -> CoreResult<Option<Value>> {
         let snapshot = self.load_snapshot()?;
-        Ok(snapshot.receipts.get(request_id).map(|r| r.response.clone()))
+        Ok(snapshot
+            .receipts
+            .get(request_id)
+            .map(|r| r.response.clone()))
     }
 
     pub fn verify_integrity(&self) -> CoreResult<u64> {
@@ -390,9 +400,13 @@ impl ResearchStore {
     where
         F: FnOnce(&mut StoreTx) -> CoreResult<Value>,
     {
-        self.mutate_inner(operation, payload, Some(expected_revision), request_id, |tx, _| {
-            apply(tx)
-        })
+        self.mutate_inner(
+            operation,
+            payload,
+            Some(expected_revision),
+            request_id,
+            |tx, _| apply(tx),
+        )
     }
 
     pub fn mutate_serialized<F>(
@@ -524,8 +538,7 @@ fn compute_event_digest(
     changes: &[StoreChange],
     result: &Value,
 ) -> CoreResult<String> {
-    let changes_val =
-        serde_json::to_value(changes).map_err(|e| CoreError::Json(e.to_string()))?;
+    let changes_val = serde_json::to_value(changes).map_err(|e| CoreError::Json(e.to_string()))?;
     compute_canonical_digest(&json!({
         "changes": changes_val,
         "operation": operation,
@@ -602,16 +615,13 @@ fn validate_snapshot_replay(snapshot: &StoreSnapshot) -> CoreResult<()> {
         }
         for ch in &ev.changes {
             let rec_digest = compute_canonical_digest(&ch.value)?;
-            replayed
-                .entry(ch.kind.clone())
-                .or_default()
-                .insert(
-                    ch.key.clone(),
-                    StoredRecord {
-                        value: ch.value.clone(),
-                        digest: rec_digest,
-                    },
-                );
+            replayed.entry(ch.kind.clone()).or_default().insert(
+                ch.key.clone(),
+                StoredRecord {
+                    value: ch.value.clone(),
+                    digest: rec_digest,
+                },
+            );
         }
     }
 

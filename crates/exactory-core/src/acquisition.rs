@@ -144,7 +144,9 @@ fn parse_arxiv_minute(raw: &str) -> CoreResult<NaiveDateTime> {
         .map_err(|_| CoreError::Validation(format!("invalid partition timestamp '{raw}'")))
 }
 
-fn split_partition(part: &CohortPartition) -> CoreResult<Option<(CohortPartition, CohortPartition)>> {
+fn split_partition(
+    part: &CohortPartition,
+) -> CoreResult<Option<(CohortPartition, CohortPartition)>> {
     let start_dt = parse_arxiv_minute(&part.start)?;
     let end_dt = parse_arxiv_minute(&part.end)?;
     if start_dt >= end_dt {
@@ -231,7 +233,9 @@ fn parse_arxiv_feed(xml: &str) -> CoreResult<(Option<u64>, Vec<AtomEntry>)> {
                 }
             }
             Ok(Event::Empty(e))
-                if in_entry && e.local_name().as_ref() == "primary_category" && primary_cat.is_none() =>
+                if in_entry
+                    && e.local_name().as_ref() == "primary_category"
+                    && primary_cat.is_none() =>
             {
                 primary_cat = read_attr(&e, "term");
             }
@@ -335,8 +339,8 @@ pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) ->
         )));
     }
     let (start_date, end_date) = validate_cohort_definition(&options.definition)?;
-    let def_val = serde_json::to_value(&options.definition)
-        .map_err(|e| CoreError::Json(e.to_string()))?;
+    let def_val =
+        serde_json::to_value(&options.definition).map_err(|e| CoreError::Json(e.to_string()))?;
     let collection_id = format!("cohort:{}", compute_canonical_digest(&def_val)?);
     let store = ResearchStore::open(workspace, true)?;
 
@@ -378,35 +382,40 @@ pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) ->
     let expected = options.expected_revision;
     let cid_clone = collection_id.clone();
     let req_id_clone = options.request_id.clone();
-    store.mutate_serialized("cohort.collect", begin_payload, &options.request_id, |tx, next_rev| {
-        if expected >= next_rev {
-            return Err(CoreError::Validation(format!(
-                "stale_revision: expected_revision {expected} is ahead of store revision {}",
-                next_rev - 1
-            )));
-        }
-        if tx.get_record("collection", &cid_clone).is_some() {
-            return Err(CoreError::Validation(format!(
-                "collection_exists: {cid_clone}"
-            )));
-        }
-        tx.put_record(
-            "collection",
-            &cid_clone,
-            serde_json::to_value(&initial_rec).map_err(|e| CoreError::Json(e.to_string()))?,
-        )?;
-        tx.put_record(
-            "acquisition_operation",
-            &req_id_clone,
-            json!({
-                "operation": "cohort.collect",
-                "state": "admitted",
-                "target": cid_clone,
-                "admission_revision": next_rev,
-            }),
-        )?;
-        Ok(json!({"collection_id": cid_clone, "state": "admitted"}))
-    })?;
+    store.mutate_serialized(
+        "cohort.collect",
+        begin_payload,
+        &options.request_id,
+        |tx, next_rev| {
+            if expected >= next_rev {
+                return Err(CoreError::Validation(format!(
+                    "stale_revision: expected_revision {expected} is ahead of store revision {}",
+                    next_rev - 1
+                )));
+            }
+            if tx.get_record("collection", &cid_clone).is_some() {
+                return Err(CoreError::Validation(format!(
+                    "collection_exists: {cid_clone}"
+                )));
+            }
+            tx.put_record(
+                "collection",
+                &cid_clone,
+                serde_json::to_value(&initial_rec).map_err(|e| CoreError::Json(e.to_string()))?,
+            )?;
+            tx.put_record(
+                "acquisition_operation",
+                &req_id_clone,
+                json!({
+                    "operation": "cohort.collect",
+                    "state": "admitted",
+                    "target": cid_clone,
+                    "admission_revision": next_rev,
+                }),
+            )?;
+            Ok(json!({"collection_id": cid_clone, "state": "admitted"}))
+        },
+    )?;
 
     drive_cohort_pages(
         &store,
@@ -444,12 +453,13 @@ pub async fn resume_cohort(workspace: &Path, options: &ResumeCohortOptions) -> C
                 .get_record("collection", &cid)
                 .cloned()
                 .ok_or_else(|| CoreError::Validation(format!("unknown collection '{cid}'")))?;
-            let mut rec: CollectionRecord = serde_json::from_value(raw_col)
-                .map_err(|e| CoreError::Json(e.to_string()))?;
+            let mut rec: CollectionRecord =
+                serde_json::from_value(raw_col).map_err(|e| CoreError::Json(e.to_string()))?;
 
             if !rec.active_operation.is_empty()
-                && let Some(mut prior) =
-                    tx.get_record("acquisition_operation", &rec.active_operation).cloned()
+                && let Some(mut prior) = tx
+                    .get_record("acquisition_operation", &rec.active_operation)
+                    .cloned()
                 && prior.get("state").and_then(Value::as_str) == Some("admitted")
                 && let Some(obj) = prior.as_object_mut()
             {
@@ -537,8 +547,8 @@ async fn drive_cohort_pages(
                 "missing collection '{collection_id}'"
             )));
         };
-        let rec: CollectionRecord = serde_json::from_value(raw_col.clone())
-            .map_err(|e| CoreError::Json(e.to_string()))?;
+        let rec: CollectionRecord =
+            serde_json::from_value(raw_col.clone()).map_err(|e| CoreError::Json(e.to_string()))?;
 
         let Some(part_idx) = rec.partitions.iter().position(|p| p.status == "pending") else {
             break;
@@ -676,7 +686,10 @@ async fn drive_cohort_pages(
                                 let abs_artifact = if entry.summary.is_empty() {
                                     None
                                 } else {
-                                    Some(artifacts.put_bytes(entry.summary.as_bytes(), "text/plain")?)
+                                    Some(
+                                        artifacts
+                                            .put_bytes(entry.summary.as_bytes(), "text/plain")?,
+                                    )
                                 };
                                 work_puts.push((
                                     entry.exact_version_id.clone(),
@@ -884,7 +897,11 @@ fn build_collection_summary(snap: &StoreSnapshot, collection_id: &str) -> CoreRe
     let existing_readings = snap.list_kind("reading");
     let read_versions: BTreeSet<String> = existing_readings
         .values()
-        .filter_map(|r| r.get("version_id").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|r| {
+            r.get("version_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
 
     for m in &members {
@@ -1076,49 +1093,55 @@ pub async fn acquire_work(
     let work_key = format!("{active_provider}:{trimmed}");
 
     let payload = json!({ "provider": provider, "identifier": trimmed });
-    store.mutate("source.acquire", payload, expected_revision, request_id, |tx| {
-        tx.put_record(
-            "source",
-            &source_id,
-            json!({
-                "id": source_id,
-                "provider": active_provider,
-                "operation_id": request_id,
-                "attempt_ordinal": 1,
-                "requested_identifier": trimmed,
-                "url": final_url,
-                "captured_at": captured_at,
-                "response_received_at": received_at,
-                "capture_method": "http",
-                "content_scope": "response",
-                "origin_verified": true,
-                "http_status": status,
-                "status": if status == 200 { "captured" } else { "failed" },
-                "response_complete": status == 200,
-                "response": artifact,
-            }),
-        )?;
-        if status == 200 {
+    store.mutate(
+        "source.acquire",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
             tx.put_record(
-                "work",
-                &work_key,
+                "source",
+                &source_id,
                 json!({
-                    "id": work_key,
+                    "id": source_id,
                     "provider": active_provider,
-                    "identifier": trimmed,
-                    "source_id": source_id,
+                    "operation_id": request_id,
+                    "attempt_ordinal": 1,
+                    "requested_identifier": trimmed,
+                    "url": final_url,
+                    "captured_at": captured_at,
+                    "response_received_at": received_at,
+                    "capture_method": "http",
+                    "content_scope": "response",
+                    "origin_verified": true,
+                    "http_status": status,
+                    "status": if status == 200 { "captured" } else { "failed" },
+                    "response_complete": status == 200,
                     "response": artifact,
                 }),
             )?;
-        }
-        Ok(json!({
-            "source_id": source_id,
-            "work_id": work_key,
-            "provider": active_provider,
-            "http_status": status,
-            "artifact": artifact,
-        }))
-    })
+            if status == 200 {
+                tx.put_record(
+                    "work",
+                    &work_key,
+                    json!({
+                        "id": work_key,
+                        "provider": active_provider,
+                        "identifier": trimmed,
+                        "source_id": source_id,
+                        "response": artifact,
+                    }),
+                )?;
+            }
+            Ok(json!({
+                "source_id": source_id,
+                "work_id": work_key,
+                "provider": active_provider,
+                "http_status": status,
+                "artifact": artifact,
+            }))
+        },
+    )
 }
 
 pub fn import_fulltext_file(
@@ -1178,33 +1201,39 @@ pub fn import_fulltext_file(
         "media_type": media_type,
         "origin": origin,
     });
-    store.mutate("source.import_fulltext", payload, expected_revision, request_id, |tx| {
-        let record = json!({
-            "id": source_id,
-            "provider": "fulltext",
-            "requested_identifier": trimmed_id,
-            "captured_at": now,
-            "capture_method": "supplied_file",
-            "content_scope": "representation",
-            "origin_verified": false,
-            "imported": true,
-            "http_status": null,
-            "status": "captured",
-            "response_complete": true,
-            "original": artifact,
-            "text": if is_pdf { Value::Null } else { json!(artifact) },
-            "availability": "available",
-            "supplied": {
-                "saved_by": origin.saved_by,
-                "obtained_from": origin.obtained_from,
-                "obtained_at": origin.obtained_at,
-                "statement": origin.statement,
-                "evidence": "reported_by_agent",
-                "note": SUPPLIED_TEXT_NOTE,
-            }
-        });
-        tx.put_record("source", &source_id, record.clone())?;
-        tx.put_record("fulltext_capture", trimmed_id, record.clone())?;
-        Ok(record)
-    })
+    store.mutate(
+        "source.import_fulltext",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            let record = json!({
+                "id": source_id,
+                "provider": "fulltext",
+                "requested_identifier": trimmed_id,
+                "captured_at": now,
+                "capture_method": "supplied_file",
+                "content_scope": "representation",
+                "origin_verified": false,
+                "imported": true,
+                "http_status": null,
+                "status": "captured",
+                "response_complete": true,
+                "original": artifact,
+                "text": if is_pdf { Value::Null } else { json!(artifact) },
+                "availability": "available",
+                "supplied": {
+                    "saved_by": origin.saved_by,
+                    "obtained_from": origin.obtained_from,
+                    "obtained_at": origin.obtained_at,
+                    "statement": origin.statement,
+                    "evidence": "reported_by_agent",
+                    "note": SUPPLIED_TEXT_NOTE,
+                }
+            });
+            tx.put_record("source", &source_id, record.clone())?;
+            tx.put_record("fulltext_capture", trimmed_id, record.clone())?;
+            Ok(record)
+        },
+    )
 }

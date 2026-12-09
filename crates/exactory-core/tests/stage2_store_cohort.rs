@@ -4,9 +4,7 @@ use exactory_core::acquisition::{
 };
 use exactory_core::check::RegistryEndpoints;
 use exactory_core::cohort::CohortDefinition;
-use exactory_core::store::{
-    ResearchStore, compute_canonical_digest, encode_canonical_json,
-};
+use exactory_core::store::{ResearchStore, compute_canonical_digest, encode_canonical_json};
 use serde_json::json;
 use tempfile::tempdir;
 use wiremock::matchers::{method, path, query_param};
@@ -38,14 +36,18 @@ fn enforces_cas_idempotency_tamper_detection_and_sealed_artifacts()
     // Same request_id + different payload fails with conflict.
     assert!(
         store
-            .mutate("note.add", json!({"id": "n2"}), 1, "req-1", |_tx| Ok(json!({})))
+            .mutate("note.add", json!({"id": "n2"}), 1, "req-1", |_tx| Ok(
+                json!({})
+            ))
             .is_err()
     );
 
     // Stale expected_revision fails.
     assert!(
         store
-            .mutate("note.add", json!({"id": "n2"}), 0, "req-2", |_tx| Ok(json!({})))
+            .mutate("note.add", json!({"id": "n2"}), 0, "req-2", |_tx| Ok(
+                json!({})
+            ))
             .is_err()
     );
 
@@ -127,7 +129,10 @@ async fn collects_cohort_splits_ceiling_and_acquires_and_imports_sources()
     .await?;
     assert_eq!(paused["status"], "paused");
     assert_eq!(paused["attempts_used"], 0);
-    let cid = paused["collection_id"].as_str().ok_or("no cid")?.to_string();
+    let cid = paused["collection_id"]
+        .as_str()
+        .ok_or("no cid")?
+        .to_string();
     let rev = paused["revision"].as_u64().ok_or("no rev")?;
 
     let done = resume_cohort(
@@ -147,7 +152,10 @@ async fn collects_cohort_splits_ceiling_and_acquires_and_imports_sources()
     assert_eq!(done["member_count"], 1);
     assert_eq!(done["exclusion_count"], 1);
     assert_eq!(done["exclusion_reasons"]["other_primary_category"], 1);
-    assert_eq!(done["reading_obligations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        done["reading_obligations"].as_array().map(Vec::len),
+        Some(1)
+    );
 
     let status = read_collection_status(ws.path(), Some(&cid))?;
     assert_eq!(status["member_count"], 1);
@@ -210,7 +218,15 @@ async fn collects_cohort_splits_ceiling_and_acquires_and_imports_sources()
         arxiv_pace_ms: 0,
         ..Default::default()
     };
-    let acq = acquire_work(ws.path(), "crossref", "10.5281/zenodo.7", "acq-1", rev2, &ep).await?;
+    let acq = acquire_work(
+        ws.path(),
+        "crossref",
+        "10.5281/zenodo.7",
+        "acq-1",
+        rev2,
+        &ep,
+    )
+    .await?;
     assert_eq!(acq["result"]["provider"], "datacite");
 
     let rev3 = acq["revision"].as_u64().ok_or("no rev3")?;
@@ -222,13 +238,30 @@ async fn collects_cohort_splits_ceiling_and_acquires_and_imports_sources()
         obtained_at: "2026-12-08T00:00:00Z".into(),
         statement: "Downloaded from OA mirror".into(),
     };
-    let imp = import_fulltext_file(ws.path(), "doi:10.5281/zenodo.7", &txt, &origin, "imp-1", rev3)?;
+    let imp = import_fulltext_file(
+        ws.path(),
+        "doi:10.5281/zenodo.7",
+        &txt,
+        &origin,
+        "imp-1",
+        rev3,
+    )?;
     assert_eq!(imp["result"]["capture_method"], "supplied_file");
     assert_eq!(imp["result"]["origin_verified"], false);
 
     let html = ws.path().join("bad.html");
     std::fs::write(&html, "<!DOCTYPE html><html><body>paywall</body></html>")?;
     let rev4 = imp["revision"].as_u64().ok_or("no rev4")?;
-    assert!(import_fulltext_file(ws.path(), "doi:10.5281/zenodo.7", &html, &origin, "imp-2", rev4).is_err());
+    assert!(
+        import_fulltext_file(
+            ws.path(),
+            "doi:10.5281/zenodo.7",
+            &html,
+            &origin,
+            "imp-2",
+            rev4
+        )
+        .is_err()
+    );
     Ok(())
 }
