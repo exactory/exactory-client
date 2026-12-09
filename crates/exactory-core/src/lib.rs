@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub mod assets;
+pub mod cohort;
 pub mod config;
 pub mod credentials;
+pub mod derive;
 pub mod error;
 pub mod fs_atomic;
 pub mod http_guard;
+pub mod lab;
 pub mod market;
 pub mod secret;
 pub mod validation;
