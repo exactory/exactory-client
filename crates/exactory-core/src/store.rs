@@ -302,7 +302,7 @@ impl ResearchStore {
     pub fn open(workspace_root: &Path, create: bool) -> CoreResult<Self> {
         if is_legacy_sqlite_workspace(workspace_root) {
             return Err(CoreError::Validation(
-                "this workspace uses a v1 Python research.sqlite3 store; finish it with exactory-client 0.93.x"
+                "this workspace uses a v1 Python research.sqlite3 store; finish it with exactory-client exactory--v0.94.2"
                     .into(),
             ));
         }

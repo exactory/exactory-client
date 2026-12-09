@@ -104,6 +104,38 @@ async fn exercises_market_exit_codes_3_and_4_and_local_commands()
         .await;
 
     Mock::given(method("POST"))
+        .and(path("/api/v1/math-problems/preflight"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "protocol": "exactory-math-render-preflight-v1",
+            "valid": true,
+            "unsupported_fields": [],
+            "errors": [],
+            "renderer": {
+                "tokenizer": "exactory-math-text-v1",
+                "katex_version": "0.18.4",
+                "options": {"throwOnError": false, "maxSize": 10, "trust": false}
+            },
+            "math_fields": [
+                "statement",
+                "statementDetails",
+                "motivation",
+                "currentState",
+                "resolutionCriteria",
+                "changesIfResolved"
+            ],
+            "fields": {
+                "statement": {"present": true, "formulas": []},
+                "statementDetails": {"present": false, "formulas": []},
+                "motivation": {"present": true, "formulas": []},
+                "currentState": {"present": true, "formulas": []},
+                "resolutionCriteria": {"present": true, "formulas": []},
+                "changesIfResolved": {"present": true, "formulas": []}
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
         .and(path("/api/v1/math-problems"))
         .respond_with(
             ResponseTemplate::new(201)
@@ -128,6 +160,7 @@ async fn exercises_market_exit_codes_3_and_4_and_local_commands()
         &citations_path,
         r#"[{"citation":"Smith (2024) Main Reference","locator":"10.1000/abc"}]"#,
     )?;
+    let receipt_path = ws.path().join("post-receipt.json");
     let mut post_cmd = make_cli()?;
     post_cmd
         .current_dir(ws.path())
@@ -135,6 +168,8 @@ async fn exercises_market_exit_codes_3_and_4_and_local_commands()
         .env("EXACTORY_API_KEY", "exk_live")
         .args([
             "post-problem",
+            "--receipt-file",
+            receipt_path.to_str().ok_or("bad path")?,
             "--title",
             "Open Question on Graph Thresholds",
             "--area",
@@ -321,7 +356,7 @@ async fn exercises_submit_verify_reconcile_draft_init_and_full_embedded_skill()
         .args(["reconcile", "intent-legacy-1"])
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("0.93.x"));
+        .stderr(predicate::str::contains("exactory--v0.94.2"));
 
     let draft_dir = ws.path().join("paper-draft");
     let mut di = make_cli()?;

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 pub use reqwest::Method;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::Value;
 use tracing::debug;
 use url::Url;
@@ -18,9 +18,10 @@ use crate::http_guard::{
     truncate_error_body,
 };
 use crate::secret::SecretString;
-use crate::validation::build_api_path;
+use crate::validation::{build_api_path, encode_uri_component};
 
 const MARKET_TIMEOUT_SECS: u64 = 30;
+const MAX_PUBLIC_MATH_PAGE_BYTES: usize = 16 * 1024 * 1024;
 const AUTH_MISSING_ERR_MSG: &str = "EXACTORY_API_KEY is not set and no credentials file was found. Run `exactory login --email <your email>` or set EXACTORY_API_KEY.";
 
 #[derive(Debug, Clone)]
@@ -78,7 +79,9 @@ impl MarketClient {
     ) -> CoreResult<MarketResponse> {
         let is_read = method == Method::GET || method == Method::HEAD;
         let is_login_endpoint = api_path == "/api/v1/email-codes" || api_path == "/api/v1/api-keys";
-        if !is_read && !is_login_endpoint {
+        let is_preflight_endpoint =
+            method == Method::POST && api_path == "/api/v1/math-problems/preflight";
+        if !is_read && !is_login_endpoint && !is_preflight_endpoint {
             let gate_name = resolve_public_write_gate(&method, api_path);
             let public_action = format!("{method} {api_path}");
             check_public_write_override_guard(&self.cwd, gate_name, &public_action)?;
@@ -173,6 +176,57 @@ impl MarketClient {
             status: status.as_u16(),
             body: parsed,
         })
+    }
+
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub async fn post_math_preflight(&self, payload: &Value) -> CoreResult<MarketResponse> {
+        self.send_request(
+            Method::POST,
+            "/api/v1/math-problems/preflight",
+            &[],
+            Some(payload),
+            true,
+        )
+        .await
+    }
+
+    /// Fetch the public math problem SSR page without attaching account credentials.
+    pub async fn fetch_public_math_page(&self, problem_id: &str) -> CoreResult<(u16, String)> {
+        if problem_id.trim().is_empty() || matches!(problem_id, "." | "..") {
+            return Err(CoreError::Validation(
+                "The public ID must be a nonempty routable identifier.".into(),
+            ));
+        }
+        let encoded = encode_uri_component(problem_id);
+        let url = Url::parse(&format!("{}/math/{encoded}", self.base_url.as_str()))
+            .map_err(|e| CoreError::Validation(format!("invalid public math page URL: {e}")))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("text/html"));
+        let response =
+            send_same_origin_request(&self.client, Method::GET, &url, headers, None).await?;
+        let status = response.status().as_u16();
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| CoreError::Network(format!("failed to read public math page: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_PUBLIC_MATH_PAGE_BYTES {
+                return Err(CoreError::Validation(format!(
+                    "public math page exceeded maximum size of {MAX_PUBLIC_MATH_PAGE_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let html = String::from_utf8(bytes).map_err(|e| {
+            CoreError::Validation(format!("public math page is invalid UTF-8: {e}"))
+        })?;
+        Ok((status, html))
     }
 
     pub async fn post_math_problem(&self, payload: &Value) -> CoreResult<(MarketResponse, bool)> {
