@@ -304,6 +304,13 @@ pub enum Command {
         #[command(subcommand)]
         action: ReviewCommand,
     },
+    /// Native math-solver attack workspace harness and event-sourced objective controller
+    Math {
+        #[arg(long, default_value = "attack")]
+        attack_root: PathBuf,
+        #[command(subcommand)]
+        action: MathCommand,
+    },
 
     // --- Market and math-section API commands (matching bin/exactory) ---
     /// Request an email login code or exchange it for a saved API key
@@ -1297,4 +1304,145 @@ pub struct PostLeanCheckArgs {
     pub evidence_url: String,
     #[arg(long)]
     pub output_excerpt_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MathCommand {
+    /// Initialize a native attack workspace (optional single-level --from parent)
+    Init {
+        slug: String,
+        #[arg(long = "from")]
+        parent: Option<String>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Validate problem.json structure and digest
+    CheckProblem { slug: String },
+    /// Compute ordered openings.json from preconditions.json
+    Plan {
+        slug: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Validate ranking.json bijection and citations against openings.json
+    Rank {
+        slug: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Report move budget usage and cash-out triggers
+    Budget { slug: String },
+    /// Create units/INVENTORY.md to enter stage 8 write-up
+    Stall {
+        slug: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Finalize an attack after verifying children and unit SHA-256 stamps
+    Finish {
+        slug: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Show derived stage, move budget, and direct children for an attack
+    Status { slug: String },
+    /// Mark a strategy as failed at the current move count
+    Fail {
+        slug: String,
+        strategy: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Validate units/<n>/unit.json and stamp units/<n>/check-unit.json
+    CheckUnit {
+        slug: String,
+        unit: u64,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Append validated moves to journal.jsonl
+    Journal {
+        #[command(subcommand)]
+        action: MathJournalCommand,
+    },
+    /// Manage read-only tasks.json entries for an attack
+    Task {
+        #[command(subcommand)]
+        action: MathTaskCommand,
+    },
+    /// Run a sanitized Lean or certificate deterministic step check
+    Verify {
+        #[command(subcommand)]
+        action: MathVerifyCommand,
+    },
+    /// Event-sourced managed objective search controller (.search/tree.json)
+    Search {
+        /// Controller command (init, status, guard-status, next, strategy-context, review-packet, propose, review, admit, begin, reconcile, checkpoint, accept, invalidate, refresh, retreat, replan, focus, pause, resume, side-interval, set-aside, end-objective, audit, render, interpret, complete, deliver-attempt, deliver-closure)
+        command: String,
+        /// Optional target identifier (proposal_id, node_id, checkpoint_id, or acceptance_id)
+        target: Option<String>,
+        #[arg(long, alias = "file")]
+        spec: Option<PathBuf>,
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MathJournalCommand {
+    /// Append an exact 14-key JSON move entry to journal.jsonl
+    Add {
+        slug: String,
+        #[arg(long = "json")]
+        move_json: String,
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MathTaskCommand {
+    /// Add a task item
+    Add {
+        slug: String,
+        #[arg(required = true)]
+        text: Vec<String>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Mark a task item completed by numeric ID
+    Done {
+        slug: String,
+        id: u64,
+        #[arg(long)]
+        check: bool,
+    },
+    /// List recorded tasks
+    List { slug: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MathVerifyCommand {
+    /// Build and check axioms for a Lean deterministic step directory
+    Lean {
+        slug: String,
+        step_dir: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Execute /bin/sh check.sh in a certificate deterministic step directory
+    Certificate {
+        slug: String,
+        step_dir: String,
+        #[arg(long)]
+        check: bool,
+    },
 }

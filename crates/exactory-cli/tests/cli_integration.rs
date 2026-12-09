@@ -811,3 +811,139 @@ async fn keeps_remote_problem_id_lookup_working_alongside_subcommands()
         .stdout(predicate::str::contains("prob-987"));
     Ok(())
 }
+
+#[test]
+fn exercises_stage4_math_and_math_search_cli() -> Result<(), Box<dyn std::error::Error>> {
+    let ws = tempdir()?;
+    let root = ws.path();
+
+    // Native `exactory math init`, `status`, `task`, and `--check` refusal.
+    make_cli()?
+        .current_dir(root)
+        .args(["math", "init", "toy-claim", "--check"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("check_unsupported"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["math", "init", "toy-claim"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("toy-claim"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["math", "status", "toy-claim"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stage 2"));
+
+    make_cli()?
+        .current_dir(root)
+        .args(["math", "task", "add", "toy-claim", "check base case"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("check base case"));
+
+    // Managed `exactory math search init`, `status`, `next`, `--check` on pause vs propose, `render`.
+    let managed = tempdir()?;
+    let mroot = managed.path();
+    let contract_file = mroot.join("contract.json");
+    std::fs::write(
+        &contract_file,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "original_claim": {
+                "statement": "Every graph in family F satisfies inequality I.",
+                "quantifiers": ["forall G in F"],
+                "assumption_ids": ["A1"],
+                "proof_policy": "reviewed",
+                "scope": {"kind": "named", "name": "family-F"}
+            },
+            "assumption_ids": ["A1"],
+            "root_obligation": "obligation-000001",
+            "root_attack_slug": "root-run",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"],
+            "resource_policy": {"max_total_moves": 24, "max_total_runs": 24, "max_workers": 1}
+        }))?,
+    )?;
+    make_cli()?
+        .current_dir(mroot)
+        .args([
+            "math",
+            "search",
+            "init",
+            "--spec",
+            contract_file.to_str().ok_or("bad path")?,
+            "--expected-revision",
+            "0",
+            "--request-id",
+            "s-init",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("objective-000001"));
+
+    // Protected path gate in `exactory gate-check` must refuse writing `.search/tree.json`.
+    make_cli()?
+        .current_dir(mroot)
+        .args(["gate-check", "--write", "attack/.search/tree.json"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("\"deny\""));
+
+    make_cli()?
+        .current_dir(mroot)
+        .args(["math", "search", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"proof_status\": \"open\""));
+
+    make_cli()?
+        .current_dir(mroot)
+        .args(["math", "search", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"action\": \"replan\""));
+
+    // Allowed dry-run `--check` on `pause`.
+    let pause_file = mroot.join("pause.json");
+    std::fs::write(&pause_file, r#"{"reason":"check pause"}"#)?;
+    make_cli()?
+        .current_dir(mroot)
+        .args([
+            "math",
+            "search",
+            "pause",
+            "--spec",
+            pause_file.to_str().ok_or("bad path")?,
+            "--expected-revision",
+            "1",
+            "--request-id",
+            "s-pause-chk",
+            "--check",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"recorded\": false"));
+
+    make_cli()?
+        .current_dir(mroot)
+        .args([
+            "math",
+            "search",
+            "render",
+            "--expected-revision",
+            "1",
+            "--request-id",
+            "s-render",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("SEARCH_TREE.md"));
+    assert!(mroot.join("attack/SEARCH_TREE.md").is_file());
+    Ok(())
+}
