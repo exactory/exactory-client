@@ -1,0 +1,262 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use md5::Md5;
+use sha2::{Digest, Sha256};
+
+use crate::error::{CoreError, CoreResult};
+
+const MAX_TEMP_ATTEMPTS_COUNT: u32 = 64;
+const HASH_CHUNK_SIZE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHashes {
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub md5_hex: String,
+}
+
+#[must_use]
+pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn compute_file_hashes(path: &Path) -> CoreResult<FileHashes> {
+    refuse_symlink_or_non_file(path)?;
+    let mut file = File::open(path).map_err(|e| CoreError::format_io(path, e))?;
+    let mut sha_hasher = Sha256::new();
+    let mut md5_hasher = Md5::new();
+    let mut buf = vec![0u8; HASH_CHUNK_SIZE_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let read_count = file.read(&mut buf).map_err(|e| CoreError::format_io(path, e))?;
+        if read_count == 0 {
+            break;
+        }
+        let slice = &buf[..read_count];
+        sha_hasher.update(slice);
+        md5_hasher.update(slice);
+        total_bytes = total_bytes.saturating_add(read_count as u64);
+    }
+
+    Ok(FileHashes {
+        size_bytes: total_bytes,
+        sha256_hex: hex::encode(sha_hasher.finalize()),
+        md5_hex: hex::encode(md5_hasher.finalize()),
+    })
+}
+
+pub fn ensure_private_dir(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::Validation(format!(
+                    "refusing non-directory or symlink path: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                refuse_symlink_dir(parent)?;
+            }
+            fs::create_dir(path).map_err(|e| CoreError::format_io(path, e))?;
+        }
+        Err(err) => return Err(CoreError::format_io(path, err)),
+    }
+
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| CoreError::format_io(path, e))?;
+
+    Ok(())
+}
+
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8], is_writable: bool) -> CoreResult<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CoreError::Validation(format!("invalid file name: {}", path.display())))?;
+
+    refuse_symlink_dir(parent)?;
+    refuse_symlink_target(path)?;
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, file_name)?;
+    let write_result = (|| -> io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        #[cfg(unix)]
+        {
+            let mode = if is_writable { 0o600 } else { 0o400 };
+            tmp_file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = is_writable;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::format_io(&tmp_path, err));
+    }
+    drop(tmp_file);
+
+    if let Err(err) = refuse_symlink_target(path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::format_io(path, err));
+    }
+
+    if let Ok(dir_handle) = File::open(parent) {
+        let _ = dir_handle.sync_all();
+    }
+
+    Ok(())
+}
+
+pub fn read_regular_file(path: &Path) -> CoreResult<Vec<u8>> {
+    refuse_symlink_or_non_file(path)?;
+    fs::read(path).map_err(|e| CoreError::format_io(path, e))
+}
+
+fn refuse_symlink_dir(dir: &Path) -> CoreResult<()> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| CoreError::format_io(dir, e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "refusing symlink or non-directory parent: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn refuse_symlink_target(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(CoreError::Validation(format!(
+                    "refusing symlink or directory target: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::format_io(path, err)),
+    }
+}
+
+fn refuse_symlink_or_non_file(path: &Path) -> CoreResult<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Validation(format!(
+            "refusing symlink or non-regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_unique_temp_file(parent: &Path, file_name: &str) -> CoreResult<(PathBuf, File)> {
+    let pid = std::process::id();
+    let base_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    for attempt in 0..MAX_TEMP_ATTEMPTS_COUNT {
+        let candidate = parent.join(format!(".{file_name}.{pid}.{base_nanos}.{attempt}.tmp"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CoreError::format_io(&candidate, err)),
+        }
+    }
+
+    Err(CoreError::Io {
+        path: parent.display().to_string(),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary file name attempts",
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::tempdir;
+
+    #[test]
+    fn writes_atomic_readonly_and_writable_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let ro_path = dir.path().join("readonly.json");
+        write_atomic_bytes(&ro_path, b"{\"ok\":true}\n", false)?;
+        assert_eq!(read_regular_file(&ro_path)?, b"{\"ok\":true}\n");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&ro_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400);
+        }
+
+        write_atomic_bytes(&ro_path, b"{\"ok\":false}\n", true)?;
+        assert_eq!(read_regular_file(&ro_path)?, b"{\"ok\":false}\n");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&ro_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let hashes = compute_file_hashes(&ro_path)?;
+        assert_eq!(hashes.size_bytes, 13);
+        assert_eq!(hashes.sha256_hex, compute_sha256_hex(b"{\"ok\":false}\n"));
+        assert_eq!(hashes.md5_hex.len(), 32);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_target_and_symlink_parent() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let target = dir.path().join("real.txt");
+        fs::write(&target, b"orig")?;
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link)?;
+
+        assert!(write_atomic_bytes(&link, b"hack", true).is_err());
+        assert!(read_regular_file(&link).is_err());
+        assert_eq!(fs::read(&target)?, b"orig");
+
+        let real_sub = dir.path().join("real_sub");
+        fs::create_dir(&real_sub)?;
+        let link_sub = dir.path().join("link_sub");
+        symlink(&real_sub, &link_sub)?;
+        assert!(write_atomic_bytes(&link_sub.join("file.txt"), b"hack", true).is_err());
+        Ok(())
+    }
+}

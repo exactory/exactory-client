@@ -3,3 +3,7 @@ __pycache__/
 
 # Scratch folder of a lane or of a review
 .lane-tmp/
+
+# Rust build artifacts
+/target/
+
