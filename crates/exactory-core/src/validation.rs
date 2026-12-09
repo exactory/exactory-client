@@ -606,3 +606,167 @@ pub fn parse_strict_json(raw: &str, max_depth: usize) -> CoreResult<Value> {
     de.end().map_err(|e| CoreError::Json(e.to_string()))?;
     Ok(value)
 }
+
+const EXCERPT_MISMATCH_WINDOW_MAX_CHARS: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub matched_slice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcerptMismatch {
+    pub matched_prefix_chars: usize,
+    pub unit_window: String,
+}
+
+fn is_excerpt_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || is_js_whitespace(ch)
+}
+
+fn normalize_with_byte_spans(raw: &str) -> (Vec<char>, Vec<(usize, usize)>) {
+    let mut chars = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (byte_start, ch) in raw.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        if is_excerpt_whitespace(ch) {
+            if chars.last() == Some(&' ') {
+                if let Some(last_span) = spans.last_mut() {
+                    last_span.1 = byte_end;
+                }
+            } else {
+                chars.push(' ');
+                spans.push((byte_start, byte_end));
+            }
+        } else {
+            chars.push(ch);
+            spans.push((byte_start, byte_end));
+        }
+    }
+    (chars, spans)
+}
+
+pub fn match_normalized_excerpt(
+    unit_text: &str,
+    query: &str,
+) -> Result<NormalizedSpan, ExcerptMismatch> {
+    let (raw_query_chars, _) = normalize_with_byte_spans(query);
+    let start_trim = usize::from(raw_query_chars.first() == Some(&' '));
+    let end_trim = raw_query_chars
+        .len()
+        .saturating_sub(usize::from(raw_query_chars.last() == Some(&' ')));
+    let query_chars = if start_trim < end_trim {
+        &raw_query_chars[start_trim..end_trim]
+    } else {
+        &[]
+    };
+    if query_chars.is_empty() {
+        return Err(ExcerptMismatch {
+            matched_prefix_chars: 0,
+            unit_window: String::new(),
+        });
+    }
+
+    let (unit_chars, unit_spans) = normalize_with_byte_spans(unit_text);
+    let query_len = query_chars.len();
+    let mut best_prefix: usize = 0;
+    let mut best_diverge_idx: usize = 0;
+
+    for start in 0..unit_chars.len() {
+        let matched = unit_chars[start..]
+            .iter()
+            .zip(query_chars.iter())
+            .take_while(|(unit_ch, query_ch)| unit_ch == query_ch)
+            .count();
+        if matched == query_len {
+            let byte_start = unit_spans[start].0;
+            let byte_end = unit_spans[start + query_len - 1].1;
+            return Ok(NormalizedSpan {
+                byte_start,
+                byte_end,
+                matched_slice: unit_text[byte_start..byte_end].to_string(),
+            });
+        }
+        if matched > best_prefix {
+            best_prefix = matched;
+            best_diverge_idx = start + matched;
+        }
+    }
+
+    let diverge_byte = unit_spans
+        .get(best_diverge_idx)
+        .map_or(unit_text.len(), |span| span.0);
+    let unit_window: String = unit_text[diverge_byte..]
+        .chars()
+        .take(EXCERPT_MISMATCH_WINDOW_MAX_CHARS)
+        .collect();
+    Err(ExcerptMismatch {
+        matched_prefix_chars: best_prefix,
+        unit_window,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_multiline_and_unicode_whitespace_excerpt() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let prefix = "Intro:  ";
+        let expected = "line one\r\n\t  line\u{00a0}\u{3000}two";
+        let unit = format!("{prefix}{expected}  outro");
+        let span = match_normalized_excerpt(&unit, " \n line   one\tline two  ")
+            .map_err(|mismatch| format!("expected match, got mismatch: {mismatch:?}"))?;
+        assert_eq!(span.byte_start, prefix.len());
+        assert_eq!(span.byte_end, prefix.len() + expected.len());
+        assert_eq!(span.matched_slice, expected);
+        assert_eq!(&unit[span.byte_start..span.byte_end], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_exact_multibyte_utf8_byte_offsets() -> Result<(), Box<dyn std::error::Error>> {
+        let prefix = "前文 ";
+        let expected = "α\n  café\tβ";
+        let unit = format!("{prefix}{expected} 後文");
+        let span = match_normalized_excerpt(&unit, "α café β")
+            .map_err(|mismatch| format!("expected match, got mismatch: {mismatch:?}"))?;
+        assert_eq!(span.byte_start, 7);
+        assert_eq!(span.byte_end, 20);
+        assert_eq!(span.matched_slice, expected);
+        assert_eq!(&unit[span.byte_start..span.byte_end], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_empty_query_and_longest_prefix_mismatch_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            match_normalized_excerpt("some unit text", "  \r\n\t\u{feff} "),
+            Err(ExcerptMismatch {
+                matched_prefix_chars: 0,
+                unit_window: String::new(),
+            })
+        );
+
+        let unit = "alpha beta; then alpha\n  beta gamma delta tail";
+        let Err(mismatch) = match_normalized_excerpt(unit, "alpha beta gamma epsilon") else {
+            return Err("expected mismatch for divergent excerpt".into());
+        };
+        assert_eq!(mismatch.matched_prefix_chars, 17);
+        assert_eq!(mismatch.unit_window, "delta tail");
+
+        let long_suffix = "é".repeat(150);
+        let long_unit = format!("prefix {long_suffix}");
+        let Err(long_mismatch) = match_normalized_excerpt(&long_unit, "prefix X") else {
+            return Err("expected mismatch for long multibyte suffix".into());
+        };
+        assert_eq!(long_mismatch.matched_prefix_chars, 7);
+        assert_eq!(long_mismatch.unit_window.chars().count(), 120);
+        assert_eq!(long_mismatch.unit_window, "é".repeat(120));
+        Ok(())
+    }
+}

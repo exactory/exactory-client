@@ -189,7 +189,39 @@ pub fn record_literature_search(
         ));
     }
     let _captured_at = require_non_empty_str(obj, "captured_at")?;
-    let _found = require_string_array(obj, "found_work_ids")?;
+    let found = require_string_array(obj, "found_work_ids")?;
+    if let Some(hpq_val) = obj.get("hits_per_query").filter(|v| !v.is_null()) {
+        let hits_per_query = hpq_val.as_u64().ok_or_else(|| {
+            CoreError::Validation("field 'hits_per_query' must be a non-negative integer".into())
+        })?;
+        if (found.len() as u64) > hits_per_query {
+            return Err(CoreError::Validation(format!(
+                "hits_per_query_exceeded: found_work_ids count {} exceeds hits_per_query {hits_per_query}",
+                found.len()
+            )));
+        }
+        if let Some(responses) = obj.get("responses").and_then(Value::as_array) {
+            for (idx, entry) in responses.iter().enumerate() {
+                for field in ["results", "rows"] {
+                    if let Some(arr) = entry.get(field).and_then(Value::as_array)
+                        && (arr.len() as u64) > hits_per_query
+                    {
+                        return Err(CoreError::Validation(format!(
+                            "hits_per_query_exceeded: responses[{idx}].{field} count {} exceeds hits_per_query {hits_per_query}",
+                            arr.len()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let url_only_work_ids: Vec<String> = found
+        .iter()
+        .filter(|wid| wid.starts_with("url:"))
+        .cloned()
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
     let _verdict = require_enum_str(obj, "verdict", NOVELTY_VERDICTS)?;
     let _cited = require_string_array(obj, "cited_work_ids")?;
     if !obj.get("impact").is_some_and(Value::is_string) {
@@ -232,10 +264,18 @@ pub fn record_literature_search(
         })
         .unwrap_or_default();
 
+    let stored = if url_only_work_ids.is_empty() {
+        payload.clone()
+    } else {
+        let mut rec = obj.clone();
+        rec.insert("url_only_work_ids".into(), json!(url_only_work_ids));
+        Value::Object(rec)
+    };
+
     let store = ResearchStore::open(workspace, false)?;
     store.mutate(
         "literature.search",
-        payload.clone(),
+        payload,
         expected_revision,
         request_id,
         |tx| {
@@ -248,8 +288,8 @@ pub fn record_literature_search(
                     )));
                 }
             }
-            tx.put_record("literature_search", &id, payload.clone())?;
-            Ok(payload)
+            tx.put_record("literature_search", &id, stored.clone())?;
+            Ok(stored)
         },
     )
 }
@@ -789,20 +829,171 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
         })
         .cloned();
 
-    Ok(json!({
+    let mut status = json!({
         "revision": snap.revision,
         "runtime": snap.runtime,
         "total_records": total_records,
         "counts": Value::Object(counts),
         "active_bundle": active_bundle,
         "output_views_present": workspace.join(".exactory/output-views.json").is_file(),
-    }))
+    });
+    let has_problem_meta = crate::problem::has_problem_workspace(&snap);
+    let has_problem_post = snap
+        .records
+        .get("problem_post")
+        .is_some_and(|m| !m.is_empty());
+    if let Some(map) = status.as_object_mut() {
+        if has_problem_meta {
+            let readiness = crate::problem::compute_problem_post_readiness_from_snapshot(&snap);
+            map.insert("problem_post".into(), readiness["post"].clone());
+            map.insert("milestone".into(), readiness["milestone"].clone());
+            map.insert("terminal".into(), readiness["terminal"].clone());
+            map.insert("chains".into(), readiness["chains"].clone());
+        } else if has_problem_post {
+            let post = crate::problem::find_authoritative_problem_post(&snap);
+            let post_summary = post.map(crate::problem::summarize_problem_post);
+            let chains = crate::review::project_review_chains(&snap, post);
+            map.insert("problem_post".into(), json!(post_summary));
+            map.insert("milestone".into(), json!("post"));
+            map.insert("terminal".into(), json!("problem_already_posted"));
+            map.insert("chains".into(), json!(chains));
+        }
+    }
+    Ok(status)
+}
+
+fn find_pending_problem_assignment(snap: &StoreSnapshot) -> Option<String> {
+    let assignments = snap.list_kind("review_assignment");
+    let invocations = snap.list_kind("review_invocation");
+    let attempts = snap.list_kind("review_attempt");
+    let replaced_ids: BTreeSet<String> = assignments
+        .values()
+        .filter(|asg| crate::review::is_refusal_replacement_assignment(asg))
+        .filter_map(|asg| {
+            asg.get("context")
+                .and_then(|c| c.get("parent_assignment_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    for asg_id in assignments.keys() {
+        let has_unfinished_inv = invocations.iter().any(|(inv_id, inv)| {
+            inv.get("assignment_id").and_then(Value::as_str) == Some(asg_id.as_str())
+                && !attempts.contains_key(inv_id)
+        });
+        if has_unfinished_inv {
+            return Some(asg_id.clone());
+        }
+        if replaced_ids.contains(asg_id) {
+            continue;
+        }
+        let is_ready = crate::review::assess_assignment_state(snap, asg_id)
+            .ok()
+            .and_then(|st| st.get("ready").and_then(Value::as_bool))
+            == Some(true);
+        if !is_ready {
+            return Some(asg_id.clone());
+        }
+    }
+    None
+}
+
+fn compute_problem_next_action(snap: &StoreSnapshot, has_problem_meta: bool) -> Value {
+    let readiness = has_problem_meta
+        .then(|| crate::problem::compute_problem_post_readiness_from_snapshot(snap));
+    let milestone = readiness
+        .as_ref()
+        .and_then(|r| r.get("milestone").and_then(Value::as_str))
+        .unwrap_or("post");
+    let already_posted = readiness
+        .as_ref()
+        .is_none_or(|r| r.get("already_posted").and_then(Value::as_bool) == Some(true));
+    if already_posted {
+        let post_summary = readiness
+            .as_ref()
+            .map(|r| r["post"].clone())
+            .unwrap_or_else(|| {
+                json!(
+                    crate::problem::find_authoritative_problem_post(snap)
+                        .map(crate::problem::summarize_problem_post)
+                )
+            });
+        return json!({
+            "revision": snap.revision,
+            "action": "problem_already_posted",
+            "terminal": "problem_already_posted",
+            "reason": "problem statement is already posted",
+            "milestone": "post",
+            "problem_post": post_summary,
+        });
+    }
+    if let Some((stop_id, stop)) = snap
+        .list_kind("review_stop")
+        .into_iter()
+        .find(|(_, st)| st.get("status").and_then(Value::as_str) == Some("active"))
+    {
+        return json!({
+            "revision": snap.revision,
+            "action": "resolve_review_stop",
+            "reason": format!("active review_stop '{stop_id}' blocks review progress"),
+            "stop_id": stop_id,
+            "mode": stop.get("mode").cloned().unwrap_or(Value::Null),
+            "milestone": milestone,
+        });
+    }
+    if let Some(asg_id) = find_pending_problem_assignment(snap) {
+        return json!({
+            "revision": snap.revision,
+            "action": "complete_review_assignment",
+            "reason": format!("review assignment '{asg_id}' is pending completion"),
+            "assignment_id": asg_id,
+            "milestone": milestone,
+        });
+    }
+    let ready = readiness
+        .as_ref()
+        .and_then(|r| r.get("ready").and_then(Value::as_bool))
+        == Some(true);
+    let obligations = readiness
+        .as_ref()
+        .map(|r| r["obligations"].clone())
+        .unwrap_or_else(|| json!([]));
+    if ready {
+        json!({
+            "revision": snap.revision,
+            "action": "export_and_post_problem",
+            "reason": "all posting obligations are satisfied",
+            "ready": true,
+            "milestone": milestone,
+            "obligations": obligations,
+        })
+    } else {
+        let first_code = obligations
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("problem_obligations_pending");
+        json!({
+            "revision": snap.revision,
+            "action": "satisfy_problem_obligations",
+            "reason": format!("next unresolved problem obligation: {first_code}"),
+            "ready": false,
+            "milestone": milestone,
+            "obligations": obligations,
+        })
+    }
 }
 
 pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
     let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
+    let has_problem_meta = crate::problem::has_problem_workspace(&snap);
+    if has_problem_meta || has("problem_post") {
+        return Ok(compute_problem_next_action(&snap, has_problem_meta));
+    }
 
     let (action, reason) = if !has("work") && !has("collection") {
         (

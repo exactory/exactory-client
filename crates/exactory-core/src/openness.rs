@@ -5,16 +5,47 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::write_atomic_bytes;
+use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use crate::problem::{compute_statement_digest, find_current_statement};
-use crate::review::{assess_assignment_state, put_immutable_record};
+use crate::review::{
+    assess_assignment_state, collect_refusal_trace_for_assignments, persist_auto_refusal,
+    put_immutable_record,
+};
 use crate::store::{
     ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
     validate_sha256_hex,
 };
+use crate::validation::match_normalized_excerpt;
 
 pub const OPENNESS_OUTCOMES: &[&str] = &["supported_open", "already_solved", "unresolved"];
 pub const COVERAGE_KINDS: &[&str] = &["complete", "top_k", "bounded_unordered"];
+pub const GAP_BASIS_PROTOCOL: &str = "exactory-openness-gap-basis-v1";
+const GAP_FIELDS_OPTIONAL_STRINGS: &[&str] = &["term", "work_id", "reason", "description"];
+const GAP_BASIS_QUOTE_KEYS: &[&str] = &["unit", "text", "handle", "start", "end", "sha256", "kind"];
+const GAP_BASIS_METADATA_KEYS: &[&str] = &[
+    "work_id",
+    "version_id",
+    "reading_id",
+    "reading_digest",
+    "search_id",
+    "search_digest",
+    "digest",
+    "locator",
+    "handle",
+    "sha256",
+    "kind",
+];
+const GAP_BASIS_METADATA_ID_KEYS: &[&str] = &[
+    "reading_id",
+    "reading_digest",
+    "search_id",
+    "search_digest",
+    "work_id",
+    "version_id",
+    "digest",
+    "handle",
+];
+const GAP_BASIS_DIGEST_KEYS: &[&str] = &["sha256", "reading_digest", "search_digest", "digest"];
 const RESULT_FINDING_KEYS: &[&str] = &[
     "statement",
     "assumptions",
@@ -22,6 +53,348 @@ const RESULT_FINDING_KEYS: &[&str] = &[
     "dependencies",
     "policy",
 ];
+
+fn build_gap_error(
+    check: &str,
+    path: String,
+    reason: impl Into<String>,
+    accepted: &[&str],
+) -> Value {
+    json!({
+        "check": check,
+        "path": path,
+        "reason": reason.into(),
+        "accepted_keys": accepted,
+    })
+}
+
+fn validate_gap_basis_quote(
+    entry: &Map<String, Value>,
+    path: &str,
+    delivered_units: &BTreeMap<String, String>,
+) -> Result<(), Value> {
+    for key in entry.keys() {
+        if !GAP_BASIS_QUOTE_KEYS.contains(&key.as_str()) {
+            return Err(build_gap_error(
+                "gap_basis",
+                path.to_string(),
+                format!("unexpected key '{key}' in gap basis quotation"),
+                GAP_BASIS_QUOTE_KEYS,
+            ));
+        }
+    }
+    let unit = entry
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            build_gap_error(
+                "gap_basis",
+                format!("{path}.unit"),
+                "gap basis quotation requires non-empty string 'unit'",
+                GAP_BASIS_QUOTE_KEYS,
+            )
+        })?;
+    let text = entry
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            build_gap_error(
+                "gap_basis",
+                format!("{path}.text"),
+                "gap basis quotation requires non-empty string 'text'",
+                GAP_BASIS_QUOTE_KEYS,
+            )
+        })?;
+    for opt_str in ["handle", "kind"] {
+        if let Some(val) = entry.get(opt_str).filter(|v| !v.is_null())
+            && val.as_str().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(build_gap_error(
+                "gap_basis",
+                format!("{path}.{opt_str}"),
+                format!("optional field '{opt_str}' must be a non-empty string"),
+                GAP_BASIS_QUOTE_KEYS,
+            ));
+        }
+    }
+    let start = match entry.get("start").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            build_gap_error(
+                "gap_basis",
+                format!("{path}.start"),
+                "optional field 'start' must be a non-negative integer",
+                GAP_BASIS_QUOTE_KEYS,
+            )
+        })?),
+        None => None,
+    };
+    let end = match entry.get("end").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            build_gap_error(
+                "gap_basis",
+                format!("{path}.end"),
+                "optional field 'end' must be a non-negative integer",
+                GAP_BASIS_QUOTE_KEYS,
+            )
+        })?),
+        None => None,
+    };
+    if let (Some(s), Some(e)) = (start, end)
+        && s > e
+    {
+        return Err(build_gap_error(
+            "gap_basis",
+            path.to_string(),
+            format!("quotation start {s} exceeds end {e}"),
+            GAP_BASIS_QUOTE_KEYS,
+        ));
+    }
+    let declared_sha = match entry.get("sha256").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                build_gap_error(
+                    "gap_basis",
+                    format!("{path}.sha256"),
+                    "optional field 'sha256' must be a 64-char hex string",
+                    GAP_BASIS_QUOTE_KEYS,
+                )
+            })?;
+            if validate_sha256_hex(s).is_err() {
+                return Err(build_gap_error(
+                    "gap_basis",
+                    format!("{path}.sha256"),
+                    "optional field 'sha256' must be a 64-char lowercase hex string",
+                    GAP_BASIS_QUOTE_KEYS,
+                ));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    if let Some(unit_text) = delivered_units.get(unit) {
+        match match_normalized_excerpt(unit_text, text) {
+            Ok(span) => {
+                if let Some(expected_sha) = declared_sha
+                    && compute_sha256_hex(unit_text.as_bytes()) != expected_sha
+                    && compute_sha256_hex(span.matched_slice.as_bytes()) != expected_sha
+                {
+                    return Err(build_gap_error(
+                        "gap_basis",
+                        format!("{path}.sha256"),
+                        format!("sha256 does not match delivered unit '{unit}'"),
+                        GAP_BASIS_QUOTE_KEYS,
+                    ));
+                }
+            }
+            Err(mismatch) => {
+                return Err(json!({
+                    "check": "gap_basis",
+                    "path": path,
+                    "reason": format!("quoted text does not match delivered unit '{unit}'"),
+                    "accepted_keys": GAP_BASIS_QUOTE_KEYS,
+                    "matched_prefix_chars": mismatch.matched_prefix_chars,
+                    "unit_window": mismatch.unit_window,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_gap_basis_metadata(entry: &Map<String, Value>, path: &str) -> Result<(), Value> {
+    for key in entry.keys() {
+        if !GAP_BASIS_METADATA_KEYS.contains(&key.as_str()) {
+            return Err(json!({
+                "check": "gap_basis",
+                "path": path,
+                "reason": format!("unexpected key '{key}' in gap basis entry"),
+                "accepted_keys": GAP_BASIS_QUOTE_KEYS,
+                "metadata_keys": GAP_BASIS_METADATA_KEYS,
+            }));
+        }
+    }
+    let has_identifier = GAP_BASIS_METADATA_ID_KEYS.iter().any(|k| {
+        entry
+            .get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if !has_identifier {
+        return Err(json!({
+            "check": "gap_basis",
+            "path": path,
+            "reason": "gap basis entry must supply unit and text or retained reading metadata",
+            "accepted_keys": GAP_BASIS_QUOTE_KEYS,
+            "metadata_keys": GAP_BASIS_METADATA_KEYS,
+        }));
+    }
+    for (key, val) in entry {
+        if val.is_null() {
+            continue;
+        }
+        let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(build_gap_error(
+                "gap_basis",
+                format!("{path}.{key}"),
+                format!("metadata field '{key}' must be a non-empty string"),
+                GAP_BASIS_METADATA_KEYS,
+            ));
+        };
+        if GAP_BASIS_DIGEST_KEYS.contains(&key.as_str()) && validate_sha256_hex(s).is_err() {
+            return Err(build_gap_error(
+                "gap_basis",
+                format!("{path}.{key}"),
+                format!("metadata digest field '{key}' must be a 64-char lowercase hex string"),
+                GAP_BASIS_METADATA_KEYS,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_gap_basis_entries(
+    gaps: &[Value],
+    delivered_units: &BTreeMap<String, String>,
+) -> Result<(), Value> {
+    for (gi, gap) in gaps.iter().enumerate() {
+        let Some(gobj) = gap.as_object() else {
+            return Err(build_gap_error(
+                "gap_fields",
+                format!("gaps[{gi}]"),
+                "gap entry must be a JSON object",
+                &["formulation", "basis"],
+            ));
+        };
+        for required in ["formulation", "basis"] {
+            if !gobj.contains_key(required) {
+                return Err(build_gap_error(
+                    "gap_fields",
+                    format!("gaps[{gi}]"),
+                    format!("gap entry missing required field '{required}'"),
+                    &["formulation", "basis"],
+                ));
+            }
+        }
+        for opt in GAP_FIELDS_OPTIONAL_STRINGS {
+            if let Some(val) = gobj.get(*opt).filter(|v| !v.is_null())
+                && val.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(build_gap_error(
+                    "gap_fields",
+                    format!("gaps[{gi}].{opt}"),
+                    format!("optional field '{opt}' must be a non-empty string"),
+                    &["formulation", "basis"],
+                ));
+            }
+        }
+    }
+
+    for (gi, gap) in gaps.iter().enumerate() {
+        let ok = gap
+            .get("formulation")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !ok {
+            return Err(build_gap_error(
+                "gap_formulation",
+                format!("gaps[{gi}].formulation"),
+                "gap formulation must be a non-empty string",
+                &["formulation"],
+            ));
+        }
+    }
+
+    for (gi, gap) in gaps.iter().enumerate() {
+        let Some(basis_arr) = gap
+            .get("basis")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            return Err(build_gap_error(
+                "gap_basis",
+                format!("gaps[{gi}].basis"),
+                "gap basis must be a non-empty array",
+                GAP_BASIS_QUOTE_KEYS,
+            ));
+        };
+        for (bi, item) in basis_arr.iter().enumerate() {
+            let path = format!("gaps[{gi}].basis[{bi}]");
+            let Some(bobj) = item.as_object() else {
+                return Err(build_gap_error(
+                    "gap_basis",
+                    path,
+                    "gap basis entry must be a JSON object",
+                    GAP_BASIS_QUOTE_KEYS,
+                ));
+            };
+            if bobj.contains_key("unit") || bobj.contains_key("text") {
+                validate_gap_basis_quote(bobj, &path, delivered_units)?;
+            } else {
+                validate_gap_basis_metadata(bobj, &path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_units_from_value(node: Option<&Value>, out: &mut BTreeMap<String, String>) {
+    match node {
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                if let Some(text) = v.as_str() {
+                    out.insert(k.clone(), text.to_string());
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(uid) = item
+                    .get("unit")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    && let Some(text) = item.get("text").and_then(Value::as_str)
+                {
+                    out.insert(uid.to_string(), text.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_delivered_units(packet: &Value) -> BTreeMap<String, String> {
+    let mut units = BTreeMap::new();
+    insert_units_from_value(packet.get("delivered_units"), &mut units);
+    insert_units_from_value(
+        packet.pointer("/scientific_context/delivered_units"),
+        &mut units,
+    );
+    insert_units_from_value(packet.get("units"), &mut units);
+    units
+}
+
+fn record_url_only_id(raw: &str, out: &mut BTreeSet<String>) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("url:") {
+        out.insert(trimmed.to_string());
+    }
+}
+
+fn collect_search_url_only_ids(search: &Value, out: &mut BTreeSet<String>) {
+    for field in ["found_work_ids", "cited_work_ids", "resolved"] {
+        if let Some(arr) = search.get(field).and_then(Value::as_array) {
+            for item in arr.iter().filter_map(Value::as_str) {
+                record_url_only_id(item, out);
+            }
+        }
+    }
+    for (wid, _) in iter_search_dispositions(search) {
+        record_url_only_id(&wid, out);
+    }
+}
 
 fn iter_search_dispositions(search: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -782,6 +1155,8 @@ pub fn export_openness_packet(
     let mut evidence_entries = Vec::new();
     let mut seen_digests = BTreeSet::new();
     let mut max_capture_date = String::new();
+    let mut shared_groups: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut url_only_ids = BTreeSet::new();
 
     let spec_searches = min_spec
         .get("searches")
@@ -800,6 +1175,14 @@ pub fn export_openness_packet(
                     "openness_search_missing: unknown search '{search_id}'"
                 ))
             })?;
+        collect_search_url_only_ids(&stored.value, &mut url_only_ids);
+        let search_ev_digest = compute_canonical_digest(&json!({
+            "responses": stored.value.get("responses").cloned().unwrap_or_else(|| json!([])),
+            "dispositions": stored.value.get("dispositions").cloned().unwrap_or_else(|| json!({})),
+        }))?;
+        let group = shared_groups.entry(search_ev_digest).or_default();
+        group.0.insert(search_id.to_string());
+        group.1.insert(formulation.clone());
         if let Some(cap) = stored.value.get("captured_at").and_then(Value::as_str) {
             let d = cap.get(..10).unwrap_or(cap);
             if d > max_capture_date.as_str() {
@@ -909,6 +1292,53 @@ pub fn export_openness_packet(
         )));
     }
 
+    let shared_search_evidence: Vec<Value> = shared_groups
+        .into_iter()
+        .filter(|(_, (sids, _))| sids.len() > 1)
+        .map(|(ev_digest, (sids, forms))| {
+            json!({
+                "evidence_digest": ev_digest,
+                "search_ids": sids.into_iter().collect::<Vec<String>>(),
+                "formulations": forms.into_iter().collect::<Vec<String>>(),
+            })
+        })
+        .collect();
+    if let Some(readings) = snap.records.get("reading") {
+        let included_readings: BTreeSet<&str> = reading_digests
+            .iter()
+            .chain(supporting_digests.iter())
+            .map(String::as_str)
+            .collect();
+        for stored in readings.values() {
+            if included_readings.contains(stored.digest.as_str())
+                && let Some(vid) = stored.value.get("version_id").and_then(Value::as_str)
+            {
+                record_url_only_id(vid, &mut url_only_ids);
+            }
+        }
+    }
+    if let Some(settling) = min_spec.get("settling_work_id").and_then(Value::as_str) {
+        record_url_only_id(settling, &mut url_only_ids);
+    }
+    for (field, keys) in [
+        (
+            "duplicate_resolutions",
+            &["work_id", "canonical_work_id"][..],
+        ),
+        ("family_readings", &["work_id", "version_id"][..]),
+    ] {
+        if let Some(rows) = min_spec.get(field).and_then(Value::as_array) {
+            for row in rows {
+                for key in keys {
+                    if let Some(val) = row.get(*key).and_then(Value::as_str) {
+                        record_url_only_id(val, &mut url_only_ids);
+                    }
+                }
+            }
+        }
+    }
+    let url_only_work_ids: Vec<String> = url_only_ids.into_iter().collect();
+
     let packet = json!({
         "kind": "result",
         "protocol": "exactory-openness-reading-v7",
@@ -918,6 +1348,8 @@ pub fn export_openness_packet(
         "subject_digest": subject_digest,
         "claim_digest": claim_digest,
         "evidence": evidence_entries,
+        "shared_search_evidence": shared_search_evidence,
+        "url_only_work_ids": url_only_work_ids,
         "scientific_context": {
             "openness_minimum": minimum,
             "minimum_gaps": gaps,
@@ -1140,6 +1572,57 @@ pub fn record_problem_openness(
         }
     }
 
+    let attempt_id = state
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(gaps_val) = finding.get("gaps").filter(|v| !v.is_null()) {
+        let gap_res = match gaps_val.as_array() {
+            Some(gaps_arr) => {
+                let delivered_units = extract_delivered_units(&packet);
+                validate_gap_basis_entries(gaps_arr, &delivered_units)
+            }
+            None => Err(build_gap_error(
+                "gap_fields",
+                "gaps".to_string(),
+                "findings.openness.gaps must be an array",
+                &["formulation", "basis"],
+            )),
+        };
+        if let Err(diag) = gap_res {
+            let detail = diag.to_string();
+            if !attempt_id.is_empty() {
+                persist_auto_refusal(
+                    &store,
+                    assignment_id,
+                    attempt_id,
+                    "openness.finding",
+                    &detail,
+                    request_id,
+                );
+            }
+            return Err(CoreError::Validation(format!("openness.finding: {detail}")));
+        }
+    }
+
+    let first_question_withdrawn = output
+        .pointer("/first_question/field_has_question")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || finding
+            .pointer("/first_question/field_has_question")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || findings
+            .get("first_question")
+            .and_then(|fq| fq.get("field_has_question"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    let refused_attempts = collect_refusal_trace_for_assignments(
+        &snap.list_kind("review_output_refusal"),
+        &BTreeSet::from([assignment_id.to_string()]),
+    );
+
     let stmt_id = statement_rec
         .get("id")
         .and_then(Value::as_str)
@@ -1152,6 +1635,10 @@ pub fn record_problem_openness(
         Value::String(assignment_id.to_string()),
     );
     rec.insert("statement_id".into(), Value::String(stmt_id));
+    rec.insert("refused_attempts".into(), Value::Array(refused_attempts));
+    if first_question_withdrawn {
+        rec.insert("first_question_withdrawn".into(), Value::Bool(true));
+    }
     rec.insert("review".into(), output);
     let stored = Value::Object(rec);
 

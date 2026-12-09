@@ -17,10 +17,11 @@ use crate::CLI_VERSION_STR;
 use crate::check::{RegistryEndpoints, clean_doi};
 use crate::cohort::CohortDefinition;
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::read_regular_file;
+use crate::fs_atomic::{compute_sha256_hex, read_regular_file};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request};
 use crate::store::{
     ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, compute_derived_id,
+    stream_regular_file_sha256, validate_media_type,
 };
 use crate::validation::encode_uri_component;
 
@@ -29,8 +30,6 @@ pub const DEFAULT_COHORT_PAGE_SIZE: usize = 100;
 pub const MAX_COHORT_PAGE_SIZE: usize = 2000;
 pub const MAX_FULLTEXT_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
 const ACQUISITION_TIMEOUT_SECS: u64 = 120;
-const SUPPLIED_TEXT_NOTE: &str =
-    "Supplied file imported locally; origin was not independently fetched over HTTP.";
 
 #[derive(Debug, Clone)]
 pub struct CollectCohortOptions {
@@ -60,6 +59,21 @@ pub struct FulltextOrigin {
     pub obtained_from: String,
     pub obtained_at: String,
     pub statement: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FulltextImportOptions {
+    pub check_only: bool,
+    pub ocr: bool,
+    pub visual_inspection_required: bool,
+}
+
+#[derive(Default)]
+struct ParsedWorkMetadata {
+    title: Option<String>,
+    authors: Vec<String>,
+    doi: Option<String>,
+    version_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,9 +356,18 @@ pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) ->
     let def_val =
         serde_json::to_value(&options.definition).map_err(|e| CoreError::Json(e.to_string()))?;
     let collection_id = format!("cohort:{}", compute_canonical_digest(&def_val)?);
+    let begin_payload = json!({
+        "definition": def_val,
+        "page_size": options.page_size,
+        "max_requests": options.max_requests,
+    });
     let store = ResearchStore::open(workspace, true)?;
 
-    if let Some(replayed) = store.read_committed_request(&options.request_id)? {
+    if let Some(replayed) = store.read_committed_request_checked(
+        &options.request_id,
+        "cohort.collect",
+        &begin_payload,
+    )? {
         return Ok(replayed["result"].clone());
     }
 
@@ -374,11 +397,6 @@ pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) ->
         }],
     };
 
-    let begin_payload = json!({
-        "definition": def_val,
-        "page_size": options.page_size,
-        "max_requests": options.max_requests,
-    });
     let expected = options.expected_revision;
     let cid_clone = collection_id.clone();
     let req_id_clone = options.request_id.clone();
@@ -430,7 +448,16 @@ pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) ->
 
 pub async fn resume_cohort(workspace: &Path, options: &ResumeCohortOptions) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
-    if let Some(replayed) = store.read_committed_request(&options.request_id)? {
+    let resume_payload = json!({
+        "collection_id": options.collection_id,
+        "max_requests": options.max_requests,
+        "recheck": options.recheck,
+    });
+    if let Some(replayed) = store.read_committed_request_checked(
+        &options.request_id,
+        "cohort.resume",
+        &resume_payload,
+    )? {
         return Ok(replayed["result"].clone());
     }
 
@@ -440,7 +467,7 @@ pub async fn resume_cohort(workspace: &Path, options: &ResumeCohortOptions) -> C
     let recheck = options.recheck;
     store.mutate_serialized(
         "cohort.resume",
-        json!({ "collection_id": cid, "max_requests": options.max_requests, "recheck": recheck }),
+        resume_payload,
         &options.request_id,
         |tx, next_rev| {
             if expected >= next_rev {
@@ -980,6 +1007,204 @@ pub fn read_collection_status(workspace: &Path, collection_id: Option<&str>) -> 
     }))
 }
 
+fn attach_fulltext_import_hint(err: CoreError) -> CoreError {
+    match err {
+        CoreError::RefusedRedirect(msg) => CoreError::RefusedRedirect(format!(
+            "{msg}. Use `exactory research import-fulltext` to register a locally acquired file."
+        )),
+        other => other,
+    }
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
+    if provider == "arxiv" {
+        let xml = String::from_utf8_lossy(body);
+        let Ok((_, entries)) = parse_arxiv_feed(&xml) else {
+            return ParsedWorkMetadata::default();
+        };
+        let Some(entry) = entries.into_iter().next() else {
+            return ParsedWorkMetadata::default();
+        };
+        return ParsedWorkMetadata {
+            title: (!entry.title.is_empty()).then_some(entry.title),
+            authors: entry.authors,
+            doi: entry.doi.filter(|d| !d.is_empty()),
+            version_id: (!entry.exact_version_id.is_empty()).then_some(entry.exact_version_id),
+        };
+    }
+
+    let Ok(root) = serde_json::from_slice::<Value>(body) else {
+        return ParsedWorkMetadata::default();
+    };
+    match provider {
+        "crossref" => {
+            let msg = root.get("message").unwrap_or(&root);
+            let title = msg
+                .get("title")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .or_else(|| msg.get("title").and_then(Value::as_str))
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty());
+            let authors = msg
+                .get("author")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| {
+                            if let Some(name) = a
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(name.to_string());
+                            }
+                            let given = a.get("given").and_then(Value::as_str).unwrap_or("");
+                            let family = a.get("family").and_then(Value::as_str).unwrap_or("");
+                            let full = format!("{} {}", given.trim(), family.trim())
+                                .trim()
+                                .to_string();
+                            (!full.is_empty()).then_some(full)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let doi = msg
+                .get("DOI")
+                .or_else(|| msg.get("doi"))
+                .and_then(Value::as_str)
+                .map(clean_doi)
+                .filter(|s| !s.is_empty());
+            let version_id = msg
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            ParsedWorkMetadata {
+                title,
+                authors,
+                doi,
+                version_id,
+            }
+        }
+        "datacite" => {
+            let data = root.get("data");
+            let attrs = data.and_then(|d| d.get("attributes"));
+            let title = attrs
+                .and_then(|a| a.get("titles"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|t| t.get("title").and_then(Value::as_str))
+                })
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty());
+            let authors = attrs
+                .and_then(|a| a.get("creators"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let given = c.get("givenName").and_then(Value::as_str).unwrap_or("");
+                            let family = c.get("familyName").and_then(Value::as_str).unwrap_or("");
+                            if !family.trim().is_empty() {
+                                Some(
+                                    format!("{} {}", given.trim(), family.trim())
+                                        .trim()
+                                        .to_string(),
+                                )
+                            } else {
+                                c.get("name")
+                                    .and_then(Value::as_str)
+                                    .map(|s| {
+                                        if let Some((last, first)) = s.split_once(',') {
+                                            format!("{} {}", first.trim(), last.trim())
+                                                .trim()
+                                                .to_string()
+                                        } else {
+                                            s.trim().to_string()
+                                        }
+                                    })
+                                    .filter(|s| !s.is_empty())
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let doi = attrs
+                .and_then(|a| a.get("doi"))
+                .or_else(|| data.and_then(|d| d.get("id")))
+                .and_then(Value::as_str)
+                .map(clean_doi)
+                .filter(|s| !s.is_empty());
+            let version_id = attrs
+                .and_then(|a| a.get("version"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            ParsedWorkMetadata {
+                title,
+                authors,
+                doi,
+                version_id,
+            }
+        }
+        "openalex" => {
+            let title = root
+                .get("display_name")
+                .or_else(|| root.get("title"))
+                .and_then(Value::as_str)
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty());
+            let authors = root
+                .get("authorships")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|au| {
+                            au.get("author")
+                                .and_then(|a| a.get("display_name"))
+                                .or_else(|| au.get("raw_author_name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let doi = root
+                .get("doi")
+                .and_then(Value::as_str)
+                .map(clean_doi)
+                .filter(|s| !s.is_empty());
+            let version_id = root
+                .get("primary_location")
+                .and_then(|loc| loc.get("version"))
+                .or_else(|| root.get("version"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            ParsedWorkMetadata {
+                title,
+                authors,
+                doi,
+                version_id,
+            }
+        }
+        _ => ParsedWorkMetadata::default(),
+    }
+}
+
 pub async fn acquire_work(
     workspace: &Path,
     provider: &str,
@@ -988,14 +1213,17 @@ pub async fn acquire_work(
     expected_revision: u64,
     endpoints: &RegistryEndpoints,
 ) -> CoreResult<Value> {
+    let trimmed = identifier.trim();
+    let payload = json!({ "provider": provider, "identifier": trimmed });
     let store = ResearchStore::open(workspace, true)?;
-    if let Some(replayed) = store.read_committed_request(request_id)? {
+    if let Some(replayed) =
+        store.read_committed_request_checked(request_id, "source.acquire", &payload)?
+    {
         return Ok(replayed);
     }
 
     let ua = format!("exactory-client/{CLI_VERSION_STR}");
     let client = build_no_redirect_client(&ua, Duration::from_secs(ACQUISITION_TIMEOUT_SECS))?;
-    let trimmed = identifier.trim();
     let mut active_provider = provider.to_ascii_lowercase();
 
     let (url_str, accept, media_type, extra_auth) = match active_provider.as_str() {
@@ -1064,7 +1292,9 @@ pub async fn acquire_work(
         .map_err(|e| CoreError::Validation(format!("invalid provider URL: {e}")))?;
     let captured_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut resp =
-        send_same_origin_request(&client, Method::GET, &parsed_url, headers.clone(), None).await?;
+        send_same_origin_request(&client, Method::GET, &parsed_url, headers.clone(), None)
+            .await
+            .map_err(attach_fulltext_import_hint)?;
     let mut status = resp.status().as_u16();
 
     // Crossref 404 falls back to DataCite matching acquisition.py contract.
@@ -1077,7 +1307,9 @@ pub async fn acquire_work(
         );
         let dc_url = Url::parse(&final_url)
             .map_err(|e| CoreError::Validation(format!("invalid DataCite URL: {e}")))?;
-        resp = send_same_origin_request(&client, Method::GET, &dc_url, headers, None).await?;
+        resp = send_same_origin_request(&client, Method::GET, &dc_url, headers, None)
+            .await
+            .map_err(attach_fulltext_import_hint)?;
         status = resp.status().as_u16();
     }
 
@@ -1086,13 +1318,17 @@ pub async fn acquire_work(
         .await
         .map_err(|e| CoreError::Network(format!("failed reading provider body: {e}")))?
         .to_vec();
+    let parsed_meta = if status == 200 {
+        parse_work_metadata(&active_provider, &body)
+    } else {
+        ParsedWorkMetadata::default()
+    };
     let received_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let artifacts = store.build_artifact_store();
     let artifact = artifacts.put_bytes(&body, media_type)?;
     let source_id = compute_derived_id(request_id, "source", Some(json!(1)))?;
     let work_key = format!("{active_provider}:{trimmed}");
 
-    let payload = json!({ "provider": provider, "identifier": trimmed });
     store.mutate(
         "source.acquire",
         payload,
@@ -1121,17 +1357,28 @@ pub async fn acquire_work(
                 }),
             )?;
             if status == 200 {
-                tx.put_record(
-                    "work",
-                    &work_key,
-                    json!({
-                        "id": work_key,
-                        "provider": active_provider,
-                        "identifier": trimmed,
-                        "source_id": source_id,
-                        "response": artifact,
-                    }),
-                )?;
+                let mut work_record = json!({
+                    "id": work_key,
+                    "provider": active_provider,
+                    "identifier": trimmed,
+                    "source_id": source_id,
+                    "response": artifact,
+                });
+                if let Some(obj) = work_record.as_object_mut() {
+                    if let Some(title) = parsed_meta.title {
+                        obj.insert("title".into(), Value::String(title));
+                    }
+                    if !parsed_meta.authors.is_empty() {
+                        obj.insert("authors".into(), json!(parsed_meta.authors));
+                    }
+                    if let Some(doi) = parsed_meta.doi {
+                        obj.insert("doi".into(), Value::String(doi));
+                    }
+                    if let Some(version_id) = parsed_meta.version_id {
+                        obj.insert("version_id".into(), Value::String(version_id));
+                    }
+                }
+                tx.put_record("work", &work_key, work_record)?;
             }
             Ok(json!({
                 "source_id": source_id,
@@ -1144,6 +1391,47 @@ pub async fn acquire_work(
     )
 }
 
+fn apply_fulltext_import_option_fields(target: &mut Value, options: FulltextImportOptions) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    if options.ocr {
+        obj.insert("extraction_options".into(), json!({ "ocr": true }));
+    }
+    if options.visual_inspection_required {
+        obj.insert("visual_inspection_required".into(), Value::Bool(true));
+    }
+}
+
+pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Value> {
+    let trimmed_media_type = media_type.trim();
+    validate_media_type(trimmed_media_type)?;
+    let base_media_type = trimmed_media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base_media_type != "application/pdf" && base_media_type != "text/plain" {
+        return Err(CoreError::Validation(format!(
+            "unsupported fulltext media_type '{media_type}'; expected 'application/pdf' or 'text/plain'"
+        )));
+    }
+    let (size_bytes, sha256) = stream_regular_file_sha256(path)?;
+    if size_bytes > MAX_FULLTEXT_IMPORT_BYTES {
+        return Err(CoreError::Validation(format!(
+            "fulltext file exceeds {MAX_FULLTEXT_IMPORT_BYTES} bytes cap"
+        )));
+    }
+    Ok(json!({
+        "valid": true,
+        "check_only": true,
+        "media_type": trimmed_media_type,
+        "size": size_bytes,
+        "sha256": sha256,
+    }))
+}
+
 pub fn import_fulltext_file(
     workspace: &Path,
     identifier: &str,
@@ -1151,6 +1439,26 @@ pub fn import_fulltext_file(
     origin: &FulltextOrigin,
     request_id: &str,
     expected_revision: u64,
+) -> CoreResult<Value> {
+    import_fulltext_file_with_options(
+        workspace,
+        identifier,
+        file_path,
+        origin,
+        request_id,
+        expected_revision,
+        FulltextImportOptions::default(),
+    )
+}
+
+pub fn import_fulltext_file_with_options(
+    workspace: &Path,
+    identifier: &str,
+    file_path: &Path,
+    origin: &FulltextOrigin,
+    request_id: &str,
+    expected_revision: u64,
+    options: FulltextImportOptions,
 ) -> CoreResult<Value> {
     let trimmed_id = identifier.trim();
     if !(trimmed_id.starts_with("doi:")
@@ -1160,6 +1468,12 @@ pub fn import_fulltext_file(
         return Err(CoreError::Validation(
             "identifier must start with 'doi:', 'openalex:', or 'url:'".into(),
         ));
+    }
+    let (streamed_size_bytes, _streamed_sha256) = stream_regular_file_sha256(file_path)?;
+    if streamed_size_bytes > MAX_FULLTEXT_IMPORT_BYTES {
+        return Err(CoreError::Validation(format!(
+            "fulltext file exceeds {MAX_FULLTEXT_IMPORT_BYTES} bytes cap"
+        )));
     }
     let bytes = read_regular_file(file_path)?;
     if bytes.len() as u64 > MAX_FULLTEXT_IMPORT_BYTES {
@@ -1189,25 +1503,44 @@ pub fn import_fulltext_file(
         "text/plain"
     };
 
+    if options.check_only {
+        let mut summary = json!({
+            "valid": true,
+            "check_only": true,
+            "imported": false,
+            "identifier": trimmed_id,
+            "media_type": media_type,
+            "size": bytes.len() as u64,
+            "sha256": compute_sha256_hex(&bytes),
+        });
+        apply_fulltext_import_option_fields(&mut summary, options);
+        return Ok(summary);
+    }
+
     let store = ResearchStore::open(workspace, true)?;
     let artifacts = store.build_artifact_store();
     let artifact = artifacts.put_bytes(&bytes, media_type)?;
     let source_id = compute_derived_id(request_id, "source", Some(json!(1)))?;
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let supplied_note = format!(
+        "Supplied file saved by '{}' and imported locally; origin was not independently fetched over HTTP.",
+        origin.saved_by
+    );
 
-    let payload = json!({
+    let mut payload = json!({
         "identifier": trimmed_id,
         "sha256": artifact.sha256,
         "media_type": media_type,
         "origin": origin,
     });
+    apply_fulltext_import_option_fields(&mut payload, options);
     store.mutate(
         "source.import_fulltext",
         payload,
         expected_revision,
         request_id,
         |tx| {
-            let record = json!({
+            let mut record = json!({
                 "id": source_id,
                 "provider": "fulltext",
                 "requested_identifier": trimmed_id,
@@ -1228,9 +1561,10 @@ pub fn import_fulltext_file(
                     "obtained_at": origin.obtained_at,
                     "statement": origin.statement,
                     "evidence": "reported_by_agent",
-                    "note": SUPPLIED_TEXT_NOTE,
+                    "note": supplied_note,
                 }
             });
+            apply_fulltext_import_option_fields(&mut record, options);
             tx.put_record("source", &source_id, record.clone())?;
             tx.put_record("fulltext_capture", trimmed_id, record.clone())?;
             Ok(record)

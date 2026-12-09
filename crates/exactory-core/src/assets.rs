@@ -127,4 +127,21 @@ mod tests {
         assert!(find_embedded_skill("verify").is_some());
         assert!(find_embedded_skill("does-not-exist").is_none());
     }
+
+    #[test]
+    fn math_conjecturer_skill_contains_required_guidance_phrases() -> Result<(), &'static str> {
+        let skill = find_embedded_skill("math-conjecturer")
+            .ok_or("missing embedded math-conjecturer skill")?;
+        for phrase in [
+            "An attack on a stated question",
+            "exact_reduction",
+            "A check by two counts",
+        ] {
+            assert!(
+                skill.content.contains(phrase),
+                "math-conjecturer skill missing expected phrase: {phrase}"
+            );
+        }
+        Ok(())
+    }
 }
