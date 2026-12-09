@@ -2,64 +2,53 @@
 
 ## Source Plan
 
-User journeys and contract tests were derived directly from the existing host adapter contracts prior to commit `e2288a1b` (Claude Code, Codex, and Antigravity), the existing `crates/exactory-core/src/gates.rs` and `crates/exactory-core/src/math_search.rs` modules, and the user request to share a single compiled Rust binary across all three plugin hosts with no Python or Node.js runtime dependency.
+User journeys were derived directly from the legacy host contracts on `origin/main` commit `2d241097` (`hooks/*.py`, `codex/hook.py`, `codex/session_start.py`, `codex/generate.py`, `antigravity/hook.py`, and `antigravity/session_start.py`) and rebased onto the Python-free base commit `e2288a1b` (`chore: retire legacy host plugin adapters and Python CI (#177)`).
 
 ## User Journeys
 
-1. As a Claude Code, Codex, or Antigravity user, lifecycle hooks invoke the single native `exactory` binary synchronously without Python or Node.js startup overhead, enforcing study, draft, and math-solver guards using each host's wire format.
-2. As a plugin user running existing `SKILL.md` commands, POSIX wrapper scripts and symlinks under `bin/` resolve the compiled `exactory` executable cleanly across `EXACTORY_BIN`, `bin/exactory-native`, `target/release/exactory`, `~/.local/bin/exactory`, and absolute `PATH` entries, rejecting symlink recursion loops and relative `PATH` directories.
-3. As a maintainer, `exactory plugin generate --root .` and `--check` regenerate and verify all three host hook manifests and all 17 Codex skill wrappers in pure Rust, enforcing version alignment with `Cargo.toml`.
-4. As a user installing prebuilt binaries, `scripts/install.sh` downloads the matching GitHub Release tarball over HTTPS (TLS 1.2+) and verifies its SHA-256 digest against `SHA256SUMS` before atomic installation.
+1. Claude Code, Codex, and Antigravity run lifecycle hooks (`PreToolUse`, `PostToolUse`, `SessionStart`, `PreInvocation`, and `Stop`) against one native Rust `exactory` binary synchronously without Python or Node.js.
+2. Maintainers regenerate and drift-check `hooks/hooks.json`, `codex/hooks.json`, `hooks.json`, and all 17 `codex/skills/*/SKILL.md` wrappers (plus version parity against `Cargo.toml`) via `exactory plugin generate --root . [--check]`.
+3. Existing workflow commands invoked through `bin/exactory-*` POSIX symlinks resolve the native binary without symlink recursion or current-directory hijacking and route through `exactory` multi-call dispatch, including relocated `exactory-research` subcommands and trailing `--workspace` flags.
+4. Security hardening blocks heredoc stripping bypasses, symlink-parent `..` traversals, malicious `export PATH=` prefixes, glob/brace/sed-write managed-tree escapes, compound decision-log bypasses, and invalid or oversized hook stdin payloads across all three hosts.
 
-## RED and GREEN Summary
+## Checkpoint Sequence (Branch `feat/rust-plugin-adapters`)
 
-- **Base commit**: `e2288a1b` (`chore: retire legacy host plugin adapters and Python CI (#177)`).
-- **RED checkpoint commit**: `b922202b` (`test: add failing plugin hook, generator, and multi-call CLI tests`).
-  - Command: `cargo test --workspace --locked --test plugin_hooks`
-  - Observed RED output: `error[E0432]: unresolved imports exactory_core::gates::evaluate_decision_log_gate, evaluate_experiment_exec_gate, evaluate_paper_authorship_hook, evaluate_references_edit_hook` and `unresolved import exactory_core::plugin`.
-- **GREEN and security-hardening verification**:
-  - `cargo fmt --all -- --check`: passed.
-  - `grep -rn '#\[allow(' crates/`: 0 matches.
-  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed (0 warnings).
-  - `cargo test --workspace --locked`: passed (60 passed, 0 failed, 0 ignored: `exactory-agent` 3, `exactory-cli` 15, `exactory-core` 42).
-  - `cargo build --release --locked --bin exactory`: passed (`54.27s` incremental rebuild).
-  - `./target/release/exactory plugin generate --root . && ./target/release/exactory plugin generate --root . --check`: passed (`ok: 20 generated plugin files are up to date`, verified mode `0644`).
-  - `sh -n` and `dash -n` on `bin/_resolve_exactory.sh`, `bin/exactory`, `bin/exactory-hook`, `scripts/install.sh`: passed.
-  - `ruby -ryaml` `YAML.safe_load` on `.github/workflows/rust.yml` and `.github/workflows/release.yml`: passed (`yaml_ok=true`).
-  - `agy plugin validate .`: passed with the 6 pre-existing warnings (`hooks/hooks.json` unused by Antigravity and 5 shared skills over the 24,000-byte inline cap).
-  - End-to-end hook smoke checks (`EXACTORY_BIN="$PWD/target/release/exactory"`): verified `allow` and `deny` decisions for `antigravity`, `codex`, and `claude`, `SessionStart` output for all three hosts, inherited `EXACTORY_INVOKED_AS` clearing on `bin/exactory-hook`, `./bin/exactory-check --version`, `./bin/exactory-research --verbose --workspace /tmp review-series --help`, and `./bin/exactory-math skill-dir`.
-  - Independent read-only security review caught 30 hardening gaps (plus 1 timing-related finding before file generation ran). All 30 were resolved in code and verified with regression tests, including `strip_leading_path_export`, component-wise symlink resolution before `..`, managed-tree glob/brace/tilde/`sed`/directory-target/local-binary checks, `PREFIX_VALUE_FLAGS` (`-i` removed), subshell/comment tokenization, nested-shell bounds, strict ancestor registry validation and controller identity checks, compound decision-log checking, bounded stdin reads with fail-closed translation, idempotent `delivery_id` keys and inactive-objective read-only fast-path on `hook-stop`, advisory queue race handling and `O_NOFOLLOW`, canonical symlink self-wrapper rejection and absolute-only `PATH` scanning, unreadable-helper guard before POSIX `.`, unified strict version validation, and immutable release asset checks.
+1. RED checkpoint (`b922202b`): Added `crates/exactory-core/tests/plugin_hooks.rs` and `crates/exactory-cli/tests/plugin_cli.rs` before editing production Rust files. Verified compile-time RED via `cargo test --workspace --locked --test plugin_hooks`, failing with `error[E0432]` for missing `exactory_core::plugin` and new gate functions (`evaluate_decision_log_gate`, `evaluate_experiment_exec_gate`, `evaluate_paper_authorship_hook`, `evaluate_references_edit_hook`).
+2. GREEN + independent security review hardening: Implemented `crates/exactory-core/src/plugin.rs`, hardened `crates/exactory-core/src/gates.rs`, added `"hook-stop"` to `crates/exactory-core/src/math_search.rs`, wired synchronous `exactory plugin` and `exactory math skill-dir` execution and multi-call dispatch in `crates/exactory-cli/src/{main.rs,cli.rs,dispatch.rs}`, added thin `0.95.0-alpha.1` manifests, POSIX wrappers, SHA-256-verifying `scripts/install.sh`, host READMEs, generated 20 plugin files (mode `0644`), extended `.github/workflows/rust.yml`, and added `.github/workflows/release.yml`. Applied all findings from the independent read-only security review and appended regression tests.
 
 ## Test Specification
 
-| # | Guarantee | Test Target | Type | Result |
+| # | What is guaranteed | Test target / command | Type | Result |
 |---|---|---|---|---|
-| 1 | Heredoc quote/comment/wrapper bypasses and quoted `.exactory` writes are denied inside studies while neutral outside | `crates/exactory-core/tests/plugin_hooks.rs:blocks_heredoc_stripping_bypasses_and_quoted_exactory_writes` | integration | PASS |
-| 2 | Symlinks targeting `.exactory/study.json` and protected native attack files are denied | `crates/exactory-core/tests/plugin_hooks.rs:blocks_symlink_writes_targeting_protected_paths` | integration | PASS |
-| 3 | Non-adjacent flags and first-flag precedence work for decision-log enforcement | `crates/exactory-core/tests/plugin_hooks.rs:enforces_decision_log_with_non_adjacent_flags_and_first_flag_precedence` | integration | PASS |
-| 4 | Autopilot resume-from-pause writes counter `1`, reaches `max_advances` cleanly, and honors zero cap | `crates/exactory-core/tests/plugin_hooks.rs:fixes_autopilot_resume_from_pause_off_by_one_and_zero_cap` | integration | PASS |
-| 5 | BibTeX shows 4 findings verbatim, truncates >4 to 3 plus remainder, tolerates invalid UTF-8 lossily, and writes/preserves pretty `0400` authorship JSON | `crates/exactory-core/tests/plugin_hooks.rs:formats_bibtex_advisories_and_preserves_pretty_authorship` | integration | PASS |
-| 6 | Codex `apply_patch` parsing respects `Update` hunk context indentation and blocks combining `unit.json` with `draft.md` | `crates/exactory-core/tests/plugin_hooks.rs:parses_codex_apply_patch_and_blocks_combined_unit_and_draft_edit` | integration | PASS |
-| 7 | Antigravity PreToolUse allow/fail-closed deny, queued PostToolUse advisories, PreInvocation flush, Stop bypass/continue, and SessionStart payloads match contract | `crates/exactory-core/tests/plugin_hooks.rs:translates_antigravity_pre_post_preinvocation_and_stop_contracts` | integration | PASS |
-| 8 | Attack activity logging skips non-harness calls prior to harness activity, `--check`, and failed tool calls; `resume-attack` and `continue-attack` execute in-process | `crates/exactory-core/tests/plugin_hooks.rs:records_attack_activity_and_runs_in_process_math_resume_and_stop` | integration | PASS |
-| 9 | Pure-Rust generator builds host hook manifests and Codex skill wrappers free of `python3` and rejects drift, stray skills, and version mismatches | `crates/exactory-core/tests/plugin_hooks.rs:generates_and_checks_all_host_manifests_and_codex_skills` | integration | PASS |
-| 10 | Security review regressions stay blocked (malicious `export PATH`, globs/braces/`sed w`/dir targets/relative `./exactory`, `timeout`/`env -i`/`(tee)`/`sh -ce`/`rm .exactory`, comment apostrophes, compound decision-log commands, zsh glob qualifier parens, symlink `..` traversal, duplicate `delivery_id`, non-string `CommandLine`, Claude SessionStart path) | `crates/exactory-core/tests/plugin_hooks.rs:blocks_security_review_shell_path_symlink_and_comment_bypasses` | integration | PASS |
-| 11 | Binary dispatches `plugin hook` for hosts with expected wire JSON | `crates/exactory-cli/tests/plugin_cli.rs:dispatches_plugin_hook_for_claude_codex_and_antigravity` | CLI integration | PASS |
-| 12 | `EXACTORY_INVOKED_AS` rewrites legacy aliases including relocated `exactory-research` commands and `exactory-math skill-dir` | `crates/exactory-cli/tests/plugin_cli.rs:supports_multicall_env_alias_and_relocated_research_commands` | CLI integration | PASS |
-| 13 | Trailing `--workspace`, `--summary`, `--assignment`, and `--terms` flags parse cleanly | `crates/exactory-cli/tests/plugin_cli.rs:accepts_trailing_workspace_and_legacy_flag_aliases` | CLI integration | PASS |
-| 14 | Invalid UTF-8 stdin fails closed per host contract, inherited `EXACTORY_INVOKED_AS` does not hijack `exactory plugin ...`, leading global flags survive relocation, and `math skill-dir` runs synchronously without `EXACTORY_API_URL` | `crates/exactory-cli/tests/plugin_cli.rs:handles_invalid_utf8_stdin_fail_closed_and_ignores_inherited_alias_on_plugin` | CLI integration | PASS |
-| 15 | Clap command graph has no flag conflicts and rewrites Windows-style `argv[0]` with leading flags | `crates/exactory-cli/src/main.rs:tests` | unit | PASS |
+| 1 | Heredoc stripping rejects quoted/commented fake delimiters, wrapper option args, `rm .exactory/study.json`, subshell `tee`, and `sh -ce`, while allowing genuine single-quoted data heredocs and staying neutral outside studies | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 2 | Symlink writes and symlink-parent `..` traversals targeting `.exactory/` or protected attack files are denied | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 3 | Managed-tree guard denies malicious `export PATH=`, globs, braces, `sed -n 'w ...'`, container directory mutations, attached `-t` flags, local `./exactory`, and zsh glob-qualifier parentheses in fallback checks | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 4 | Decision-log guard handles non-adjacent flags, first-flag precedence, shell comments with apostrophes, and every segment of compound commands | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 5 | Autopilot stop resets pause counter cleanly on `stop_hook_active=false` without an off-by-one advance and respects a zero cap | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 6 | BibTeX advisories keep 4 findings verbatim, truncate 6 findings to 3 plus `and 3 more` with lossy UTF-8, and authorship writes pretty JSON while preserving existing keys and tightening writable permissions | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 7 | Codex `apply_patch` parsing preserves update context lines and blocks combined `unit.json` and `draft.md` edits in one patch | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 8 | Antigravity adapter emits strict `allow`/`deny` JSON on `PreToolUse` (including malformed JSON and non-string `CommandLine`), queues and flushes `PostToolUse` advisories via `PreInvocation` `injectSteps`, respects `Stop` bypass fields, and renders `SessionStart` `injectSteps` | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 9 | Attack activity recorder skips pre-harness commands, `--check`, and failed responses; `resume-attack` and `continue-attack` execute in-process with `delivery_id` idempotency | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 10 | Generator writes all 3 Python-free host hook manifests and Codex skill wrappers and flags drift, stale files, and version mismatches | `crates/exactory-core/tests/plugin_hooks.rs` | integration | PASS |
+| 11 | CLI `plugin hook`, `EXACTORY_INVOKED_AS` multi-call relocation (including leading global flags), inherited alias isolation on `exactory plugin`, invalid UTF-8 fail-closed handling, trailing `--workspace`, legacy aliases, synchronous `math skill-dir`, and clap `debug_assert` pass | `crates/exactory-cli/tests/plugin_cli.rs` and `crates/exactory-cli/src/main.rs` | unit + CLI | PASS |
+| 12 | Full workspace lint, formatting, build, generated-file drift check, shell syntax (`sh -n`, `dash -n`), workflow YAML parse, Antigravity schema validation, self-wrapper symlink loop rejection, and live 3-host allow/deny smoke checks pass | Verification script below | end-to-end | PASS |
 
-## Latency Sample
+## Recorded Verification Output Summary
 
-Measured on macOS arm64 against `./target/release/exactory` across 10 invocations for `antigravity pre-tool-use guard-experiment-exec`:
-
-- Direct binary: median `4.97 ms` (samples: `5.65, 4.82, 4.97, 5.43, 4.93, 4.91, 4.97, 5.29, 5.06, 4.92`).
-- Via POSIX wrapper `bin/exactory-hook`: median `22.45 ms` (samples: `22.45, 21.98, 22.10, 21.36, 22.09, 22.45, 23.02, 23.17, 22.95, 23.36`).
+- `cargo fmt --all -- --check`: passed (exit 0).
+- `grep -rn '#\[allow(' crates/`: 0 matches.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed with 0 warnings.
+- `cargo test --workspace --locked`: 60 passed, 0 failed, 0 ignored (`exactory-agent`: 3, `exactory-cli`: 15, `exactory-core`: 42).
+- `cargo build --release --locked --bin exactory`: passed (`exactory 0.95.0-alpha.1`, `embedded_skills_count: 17`).
+- `./target/release/exactory plugin generate --root . --check`: `ok: 20 generated plugin files are up to date` (mode `644`).
+- `sh -n` and `dash -n` on `bin/_resolve_exactory.sh`, `bin/exactory`, `bin/exactory-hook`, `scripts/install.sh`: passed.
+- `ruby -ryaml` `YAML.safe_load` on `.github/workflows/rust.yml` and `.github/workflows/release.yml`: passed.
+- `agy plugin validate .`: passed with 6 pre-existing warnings (`hooks/hooks.json` for Claude Code and the five shared skills exceeding Antigravity's 24,000-byte inline cap).
+- Live hook latency (10 invocations of `guard-experiment-exec`): `direct_rust` median `5.06ms` (range `4.77ms` to `5.58ms`); `via_wrapper` median `23.32ms` (range `22.46ms` to `26.55ms`).
 
 ## Coverage and Known Gaps
 
-- `cargo-llvm-cov` and `shellcheck` are not installed in this local environment, so line-coverage percentages and `shellcheck` diagnostics were not collected locally.
-- The 4-target release build workflow (`.github/workflows/release.yml`) was syntax- and schema-validated locally; cross-target compilation runs in GitHub Actions upon tag push or `workflow_dispatch`.
-- Legacy subcommands already omitted from Stage 1 through 4 of the Rust CLI on `origin/main` remain unimplemented outside this adapter change (13 `exactory-research` subcommands, `exactory-draft reconcile`, `exactory-math search amend-computation`, `exactory-check lookup --workspace/--problem-export`, and the venv Python launch snippet in `skills/experiment/SKILL.md`).
-- Existing v1 SQLite workspaces remain supported on tag `exactory--v0.94.2` (`release/0.94.x`).
+- `cargo-llvm-cov` and `shellcheck` are not installed on this host, so line-percentage coverage and ShellCheck output were not captured locally.
+- Cross-target release compilation (`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) is wired in `.github/workflows/release.yml` and was not built locally on this macOS arm64 machine.
+- GitHub Actions `Rust CLI` on `ubuntu-24.04` and `macos-15` runs after pushing `feat/rust-plugin-adapters`.
+- Stage 1 through Stage 4 of `exactory-cli` on `origin/main` omitted 13 legacy `exactory-research` subcommands, `exactory-draft reconcile`, and `exactory-math search amend-computation`, and `skills/experiment/SKILL.md` lines 108 to 111 still show a Python venv wrapper command; those remain out of scope for this adapter change.

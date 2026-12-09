@@ -168,6 +168,26 @@ fn handles_invalid_utf8_stdin_fail_closed_and_ignores_inherited_alias_on_plugin(
     let parsed: Value = serde_json::from_slice(&bad_utf8.stdout)?;
     assert_eq!(parsed["decision"], "deny");
 
+    // Finding #13: invalid UTF-8 on Claude PreToolUse denies cleanly with JSON.
+    let claude_bad_utf8 = make_exactory_cmd()?
+        .args([
+            "plugin",
+            "hook",
+            "--host",
+            "claude",
+            "--event",
+            "pre-tool-use",
+            "guard-attack-files",
+        ])
+        .write_stdin(vec![0xff_u8, 0xfe_u8])
+        .output()?;
+    assert!(claude_bad_utf8.status.success());
+    let claude_parsed: Value = serde_json::from_slice(&claude_bad_utf8.stdout)?;
+    assert_eq!(
+        claude_parsed["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
     // Finding #5: explicit `plugin` command is not hijacked by inherited EXACTORY_INVOKED_AS.
     let ws = tempdir()?;
     let hook_with_alias = make_exactory_cmd()?
