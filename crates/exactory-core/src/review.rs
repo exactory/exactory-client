@@ -1,0 +1,2104 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::CLI_VERSION_STR;
+use crate::error::{CoreError, CoreResult};
+use crate::fs_atomic::write_atomic_bytes;
+use crate::problem::{
+    PROBLEM_CHECKS, assess_rubric_grades, assess_rubric_potential, find_current_candidates,
+    find_current_statement,
+};
+use crate::store::{
+    ArtifactRef, ResearchStore, StoreSnapshot, StoreTx, compute_canonical_digest,
+    encode_canonical_json, validate_sha256_hex,
+};
+
+pub const REVIEW_PROTOCOL: &str = "exactory-independent-review-v1";
+pub const PROBLEM_REVIEW_PROTOCOL: &str = "exactory-problem-review-v5";
+pub const ADJUDICATOR_POLICY: &str = "fresh-focused-adjudicator-v1";
+pub const REFUSAL_PROTOCOL: &str = "exactory-review-output-refusal-v1";
+pub const OUTPUT_CORRECTION_PROTOCOL: &str = "exactory-reassessment-disposition-correction-v1";
+const ENDING_RECEIPTS_DIR_REL: &str = ".exactory/series-endings";
+
+pub const REVIEW_ROLES: &[&str] = &[
+    "bar",
+    "slate",
+    "result",
+    "adjudicator",
+    "manuscript",
+    "standalone",
+    "verification",
+    "native_math",
+];
+pub const REVIEW_ADAPTERS: &[&str] = &[
+    "openai_responses",
+    "openai_responses_v1",
+    "anthropic_messages",
+    "claude_cli_v1",
+    "codex_cli_v1",
+    "codex_cli_framed_v1",
+    "codex_cli_visual_v1",
+];
+pub const EXCLUDED_SOURCES: &[&str] = &[
+    "author_history",
+    "prior_assessments",
+    "startup_memory",
+    "project_instructions",
+    "hooks",
+    "shared_cache",
+    "tool_context",
+    "fork_resume",
+];
+pub const ATTEMPT_STATUSES: &[&str] = &["failed", "incomplete", "completed"];
+pub const CONTEXT_EVENT_KINDS: &[&str] = &["contamination", "observation", "route_retired"];
+pub const VALUE_STATUSES: &[&str] = &["sufficient", "insufficient", "unresolved"];
+pub const ADEQUACY_VALUES: &[&str] = &["adequate", "inadequate", "unresolved", "not_assessed"];
+pub const STUDY_ASSURANCE_CHECKS: &[&str] = &[
+    "impact",
+    "demand",
+    "novelty_risk",
+    "feasibility",
+    "distinctness",
+    "continuity",
+    "grand_challenge",
+    "q1_venue",
+    "stop",
+];
+pub const OBJECTION_FINDING_STATUSES: &[&str] = &["resolved", "continuing", "contested"];
+pub const ADJUDICATION_DISPOSITIONS: &[&str] =
+    &["upheld", "not_upheld", "unresolved", "not_binding"];
+pub const CORRECTION_KINDS: &[&str] = &["misreading", "omission"];
+pub const CONTRACT_CHECKS: &[&str] = &[
+    "evidence.shape",
+    "evidence.fulltext",
+    "evidence.locator",
+    "review.shape",
+    "review.session_turn",
+    "review.value",
+    "review.objections",
+    "review.reassessment",
+    "review.support",
+    "review.source_requests",
+    "review.evidence_delivery",
+    "review.staged_final",
+    "review.staged_page",
+    "review.staged_task",
+    "adjudication.shape",
+    "adjudication.reassessment",
+    "adjudication.evidence_delivery",
+    "verification.parts",
+    "native.output",
+    "openness.finding",
+];
+const FORBIDDEN_PROMPT_KEYS: &[&str] = &["prompt", "system_prompt", "raw_prompt", "instructions"];
+
+pub(crate) fn put_immutable_record(
+    tx: &mut StoreTx,
+    kind: &str,
+    key: &str,
+    value: Value,
+) -> CoreResult<()> {
+    if tx.get_record(kind, key).is_some() {
+        return Err(CoreError::Validation(format!(
+            "record_conflict: immutable record '{kind}/{key}' already exists"
+        )));
+    }
+    tx.put_record(kind, key, value)
+}
+
+pub(crate) fn normalize_actor_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn require_obj<'a>(value: &'a Value, label: &str) -> CoreResult<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .ok_or_else(|| CoreError::Validation(format!("{label} must be a JSON object")))
+}
+
+fn require_str<'a>(obj: &'a Map<String, Value>, field: &str) -> CoreResult<&'a str> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::Validation(format!("missing or empty string field '{field}'")))
+}
+
+fn require_enum<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    allowed: &[&str],
+) -> CoreResult<&'a str> {
+    let val = require_str(obj, field)?;
+    if allowed.contains(&val) {
+        Ok(val)
+    } else {
+        Err(CoreError::Validation(format!(
+            "invalid {field} '{val}' (expected one of: {})",
+            allowed.join(", ")
+        )))
+    }
+}
+
+pub(crate) fn validate_evidence_entries(entries: &[Value]) -> CoreResult<()> {
+    for (idx, item) in entries.iter().enumerate() {
+        let obj = require_obj(item, &format!("evidence[{idx}]"))?;
+        if let Some(kind) = obj.get("kind").and_then(Value::as_str) {
+            match kind {
+                "source" => {
+                    let link = obj.get("link").and_then(Value::as_object).ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence.shape: evidence[{idx}] source entry missing link object"
+                        ))
+                    })?;
+                    let _ = require_str(link, "version_id")?;
+                    let _ = require_str(link, "source_id")?;
+                    let _ = require_str(link, "locator")?;
+                    let art = link.get("artifact").ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence.shape: evidence[{idx}] source link missing artifact"
+                        ))
+                    })?;
+                    let aref: ArtifactRef = serde_json::from_value(art.clone()).map_err(|e| {
+                        CoreError::Validation(format!(
+                            "evidence.shape: evidence[{idx}] invalid artifact: {e}"
+                        ))
+                    })?;
+                    validate_sha256_hex(&aref.sha256)?;
+                }
+                "record" => {
+                    let _ = require_str(obj, "record_kind")?;
+                    let _ = require_str(obj, "id")?;
+                    if let Some(digest) = obj.get("digest").and_then(Value::as_str) {
+                        validate_sha256_hex(digest)?;
+                    }
+                }
+                _ => {
+                    return Err(CoreError::Validation(format!(
+                        "evidence.shape: unsupported evidence kind '{kind}' at index {idx}"
+                    )));
+                }
+            }
+        } else {
+            let aref: ArtifactRef = serde_json::from_value(item.clone()).map_err(|e| {
+                CoreError::Validation(format!(
+                    "evidence.shape: evidence[{idx}] must be an ArtifactRef, source link, or record ref: {e}"
+                ))
+            })?;
+            validate_sha256_hex(&aref.sha256)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_charged_calls_from_maps(
+    records: &BTreeMap<String, BTreeMap<String, Value>>,
+) -> BTreeSet<(String, String)> {
+    let mut charged = BTreeSet::new();
+    let pairs = [
+        ("review_invocation", "review.invoke"),
+        ("review_attempt", "review.invoke"),
+        ("review_probe_invocation", "review.route_probe"),
+        ("review_route_probe", "review.route_probe"),
+        (
+            "review_output_correction_invocation",
+            "review.output_correction",
+        ),
+        ("review_output_correction", "review.output_correction"),
+    ];
+    for (kind, op) in pairs {
+        if let Some(entries) = records.get(kind) {
+            for (key, val) in entries {
+                if kind == "review_attempt"
+                    && val.get("origin").and_then(Value::as_str) == Some("imported")
+                {
+                    continue;
+                }
+                if op == "review.invoke"
+                    && let Some(res_id) = val.get("reservation_id").and_then(Value::as_str)
+                {
+                    charged.insert(("review.task_reserve".to_string(), res_id.to_string()));
+                } else {
+                    charged.insert((op.to_string(), key.clone()));
+                }
+            }
+        }
+    }
+    if let Some(reservations) = records.get("review_reservation") {
+        for key in reservations.keys() {
+            charged.insert(("review.task_reserve".to_string(), key.clone()));
+        }
+    }
+    charged
+}
+
+fn snapshot_record_map(snapshot: &StoreSnapshot) -> BTreeMap<String, BTreeMap<String, Value>> {
+    snapshot
+        .records
+        .iter()
+        .map(|(k, m)| {
+            (
+                k.clone(),
+                m.iter()
+                    .map(|(rk, rv)| (rk.clone(), rv.value.clone()))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn tx_charged_calls(tx: &StoreTx) -> BTreeSet<(String, String)> {
+    let mut map = BTreeMap::new();
+    for kind in [
+        "review_invocation",
+        "review_attempt",
+        "review_probe_invocation",
+        "review_route_probe",
+        "review_output_correction_invocation",
+        "review_output_correction",
+        "review_reservation",
+    ] {
+        map.insert(kind.to_string(), tx.list_kind(kind));
+    }
+    collect_charged_calls_from_maps(&map)
+}
+
+fn check_and_admit_call_budget(tx: &StoreTx, op: &str, call_id: &str) -> CoreResult<()> {
+    let charged = tx_charged_calls(tx);
+    let key = (op.to_string(), call_id.to_string());
+    if charged.contains(&key) {
+        return Err(CoreError::Validation(format!(
+            "record_conflict: call ({op}, {call_id}) is already charged"
+        )));
+    }
+    if let Some(budget) = tx.get_record("review_budget", "store")
+        && let Some(max_calls) = budget.get("max_calls").and_then(Value::as_u64)
+        && (charged.len() as u64) + 1 > max_calls
+    {
+        return Err(CoreError::Validation(format!(
+            "review_budget_exhausted: charged {} calls at limit {max_calls}",
+            charged.len()
+        )));
+    }
+    Ok(())
+}
+
+pub fn compute_budget_usage(snapshot: &StoreSnapshot) -> Value {
+    let charged_count =
+        collect_charged_calls_from_maps(&snapshot_record_map(snapshot)).len() as u64;
+    let max_calls = snapshot
+        .get_record("review_budget", "store")
+        .and_then(|b| b.get("max_calls"))
+        .and_then(Value::as_u64);
+    let remaining = max_calls.map(|m| m.saturating_sub(charged_count));
+    json!({
+        "max_calls": max_calls,
+        "charged_calls": charged_count,
+        "remaining_calls": remaining,
+    })
+}
+
+pub fn set_review_budget(
+    workspace: &Path,
+    max_calls: Option<u64>,
+    reason: &str,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    if reason.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "budget reason must not be empty".into(),
+        ));
+    }
+    let payload = json!({ "max_calls": max_calls, "reason": reason.trim() });
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "review.budget",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            let charged = tx_charged_calls(tx).len() as u64;
+            if let Some(limit) = max_calls
+                && limit < charged
+            {
+                return Err(CoreError::Validation(format!(
+                    "review_budget_below_charged: requested max_calls {limit} is below charged_calls {charged}"
+                )));
+            }
+            let rec = json!({
+                "id": "store",
+                "max_calls": max_calls,
+                "reason": reason.trim(),
+                "charged_calls_at_update": charged,
+            });
+            tx.put_record("review_budget", "store", rec.clone())?;
+            Ok(rec)
+        },
+    )
+}
+
+pub fn register_review_route(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review route payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let adapter = require_enum(obj, "adapter", REVIEW_ADAPTERS)?.to_string();
+    let model = require_str(obj, "model")?.to_string();
+    let endpoint = require_str(obj, "endpoint")?.to_string();
+    let configuration = obj
+        .get("configuration")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::Validation("field 'configuration' must be a JSON object".into())
+        })?;
+
+    let core = json!({
+        "id": id,
+        "adapter": adapter,
+        "model": model,
+        "endpoint": endpoint,
+        "configuration": configuration,
+    });
+    let route_digest = compute_canonical_digest(&core)?;
+    let mut rec = core;
+    if let Some(m) = rec.as_object_mut() {
+        m.insert("route_digest".into(), Value::String(route_digest));
+        m.insert(
+            "runtime_version".into(),
+            Value::String(CLI_VERSION_STR.into()),
+        );
+    }
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "review.route",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            put_immutable_record(tx, "review_route", &id, rec.clone())?;
+            Ok(rec)
+        },
+    )
+}
+
+fn classify_probe_status(probe: &Value, route_digest: &str) -> &'static str {
+    let excluded_controls = probe
+        .get("excluded_controls")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if excluded_controls > 0 {
+        return "contaminated";
+    }
+    let observed_text = probe
+        .get("observed_text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(tokens) = probe.get("excluded_tokens").and_then(Value::as_object) {
+        for tok in tokens.values().filter_map(Value::as_str) {
+            if !tok.is_empty() && observed_text.contains(tok) {
+                return "contaminated";
+            }
+        }
+    }
+    if probe.get("status").and_then(Value::as_str) != Some("completed") {
+        return "unverified";
+    }
+    if probe.get("route_digest").and_then(Value::as_str) != Some(route_digest) {
+        return "unverified";
+    }
+    let checked: BTreeSet<&str> = probe
+        .get("excluded_sources_checked")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !EXCLUDED_SOURCES.iter().all(|src| checked.contains(src)) {
+        return "unverified";
+    }
+    let allow = probe
+        .get("allowed_control")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let evid = probe
+        .get("evidence_control")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if allow.is_empty()
+        || evid.is_empty()
+        || !observed_text.contains(allow)
+        || !observed_text.contains(evid)
+    {
+        return "unverified";
+    }
+    let Some(req) = probe.get("request").and_then(Value::as_object) else {
+        return "unverified";
+    };
+    let tools_empty = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let store_false = req.get("store").and_then(Value::as_bool) == Some(false);
+    let no_prev = req.get("previous_response_id").is_none_or(Value::is_null);
+    if tools_empty && store_false && no_prev {
+        "verified_for_route"
+    } else {
+        "unverified"
+    }
+}
+
+pub fn record_route_probe(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "route probe payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let route_id = require_str(obj, "route_id")?.to_string();
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    if !ATTEMPT_STATUSES.contains(&status) {
+        return Err(CoreError::Validation(format!(
+            "invalid probe status '{status}'"
+        )));
+    }
+    if let Some(cap) = obj.get("capacity") {
+        let cap_obj = require_obj(cap, "capacity")?;
+        let tokens = cap_obj
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if tokens == 0 {
+            return Err(CoreError::Validation(
+                "capacity.input_tokens must be an integer > 0".into(),
+            ));
+        }
+    }
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate_serialized_or_cas(
+        "review.route_probe",
+        payload.clone(),
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            let route = tx.get_record("review_route", &route_id).ok_or_else(|| {
+                CoreError::Validation(format!("unknown review_route '{route_id}'"))
+            })?;
+            let route_digest = route
+                .get("route_digest")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            check_and_admit_call_budget(tx, "review.route_probe", &id)?;
+
+            let request_digest =
+                compute_canonical_digest(obj.get("request").unwrap_or(&json!({})))?;
+            let mut probe_rec = obj.clone();
+            probe_rec.insert("route_digest".into(), Value::String(route_digest.clone()));
+            probe_rec.insert("request_digest".into(), Value::String(request_digest));
+            probe_rec.insert("origin".into(), Value::String("instrumented".into()));
+            probe_rec.insert(
+                "runtime_version".into(),
+                Value::String(CLI_VERSION_STR.into()),
+            );
+            probe_rec.insert("recorded_revision".into(), json!(rev));
+            let classification =
+                classify_probe_status(&Value::Object(probe_rec.clone()), &route_digest);
+            probe_rec.insert(
+                "context_status".into(),
+                Value::String(classification.into()),
+            );
+            probe_rec.insert(
+                "identity_arm_masking".into(),
+                Value::String("not_established".into()),
+            );
+
+            let inv_rec = json!({
+                "id": id,
+                "route_id": route_id,
+                "route_digest": route_digest,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            let probe_val = Value::Object(probe_rec);
+            put_immutable_record(tx, "review_probe_invocation", &id, inv_rec)?;
+            put_immutable_record(tx, "review_route_probe", &id, probe_val.clone())?;
+            Ok(probe_val)
+        },
+    )
+}
+
+fn evaluate_route_state_from_maps(
+    routes: &BTreeMap<String, Value>,
+    probes: &BTreeMap<String, Value>,
+    context_events: &BTreeMap<String, Value>,
+    route_id: &str,
+) -> CoreResult<Value> {
+    let route = routes
+        .get(route_id)
+        .ok_or_else(|| CoreError::Validation(format!("unknown review_route '{route_id}'")))?;
+    let route_digest = route
+        .get("route_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut retired_at_rev: Option<u64> = None;
+    for ev in context_events.values() {
+        if ev.get("route_id").and_then(Value::as_str) == Some(route_id)
+            && ev.get("kind").and_then(Value::as_str) == Some("route_retired")
+        {
+            let r = ev
+                .get("recorded_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            retired_at_rev = Some(retired_at_rev.map_or(r, |cur| cur.min(r)));
+        }
+    }
+    let retired = retired_at_rev.is_some();
+
+    let mut route_probes: Vec<&Value> = probes
+        .values()
+        .filter(|p| p.get("route_id").and_then(Value::as_str) == Some(route_id))
+        .collect();
+    route_probes.sort_by_key(|p| {
+        (
+            p.get("recorded_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            p.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    });
+
+    let chosen = match route_probes.last().copied() {
+        None => None,
+        Some(latest) => {
+            let latest_status = classify_probe_status(latest, route_digest);
+            let latest_blank = latest
+                .get("observed_text")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if retired && latest_status == "unverified" && latest_blank {
+                route_probes
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .copied()
+                    .find(|p| {
+                        p.get("route_digest").and_then(Value::as_str) == Some(route_digest)
+                            && p.get("observed_text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+                    .or(Some(latest))
+            } else {
+                Some(latest)
+            }
+        }
+    };
+
+    let status = chosen.map_or("unverified", |p| classify_probe_status(p, route_digest));
+    Ok(json!({
+        "route_id": route_id,
+        "route_digest": route_digest,
+        "context_status": status,
+        "author_history_isolation": status,
+        "prior_assessment_isolation": status,
+        "identity_arm_masking": "not_established",
+        "retired": retired,
+        "retired_at_revision": retired_at_rev,
+        "probe_id": chosen.and_then(|p| p.get("id")).cloned(),
+    }))
+}
+
+pub fn assess_route_state(snapshot: &StoreSnapshot, route_id: &str) -> CoreResult<Value> {
+    evaluate_route_state_from_maps(
+        &snapshot.list_kind("review_route"),
+        &snapshot.list_kind("review_route_probe"),
+        &snapshot.list_kind("review_context_event"),
+        route_id,
+    )
+}
+
+fn check_no_caller_prompt(context: &Map<String, Value>) -> CoreResult<()> {
+    for forbidden in FORBIDDEN_PROMPT_KEYS {
+        if context.contains_key(*forbidden) {
+            return Err(CoreError::Validation(format!(
+                "caller_prompt_forbidden: review context must not contain '{forbidden}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct BlindPacketInput<'a> {
+    problem_meta: Option<&'a Value>,
+    problem_areas: &'a BTreeMap<String, Value>,
+    candidates: &'a BTreeMap<String, Value>,
+    current_statement: Option<&'a Value>,
+    value_reviews: &'a BTreeMap<String, Value>,
+    assignments: &'a BTreeMap<String, Value>,
+    carried_imports: &'a BTreeMap<String, Value>,
+    role: &'a str,
+    dossier_id: Option<&'a str>,
+    reviewer_id: &'a str,
+    context: &'a Value,
+}
+
+fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
+    let BlindPacketInput {
+        problem_meta,
+        problem_areas,
+        candidates,
+        current_statement,
+        value_reviews,
+        assignments,
+        carried_imports,
+        role,
+        dossier_id,
+        reviewer_id,
+        context,
+    } = *input;
+    if !REVIEW_ROLES.contains(&role) {
+        return Err(CoreError::Validation(format!(
+            "invalid review role '{role}'"
+        )));
+    }
+    let ctx_obj = require_obj(context, "review context")?;
+    check_no_caller_prompt(ctx_obj)?;
+    let norm_reviewer = normalize_actor_id(reviewer_id);
+    if norm_reviewer.is_empty() {
+        return Err(CoreError::Validation(
+            "reviewer_id must not be empty".into(),
+        ));
+    }
+
+    if let Some(meta) = problem_meta
+        && let Some(authors) = meta.get("authors").and_then(Value::as_array)
+        && authors
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|a| normalize_actor_id(a) == norm_reviewer)
+    {
+        return Err(CoreError::Validation(format!(
+            "review_not_independent: reviewer '{reviewer_id}' is listed in workspace.problem.authors"
+        )));
+    }
+
+    if role == "adjudicator" {
+        let review_ids: Vec<String> = ctx_obj
+            .get("review_ids")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if review_ids.len() != 2 || review_ids[0] == review_ids[1] {
+            return Err(CoreError::Validation(
+                "adjudicator context.review_ids must contain 2 distinct value_review IDs".into(),
+            ));
+        }
+        let mut reviewed_dossiers = BTreeSet::new();
+        for rid in &review_ids {
+            let vr = value_reviews.get(rid).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "unknown value_review '{rid}' in adjudicator context"
+                ))
+            })?;
+            if let Some(did) = vr.get("dossier_id").and_then(Value::as_str) {
+                reviewed_dossiers.insert(did.to_string());
+            }
+            if let Some(asg_id) = vr.get("assignment_id").and_then(Value::as_str)
+                && let Some(asg) = assignments.get(asg_id)
+                && let Some(orig_rev) = asg.get("reviewer_id").and_then(Value::as_str)
+                && normalize_actor_id(orig_rev) == norm_reviewer
+            {
+                return Err(CoreError::Validation(format!(
+                    "review_not_independent: adjudicator '{reviewer_id}' authored reviewed value_review '{rid}'"
+                )));
+            }
+        }
+        if reviewed_dossiers.len() != 1
+            || dossier_id.is_some_and(|d| !reviewed_dossiers.contains(d))
+        {
+            return Err(CoreError::Validation(
+                "adjudicator review_ids must belong to the same dossier_id".into(),
+            ));
+        }
+        if problem_meta.is_some() {
+            for asg in assignments.values() {
+                let r = asg.get("role").and_then(Value::as_str).unwrap_or("");
+                let same_reviewer = asg
+                    .get("reviewer_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|rv| normalize_actor_id(rv) == norm_reviewer);
+                let blocks = matches!(r, "bar" | "slate")
+                    || (r == "result"
+                        && asg.get("dossier_id").and_then(Value::as_str) == dossier_id);
+                if same_reviewer && blocks {
+                    return Err(CoreError::Validation(format!(
+                        "review_not_independent: adjudicator '{reviewer_id}' participated in prior problem '{r}' review"
+                    )));
+                }
+            }
+        }
+        if let Some(corr) = ctx_obj.get("correction").filter(|v| !v.is_null()) {
+            let corr_obj = require_obj(corr, "context.correction")?;
+            let _ = require_enum(corr_obj, "kind", CORRECTION_KINDS)?;
+            let _ = require_str(corr_obj, "claim")?;
+            let _ = require_str(corr_obj, "reason")?;
+            let has_prior = corr_obj
+                .get("prior_adjudication_id")
+                .is_some_and(|v| !v.is_null());
+            let has_expl = corr_obj
+                .get("new_error_explanation")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_prior != has_expl {
+                return Err(CoreError::Validation(
+                    "context.correction.new_error_explanation is required iff prior_adjudication_id is non-null".into(),
+                ));
+            }
+        }
+        return Ok(json!({
+            "protocol": REVIEW_PROTOCOL,
+            "policy": ADJUDICATOR_POLICY,
+            "role": role,
+            "dossier_id": dossier_id,
+            "reviewer_id": reviewer_id,
+            "context": context,
+        }));
+    }
+
+    if let Some(meta) = problem_meta
+        && matches!(role, "bar" | "slate" | "result")
+    {
+        let area_list: Vec<Value> = problem_areas.values().cloned().collect();
+        let carry_digest = compute_carry_set_digest(carried_imports)?;
+        return match role {
+            "bar" => Ok(json!({
+                "protocol": PROBLEM_REVIEW_PROTOCOL,
+                "role": "bar",
+                "dossier_id": dossier_id,
+                "reviewer_id": reviewer_id,
+                "area": meta.get("area"),
+                "field": meta.get("field"),
+                "problem_areas": area_list,
+                "source_inventory": ctx_obj.get("source_inventory").cloned().unwrap_or_else(|| json!([])),
+                "prior_context": ctx_obj.get("prior_context").cloned().unwrap_or(Value::Null),
+            })),
+            "slate" => {
+                let mut blinded = Vec::new();
+                for cand in candidates.values() {
+                    if let Some(mut m) = cand.as_object().cloned() {
+                        m.remove("notes");
+                        m.remove("disposition");
+                        blinded.push(Value::Object(m));
+                    }
+                }
+                Ok(json!({
+                    "protocol": PROBLEM_REVIEW_PROTOCOL,
+                    "role": "slate",
+                    "dossier_id": dossier_id,
+                    "reviewer_id": reviewer_id,
+                    "area": meta.get("area"),
+                    "field": meta.get("field"),
+                    "candidates": blinded,
+                    "problem_objection_carry": {
+                        "protocol": "exactory-problem-objection-carry-v1",
+                        "import_set_digest": carry_digest,
+                    },
+                }))
+            }
+            _ => Ok(json!({
+                "protocol": PROBLEM_REVIEW_PROTOCOL,
+                "role": "result",
+                "dossier_id": dossier_id,
+                "reviewer_id": reviewer_id,
+                "statement": current_statement.cloned(),
+                "problem_evidence": ctx_obj.get("problem_evidence").cloned().unwrap_or_else(|| json!({})),
+                "material_objections": ctx_obj.get("material_objections").cloned().unwrap_or_else(|| json!([])),
+                "problem_objection_carry": {
+                    "protocol": "exactory-problem-objection-carry-v1",
+                    "import_set_digest": carry_digest,
+                },
+            })),
+        };
+    }
+
+    Ok(json!({
+        "protocol": REVIEW_PROTOCOL,
+        "role": role,
+        "dossier_id": dossier_id,
+        "reviewer_id": reviewer_id,
+        "context": context,
+    }))
+}
+
+pub(crate) fn compute_carry_set_digest(
+    carried_imports: &BTreeMap<String, Value>,
+) -> CoreResult<String> {
+    let mut members: Vec<String> = Vec::new();
+    for rec in carried_imports.values() {
+        if let Some(keys) = rec.get("member_keys").and_then(Value::as_array) {
+            for k in keys.iter().filter_map(Value::as_str) {
+                members.push(k.to_string());
+            }
+        }
+    }
+    members.sort();
+    members.dedup();
+    compute_canonical_digest(&json!(members))
+}
+
+pub fn build_strategy_packet(
+    workspace: &Path,
+    dossier_id: Option<&str>,
+    role: &str,
+    reviewer_id: &str,
+    context: Value,
+) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let candidates = find_current_candidates(&snap);
+    let stmt = find_current_statement(&snap);
+    build_blind_packet_inner(&BlindPacketInput {
+        problem_meta: snap.get_record("problem_meta", "workspace"),
+        problem_areas: &snap.list_kind("problem_area"),
+        candidates: &candidates,
+        current_statement: stmt.as_ref(),
+        value_reviews: &snap.list_kind("value_review"),
+        assignments: &snap.list_kind("review_assignment"),
+        carried_imports: &snap.list_kind("problem_objection_carry"),
+        role,
+        dossier_id,
+        reviewer_id,
+        context: &context,
+    })
+}
+
+fn find_current_candidates_from_map(
+    all_candidates: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let superseded: BTreeSet<String> = all_candidates
+        .values()
+        .filter_map(|c| {
+            c.get("previous")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    all_candidates
+        .iter()
+        .filter(|(k, _)| !superseded.contains(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+pub fn create_review_assignment(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review assignment payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let route_id = require_str(obj, "route_id")?.to_string();
+    let role = require_enum(obj, "role", REVIEW_ROLES)?.to_string();
+    let reviewer_id = require_str(obj, "reviewer_id")?.to_string();
+    let author_id = require_str(obj, "author_id")?.to_string();
+    let dossier_id = obj
+        .get("dossier_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let context = obj
+        .get("context")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| CoreError::Validation("field 'context' must be a JSON object".into()))?;
+
+    let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
+    let snap = store.load_snapshot()?;
+
+    if let Some(meta) = snap.get_record("problem_meta", "workspace")
+        && let Some(authors) = meta.get("authors").and_then(Value::as_array)
+        && !authors
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|a| normalize_actor_id(a) == normalize_actor_id(&author_id))
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid author_id '{author_id}': must be listed in workspace.problem.authors"
+        )));
+    }
+
+    let packet = build_blind_packet_inner(&BlindPacketInput {
+        problem_meta: snap.get_record("problem_meta", "workspace"),
+        problem_areas: &snap.list_kind("problem_area"),
+        candidates: &find_current_candidates_from_map(&snap.list_kind("problem_candidate")),
+        current_statement: find_current_statement(&snap).as_ref(),
+        value_reviews: &snap.list_kind("value_review"),
+        assignments: &snap.list_kind("review_assignment"),
+        carried_imports: &snap.list_kind("problem_objection_carry"),
+        role: &role,
+        dossier_id: dossier_id.as_deref(),
+        reviewer_id: &reviewer_id,
+        context: &context,
+    })?;
+    let packet_bytes = encode_canonical_json(&packet)?;
+    let packet_ref = artifacts.put_bytes(packet_bytes.as_bytes(), "application/json")?;
+
+    let slot_id =
+        if let Some(parent_id) = context.get("parent_assignment_id").and_then(Value::as_str) {
+            snap.get_record("review_assignment", parent_id)
+                .and_then(|p| p.get("slot_id").and_then(Value::as_str))
+                .unwrap_or(parent_id)
+                .to_string()
+        } else {
+            id.clone()
+        };
+
+    store.mutate_serialized_or_cas(
+        "review.assignment",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            let route_state = evaluate_route_state_from_maps(
+                &tx.list_kind("review_route"),
+                &tx.list_kind("review_route_probe"),
+                &tx.list_kind("review_context_event"),
+                &route_id,
+            )?;
+            if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
+                return Err(CoreError::Validation(format!(
+                    "route_retired: route '{route_id}' is retired"
+                )));
+            }
+            if route_state.get("context_status").and_then(Value::as_str)
+                != Some("verified_for_route")
+            {
+                return Err(CoreError::Validation(format!(
+                    "review_route_unverified: route '{route_id}' status is '{}'",
+                    route_state["context_status"]
+                        .as_str()
+                        .unwrap_or("unverified")
+                )));
+            }
+            let record = json!({
+                "id": id,
+                "slot_id": slot_id,
+                "route_id": route_id,
+                "route_digest": route_state["route_digest"],
+                "dossier_id": dossier_id,
+                "role": role,
+                "reviewer_id": reviewer_id,
+                "author_id": author_id,
+                "context": context,
+                "packet": packet_ref,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_assignment", &id, record.clone())?;
+            Ok(record)
+        },
+    )
+}
+
+fn find_active_stop<'a>(
+    stops: &'a BTreeMap<String, Value>,
+    assignment: &Value,
+) -> Option<&'a Value> {
+    let asg_id = assignment.get("id").and_then(Value::as_str).unwrap_or("");
+    let slot_id = assignment
+        .get("slot_id")
+        .and_then(Value::as_str)
+        .unwrap_or(asg_id);
+    stops.values().find(|st| {
+        if st.get("status").and_then(Value::as_str) != Some("active") {
+            return false;
+        }
+        match st
+            .get("scope")
+            .and_then(|s| s.get("kind"))
+            .and_then(Value::as_str)
+        {
+            Some("store") => true,
+            Some("chain") => {
+                let s_root = st["scope"]
+                    .get("root_assignment_id")
+                    .and_then(Value::as_str);
+                let s_slot = st["scope"].get("slot_id").and_then(Value::as_str);
+                s_root == Some(asg_id) || s_slot == Some(slot_id)
+            }
+            _ => false,
+        }
+    })
+}
+
+fn compute_assignment_attempts(
+    attempts: &BTreeMap<String, Value>,
+    refusals: &BTreeMap<String, Value>,
+    assignment_id: &str,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut completed: Vec<Value> = attempts
+        .values()
+        .filter(|a| {
+            a.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                && a.get("origin").and_then(Value::as_str) == Some("instrumented")
+                && a.get("status").and_then(Value::as_str) == Some("completed")
+        })
+        .cloned()
+        .collect();
+    completed.sort_by_key(|a| {
+        (
+            a.get("recorded_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    });
+    let mut accepted = Vec::new();
+    let mut refused = Vec::new();
+    for att in completed {
+        let aid = att.get("id").and_then(Value::as_str).unwrap_or("");
+        if refusals.contains_key(aid) {
+            refused.push(att);
+        } else {
+            accepted.push(att);
+        }
+    }
+    (accepted, refused)
+}
+
+fn has_pending_invocation(
+    invocations: &BTreeMap<String, Value>,
+    attempts: &BTreeMap<String, Value>,
+    assignment_id: &str,
+) -> bool {
+    invocations.iter().any(|(inv_id, inv)| {
+        inv.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+            && !attempts.contains_key(inv_id)
+    })
+}
+
+pub fn record_review_run(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review run payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed")
+        .to_string();
+    if !ATTEMPT_STATUSES.contains(&status.as_str()) {
+        return Err(CoreError::Validation(format!(
+            "invalid attempt status '{status}'"
+        )));
+    }
+    let output_val = obj.get("output").cloned().unwrap_or(Value::Null);
+    if !output_val.is_null() {
+        let aref: ArtifactRef = serde_json::from_value(output_val.clone())
+            .map_err(|e| CoreError::Validation(format!("invalid output ArtifactRef: {e}")))?;
+        let store_check = ResearchStore::open(workspace, false)?;
+        store_check.build_artifact_store().verify_any(&aref)?;
+    }
+    let usage = obj.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let is_pending_only = obj.get("pending").and_then(Value::as_bool) == Some(true);
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate_serialized_or_cas(
+        "review.invoke",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            let asg = tx
+                .get_record("review_assignment", &assignment_id)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+                })?
+                .clone();
+            let stops = tx.list_kind("review_stop");
+            if let Some(stop) = find_active_stop(&stops, &asg) {
+                return Err(CoreError::Validation(format!(
+                    "review_stopped: standing stop '{}' blocks assignment '{assignment_id}'",
+                    stop["id"].as_str().unwrap_or("")
+                )));
+            }
+            let route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
+            let route_state = evaluate_route_state_from_maps(
+                &tx.list_kind("review_route"),
+                &tx.list_kind("review_route_probe"),
+                &tx.list_kind("review_context_event"),
+                route_id,
+            )?;
+            if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
+                return Err(CoreError::Validation(format!(
+                    "route_retired: route '{route_id}' is retired"
+                )));
+            }
+            if route_state.get("context_status").and_then(Value::as_str)
+                != Some("verified_for_route")
+            {
+                return Err(CoreError::Validation(format!(
+                    "review_route_unverified: route '{route_id}' is not verified"
+                )));
+            }
+
+            let invocations = tx.list_kind("review_invocation");
+            let attempts = tx.list_kind("review_attempt");
+            let refusals = tx.list_kind("review_output_refusal");
+            if has_pending_invocation(&invocations, &attempts, &assignment_id) {
+                return Err(CoreError::Validation(format!(
+                    "review_invocation_pending: assignment '{assignment_id}' has an unfinished invocation"
+                )));
+            }
+            let (accepted, refused) =
+                compute_assignment_attempts(&attempts, &refusals, &assignment_id);
+            if !accepted.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "review_resampling_forbidden: assignment '{assignment_id}' already has a completed attempt"
+                )));
+            }
+            let max_refused = if asg
+                .get("context")
+                .and_then(|c| c.get("output_refusal"))
+                .is_some_and(|v| !v.is_null())
+            {
+                1usize
+            } else {
+                2usize
+            };
+            if refused.len() >= max_refused {
+                return Err(CoreError::Validation(format!(
+                    "review_slot_exhausted: assignment '{assignment_id}' reached {max_refused} refused attempts"
+                )));
+            }
+
+            check_and_admit_call_budget(tx, "review.invoke", &id)?;
+
+            let inv_rec = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "route_id": route_id,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_invocation", &id, inv_rec.clone())?;
+            if is_pending_only {
+                return Ok(inv_rec);
+            }
+            let att_rec = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "route_id": route_id,
+                "status": status,
+                "output": output_val,
+                "usage": usage,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_attempt", &id, att_rec.clone())?;
+            Ok(att_rec)
+        },
+    )
+}
+
+pub fn record_imported_review_attempt(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "imported review attempt payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+    let status = require_enum(obj, "status", ATTEMPT_STATUSES)?.to_string();
+    let reason = require_str(obj, "reason")?.to_string();
+    let output_val = obj.get("output").cloned().unwrap_or(Value::Null);
+    if !output_val.is_null() {
+        let aref: ArtifactRef = serde_json::from_value(output_val.clone())
+            .map_err(|e| CoreError::Validation(format!("invalid output ArtifactRef: {e}")))?;
+        ResearchStore::open(workspace, false)?
+            .build_artifact_store()
+            .verify_any(&aref)?;
+    }
+    let usage = obj.get("usage").cloned().unwrap_or_else(|| json!({}));
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate_serialized_or_cas(
+        "review.attempt",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            if tx.get_record("review_assignment", &assignment_id).is_none() {
+                return Err(CoreError::Validation(format!(
+                    "unknown review_assignment '{assignment_id}'"
+                )));
+            }
+            let rec = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "status": status,
+                "output": output_val,
+                "reason": reason,
+                "usage": usage,
+                "origin": "imported",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_attempt", &id, rec.clone())?;
+            Ok(rec)
+        },
+    )
+}
+
+pub fn record_output_refusal(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review output refusal payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+    let attempt_id = require_str(obj, "attempt_id")?.to_string();
+    let code = require_str(obj, "code")?.to_string();
+    let check = require_enum(obj, "check", CONTRACT_CHECKS)?.to_string();
+    let details = obj.get("details").cloned().unwrap_or(Value::Null);
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate_serialized_or_cas(
+        "review.refusal",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            let attempt = tx
+                .get_record("review_attempt", &attempt_id)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!("unknown review_attempt '{attempt_id}'"))
+                })?;
+            if attempt.get("assignment_id").and_then(Value::as_str) != Some(assignment_id.as_str())
+            {
+                return Err(CoreError::Validation(format!(
+                    "attempt '{attempt_id}' does not belong to assignment '{assignment_id}'"
+                )));
+            }
+            let output_digest = attempt
+                .get("output")
+                .and_then(|o| o.get("sha256"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let rec = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "attempt_id": attempt_id,
+                "output_digest": output_digest,
+                "protocol": REFUSAL_PROTOCOL,
+                "code": code,
+                "check": check,
+                "details": details,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_output_refusal", &attempt_id, rec.clone())?;
+            Ok(rec)
+        },
+    )
+}
+
+pub fn record_output_correction(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review output correction payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+    let route_id = require_str(obj, "route_id")?.to_string();
+    let output_val = obj.get("output").cloned().unwrap_or(Value::Null);
+    if !output_val.is_null() {
+        let aref: ArtifactRef = serde_json::from_value(output_val.clone())
+            .map_err(|e| CoreError::Validation(format!("invalid output ArtifactRef: {e}")))?;
+        ResearchStore::open(workspace, false)?
+            .build_artifact_store()
+            .verify_any(&aref)?;
+    }
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate_serialized_or_cas(
+        "review.output_correction",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            if tx.get_record("review_assignment", &assignment_id).is_none() {
+                return Err(CoreError::Validation(format!(
+                    "unknown review_assignment '{assignment_id}'"
+                )));
+            }
+            let route_state = evaluate_route_state_from_maps(
+                &tx.list_kind("review_route"),
+                &tx.list_kind("review_route_probe"),
+                &tx.list_kind("review_context_event"),
+                &route_id,
+            )?;
+            if route_state.get("retired").and_then(Value::as_bool) == Some(true)
+                || route_state.get("context_status").and_then(Value::as_str)
+                    != Some("verified_for_route")
+            {
+                return Err(CoreError::Validation(format!(
+                    "review_route_unverified: correction route '{route_id}' must be verified and active"
+                )));
+            }
+            let (accepted, refused) = compute_assignment_attempts(
+                &tx.list_kind("review_attempt"),
+                &tx.list_kind("review_output_refusal"),
+                &assignment_id,
+            );
+            if !accepted.is_empty() || refused.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "output correction requires assignment '{assignment_id}' to have only refused completed attempts"
+                )));
+            }
+            check_and_admit_call_budget(tx, "review.output_correction", &id)?;
+
+            let inv = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "route_id": route_id,
+                "protocol": OUTPUT_CORRECTION_PROTOCOL,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            let cor = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "route_id": route_id,
+                "protocol": OUTPUT_CORRECTION_PROTOCOL,
+                "status": "completed",
+                "output": output_val,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_output_correction_invocation", &id, inv)?;
+            put_immutable_record(tx, "review_output_correction", &id, cor.clone())?;
+            Ok(cor)
+        },
+    )
+}
+
+pub fn record_review_context_event(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review context event payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+    let kind = require_enum(obj, "kind", CONTEXT_EVENT_KINDS)?.to_string();
+    let source = require_str(obj, "source")?.to_string();
+    let reason = require_str(obj, "reason")?.to_string();
+    let evidence = obj
+        .get("evidence")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| CoreError::Validation("field 'evidence' must be an array".into()))?;
+    validate_evidence_entries(&evidence)?;
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate_serialized_or_cas(
+        "review.context_event",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            let asg = tx
+                .get_record("review_assignment", &assignment_id)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+                })?;
+            let route_id = asg
+                .get("route_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let rec = json!({
+                "id": id,
+                "assignment_id": assignment_id,
+                "route_id": route_id,
+                "kind": kind,
+                "source": source,
+                "reason": reason,
+                "evidence": evidence,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            put_immutable_record(tx, "review_context_event", &id, rec.clone())?;
+            Ok(rec)
+        },
+    )
+}
+
+pub fn assess_assignment_state(snapshot: &StoreSnapshot, assignment_id: &str) -> CoreResult<Value> {
+    let asg = snapshot
+        .get_record("review_assignment", assignment_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+        })?;
+    let route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
+    let route_state = assess_route_state(snapshot, route_id)?;
+    let mut obligations: Vec<String> = Vec::new();
+
+    if route_state.get("context_status").and_then(Value::as_str) != Some("verified_for_route") {
+        obligations.push("route_unverified".into());
+    }
+    if asg.get("route_digest") != route_state.get("route_digest") {
+        obligations.push("route_digest_mismatch".into());
+    }
+    for ev in snapshot.list_kind("review_context_event").values() {
+        if ev.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+            && ev.get("kind").and_then(Value::as_str) == Some("contamination")
+        {
+            obligations.push("assignment_contaminated".into());
+            break;
+        }
+    }
+
+    let attempts = snapshot.list_kind("review_attempt");
+    let refusals = snapshot.list_kind("review_output_refusal");
+    let (accepted, refused) = compute_assignment_attempts(&attempts, &refusals, assignment_id);
+    let refused_ids: Vec<String> = refused
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    let selected_attempt = if let Some(first) = accepted.first() {
+        Some(first.clone())
+    } else if !refused.is_empty() {
+        snapshot
+            .list_kind("review_output_correction")
+            .values()
+            .filter(|c| c.get("assignment_id").and_then(Value::as_str) == Some(assignment_id))
+            .min_by_key(|c| {
+                c.get("recorded_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            })
+            .cloned()
+    } else {
+        None
+    };
+
+    if let Some(ref sel) = selected_attempt {
+        let sel_rev = sel
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(ret_rev) = route_state
+            .get("retired_at_revision")
+            .and_then(Value::as_u64)
+            && sel_rev > ret_rev
+        {
+            obligations.push("observed_after_route_retired".into());
+        }
+    } else {
+        if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
+            obligations.push("route_retired".into());
+        }
+        obligations.push("missing_authenticated_attempt".into());
+    }
+
+    Ok(json!({
+        "assignment_id": assignment_id,
+        "ready": obligations.is_empty(),
+        "obligations": obligations,
+        "attempt_id": selected_attempt.as_ref().and_then(|a| a.get("id")).cloned(),
+        "output": selected_attempt.as_ref().and_then(|a| a.get("output")).cloned(),
+        "refused_attempt_ids": refused_ids,
+        "route_state": route_state,
+    }))
+}
+
+fn persist_auto_refusal(
+    store: &ResearchStore,
+    assignment_id: &str,
+    attempt_id: &str,
+    check: &str,
+    detail: &str,
+    request_id: &str,
+) {
+    let refusal_req = format!("{request_id}:refusal");
+    let refusal_id = format!("refusal:{attempt_id}");
+    let _ = store.mutate_serialized_or_cas(
+        "review.refusal",
+        json!({"assignment_id": assignment_id, "attempt_id": attempt_id, "check": check}),
+        None,
+        &refusal_req,
+        |tx, rev| {
+            if tx.get_record("review_attempt", attempt_id).is_none()
+                || tx.get_record("review_output_refusal", attempt_id).is_some()
+            {
+                return Ok(json!({"skipped": true}));
+            }
+            let output_digest = tx
+                .get_record("review_attempt", attempt_id)
+                .and_then(|a| a.get("output"))
+                .and_then(|o| o.get("sha256"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let rec = json!({
+                "id": refusal_id,
+                "assignment_id": assignment_id,
+                "attempt_id": attempt_id,
+                "output_digest": output_digest,
+                "protocol": REFUSAL_PROTOCOL,
+                "code": "contract_violation",
+                "check": check,
+                "details": detail,
+                "origin": "instrumented",
+                "recorded_revision": rev,
+            });
+            tx.put_record("review_output_refusal", attempt_id, rec.clone())?;
+            Ok(rec)
+        },
+    );
+}
+
+fn validate_value_review_contract(
+    obj: &Map<String, Value>,
+    is_problem: bool,
+) -> Result<(), (&'static str, String)> {
+    let stage = require_str(obj, "stage").map_err(|e| ("review.shape", e.to_string()))?;
+    let _ = require_str(obj, "support").map_err(|e| ("review.support", e.to_string()))?;
+    let val = obj.get("value").and_then(Value::as_object).ok_or((
+        "review.value",
+        "field 'value' must be an object".to_string(),
+    ))?;
+    require_enum(val, "status", VALUE_STATUSES).map_err(|e| ("review.value", e.to_string()))?;
+    let obj_ad = require_enum(val, "objective_adequacy", ADEQUACY_VALUES)
+        .map_err(|e| ("review.value", e.to_string()))?;
+    let met_ad = require_enum(val, "method_adequacy", ADEQUACY_VALUES)
+        .map_err(|e| ("review.value", e.to_string()))?;
+    let assurances = val.get("assurances").and_then(Value::as_array).ok_or((
+        "review.value",
+        "value.assurances must be an array".to_string(),
+    ))?;
+
+    if stage == "bar" {
+        let bar_empty = obj
+            .get("bar_ids")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if !bar_empty
+            || obj_ad != "not_assessed"
+            || met_ad != "not_assessed"
+            || !assurances.is_empty()
+        {
+            return Err((
+                "review.value",
+                "bar reviews require empty bar_ids, not_assessed adequacies, and empty assurances"
+                    .into(),
+            ));
+        }
+    } else {
+        let allowed_checks = if is_problem {
+            PROBLEM_CHECKS
+        } else {
+            STUDY_ASSURANCE_CHECKS
+        };
+        let allowed_statuses: &[&str] = if is_problem {
+            if stage == "slate" {
+                &["not_assessed"]
+            } else {
+                &["passed", "failed", "not_assessed"]
+            }
+        } else {
+            &["passed", "failed", "unresolved"]
+        };
+        for item in assurances {
+            let aobj = item.as_object().ok_or((
+                "review.value",
+                "assurance item must be an object".to_string(),
+            ))?;
+            let _ = require_enum(aobj, "check", allowed_checks)
+                .map_err(|e| ("review.value", e.to_string()))?;
+            let _ = require_enum(aobj, "status", allowed_statuses)
+                .map_err(|e| ("review.value", e.to_string()))?;
+        }
+    }
+
+    if let Some(findings) = val.get("objection_findings").and_then(Value::as_array) {
+        for f in findings {
+            let fobj = f.as_object().ok_or((
+                "review.objections",
+                "objection_finding entry must be an object".to_string(),
+            ))?;
+            let _ = require_str(fobj, "id").map_err(|e| ("review.objections", e.to_string()))?;
+            let _ = require_enum(fobj, "status", OBJECTION_FINDING_STATUSES)
+                .map_err(|e| ("review.objections", e.to_string()))?;
+        }
+    }
+
+    let objections = obj.get("objections").and_then(Value::as_array).ok_or((
+        "review.objections",
+        "field 'objections' must be an array".to_string(),
+    ))?;
+    for o in objections {
+        let oobj = o.as_object().ok_or((
+            "review.objections",
+            "objection must be an object".to_string(),
+        ))?;
+        let _ = require_str(oobj, "id").map_err(|e| ("review.objections", e.to_string()))?;
+        if let Some(ev) = oobj.get("evidence").and_then(Value::as_array) {
+            validate_evidence_entries(ev).map_err(|e| ("evidence.shape", e.to_string()))?;
+        }
+    }
+
+    if !obj.get("limitations").is_some_and(Value::is_array) {
+        return Err((
+            "review.shape",
+            "field 'limitations' must be an array".into(),
+        ));
+    }
+    if let Some(pot) = obj.get("rubric_potential") {
+        let _ = assess_rubric_potential(pot, false).map_err(|e| ("review.value", e.to_string()))?;
+    }
+    if let Some(grades) = obj.get("grades") {
+        let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn record_value_review(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "value review payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let dossier_id = require_str(obj, "dossier_id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    if snap.revision != expected_revision {
+        return Err(CoreError::Validation(format!(
+            "stale_revision: expected revision {expected_revision}, current revision is {}",
+            snap.revision
+        )));
+    }
+    let asg_state = assess_assignment_state(&snap, &assignment_id)?;
+    if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
+        return Err(CoreError::Validation(format!(
+            "review_context_unverified: assignment '{assignment_id}' is not ready: {}",
+            asg_state["obligations"]
+        )));
+    }
+    let attempt_id = asg_state
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let is_problem = snap.get_record("problem_meta", "workspace").is_some();
+
+    if let Err((check, detail)) = validate_value_review_contract(obj, is_problem) {
+        persist_auto_refusal(
+            &store,
+            &assignment_id,
+            &attempt_id,
+            check,
+            &detail,
+            request_id,
+        );
+        return Err(CoreError::Validation(format!("{check}: {detail}")));
+    }
+
+    let mut rec = obj.clone();
+    rec.insert("attempt_id".into(), Value::String(attempt_id));
+    rec.insert("dossier_id".into(), Value::String(dossier_id));
+    let stored = Value::Object(rec);
+    store.mutate(
+        "value.review",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            put_immutable_record(tx, "value_review", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn record_review_adjudication(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review adjudication payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let assignment_id = require_str(obj, "assignment_id")?.to_string();
+    let objection_id = require_str(obj, "objection_id")?.to_string();
+
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    if snap.revision != expected_revision {
+        return Err(CoreError::Validation(format!(
+            "stale_revision: expected revision {expected_revision}, current revision is {}",
+            snap.revision
+        )));
+    }
+    let asg = snap
+        .get_record("review_assignment", &assignment_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+        })?;
+    if asg.get("role").and_then(Value::as_str) != Some("adjudicator") {
+        return Err(CoreError::Validation(format!(
+            "assignment '{assignment_id}' does not have role 'adjudicator'"
+        )));
+    }
+    let asg_state = assess_assignment_state(&snap, &assignment_id)?;
+    if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
+        return Err(CoreError::Validation(format!(
+            "review_context_unverified: assignment '{assignment_id}' is not ready"
+        )));
+    }
+    let attempt_id = asg_state
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let check_res = (|| -> Result<(), (&'static str, String)> {
+        let disp = require_enum(obj, "disposition", ADJUDICATION_DISPOSITIONS)
+            .map_err(|e| ("adjudication.shape", e.to_string()))?;
+        if disp == "not_binding" && objection_id.starts_with("rubric:") {
+            return Err((
+                "adjudication.shape",
+                "rubric shortfall objections cannot receive disposition 'not_binding'".into(),
+            ));
+        }
+        let _ = require_str(obj, "reason").map_err(|e| ("adjudication.shape", e.to_string()))?;
+        let ev = obj.get("evidence").and_then(Value::as_array).ok_or((
+            "adjudication.shape",
+            "field 'evidence' must be an array".to_string(),
+        ))?;
+        validate_evidence_entries(ev).map_err(|e| ("evidence.shape", e.to_string()))?;
+        let corr_val = obj.get("correction_admissible").unwrap_or(&Value::Null);
+        if !corr_val.is_null() && !corr_val.is_boolean() {
+            return Err((
+                "adjudication.shape",
+                "correction_admissible must be null or boolean".into(),
+            ));
+        }
+        let has_corr = asg
+            .get("context")
+            .and_then(|c| c.get("correction"))
+            .is_some_and(|v| !v.is_null());
+        if !has_corr && !corr_val.is_null() {
+            return Err((
+                "adjudication.shape",
+                "correction_admissible must be null when assignment has no correction".into(),
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err((check, detail)) = check_res {
+        persist_auto_refusal(
+            &store,
+            &assignment_id,
+            &attempt_id,
+            check,
+            &detail,
+            request_id,
+        );
+        return Err(CoreError::Validation(format!("{check}: {detail}")));
+    }
+
+    let mut rec = obj.clone();
+    rec.insert("attempt_id".into(), Value::String(attempt_id));
+    let stored = Value::Object(rec);
+    store.mutate(
+        "review.adjudication",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            put_immutable_record(tx, "review_adjudication", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn request_or_release_review_stop(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review stop payload")?;
+    let id = require_str(obj, "id")?.to_string();
+    let action = require_enum(obj, "action", &["stop", "release"])?.to_string();
+    let reason = require_str(obj, "reason")?.to_string();
+    let store = ResearchStore::open(workspace, false)?;
+
+    if action == "stop" {
+        let mode = require_enum(obj, "mode", &["now", "after_turn"])?.to_string();
+        let asg_opt = obj
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let scope_str = obj.get("scope").and_then(Value::as_str);
+        let scope_is_store = scope_str == Some("store");
+        if asg_opt.is_some() == scope_is_store {
+            return Err(CoreError::Validation(
+                "provide exactly one of assignment_id or scope: \"store\"".into(),
+            ));
+        }
+        return store.mutate_serialized_or_cas(
+            "review.stop_request",
+            payload,
+            Some(expected_revision),
+            request_id,
+            |tx, rev| {
+                let scope = if let Some(ref asg_id) = asg_opt {
+                    let asg = tx.get_record("review_assignment", asg_id).ok_or_else(|| {
+                        CoreError::Validation(format!("unknown review_assignment '{asg_id}'"))
+                    })?;
+                    json!({
+                        "kind": "chain",
+                        "root_assignment_id": asg_id,
+                        "slot_id": asg.get("slot_id").cloned().unwrap_or_else(|| json!(asg_id)),
+                        "role": asg.get("role").cloned().unwrap_or(Value::Null),
+                        "dossier_id": asg.get("dossier_id").cloned().unwrap_or(Value::Null),
+                    })
+                } else {
+                    json!({"kind": "store"})
+                };
+
+                // Upgrade an existing standing stop with matching scope from after_turn to now.
+                for (existing_id, existing_val) in tx.list_kind("review_stop") {
+                    if existing_val.get("status").and_then(Value::as_str) == Some("active")
+                        && encode_canonical_json(&existing_val["scope"])?
+                            == encode_canonical_json(&scope)?
+                    {
+                        let mut updated = existing_val.as_object().cloned().unwrap_or_default();
+                        if mode == "now" {
+                            updated.insert("mode".into(), Value::String("now".into()));
+                        }
+                        updated.insert("updated_by".into(), Value::String(id.clone()));
+                        updated.insert("updated_reason".into(), Value::String(reason.clone()));
+                        let out = Value::Object(updated);
+                        tx.put_record("review_stop", &existing_id, out.clone())?;
+                        return Ok(out);
+                    }
+                }
+
+                let rec = json!({
+                    "id": id,
+                    "status": "active",
+                    "mode": mode,
+                    "scope": scope,
+                    "reason": reason,
+                    "recorded_revision": rev,
+                });
+                tx.put_record("review_stop", &id, rec.clone())?;
+                Ok(rec)
+            },
+        );
+    }
+
+    let stop_id = require_str(obj, "stop_id")?.to_string();
+    store.mutate_serialized_or_cas(
+        "review.stop_release",
+        payload,
+        Some(expected_revision),
+        request_id,
+        |tx, rev| {
+            let existing = tx
+                .get_record("review_stop", &stop_id)
+                .ok_or_else(|| CoreError::Validation(format!("unknown review_stop '{stop_id}'")))?
+                .clone();
+            if existing.get("status").and_then(Value::as_str) != Some("active") {
+                return Err(CoreError::Validation(format!(
+                    "review_stop '{stop_id}' is not active"
+                )));
+            }
+            let invocations = tx.list_kind("review_invocation");
+            let attempts = tx.list_kind("review_attempt");
+            let assignments = tx.list_kind("review_assignment");
+            let single = BTreeMap::from([(stop_id.clone(), existing.clone())]);
+            for (asg_id, asg) in &assignments {
+                if find_active_stop(&single, asg).is_some()
+                    && has_pending_invocation(&invocations, &attempts, asg_id)
+                {
+                    return Err(CoreError::Validation(format!(
+                        "review_invocation_pending: active invocation remains on assignment '{asg_id}'"
+                    )));
+                }
+            }
+            let mut updated = existing.as_object().cloned().unwrap_or_default();
+            updated.insert("status".into(), Value::String("released".into()));
+            updated.insert("released_by".into(), Value::String(id.clone()));
+            updated.insert("release_reason".into(), Value::String(reason.clone()));
+            updated.insert("released_revision".into(), json!(rev));
+            let out = Value::Object(updated);
+            tx.put_record("review_stop", &stop_id, out.clone())?;
+            Ok(out)
+        },
+    )
+}
+
+pub fn evaluate_review_series(workspace: &Path, assignment_id: &str) -> CoreResult<(i32, Value)> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let asg = snap
+        .get_record("review_assignment", assignment_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+        })?;
+    let stops = snap.list_kind("review_stop");
+    let (code, doc) = if let Some(stop) = find_active_stop(&stops, asg) {
+        let receipt = json!({
+            "assignment_id": assignment_id,
+            "state": "stop",
+            "code": "review_stopped",
+            "stop_id": stop["id"],
+            "mode": stop["mode"],
+            "revision": snap.revision,
+        });
+        let endings_dir = workspace.join(ENDING_RECEIPTS_DIR_REL);
+        fs::create_dir_all(&endings_dir).map_err(|e| CoreError::format_io(&endings_dir, e))?;
+        let fname = format!("{assignment_id}-rev-{}.json", snap.revision);
+        let mut encoded =
+            serde_json::to_string_pretty(&receipt).map_err(|e| CoreError::Json(e.to_string()))?;
+        encoded.push('\n');
+        write_atomic_bytes(&endings_dir.join(fname), encoded.as_bytes(), false)?;
+        (3, receipt)
+    } else if has_pending_invocation(
+        &snap.list_kind("review_invocation"),
+        &snap.list_kind("review_attempt"),
+        assignment_id,
+    ) {
+        (
+            4,
+            json!({
+                "assignment_id": assignment_id,
+                "state": "wait",
+                "code": "review_invocation_pending",
+                "revision": snap.revision,
+            }),
+        )
+    } else {
+        let st = assess_assignment_state(&snap, assignment_id)?;
+        if st.get("ready").and_then(Value::as_bool) == Some(true) {
+            (
+                0,
+                json!({
+                    "assignment_id": assignment_id,
+                    "state": "done",
+                    "attempt_id": st["attempt_id"],
+                    "revision": snap.revision,
+                }),
+            )
+        } else {
+            (
+                3,
+                json!({
+                    "assignment_id": assignment_id,
+                    "state": "handoff",
+                    "obligations": st["obligations"],
+                    "revision": snap.revision,
+                }),
+            )
+        }
+    };
+    Ok((code, doc))
+}
+
+pub fn load_assignment_packet(store: &ResearchStore, assignment_id: &str) -> CoreResult<Value> {
+    let snap = store.load_snapshot()?;
+    let asg = snap
+        .get_record("review_assignment", assignment_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+        })?;
+    let packet_ref: ArtifactRef =
+        serde_json::from_value(asg.get("packet").cloned().ok_or_else(|| {
+            CoreError::Validation("assignment missing packet artifact ref".into())
+        })?)
+        .map_err(|e| CoreError::Validation(format!("invalid assignment packet ref: {e}")))?;
+    let bytes = store.build_artifact_store().read_verified(&packet_ref)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::Json(format!("invalid packet artifact JSON: {e}")))
+}
+
+trait StoreRevisionExt {
+    fn mutate_serialized_or_cas<F>(
+        &self,
+        operation: &str,
+        payload: Value,
+        expected_revision: Option<u64>,
+        request_id: &str,
+        apply: F,
+    ) -> CoreResult<Value>
+    where
+        F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>;
+}
+
+impl StoreRevisionExt for ResearchStore {
+    fn mutate_serialized_or_cas<F>(
+        &self,
+        operation: &str,
+        payload: Value,
+        expected_revision: Option<u64>,
+        request_id: &str,
+        apply: F,
+    ) -> CoreResult<Value>
+    where
+        F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>,
+    {
+        if let Some(expected) = expected_revision {
+            let current = self.load_snapshot()?.revision;
+            if current != expected && self.read_committed_request(request_id)?.is_none() {
+                return Err(CoreError::Validation(format!(
+                    "stale_revision: expected revision {expected}, current revision is {current}"
+                )));
+            }
+        }
+        self.mutate_serialized(operation, payload, request_id, apply)
+    }
+}

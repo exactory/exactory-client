@@ -1,0 +1,1171 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::error::{CoreError, CoreResult};
+use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
+use crate::store::{
+    ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
+};
+
+pub const SEARCH_PURPOSES: &[&str] = &["direct", "originals", "theory", "adjacent", "recent"];
+pub const NOVELTY_VERDICTS: &[&str] = &[
+    "nothing-new",
+    "scooped",
+    "replicate-extend",
+    "contradicted",
+    "novel-confirmed",
+];
+pub const DISPOSITIONS: &[&str] = &[
+    "relevant",
+    "contradictory",
+    "potentially_relevant",
+    "out_of_scope",
+    "duplicate",
+    "unresolved",
+];
+pub const NOTE_FIELDS: &[&str] = &[
+    "problem",
+    "claims",
+    "assumptions",
+    "methods",
+    "evidence",
+    "limitations",
+    "relevance",
+];
+pub const NOTE_STATUSES: &[&str] = &["present", "absent", "not_applicable"];
+pub const READING_DEPTHS: &[&str] = &["abstract", "fulltext", "title_abstract"];
+pub const FULLTEXT_PURPOSES: &[&str] = &[
+    "major_claim",
+    "novelty",
+    "innovation",
+    "validity",
+    "exemplar",
+    "lineage",
+    "classic",
+    "core",
+    "contradiction",
+];
+const DEPENDENT_FULLTEXT_PURPOSES: &[&str] = &["lineage", "classic", "core"];
+const TERMINAL_FAILURE_HTTP_STATUSES: &[u64] = &[403, 404, 410, 451];
+const MAX_READING_BATCH_ITEMS: usize = 100;
+
+pub const RESEARCH_GATES: &[&str] = &[
+    "cohort",
+    "foundation",
+    "preparation",
+    "direction",
+    "readiness",
+    "manuscript-readiness",
+    "execution",
+    "verification",
+    "manuscript",
+    "publication",
+    "deposited",
+    "submitted",
+    "round",
+    "post",
+];
+
+fn require_object<'a>(val: &'a Value, context: &str) -> CoreResult<&'a Map<String, Value>> {
+    val.as_object()
+        .ok_or_else(|| CoreError::Validation(format!("{context} must be a JSON object")))
+}
+
+fn require_non_empty_str<'a>(obj: &'a Map<String, Value>, field: &str) -> CoreResult<&'a str> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::Validation(format!("missing or empty string field '{field}'")))
+}
+
+fn require_enum_str<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    allowed: &[&str],
+) -> CoreResult<&'a str> {
+    let val = require_non_empty_str(obj, field)?;
+    if allowed.contains(&val) {
+        Ok(val)
+    } else {
+        Err(CoreError::Validation(format!(
+            "invalid {field} '{val}' (expected one of: {})",
+            allowed.join(", ")
+        )))
+    }
+}
+
+fn require_string_array(obj: &Map<String, Value>, field: &str) -> CoreResult<Vec<String>> {
+    let arr = obj
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Validation(format!("field '{field}' must be an array")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!("field '{field}' must contain non-empty strings"))
+            })?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_seven_notes(notes_val: &Value) -> CoreResult<()> {
+    let notes = require_object(notes_val, "notes")?;
+    for field in NOTE_FIELDS {
+        let entry = notes
+            .get(*field)
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                CoreError::Validation(format!("notes missing required field '{field}'"))
+            })?;
+        let status = require_enum_str(entry, "status", NOTE_STATUSES)?;
+        let text = entry
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Validation(format!("notes.{field}.text must be a string")))?;
+        if status == "present" && text.trim().is_empty() {
+            return Err(CoreError::Validation(format!(
+                "notes.{field}.text must be non-empty when status is 'present'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn collect_carried_dispositions(
+    prior_searches: &BTreeMap<String, Value>,
+    profile: &str,
+) -> BTreeSet<String> {
+    let mut pending = BTreeSet::new();
+    for search in prior_searches.values() {
+        if search.get("profile").and_then(Value::as_str) != Some(profile) {
+            continue;
+        }
+        if let Some(resolved) = search.get("resolved").and_then(Value::as_array) {
+            for wid in resolved.iter().filter_map(Value::as_str) {
+                pending.remove(wid);
+            }
+        }
+        if let Some(disps) = search.get("dispositions").and_then(Value::as_object) {
+            for (wid, dval) in disps {
+                match dval.as_str() {
+                    Some("contradictory" | "unresolved") => {
+                        pending.insert(wid.clone());
+                    }
+                    Some(_) => {
+                        pending.remove(wid);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    pending
+}
+
+pub fn record_literature_search(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "literature search payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let profile = require_non_empty_str(obj, "profile")?.to_string();
+    let _purpose = require_enum_str(obj, "purpose", SEARCH_PURPOSES)?;
+    let _question = require_non_empty_str(obj, "question")?;
+    let _queries = require_string_array(obj, "queries")?;
+    if !obj.get("responses").is_some_and(Value::is_array) {
+        return Err(CoreError::Validation(
+            "field 'responses' must be an array".into(),
+        ));
+    }
+    let _captured_at = require_non_empty_str(obj, "captured_at")?;
+    let _found = require_string_array(obj, "found_work_ids")?;
+    let _verdict = require_enum_str(obj, "verdict", NOVELTY_VERDICTS)?;
+    let _cited = require_string_array(obj, "cited_work_ids")?;
+    if !obj.get("impact").is_some_and(Value::is_string) {
+        return Err(CoreError::Validation(
+            "field 'impact' must be a string".into(),
+        ));
+    }
+    if !obj.get("gaps").is_some_and(Value::is_array) {
+        return Err(CoreError::Validation(
+            "field 'gaps' must be an array".into(),
+        ));
+    }
+
+    let disps = obj
+        .get("dispositions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| CoreError::Validation("field 'dispositions' must be an object".into()))?;
+    for (wid, dval) in disps {
+        let Some(dstr) = dval.as_str() else {
+            return Err(CoreError::Validation(format!(
+                "disposition for '{wid}' must be a string"
+            )));
+        };
+        if !DISPOSITIONS.contains(&dstr) {
+            return Err(CoreError::Validation(format!(
+                "invalid disposition '{dstr}' for work '{wid}'"
+            )));
+        }
+    }
+
+    let disp_keys: BTreeSet<String> = disps.keys().cloned().collect();
+    let resolved_set: BTreeSet<String> = obj
+        .get("resolved")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "literature.search",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            let prior = tx.list_kind("literature_search");
+            let pending = collect_carried_dispositions(&prior, &profile);
+            for wid in pending {
+                if !disp_keys.contains(&wid) && !resolved_set.contains(&wid) {
+                    return Err(CoreError::Validation(format!(
+                        "missing_carried_disposition: prior contradictory/unresolved work '{wid}' must be carried forward or resolved"
+                    )));
+                }
+            }
+            tx.put_record("literature_search", &id, payload.clone())?;
+            Ok(payload)
+        },
+    )
+}
+
+pub fn record_reading(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "reading payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let _version_id = require_non_empty_str(obj, "version_id")?;
+    let _depth = require_enum_str(obj, "depth", READING_DEPTHS)?;
+    let _note = require_non_empty_str(obj, "note")?;
+    let notes = obj
+        .get("notes")
+        .ok_or_else(|| CoreError::Validation("missing required field 'notes'".into()))?;
+    validate_seven_notes(notes)?;
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "reading.record",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("reading", &id, payload.clone())?;
+            Ok(payload)
+        },
+    )
+}
+
+pub fn record_reading_batch(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "reading batch payload")?;
+    let batch_id = require_non_empty_str(obj, "id")?.to_string();
+    let depth = require_enum_str(obj, "depth", READING_DEPTHS)?.to_string();
+    let items = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Validation("field 'items' must be an array".into()))?;
+    if items.is_empty() || items.len() > MAX_READING_BATCH_ITEMS {
+        return Err(CoreError::Validation(format!(
+            "reading batch must contain between 1 and {MAX_READING_BATCH_ITEMS} items (got {})",
+            items.len()
+        )));
+    }
+
+    let mut prepared: Vec<(String, Value)> = Vec::with_capacity(items.len());
+    let mut seen_versions = BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let item_obj = require_object(item, &format!("items[{idx}]"))?;
+        let version_id = require_non_empty_str(item_obj, "version_id")?;
+        if !seen_versions.insert(version_id.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "duplicate version_id '{version_id}' in reading batch '{batch_id}'"
+            )));
+        }
+        let note = require_non_empty_str(item_obj, "note")?;
+        let notes = item_obj
+            .get("notes")
+            .ok_or_else(|| CoreError::Validation(format!("items[{idx}] missing 'notes'")))?;
+        validate_seven_notes(notes)?;
+
+        let reading_digest = compute_canonical_digest(&json!([batch_id, version_id]))?;
+        let reading_id = format!("reading:{reading_digest}");
+        let mut rec = item_obj.clone();
+        rec.insert("id".into(), Value::String(reading_id.clone()));
+        rec.insert("batch_id".into(), Value::String(batch_id.clone()));
+        rec.insert("depth".into(), Value::String(depth.clone()));
+        rec.insert("note".into(), Value::String(note.to_string()));
+        prepared.push((reading_id, Value::Object(rec)));
+    }
+
+    let reading_ids: Vec<String> = prepared.iter().map(|(rid, _)| rid.clone()).collect();
+    let batch_record = json!({
+        "id": batch_id,
+        "depth": depth,
+        "count": reading_ids.len(),
+        "reading_ids": reading_ids,
+    });
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "reading.batch",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            for (rid, rec) in &prepared {
+                tx.put_record("reading", rid, rec.clone())?;
+            }
+            tx.put_record("reading_batch", &batch_id, batch_record.clone())?;
+            Ok(batch_record)
+        },
+    )
+}
+
+fn has_non_empty_depends_on(obj: &Map<String, Value>) -> bool {
+    match obj.get("depends_on") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(arr)) => {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        }
+        _ => false,
+    }
+}
+
+pub fn require_fulltext(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "fulltext requirement payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _version_id = require_non_empty_str(obj, "version_id")?;
+    let purpose = require_enum_str(obj, "purpose", FULLTEXT_PURPOSES)?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+
+    if DEPENDENT_FULLTEXT_PURPOSES.contains(&purpose) && !has_non_empty_depends_on(obj) {
+        return Err(CoreError::Validation(format!(
+            "missing_depends_on: fulltext purpose '{purpose}' requires non-empty 'depends_on'"
+        )));
+    }
+
+    let mut rec = obj.clone();
+    rec.insert("critical".into(), Value::Bool(true));
+    let stored = Value::Object(rec);
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "fulltext.require",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("fulltext_requirement", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn record_availability(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "availability payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _version_id = require_non_empty_str(obj, "version_id")?;
+    let _depth = require_enum_str(obj, "depth", &["fulltext", "abstract"])?;
+    let source_ids = require_string_array(obj, "source_ids")?;
+    if source_ids.is_empty() {
+        return Err(CoreError::Validation(
+            "source_ids must contain at least one source ID".into(),
+        ));
+    }
+    let _reason = require_non_empty_str(obj, "reason")?;
+
+    let policy = obj
+        .get("policy")
+        .and_then(Value::as_object)
+        .ok_or_else(|| CoreError::Validation("field 'policy' must be an object".into()))?;
+    let _policy_id = require_non_empty_str(policy, "id")?;
+    let _rationale = require_non_empty_str(policy, "rationale")?;
+    let min_attempts = policy
+        .get("minimum_attempts")
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| {
+            CoreError::Validation("policy.minimum_attempts must be an integer >= 1".into())
+        })?;
+    let allowed_statuses: Vec<u64> = policy
+        .get("allowed_statuses")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Validation("policy.allowed_statuses must be an array".into()))?
+        .iter()
+        .map(|v| {
+            v.as_u64().ok_or_else(|| {
+                CoreError::Validation(
+                    "policy.allowed_statuses must contain HTTP status codes".into(),
+                )
+            })
+        })
+        .collect::<CoreResult<Vec<u64>>>()?;
+
+    if (source_ids.len() as u64) < min_attempts {
+        return Err(CoreError::Validation(format!(
+            "availability_evidence_insufficient: got {} sources, policy requires {min_attempts}",
+            source_ids.len()
+        )));
+    }
+
+    let mut rec = obj.clone();
+    rec.insert(
+        "qualification".into(),
+        Value::String("noncritical_only".into()),
+    );
+    let stored = Value::Object(rec);
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "source.availability",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            let mut all_terminal_failure = true;
+            let mut all_non_arxiv_200 = true;
+
+            for sid in &source_ids {
+                let src = tx.get_record("source", sid).ok_or_else(|| {
+                    CoreError::Validation(format!("unknown source record '{sid}'"))
+                })?;
+                if src.get("response_complete").and_then(Value::as_bool) != Some(true) {
+                    return Err(CoreError::Validation(format!(
+                        "availability_evidence_insufficient: source '{sid}' capture is incomplete"
+                    )));
+                }
+                let http_status = src.get("http_status").and_then(Value::as_u64).ok_or_else(|| {
+                    CoreError::Validation(format!("source '{sid}' missing integer http_status"))
+                })?;
+                if !allowed_statuses.contains(&http_status) {
+                    return Err(CoreError::Validation(format!(
+                        "source '{sid}' HTTP status {http_status} is not in policy.allowed_statuses"
+                    )));
+                }
+                let is_terminal = TERMINAL_FAILURE_HTTP_STATUSES.contains(&http_status)
+                    && src.get("status").and_then(Value::as_str) == Some("failed");
+                if !is_terminal {
+                    all_terminal_failure = false;
+                }
+                let is_non_arxiv_200 = http_status == 200
+                    && src.get("provider").and_then(Value::as_str) != Some("arxiv");
+                if !is_non_arxiv_200 {
+                    all_non_arxiv_200 = false;
+                }
+            }
+
+            if !all_terminal_failure && !all_non_arxiv_200 {
+                return Err(CoreError::Validation(
+                    "availability_evidence_insufficient: sources must be terminal 403/404/410/451 failed captures or HTTP 200 non-arXiv absence proofs".into(),
+                ));
+            }
+
+            tx.put_record("source_availability", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn defer_source(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "source deferral payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _version_id = require_non_empty_str(obj, "version_id")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    let _dep_claims = require_string_array(obj, "dependent_claims")?;
+    let _continuing = require_string_array(obj, "continuing_work")?;
+
+    let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
+
+    let auth_val = obj
+        .get("authorization")
+        .ok_or_else(|| CoreError::Validation("missing 'authorization' ArtifactRef".into()))?;
+    let auth_ref: ArtifactRef = serde_json::from_value(auth_val.clone())
+        .map_err(|e| CoreError::Validation(format!("invalid 'authorization' ArtifactRef: {e}")))?;
+    artifacts.verify_any(&auth_ref)?;
+
+    let ev_arr = obj
+        .get("acquisition_evidence")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "field 'acquisition_evidence' must be a non-empty array of ArtifactRefs".into(),
+            )
+        })?;
+    for (idx, item) in ev_arr.iter().enumerate() {
+        let aref: ArtifactRef = serde_json::from_value(item.clone()).map_err(|e| {
+            CoreError::Validation(format!("invalid acquisition_evidence[{idx}]: {e}"))
+        })?;
+        artifacts.verify_any(&aref)?;
+    }
+
+    let mut rec = obj.clone();
+    rec.insert("status".into(), Value::String("active".into()));
+    let stored = Value::Object(rec);
+
+    store.mutate(
+        "source.defer",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("source_deferral", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn resume_source(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "source resume payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let profile = require_non_empty_str(obj, "profile")?.to_string();
+    let version_id = require_non_empty_str(obj, "version_id")?.to_string();
+    let deferral_id = require_non_empty_str(obj, "deferral_id")?.to_string();
+    let reason = require_non_empty_str(obj, "reason")?.to_string();
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "source.resume",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            let existing = tx
+                .get_record("source_deferral", &deferral_id)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!("source deferral '{deferral_id}' does not exist"))
+                })?
+                .clone();
+            let mut updated = existing
+                .as_object()
+                .cloned()
+                .ok_or_else(|| CoreError::Validation("invalid stored source_deferral".into()))?;
+            if updated.get("status").and_then(Value::as_str) != Some("active") {
+                return Err(CoreError::Validation(format!(
+                    "source deferral '{deferral_id}' is not active"
+                )));
+            }
+            if updated.get("profile").and_then(Value::as_str) != Some(profile.as_str())
+                || updated.get("version_id").and_then(Value::as_str) != Some(version_id.as_str())
+            {
+                return Err(CoreError::Validation(format!(
+                    "source deferral '{deferral_id}' profile or version_id mismatch"
+                )));
+            }
+            updated.insert("status".into(), Value::String("resumed".into()));
+            updated.insert("resumed_by".into(), Value::String(id.clone()));
+            updated.insert("resume_reason".into(), Value::String(reason.clone()));
+            let updated_val = Value::Object(updated);
+            tx.put_record("source_deferral", &deferral_id, updated_val.clone())?;
+            Ok(updated_val)
+        },
+    )
+}
+
+pub fn put_named_record(
+    workspace: &Path,
+    operation: &str,
+    kind: &str,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, &format!("{kind} payload"))?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        operation,
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record(kind, &id, payload.clone())?;
+            Ok(payload)
+        },
+    )
+}
+
+pub fn record_local_artifact(
+    workspace: &Path,
+    id: &str,
+    file_path: &Path,
+    media_type: &str,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    if id.trim().is_empty() {
+        return Err(CoreError::Usage("artifact id must not be empty".into()));
+    }
+    let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
+    let aref = artifacts.put_file(file_path, media_type)?;
+    let source_name = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact")
+        .to_string();
+    let record = json!({
+        "id": id,
+        "source_name": source_name,
+        "media_type": media_type,
+        "artifact": aref,
+    });
+    store.mutate(
+        "artifact.record",
+        record.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("local_artifact", id, record.clone())?;
+            Ok(record)
+        },
+    )
+}
+
+fn count_matching_profile(snapshot: &StoreSnapshot, kind: &str, profile: &str) -> usize {
+    snapshot.records.get(kind).map_or(0, |entries| {
+        entries
+            .values()
+            .filter(|rec| {
+                rec.value
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .is_none_or(|p| p == profile)
+            })
+            .count()
+    })
+}
+
+pub fn compute_foundation_report(workspace: &Path, profile: &str) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+
+    let works = snap.records.get("work").map_or(0, BTreeMap::len);
+    let collections = snap.records.get("collection").map_or(0, BTreeMap::len);
+    let sources = snap.records.get("source").map_or(0, BTreeMap::len);
+    let searches = count_matching_profile(&snap, "literature_search", profile);
+    let readings = count_matching_profile(&snap, "reading", profile);
+    let fulltext_requirements = count_matching_profile(&snap, "fulltext_requirement", profile);
+    let availabilities = count_matching_profile(&snap, "source_availability", profile);
+    let deferrals = snap.list_kind("source_deferral");
+    let mut active_deferrals = 0usize;
+    let mut resumed_deferrals = 0usize;
+    for rec in deferrals.values() {
+        if rec
+            .get("profile")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p != profile)
+        {
+            continue;
+        }
+        match rec.get("status").and_then(Value::as_str) {
+            Some("active") => active_deferrals += 1,
+            Some("resumed") => resumed_deferrals += 1,
+            _ => {}
+        }
+    }
+
+    let mut fulltext_read_versions = BTreeSet::new();
+    for rec in snap.list_kind("reading").values() {
+        if rec.get("depth").and_then(Value::as_str) == Some("fulltext")
+            && let Some(vid) = rec.get("version_id").and_then(Value::as_str)
+        {
+            fulltext_read_versions.insert(vid.to_string());
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if searches == 0 {
+        reasons.push("no literature_search recorded for profile".to_string());
+    }
+    if readings == 0 {
+        reasons.push("no reading recorded for profile".to_string());
+    }
+    for (req_id, rec) in snap.list_kind("fulltext_requirement") {
+        if rec.get("profile").and_then(Value::as_str) != Some(profile) {
+            continue;
+        }
+        let vid = rec.get("version_id").and_then(Value::as_str).unwrap_or("");
+        if !fulltext_read_versions.contains(vid) {
+            reasons.push(format!(
+                "fulltext_requirement '{req_id}' for '{vid}' lacks a fulltext reading"
+            ));
+        }
+    }
+
+    Ok(json!({
+        "profile": profile,
+        "revision": snap.revision,
+        "ready": reasons.is_empty(),
+        "reasons": reasons,
+        "counts": {
+            "works": works,
+            "collections": collections,
+            "sources": sources,
+            "searches": searches,
+            "readings": readings,
+            "fulltext_requirements": fulltext_requirements,
+            "availabilities": availabilities,
+            "active_deferrals": active_deferrals,
+            "resumed_deferrals": resumed_deferrals,
+        },
+    }))
+}
+
+pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let mut counts = Map::new();
+    let mut total_records = 0usize;
+    for (kind, entries) in &snap.records {
+        total_records += entries.len();
+        counts.insert(kind.clone(), json!(entries.len()));
+    }
+    let active_bundle = snap
+        .get_record("bundle_selection", "active")
+        .or_else(|| {
+            snap.records
+                .get("bundle_selection")
+                .and_then(|m| m.values().last().map(|r| &r.value))
+        })
+        .cloned();
+
+    Ok(json!({
+        "revision": snap.revision,
+        "runtime": snap.runtime,
+        "total_records": total_records,
+        "counts": Value::Object(counts),
+        "active_bundle": active_bundle,
+        "output_views_present": workspace.join(".exactory/output-views.json").is_file(),
+    }))
+}
+
+pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
+
+    let (action, reason) = if !has("work") && !has("collection") {
+        (
+            "collect_cohort",
+            "no cohort collection or works recorded yet",
+        )
+    } else if !has("literature_search") {
+        ("record_search", "record at least one literature search")
+    } else if !has("reading") {
+        ("record_reading", "record structured seven-field readings")
+    } else if !has("cycle") && !has("execution_binding") {
+        (
+            "plan_cycle",
+            "create a research cycle and bind an experiment",
+        )
+    } else if !has("execution_observation") {
+        (
+            "run_experiment",
+            "execute a bound experiment with `lab run`",
+        )
+    } else if !has("publication_bundle") || !has("bundle_selection") {
+        ("select_bundle", "record and select a publication bundle")
+    } else {
+        ("package_draft", "workspace is ready to run `draft package`")
+    };
+
+    Ok(json!({
+        "revision": snap.revision,
+        "action": action,
+        "reason": reason,
+    }))
+}
+
+pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Value> {
+    if !RESEARCH_GATES.contains(&action) {
+        return Err(CoreError::Usage(format!(
+            "unknown gate '{action}' (expected one of: {})",
+            RESEARCH_GATES.join(", ")
+        )));
+    }
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    if action == "post" && crate::problem::has_problem_workspace(&snap) {
+        return crate::problem::assess_problem_post_readiness(workspace);
+    }
+    let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
+    let mut reasons: Vec<String> = Vec::new();
+
+    match action {
+        "cohort" => {
+            if !has("collection") && !has("work") {
+                reasons.push("missing cohort collection or work records".into());
+            }
+        }
+        "foundation" | "preparation" => {
+            if !has("literature_search") {
+                reasons.push("missing literature_search record".into());
+            }
+            if !has("reading") {
+                reasons.push("missing reading record".into());
+            }
+        }
+        "direction" => {
+            if !has("literature_search") || !has("reading") {
+                reasons.push("foundation literature search and readings incomplete".into());
+            }
+            if !has("cycle") && !has("workspace_decision") {
+                reasons.push("missing cycle or workspace_decision record".into());
+            }
+        }
+        "execution" => {
+            if !has("execution_binding") {
+                reasons.push("missing execution_binding record".into());
+            }
+        }
+        "verification" | "readiness" | "round" => {
+            if !has("execution_observation") && !has("checkpoint") {
+                reasons.push("missing execution_observation or checkpoint record".into());
+            }
+        }
+        "manuscript-readiness"
+        | "manuscript"
+        | "publication"
+        | "deposited"
+        | "submitted"
+        | "post" => {
+            if !has("publication_bundle") {
+                reasons.push("missing publication_bundle record".into());
+            }
+            if !has("bundle_selection") {
+                reasons.push("missing bundle_selection record".into());
+            }
+        }
+        _ => {}
+    }
+
+    let overridden = snap.get_record("gate_override", action).is_some();
+    let ready = reasons.is_empty() || overridden;
+    Ok(json!({
+        "gate": action,
+        "ready": ready,
+        "overridden": overridden,
+        "reasons": reasons,
+        "revision": snap.revision,
+    }))
+}
+
+pub fn check_claims_currency(workspace: &Path, claims_payload: &Value) -> CoreResult<Value> {
+    let claims = if let Some(arr) = claims_payload.as_array() {
+        arr
+    } else if let Some(arr) = claims_payload.get("claims").and_then(Value::as_array) {
+        arr
+    } else {
+        return Err(CoreError::Validation(
+            "claims payload must be a JSON array or an object with a 'claims' array".into(),
+        ));
+    };
+
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let mut stale = Vec::new();
+
+    for (idx, claim) in claims.iter().enumerate() {
+        let obj = require_object(claim, &format!("claims[{idx}]"))?;
+        let claim_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let Some(deps) = obj.get("dependencies").and_then(Value::as_array) else {
+            continue;
+        };
+        for dep in deps {
+            let dep_obj = require_object(dep, &format!("claims[{idx}].dependencies"))?;
+            let kind = require_non_empty_str(dep_obj, "kind")?;
+            let key = require_non_empty_str(dep_obj, "key")?;
+            let expected_digest = dep_obj.get("digest").and_then(Value::as_str);
+
+            match snap.records.get(kind).and_then(|m| m.get(key)) {
+                None => stale.push(json!({
+                    "claim_id": claim_id,
+                    "kind": kind,
+                    "key": key,
+                    "reason": "missing_record",
+                })),
+                Some(stored) => {
+                    if let Some(exp) = expected_digest
+                        && stored.digest != exp
+                    {
+                        stale.push(json!({
+                            "claim_id": claim_id,
+                            "kind": kind,
+                            "key": key,
+                            "reason": "digest_mismatch",
+                            "expected_digest": exp,
+                            "actual_digest": stored.digest,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "revision": snap.revision,
+        "all_current": stale.is_empty(),
+        "checked_claims": claims.len(),
+        "stale": stale,
+    }))
+}
+
+pub fn query_population(
+    workspace: &Path,
+    terms: &[String],
+    limit: usize,
+    cursor: Option<usize>,
+) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let lowered_terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut matched: Vec<Value> = Vec::new();
+    for (key, rec) in snap.list_kind("work") {
+        let haystack = encode_canonical_json(&rec)?.to_lowercase();
+        let key_lower = key.to_lowercase();
+        if lowered_terms
+            .iter()
+            .all(|term| haystack.contains(term) || key_lower.contains(term))
+        {
+            matched.push(rec);
+        }
+    }
+
+    let total = matched.len();
+    let page_limit = limit.max(1);
+    let offset = cursor.unwrap_or(0).min(total);
+    let end = offset.saturating_add(page_limit).min(total);
+    let items: Vec<Value> = matched[offset..end].to_vec();
+    let next_cursor = if end < total { Some(end) } else { None };
+
+    Ok(json!({
+        "total": total,
+        "offset": offset,
+        "limit": page_limit,
+        "next_cursor": next_cursor,
+        "items": items,
+    }))
+}
+
+pub(crate) fn collect_artifact_refs(value: &Value, out: &mut Vec<ArtifactRef>) {
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                if map.contains_key("path")
+                    && map.contains_key("sha256")
+                    && map.contains_key("size")
+                    && map.contains_key("media_type")
+                    && let Some(path) = map.get("path").and_then(Value::as_str)
+                    && (path.starts_with("research/sources/objects/")
+                        || path.starts_with("research/sources/sealed/"))
+                    && let Ok(aref) = serde_json::from_value::<ArtifactRef>(node.clone())
+                {
+                    out.push(aref);
+                }
+                for child in map.values() {
+                    stack.push(child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn check_store_records(workspace: &Path) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let artifacts = store.build_artifact_store();
+
+    let mut checked_records = 0usize;
+    let mut checked_artifacts = 0usize;
+    let mut issues: Vec<Value> = Vec::new();
+    let mut seen_refs = BTreeSet::new();
+
+    for (kind, entries) in &snap.records {
+        for (key, stored) in entries {
+            checked_records += 1;
+            let mut refs = Vec::new();
+            collect_artifact_refs(&stored.value, &mut refs);
+            for aref in refs {
+                if !seen_refs.insert((aref.path.clone(), aref.sha256.clone(), aref.size)) {
+                    continue;
+                }
+                checked_artifacts += 1;
+                if let Err(err) = artifacts.verify_any(&aref) {
+                    issues.push(json!({
+                        "kind": kind,
+                        "key": key,
+                        "path": aref.path,
+                        "error": err.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ready": issues.is_empty(),
+        "revision": snap.revision,
+        "checked_records": checked_records,
+        "checked_artifacts": checked_artifacts,
+        "issues": issues,
+    }))
+}
+
+pub fn render_output_views(workspace: &Path) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+
+    let works = snap.list_kind("work");
+    let searches = snap.list_kind("literature_search");
+    let readings = snap.list_kind("reading");
+    let executions = snap.list_kind("execution_observation");
+
+    let mut summary_md = format!(
+        "# Workspace Summary\n\n- Revision: {}\n- Works: {}\n- Literature searches: {}\n- Readings: {}\n- Observed executions: {}\n",
+        snap.revision,
+        works.len(),
+        searches.len(),
+        readings.len(),
+        executions.len()
+    );
+    if !snap.records.is_empty() {
+        summary_md.push_str("\n## Record Counts\n\n");
+        for (kind, entries) in &snap.records {
+            summary_md.push_str(&format!("- `{kind}`: {}\n", entries.len()));
+        }
+    }
+
+    let mut inventory_md = format!(
+        "# Literature Inventory (Revision {})\n\n## Works\n\n",
+        snap.revision
+    );
+    for (wid, rec) in &works {
+        let title = rec
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)");
+        inventory_md.push_str(&format!("- `{wid}`: {title}\n"));
+    }
+    inventory_md.push_str("\n## Searches\n\n");
+    for (sid, rec) in &searches {
+        let purpose = rec.get("purpose").and_then(Value::as_str).unwrap_or("");
+        let verdict = rec.get("verdict").and_then(Value::as_str).unwrap_or("");
+        inventory_md.push_str(&format!("- `{sid}` ({purpose}): {verdict}\n"));
+    }
+    inventory_md.push_str("\n## Readings\n\n");
+    for (rid, rec) in &readings {
+        let vid = rec.get("version_id").and_then(Value::as_str).unwrap_or("");
+        let depth = rec.get("depth").and_then(Value::as_str).unwrap_or("");
+        inventory_md.push_str(&format!("- `{rid}` -> `{vid}` ({depth})\n"));
+    }
+
+    let targets = [
+        ("final/SUMMARY.md", summary_md.as_bytes()),
+        (
+            "intermediate/literature/inventory.md",
+            inventory_md.as_bytes(),
+        ),
+    ];
+    let mut files_meta = Vec::new();
+    for (rel, bytes) in targets {
+        let abs = workspace.join(rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
+        }
+        write_atomic_bytes(&abs, bytes, false)?;
+        files_meta.push(json!({
+            "path": rel,
+            "sha256": compute_sha256_hex(bytes),
+            "size": bytes.len() as u64,
+        }));
+    }
+
+    let manifest = json!({
+        "schema_version": 1,
+        "revision": snap.revision,
+        "files": files_meta,
+    });
+    let mut encoded = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| CoreError::Json(format!("failed to encode output-views.json: {e}")))?;
+    encoded.push('\n');
+    let manifest_path = workspace.join(".exactory").join("output-views.json");
+    write_atomic_bytes(&manifest_path, encoded.as_bytes(), false)?;
+
+    Ok(manifest)
+}
