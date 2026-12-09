@@ -447,7 +447,11 @@ fn classify_probe_status(probe: &Value, route_digest: &str) -> &'static str {
         .is_some_and(Vec::is_empty);
     let store_false = req.get("store").and_then(Value::as_bool) == Some(false);
     let no_prev = req.get("previous_response_id").is_none_or(Value::is_null);
-    if tools_empty && store_false && no_prev {
+    let context_ok = probe
+        .pointer("/context_evidence/input_verified")
+        .and_then(Value::as_bool)
+        != Some(false);
+    if tools_empty && store_false && no_prev && context_ok {
         "verified_for_route"
     } else {
         "unverified"
@@ -1064,6 +1068,9 @@ fn compute_assignment_attempts(
             a.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
                 && a.get("origin").and_then(Value::as_str) == Some("instrumented")
                 && a.get("status").and_then(Value::as_str) == Some("completed")
+                && a.pointer("/context_evidence/input_verified")
+                    .and_then(Value::as_bool)
+                    != Some(false)
         })
         .cloned()
         .collect();
@@ -1130,6 +1137,8 @@ pub fn record_review_run(
     }
     let usage = obj.get("usage").cloned().unwrap_or_else(|| json!({}));
     let is_pending_only = obj.get("pending").and_then(Value::as_bool) == Some(true);
+    let context_evidence = obj.get("context_evidence").cloned();
+    let unverified_reasons = obj.get("unverified_reasons").cloned();
 
     let store = ResearchStore::open(workspace, false)?;
     store.mutate_serialized_or_cas(
@@ -1214,7 +1223,7 @@ pub fn record_review_run(
             if is_pending_only {
                 return Ok(inv_rec);
             }
-            let att_rec = json!({
+            let mut att_rec = json!({
                 "id": id,
                 "assignment_id": assignment_id,
                 "route_id": route_id,
@@ -1224,6 +1233,14 @@ pub fn record_review_run(
                 "origin": "instrumented",
                 "recorded_revision": rev,
             });
+            if let Some(att_obj) = att_rec.as_object_mut() {
+                if let Some(ev) = context_evidence {
+                    att_obj.insert("context_evidence".into(), ev);
+                }
+                if let Some(reasons) = unverified_reasons {
+                    att_obj.insert("unverified_reasons".into(), reasons);
+                }
+            }
             put_immutable_record(tx, "review_attempt", &id, att_rec.clone())?;
             Ok(att_rec)
         },
