@@ -15,6 +15,7 @@ pub mod gates;
 pub mod http_guard;
 pub mod lab;
 pub mod market;
+pub mod math_search;
 pub mod openness;
 pub mod package;
 pub mod problem;

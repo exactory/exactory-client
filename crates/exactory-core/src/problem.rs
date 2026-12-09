@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
+use crate::math_search::is_native_attempt_resolved;
 use crate::openness::assess_openness;
 use crate::review::{
     assess_assignment_state, compute_carry_set_digest, normalize_actor_id, put_immutable_record,
@@ -1033,7 +1034,7 @@ pub fn record_problem_attempt(
             .ok_or_else(|| CoreError::Validation("attempt missing 'outcomes'".into()))?,
         "outcomes",
     )?;
-    let _resolved = outcomes
+    let resolved = outcomes
         .get("resolved")
         .and_then(Value::as_bool)
         .ok_or_else(|| CoreError::Validation("outcomes.resolved must be a boolean".into()))?;
@@ -1069,7 +1070,121 @@ pub fn record_problem_attempt(
             "attempt statement_id '{statement_id}' does not match current statement"
         )));
     }
-    if kind == "literature" {
+    if kind == "solver" {
+        let solver = require_obj(&obj["solver"], "solver")?;
+        let digest = require_str(solver, "native_attempt_digest")?;
+        validate_sha256_hex(digest)?;
+        let _ = require_str(solver, "applicability")?;
+        let native = snap.get_record("native_attempt", digest).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_attempt_unbound: native_attempt '{digest}' not found in store"
+            ))
+        })?;
+        let attack_root = native
+            .get("attack_root")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let objective_id = native
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current_key = compute_canonical_digest(&json!({
+            "attack_root": attack_root,
+            "objective_id": objective_id,
+        }))?;
+        let current_ptr = snap
+            .get_record("native_attempt_current", &current_key)
+            .and_then(|p| p.get("native_attempt_digest"))
+            .and_then(Value::as_str);
+        if current_ptr != Some(digest) {
+            return Err(CoreError::Validation(format!(
+                "problem_attempt_superseded: native_attempt '{digest}' is not the latest delivered snapshot"
+            )));
+        }
+        let orig_claim = &native["contract"]["original_claim"];
+        if orig_claim["scope"].get("kind").and_then(Value::as_str) != Some("named") {
+            return Err(CoreError::Validation(
+                "problem_attempt_scope_restricted: solver attempt requires scope.kind == 'named'"
+                    .into(),
+            ));
+        }
+        if orig_claim.get("statement").and_then(Value::as_str)
+            != current.get("statement").and_then(Value::as_str)
+        {
+            return Err(CoreError::Validation(
+                "problem_attempt_statement_mismatch: native attempt statement differs from current statement".into(),
+            ));
+        }
+        if resolved != is_native_attempt_resolved(native) {
+            return Err(CoreError::Validation(
+                "problem_attempt_outcome_mismatch: outcomes.resolved differs from delivered native attempt state".into(),
+            ));
+        }
+        if let Some(totals) = native.get("totals").and_then(Value::as_object) {
+            let exceeded = totals.get("moves").and_then(Value::as_u64).unwrap_or(0)
+                > NORMAL_MAX_MOVES
+                || totals.get("runs").and_then(Value::as_u64).unwrap_or(0) > NORMAL_MAX_RUNS
+                || totals.get("workers").and_then(Value::as_u64).unwrap_or(0) > NORMAL_MAX_WORKERS
+                || totals
+                    .get("timeout_seconds")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    > NORMAL_MAX_TIMEOUT_SECS;
+            if exceeded && !ext_reason {
+                return Err(CoreError::Validation(
+                    "problem_attempt_extension_unexplained: native attempt totals exceed 24/24/1/300s without proportion.extension_reason".into(),
+                ));
+            }
+        }
+        let root_ob = native["contract"]
+            .get("root_obligation")
+            .and_then(Value::as_str)
+            .unwrap_or("obligation-000001");
+        let acceptances = native
+            .get("acceptances")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(footholds) = outcomes.get("footholds").and_then(Value::as_array) {
+            for fh in footholds {
+                if let Some(acc_id) = fh["evidence"].get("acceptance_id").and_then(Value::as_str) {
+                    let valid = acceptances.iter().any(|a| {
+                        a.get("id").and_then(Value::as_str) == Some(acc_id)
+                            && a.get("status").and_then(Value::as_str) == Some("accepted")
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("proof" | "reduction")
+                            )
+                    });
+                    if !valid {
+                        return Err(CoreError::Validation(format!(
+                            "foothold acceptance '{acc_id}' must be an accepted proof or reduction"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(obstructions) = outcomes.get("obstructions").and_then(Value::as_array) {
+            for ob in obstructions {
+                if let Some(acc_id) = ob["evidence"].get("acceptance_id").and_then(Value::as_str) {
+                    let valid = acceptances.iter().any(|a| {
+                        a.get("id").and_then(Value::as_str) == Some(acc_id)
+                            && a.get("status").and_then(Value::as_str) == Some("accepted")
+                            && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("obstruction" | "counterexample")
+                            )
+                    });
+                    if !valid {
+                        return Err(CoreError::Validation(format!(
+                            "obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
+                        )));
+                    }
+                }
+            }
+        }
+    } else if kind == "literature" {
         let lit = require_obj(&obj["literature"], "literature")?;
         let _ = require_str(lit, "description")?;
         let readings = lit
