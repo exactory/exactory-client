@@ -1558,10 +1558,10 @@ def _verify_math_receipt(path: Path, receipt: dict) -> None:
         _write_math_receipt(path, receipt)
     except OSError as error:
         _exit_with_error(f"Cannot save verification observations: {error}. " + _math_retry_advice(public_id, path))
-    if errors:
-        _exit_with_error("\n".join(errors) + "\n" + _math_retry_advice(public_id, path))
     if observation["css_warnings"]:
         print("\n".join(observation["css_warnings"]), file=sys.stderr)
+    if errors:
+        _exit_with_error("\n".join(errors) + "\n" + _math_retry_advice(public_id, path))
 
 
 def _run_verify_problem(args: argparse.Namespace) -> None:

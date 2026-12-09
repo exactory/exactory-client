@@ -1685,7 +1685,7 @@ def prepare_session_assignment(records, artifacts, value, route, revision, *, lo
                                       inventory, state, plan, limits, kind, notice=notice)
     from .review_prompt_paragraphs import select_prompt_parameters
     prompt = build_turn_prompt(value['role'], find_session_form(packet), read_session_binding(packet)['capacity'],
-        orchestration=find_base_orchestration(value), paragraphs=select_prompt_parameters(value['role'], logical,
+        orchestration=find_base_orchestration(logical), paragraphs=select_prompt_parameters(value['role'], logical,
             session_rules=PROTOCOL, capacity_plan=plan, turn_kind=find_session_form(packet)),
         common_version=protocol.find_common_prompt_version(parent['prompt']) if parent else None,
         repair_suffix=_select_repair_suffix(logical), refresh='problem_refresh' in logical,

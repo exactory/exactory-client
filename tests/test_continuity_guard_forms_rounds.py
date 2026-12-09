@@ -253,7 +253,8 @@ class ThirdRoundTests(fixtures.ThirdRoundTests):
                     page_plan = openness_final_pages.publish_page_plan(artifacts, dict(
                         protocol=review_final_pages.FINAL_PAGE_PLAN_PROTOCOL, chain=identifier,
                         currency={'inventory_digest': identifier}, turns=[dict(number=1)]))
-                    packet = forms.protocol._put_json(artifacts, dict(session_final=dict(final_turn=1)))
+                    packet = forms.protocol._put_json(artifacts, dict(
+                        source_rules='exactory-independent-review-sources-v4', session_final=dict(final_turn=1)))
                     assignments[identifier] = dict(id=identifier, role='result', packet=packet,
                         session_chain=dict(first_assignment_id=identifier, final_page_plan=page_plan))
                 records = dict(review_assignment=assignments)

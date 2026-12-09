@@ -161,9 +161,9 @@
       "expected": "Reviewed exports use v2 with citation-refs.json, and stored v2 overrides keep that format when newer overrides expand their citations. Stored legacy exports keep their bytes and digests. Each format compares against its own current projection, then retires intact on changed content or source identity. Unknown formats and incomplete or edited exports stay in place.",
       "test_kind": "real_shape",
       "tests": [
-        "test_problem_export_history.OverrideExportHistoryTests.test_stored_legacy_and_new_v2_override_exports_retire_on_source_identity_change",
+        "test_problem_export_history.OverrideExportHistoryTests.test_v2_override_export_retains_bytes_until_matching_post",
         "test_problem_export_history.OverrideExportHistoryTests.test_retirement_leaves_unknown_or_incomplete_v2_exports_in_place",
-        "test_problem_export_history.ReviewedExportHistoryTests.test_stored_legacy_and_new_v2_reviewed_exports_retire_without_changing_bytes"
+        "test_problem_export_history.ReviewedExportHistoryTests.test_stored_legacy_and_new_v2_reviewed_exports_remain_unposted_without_changing_bytes"
       ]
     },
     {
@@ -202,15 +202,15 @@
       "summary": "T5: superseded exports stayed current and an external post could name no exported file set.",
       "expected": "Changed source records retire intact problem exports into final/history while retaining their bytes and digest. An optional external-post export_digest records which file set was posted and appears in status. Old post receipts replay and render without inventing an export identity.",
       "tests": [
-        "test_problem_export_history.OverrideExportHistoryTests.test_changed_value_archives_the_first_export_and_post_names_the_second",
-        "test_problem_export_history.OverrideExportHistoryTests.test_new_source_identity_retires_an_export_even_when_its_text_is_unchanged",
+        "test_problem_export_history.OverrideExportHistoryTests.test_changed_value_retains_the_first_export_and_post_names_the_second",
+        "test_problem_export_history.OverrideExportHistoryTests.test_new_source_identity_retains_unchanged_text_and_original_receipt",
         "test_problem_export_history.OverrideExportHistoryTests.test_history_conflict_preserves_both_folders_and_reports_the_view_error",
         "test_problem_export_history.OverrideExportHistoryTests.test_0853_override_export_keeps_bytes_and_digest_then_retires_on_change",
-        "test_problem_export_history.ReviewedExportHistoryTests.test_changed_evidence_retires_an_approved_export_without_changing_its_bytes",
+        "test_problem_export_history.ReviewedExportHistoryTests.test_changed_evidence_retains_an_unposted_approved_export_without_changing_its_bytes",
         "test_problem_post_external.ExternalPostTests.test_export_digest_is_validated_recorded_rendered_and_replayed",
         "test_problem_post_external.ExternalPostTests.test_0853_post_without_an_export_digest_keeps_receipt_digest_and_view",
-        "test_problem_export_history.OverrideExportHistoryTests.test_a_recreated_equal_export_can_be_retired_again",
-        "test_problem_export_history.OverrideExportHistoryTests.test_source_change_during_export_returns_its_retained_history_destination",
+        "test_problem_export_history.OverrideExportHistoryTests.test_repeated_source_changes_retain_an_unposted_equal_export",
+        "test_problem_export_history.OverrideExportHistoryTests.test_source_change_during_export_returns_its_retained_issuing_destination",
         "test_problem_export_history.OverrideExportHistoryTests.test_old_equal_snapshot_does_not_replace_the_newer_exports_source_receipt",
         "test_problem_export_history.OverrideExportHistoryTests.test_busy_renderer_refuses_export_before_writing_its_file_set",
         "test_problem_export_history.OverrideExportHistoryTests.test_renderer_never_moves_an_export_through_a_symlinked_parent",
@@ -4367,11 +4367,11 @@
         "test_posted_closure_cost.PostedClosureCostTests.test_second_status_recomputes_with_the_same_snapshot_and_evaluation",
         "test_posted_closure_cost.PostedClosureCostTests.test_same_assignment_in_distinct_record_views_resolves_distinct_roots",
         "test_posted_closure_cost.PostedClosureCostTests.test_changed_closure_bindings_do_not_share_roots",
-        "test_posted_closure_cost.PostedClosureCostTests.test_unrelated_transport_history_does_not_repeat_a_closure_walk",
+        "test_posted_closure_cost.PostedClosureCostTests.test_changed_transport_history_recomputes_the_full_assignment_digest",
         "test_posted_closure_cost.PostedClosureCostTests.test_post_refusal_details_share_the_successful_classification_walk",
         "test_posted_closure_cost.PostedClosureCostTests.test_current_malformed_ancestry_is_rechecked_and_errors_are_not_reused",
         "test_posted_closure_cost.PostedClosureCostTests.test_warm_roots_do_not_bypass_native_or_statement_validation",
-        "test_posted_closure_cost.PostedClosureCostTests.test_memo_retains_each_records_view_only_until_status_returns",
+        "test_posted_closure_cost.PostedClosureCostTests.test_arbitrary_mutable_mapping_is_not_retained_by_the_status_memo",
         "test_posted_closure_cost.PostedClosureCostTests.test_other_runtime_scopes_do_not_reuse_closure_walks",
         "test_posted_closure_cost.PostedClosureCostTests.test_status_memo_does_not_escape_into_a_surrounding_runtime_scope",
         "test_posted_closure_cost.PostedClosureCostTests.test_failed_status_removes_its_memo_from_a_surrounding_runtime_scope",
@@ -5407,7 +5407,7 @@
         "test_problem_override_citations.OverrideCitationTests.test_four_value_citations_expand_to_29_of_40_full_readings",
         "test_problem_override_citations.OverrideCitationTests.test_six_value_citations_expand_to_the_29_read_search_works",
         "test_problem_override_citations.OverrideCitationTests.test_60_read_works_export_50_repeatably_and_first_can_promote_an_omitted_work",
-        "test_problem_override_citations.OverrideCitationTests.test_versionless_search_work_uses_its_read_version_and_spec_can_select_v2",
+        "test_problem_override_citations.OverrideCitationTests.test_legacy_versionless_search_work_uses_its_read_version_and_spec_can_select_v2",
         "test_problem_override_citations.OverrideCitationTests.test_stored_v2_keeps_its_bytes_and_digest_beside_the_enriched_export"
       ]
     },
@@ -5885,7 +5885,7 @@
       "fixed_in": "0.90.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_registry_citation_names.RegistryCitationExportTests.test_openalex_name_in_korean_is_listed_then_datacite_capture_supplies_the_latin_name",
+        "test_registry_citation_names.LegacyRegistryCitationExportTests.test_openalex_name_in_korean_is_listed_then_datacite_capture_supplies_the_latin_name",
         "test_openness_export_integration.ExportIntegrationTests.test_registry_exports_keep_supplied_origin_and_override_authority"
       ]
     },
@@ -5898,7 +5898,7 @@
       "fixed_in": "0.90.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_registry_citation_names.RegistryCitationExportTests.test_doi_citation_uses_the_published_title_instead_of_the_preprint_title"
+        "test_registry_citation_names.LegacyRegistryCitationExportTests.test_doi_citation_uses_the_published_title_instead_of_the_preprint_title"
       ]
     },
     {
@@ -5910,7 +5910,7 @@
       "fixed_in": "0.90.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_registry_citation_names.RegistryCitationExportTests.test_named_arxiv_versions_choose_their_own_locators_titles_and_check_records"
+        "test_registry_citation_names.LegacyRegistryCitationExportTests.test_named_arxiv_versions_choose_their_own_locators_titles_and_check_records"
       ]
     },
     {

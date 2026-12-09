@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from integration_fixtures import build_unconfirmed_write_msg
-from tests.test_us13_math_preflight_cli import preflight_report, public_detail, public_html
+from test_us13_math_preflight_cli import preflight_report, public_detail, public_html
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _SHA = "3f2a9c1e4b5d6a7f8091a2b3c4d5e6f708192a3b"

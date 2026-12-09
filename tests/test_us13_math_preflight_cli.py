@@ -1050,9 +1050,11 @@ class TestMathPreflightCli(unittest.TestCase):
                     '<span class="katex-html" aria-hidden="true">visible<span style="' + declaration + '">x</span></span>')
                 _, err = self.retry(1)
                 self.assertIn("explicit inline hiding CSS", err)
+                self.assertIn("computed CSS visibility cannot be verified offline", err)
                 verification = json.loads(self.receipt.read_text())["verification"]
                 self.assertEqual(verification["status"], "failed")
                 self.assertEqual(verification["css_visibility"], "unverified_offline")
+                self.assertTrue(verification["css_warnings"])
 
     def test_stylesheet_custom_properties_cannot_hide_required_ancestors(self):
         self.run_cli(self.argv())

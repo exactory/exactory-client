@@ -68,6 +68,24 @@ LISTING_FREE_DECLARATION_SETS = {
      '696b6c75d877084ce308423c72f77f2e8cdb93a2f4ac9ede6e1c3379e7ea8bab',
      '7069a9f039694cd8325c7e2e3dc61f6da1eead8f92d0d42b606edda70ad42515',
      '6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e'),
+    # Codex 0.174.0 with gpt-6-astra (audited 2026-12-09 on the retained rollout of probe-codex-astra-xhigh-t306-60k,
+    # thread 01a25b41-1a67-78d0-80eb-e0709eb19690, rollout digest
+    # e7402431546f78a81973403cd67082e022626efe3870ddcc4ddf06a9cb56aaf8, produced by the codesign-verified
+    # @openai/codex-darwin-arm64 0.174.0 binary signed by Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2),
+    # SHA-256 5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7). After remove_model_listing, the tool
+    # list holds functions (exec, wait, request_user_input, request_user_input_async), clock (sleep), and
+    # collaboration (followup_task, interrupt_agent, list_agents, send_message, spawn_agent, wait_agent); compared
+    # with the 2026-11-22 0.167.0 list it removes send_message_to_user_async and removes the optional image-detail
+    # parameter text in functions.exec, with no MCP, plugin, app, memory, shell, or user tool and no path. The third
+    # developer entry holds <skills_instructions> for the four .system skills under {HOME}/.codex/skills/.system
+    # (imagegen, updated openai-docs, skill-creator, skill-installer) and <permissions instructions> with read-only
+    # sandbox_mode and the signed binary's escalation-request guidance (no <collaboration_mode>, and no project, user,
+    # or plugin context; any tool_call still fails inspect_rollout). Both updated strings appear in the signed 0.174.0
+    # binary. The fourth and fifth developer entries match NATIVE_DECLARATIONS_0162 unchanged.
+    ('d451eeda429d3ca027dc38779b6110f2fd94fc5632a8bed4f1f6dd1b68335631', DELIVERED_INSTRUCTIONS_ID,
+     '0b54823acb41a07e05e30f29587c5aeab82a926e7e23a1c86ec93496dc0702b5',
+     '3edd51083129388f52e881435e93e4b981e00c5ee3d62ab5d32e22c428fd504b',
+     '6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e'),
 }
 
 

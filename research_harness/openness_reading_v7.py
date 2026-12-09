@@ -3468,8 +3468,13 @@ def describe_admission_stop(records, artifacts, assignment, route, packet, selec
     step = export['then'][0]
     export['then'] = [dict(step, check=True), step]
     route_step = describe_step(records, artifacts, assignment, 7)
-    plan = capacity.read_chain_capacity_plan(artifacts, assignment)
-    prompt = _canonical_finding_prompt(version=7, finding_version=find_chain_finding_version(assignment, plan))['text']
+    from .native_review import find_packet_finding_version
+    plan = capacity.read_chain_capacity_plan(artifacts, assignment) if assignment.get('capacity_plan') else None
+    finding_version = (find_chain_finding_version(assignment, plan)
+                       if plan is not None or 'prompt' in assignment
+                       else find_packet_finding_version(packet) if 'finding_version' in packet
+                       else 3 if 'first_question_contract' in packet else 2)
+    prompt = _canonical_finding_prompt(version=7, finding_version=finding_version)['text']
     serving = capacity.find_serving_routes(records, 'native_math', packet, artifacts=artifacts,
                                            assignment=assignment, prompt=prompt)
     refusal = selection['admissions'][0]

@@ -4,13 +4,14 @@ import json
 import unittest
 
 from research_harness import acquisition, problem_delivery, problem_export_history
+import test_problem_override_citations as override_fixtures
 import test_registry_citation_names as registry_fixtures
 import test_supplied_eligibility as supplied_fixtures
 
 
 class ExportIntegrationTests(unittest.TestCase):
     def test_registry_exports_keep_supplied_origin_and_override_authority(self):
-        case = registry_fixtures.RegistryCitationExportTests()
+        case = registry_fixtures.LegacyRegistryCitationExportTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
         version, capture, _ = supplied_fixtures.SuppliedCase.import_text(case)
@@ -22,9 +23,9 @@ class ExportIntegrationTests(unittest.TestCase):
             source_url='https://api.crossref.org/works/' + version[4:],
             captured_at='2026-11-13T12:00:00Z', expected_revision=case.store.revision,
             request_id='registry-supplied-survey')
-        manifest, directory, citations = case.export_citations()
+        manifest, directory, citations = override_fixtures.OverrideCitationTests.export_citations(case)
         self.assertEqual(citations, [dict(citation='Registry Author. Registered survey title', locator=version[4:])])
-        self.assertEqual(manifest['schema'], 'exactory-problem-export-v4')
+        self.assertEqual(manifest['schema'], 'exactory-problem-export-v5')
         self.assertTrue(manifest['authority']['override_ids'])
         labels = manifest['supplied_texts']
         self.assertEqual(labels[0]['original_sha256'], capture['original']['sha256'])
@@ -35,7 +36,8 @@ class ExportIntegrationTests(unittest.TestCase):
                          (json.loads(files['problem-export.json']), files))
         current = problem_export_history.build_current_export(records, case.artifacts, True,
             include_references=True, citation_spec=manifest['citation_spec'],
-            authority=manifest['authority'], use_registry=True)
+            authority=manifest['authority'], use_registry=True,
+            **{key: manifest[key] for key in ('citation_policy', 'citation_snapshot_revision') if key in manifest})
         self.assertEqual(current, files)
         case.put('problem_decision', 'post', dict(id='post', action='post', review_ids=[], recorded_revision=1))
         records = case.store.snapshot()['records']

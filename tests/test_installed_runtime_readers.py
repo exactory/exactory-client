@@ -32,6 +32,7 @@ DECLARED_SITES = {
     'artifacts.ArtifactStore.read_runtime_fingerprint': 'reader',
     'record_check.OfflineArtifacts.read_runtime_fingerprint': 'reader',
     'review_session_v4._InventoryArtifacts.read_runtime_fingerprint': 'reader',
+    'review_session_v5._InventoryArtifacts.read_runtime_fingerprint': 'reader',
     'review_state_evaluation._runtime_fingerprint': 'reader',
     'review_route_capacity.read_installed_cli_version': 'reader',
     'review_protocol.record_route': 'new_record',

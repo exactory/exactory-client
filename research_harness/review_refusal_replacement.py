@@ -93,8 +93,16 @@ def find_output_successor(records, assignment):
     from . import review_protocol as protocol
     replacement = protocol.find_replacement(records, assignment)
     if replacement is not None:
-        from .review_continuation import _find_head
-        return _find_head(records, None, replacement['id'])
+        seen = {assignment['id']}
+        current = replacement
+        while True:
+            nxt = protocol.find_replacement(records, current)
+            if nxt is None:
+                return current
+            if current['id'] in seen or nxt.get('recorded_revision', 0) <= current.get('recorded_revision', 0):
+                raise ResearchError('invalid_review_context', 'Replacement ancestry must be acyclic and ordered.')
+            seen.add(current['id'])
+            current = nxt
     slot = _validated_slot_id(records, assignment)
     from .evaluation import Evaluation
     candidates = (_record_rows(records, 'review_assignment')
@@ -251,17 +259,19 @@ def prepare_replacement(records, artifacts, value, revision, *, check_context=Fa
     from .review_failure_class import (classify_final_capacity_attempt, count_position, identify_paged_chain,
                                        is_math_request_final, list_failure_position_assignments,
                                        math_final_cap_exhausted, MATH_FINAL_CAP_EXHAUSTED)
-    _validate_assignment_record(value, recorded=False)
     _require_revision(revision)
     if read_recovery_binding(value) is not None:
         _require_recovery(False)
     binding = _assignment_context(value).get(KEY)
     fields(binding, ('assignment_id',), code='invalid_review_context')
     text(binding['assignment_id'], 'Refused assignment ID', code='invalid_review_context')
-    capacity_prior = _record_group(records, 'review_assignment').get(value['context'].get('reading_replacement'))
+    raw_capacity_prior = value['context'].get('reading_replacement')
+    capacity_prior = (_record_group(records, 'review_assignment').get(raw_capacity_prior)
+                      if isinstance(raw_capacity_prior, str) else None)
     if capacity_prior is not None:
         _validate_assignment_record(capacity_prior)
     if capacity_prior is not None and capacity_prior.get('context', {}).get(KEY) == binding:
+        _validate_assignment_record(value, recorded=False)
         if (any(capacity_prior.get(key) != value.get(key) for key in ('role', 'dossier_id', 'subject', 'route_id'))
                 or any(normalized_text(capacity_prior[key]) != normalized_text(value[key])
                        for key in ('reviewer_id', 'author_id'))):
@@ -269,6 +279,7 @@ def prepare_replacement(records, artifacts, value, revision, *, check_context=Fa
         from .openness_reading_v7 import prepare_notice_capacity_assignment
         return prepare_notice_capacity_assignment(records, artifacts, value, revision, capacity_prior)
     prior = protocol._get(records, 'review_assignment', binding['assignment_id'])
+    _validate_assignment_record(value, recorded=False)
     _validate_assignment_record(prior, identifier=binding['assignment_id'])
     math_final = is_math_request_final(prior)
     if math_final and math_final_cap_exhausted(count_position(records, artifacts, prior)):
@@ -599,6 +610,8 @@ def _validate_assignment_record(assignment, *, recorded=True, identifier=None):
         _require_identifier(assignment['history_assignment_id'])
     for key in ('prior_assignment_id', 'reading_replacement'):
         if key in assignment.get('context', {}):
+            if key == 'prior_assignment_id' and assignment['context'][key] in (None, ''):
+                continue
             _require_identifier(assignment['context'][key])
 
 

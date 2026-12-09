@@ -22,10 +22,12 @@ FIXTURE = ROOT / 'tests/fixtures/research/capture-classes.json'
 CAPTURE_FIELD_ROLES = {
     'acquisition.py': 'Record externally imported responses and supplied full-text provenance.',
     'bar_sources.py': 'Deliver session sources and retain their provenance and range sizes.',
+    'bundle_citation_diagnostics.py': 'Warn on unverified source origins and non-HTTPS locators during bundle import.',
     'evidence.py': 'Record fetched source provenance.',
     'fulltext_jobs.py': 'Authenticate retained originals and assembled range provenance.',
     'fulltext_transfer.py': 'Record complete and assembled HTTP representations.',
     'oai_cohort.py': 'Record imported cohort provenance.',
+    'problem_citation_check.py': 'Mark and surface unverified source origins as citation-check notices.',
     'problem_citation_metadata.py': 'Retain citation provenance.',
     'problem_evidence.py': 'Authenticate fetched absence evidence.',
     'problem_openness_sources.py': 'Copy source provenance into openness representations.',

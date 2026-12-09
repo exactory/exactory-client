@@ -187,17 +187,34 @@ class CodexNativeDeclarationTests(unittest.TestCase):
         self.assertEqual(evidence['developer_digests'][0],
                          'f576f084f4d5f41a91b880fda16033cb283af1a156b0e6369e06372af2de2f52')
 
+    def startup_0174_gpt6(self):
+        declarations = list(self.FIXTURE['declaration_texts_0162'])
+        declarations[0] = self.FIXTURE['declaration_text_0174_gpt6']
+        return ([self.tools(self.FIXTURE['tool_declarations_0174_gpt6']),
+                 self.message('developer', self.REQUEST['instructions'])]
+                + [self.message('developer', text) for text in declarations])
+
+    def test_0174_gpt6_rollout_with_its_audited_declarations_verifies(self):
+        evidence = self.inspect(self.rollout(self.startup_0174_gpt6()))
+        self.assertEqual((evidence['input_verified'], evidence['issues']), (True, []))
+        self.assertEqual(evidence['developer_digests'][0],
+                         '32fd8c0d915f5fd8eaf993176cd690f023729f41a6ba9e13dae0709d6be0f18f')
+        self.assertEqual(evidence['developer_digests'][2],
+                         '0b54823acb41a07e05e30f29587c5aeab82a926e7e23a1c86ec93496dc0702b5')
+
     def test_listing_free_digests_are_the_digests_of_the_audited_lists_without_their_listing(self):
         from research_harness import review_codex_declarations as declarations
         digests = {hashlib.sha256(json.dumps(declarations.remove_model_listing(self.FIXTURE[name]), sort_keys=True)
                                   .encode()).hexdigest()
-                   for name in ('tool_declarations_0167', 'tool_declarations_0167_gpt62')}
+                   for name in ('tool_declarations_0167', 'tool_declarations_0167_gpt62',
+                                'tool_declarations_0174_gpt6')}
         self.assertEqual(digests, {row[0] for row in declarations.LISTING_FREE_DECLARATION_SETS})
 
     def test_another_model_listing_keeps_the_context_verified_on_each_text_adapter(self):
         from research_harness import review_codex_framed_transport as framed
         for name, startup in (('tool_declarations_0167', self.startup_0167()),
-                              ('tool_declarations_0167_gpt62', self.startup_gpt62())):
+                              ('tool_declarations_0167_gpt62', self.startup_gpt62()),
+                              ('tool_declarations_0174_gpt6', self.startup_0174_gpt6())):
             tools = replace_model_listing(self.FIXTURE[name], SYNTHETIC_LISTING)
             events = self.rollout([self.tools(tools)] + startup[1:])
             for module in (self.module(), framed):

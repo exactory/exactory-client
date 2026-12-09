@@ -34302,6 +34302,24 @@
         "research_harness.review_output_correction.validate_answer"
       ],
       "reason": "The correction wrapper supplies the original scientific answer validator; the corrected copy must satisfy that same contract."
+    },
+    {
+      "ast_sha256": "992e598f62594d71503e22a92de2c2f9170b4354c271b9fa0a5702b6cad901f4",
+      "callee": "research_harness.native_review.find_packet_finding_version",
+      "caller": "research_harness.openness_reading_v7.describe_admission_stop",
+      "classification": "listed module",
+      "targets": [
+        "research_harness.native_review.find_packet_finding_version"
+      ]
+    },
+    {
+      "ast_sha256": "292c97d2ee1872bd103d1da9331853279bf3dc6078a2b70bb90b9baff12ca8c0",
+      "callee": "research_harness.openness_reading_v7._canonical_finding_prompt",
+      "caller": "research_harness.openness_reading_v7.describe_admission_stop",
+      "classification": "listed module",
+      "targets": [
+        "research_harness.openness_reading_v7._canonical_finding_prompt"
+      ]
     }
   ],
   "certificates": {
@@ -35962,7 +35980,7 @@
       "reason": "Reviewed merged scientific projections, Stage 2 capacity/reading/refusal construction and immutable storage; changed AST requires declaration review. Reviewed v7 gap fixes and the 0.91.0 writer texts: declared decisive ids, gap text, note rows and nullable anchors; arguments only in finals. Earlier protocols retain their construction. Reviewed the activation of 0.91.0 (ruling 37): NEW_PROBLEM_CHAIN_PROTOCOLS becomes (PROTOCOL_V7, PROTOCOL_V6); no packet member, call, write or closed shape changes. Reviewed 0.91.1: a math openness packet that fits one turn stays a single native turn under (v7, v6); the condition reads the packet kind only, and no packet member, call, write or closed shape changes. T6.1-T6.7: reviewed explicit finding-version selection, mandatory exact index frame pricing and binding verification, delivered quote identities, named-gap checks, and versioned final-page composition. New helper functions and exact call edges are pinned. G8 of 0.92.0 (lane g8-finding-index, for review): the finding index of a bounded chain takes the form that its stated size in inventory.fixed_bounds admits (complete, unit references or descriptor); admission lets the index give up values before other fixed fields move; answers are checked against the complete index of the plan; the finding version of a chain is fixed at its first assignment. Reviewed the merge of 0.91.14 into 0.92.0: describe_unavailable_forecast of 0.91.12 stands beside the bounded chain protocols of 0.92.0; the two sides changed separate functions. Reviewed lane carry-chain-content (rule C16): READING_CONTENT_KINDS names the six content kinds, with capture_selection.SELECTION_KIND; the module imports capture_selection. No function changes. Release 0.93.0, lane chain-content-stop-2: Math inventory comparison can collect all unavailable bound readings and responses through the same row derivation as normal admission. Reviewed the merged release-candidate source and call-site changes against the declared packet members, helper targets and existing admission path. Changed AST requires declaration review."
     },
     "research_harness.openness_reading_v7": {
-      "ast_sha256": "cad01cf64aac5311ab9d1b34c3058b595cb61a2b2157b225e90860df2f39c46d",
+      "ast_sha256": "c1a33f6c8d26ccc516252bd2fd6d593a273702b766a6c358f18cf17a9694341c",
       "functions": {
         "_advance_list_cursors": "417990742c3d0a84260459f0cc86b5d53217f85abb114c883882ea57b4c3320a",
         "_append_carried_reading": "9f34c832b71cea341b53d12bb0eb023879f03e02a06ba40e5c018c2ba3869e5e",
@@ -35998,7 +36016,7 @@
         "build_turn_packet": "08c2e6ae11f92c7655d9338c0af265d2c23311f0634835beb291f56aed86f570",
         "check_v7_admission": "ec018090bbf9acce84bc5405612c6caae16a1601067568febaaf6eb5cdef150f",
         "compute_allowance_rows_bound": "43cedd0b96e55219fc11fc700beb8044053e677919c8c6088032814fc1e4703e",
-        "describe_admission_stop": "a02eba450159bf48344ed1650cea5aec4f5a52ff959609d2507684739a956cec",
+        "describe_admission_stop": "f42be455fcd40691e37d3c39615da4e0ff989bb8196550b5472c766b1647d329",
         "describe_carried_pool": "b8c0046b42a8d1d5d4d96483e43f2c49afbc294acad7e86f5b965bc922646932",
         "describe_evidence_units": "14dc61ea87eb9e7b1c16eebf763080ff62a5f0e90c684647c5032381d21e3685",
         "describe_uncarried_chains": "8020be9ed8905f510c9b6f513797d7a0c7d022d1e87bcfc4fc50a40306e26216",
@@ -36062,6 +36080,7 @@
         "2613b85d0f72d82bc9d49ffb935206222af5914c9f67ac22cbaae37dab6749e4",
         "268faa48100b6787893a237f79a3801a886ce23a975ab977ee4fccda0b23bed0",
         "289ab05b8561da97a28fc0f7d3fba06573111360b496de0f15e45e1ad5c45bab",
+        "292c97d2ee1872bd103d1da9331853279bf3dc6078a2b70bb90b9baff12ca8c0",
         "2a59e57fcc2181ef30296be0310d14c49c619037374dad1714a1c6250a1c058c",
         "2a8fcdd2a397f53384770e3613be2f7a01d6cfe014ef65960b99498d8ac050c7",
         "2a9f65ffd396d68821adbe55b2098fac28515c089cf1834c61f7e5d5ee42fe5a",
@@ -36170,6 +36189,7 @@
         "97bf071a33b2cf3306b03ff6f7986d0490d3f9f407d23e9f6c26483e41668c9b",
         "98268c3e3b6b262c89c51d7c97df376f58b7d8ec5e9301a50a2ec18222828dbf",
         "99243f7ed0330f1c17d14cb24b89bd460e8b0f83b21815fff3b2e5eef1a776b6",
+        "992e598f62594d71503e22a92de2c2f9170b4354c271b9fa0a5702b6cad901f4",
         "99ea945fec5512273c03a44d70d74749b2c474949626b62df42a29deaa82856e",
         "9c58fa76137e27bf1059f12f680a3740b9589155457682aefb2a631d981f0801",
         "9e0147fbd5d348d307ad1819704b6ff1deb9a9158b48327f91c7c64636852211",
@@ -37909,6 +37929,7 @@
         "157a99dcfcdbfa2ff603be0590856e2c9ca9ba73b0040a5d14876f5355513b4e",
         "16a285a1d3ac0521836e01f2d6827839f37e3edbff7adfb82439fef9d14a4c12",
         "1c6062641c3b8a2580bbb3ad58179b86cd7be2af48b0b1f921303665d6534c05",
+        "1c8f22806600e6ee29d9055088a9932cbd0630b0936059a374454c3212f23e20",
         "2014001aefb341c0f502ab4d3e1d4d911feccd87c693d3468bdd455c75f5c268",
         "2227be9ca1c755f25c68269ade9e57345ec3bc229ac789fdb8f62631e96ad9eb",
         "2245e5bb2aeafe669fa5ef9d37c2519964e0351161aed514d77dc0638d8ee5e6",
@@ -37919,6 +37940,7 @@
         "2c5e47239488a8ff4b277ad4b9d98dc97c81583a9af08af27f32e439e29cc70d",
         "2ddacd370887b7ab953e9952c01fcf064f2cdb6d1f7fb2f8bcb0c0adb9600f29",
         "2e153ffd983eb3acbaf1847b18fcc3d5c6e7f9f36181bfa8ef2aa11b2ab45373",
+        "2ec23e46c137644057a212414e8d7a858308c5ab60d5fded6bb63c6be3f039c6",
         "2f46a2129afad755a37b50fd5bf7cf1959ed1e7fb3e23fb35f4b63b83fd3d446",
         "3119ca2bde0c6b49837baf039cbce6d2514ebd66385630b71e705904b140dbcb",
         "31585ec911a7829da927ca665b922c6e690f0a9e8ebf2033f6af7c7eb1339e4f",
@@ -37934,6 +37956,7 @@
         "47db13083b44175749d73f48f3d4b43075eb8bb232a14ffc8371df609a111e8c",
         "4b0f245ce3979398d7a8f0cad9cafcd60eb5971653dc37c4a5d824f1b8935276",
         "4bbc321928c7408341bc5929872d22eaebeccf4f6f80f655d1b6941437564e86",
+        "4c1b4ad5d3137fecad508f9447647835cd9fbd59287ea4118e86c40b32162181",
         "4ddc8098c50b9e0df754fba0d1a98ac02943b3e2ff5d0f4c1366228c348ed712",
         "4f25b16f3ac471471ed7deb5609612be70e2b573183a02116eb6a21493687ef1",
         "5069c3e30404e66a6ccbd2a86bd0ad5abfaa453d1aec90b379270e415dc3596d",
@@ -37947,7 +37970,6 @@
         "5bee5025f30e551f9d2c2af4036668a8941cd2b2a1dc947c8973529028d12a63",
         "5ea487da65173bce068dbc45506d0d607e16320ef66f11bcda1f219181c3a09e",
         "5f5728414fb23eac6ec88f1c9283a7053c17d82040c5188dad77585e74ed56e3",
-        "4c1b4ad5d3137fecad508f9447647835cd9fbd59287ea4118e86c40b32162181",
         "602f99c5ecf8ed1a8444f85b1abad39ab84180593064f06506b429722757a7e7",
         "616c18ac79016514da509a0564f173d4cf5a39ebb3eba163e75186d68b72b66c",
         "61b4dbfcf567c96ff4fff4fc9a7aa08799377c289e2863e4bc9fb7da36c088c6",
@@ -37960,7 +37982,6 @@
         "6d12259d3fe5beded7ec2fff59178c1850543f028b6b0c9b7909f8bb998dfbef",
         "6d6c9a667cbdc142caae4e410ce7c1d15ce31d043c177ab14a52e1a86f0fd32a",
         "6ef81b0156daa7be5789ddd4161edf4a5d55d62790be292c5dde2d7b8f39133e",
-        "1c8f22806600e6ee29d9055088a9932cbd0630b0936059a374454c3212f23e20",
         "70090b6b3acf84191855791d01533fc765a24eac0aae9731091425703a78e7cc",
         "715cde6f757ad82e4f434a7b2f39d55dd1e6931d68f2deb838a63703986d5e74",
         "7322a8c40a228b0d943a7f8fca87950a47737fa80161840e8ba822e46f58ca8a",
@@ -38049,7 +38070,6 @@
         "edfaca883392cefb1bbf9bfbef0690f15dff1555b22de723674d9576784ac48d",
         "ee71a41be52f9b361b5e8c35d9a65754ef4c669f52c933ca65c84611223ec255",
         "eee035022a8ab25ca7c04a056e8a35b03a2b2e1804ea8d49c60f819984fc4233",
-        "2ec23e46c137644057a212414e8d7a858308c5ab60d5fded6bb63c6be3f039c6",
         "efeb892ec3cce108dfcfc1661a401e4c76dad29c7fc529774adcb6291f7870f5",
         "f27b7ed6506a04e5ac82d9e6fc1418acd11c4e22c4836e0153fe571fc36aa3f1",
         "f2816edce2e6aba36fe83782846a8a5d9e8373446d6787eb573cddfd699f6a1a",
@@ -40355,10 +40375,10 @@
       "reason": "Reviewed merged scientific projections, Stage 2 capacity/reading/refusal construction and immutable storage; changed AST requires declaration review. Reviewed 0.90.0 final-text diff: message/prompt wording only; packet members, calls, writes and closed shapes are unchanged. Reviewed the 0.91.0 writer pass: string constants only (AST equal with every string blanked); packet members, calls, writes and closed shapes are unchanged. Reviewed the merged release-candidate source and call-site changes against the declared packet members, helper targets and existing admission path. Changed AST requires declaration review."
     },
     "research_harness.review_refusal_replacement": {
-      "ast_sha256": "5da3f3bf01d61848689f6048b16368b38712a0b256e764f78670aa8dd508ca97",
+      "ast_sha256": "aa6da3d4a9c85292b8865f62e120ba82e0bc0eec3c24b3355cd7d03c321d3e33",
       "functions": {
-        "find_output_successor": "329f8c9c1cc1a9af945a6e4e231784a6a86c5f6acf40d664904bd2a3ad27010f",
-        "prepare_replacement": "2ce1103cad55e7cbba961457630b93eda2e4693ac94874a52cea4b4b6aceb7d6",
+        "find_output_successor": "2613c4a0ba9d2d7e1290c23b32e36f1e699d3e06079fa708ac4cad84e994d1ab",
+        "prepare_replacement": "17739012e15f180a6f0f331c94143ce1a5625c9bb1874261bdce3d4cb65a4bb6",
         "read_position_context": "50deb343b5deba9f17d613fee5d55b0369b13adf31adca8b3f4cc8891af81724",
         "read_replacement_link": "963256d89e655a6664c1862463866daecff472d4d3e394080cb0b253ebc80bd6",
         "require_selected_output": "c51358ab7d4eb8e8c97d27385ff001226126fdd7bf36960bf619db74ec1e1211",
@@ -42297,6 +42317,7 @@
         "resolve_entry_request": "e4cb88aaf2be4e418b1f7b9451dd8dc21b47eb7e5ed3567e86b45c4bda0a5e50"
       },
       "packet_call_digests": [
+        "094fdcbcecfc5f8c15246001a2b5af020a289f3a23fbe2c951655509b8623627",
         "10800cf02970baf9d290245ccd3f324b2e20dc7cb0a7b64fcd84872f9b022c80",
         "255c9efecc4fb9852bb9e0b2192a46377239c247ae74b1e5635066d96d5dbea6",
         "2d4475691750da50a1c7e87644542c30a01be68a97023152379e401edc8f4fae",
@@ -42317,7 +42338,6 @@
         "7d76a0102a7f29991bcef788f4850145ab9f321153a54fc133260aad0af3af70",
         "82f4e7480d8a5d6daabaef6fd8fe2ce38c993242551c066f9e360e3ce338fc68",
         "8fe25173446aea554ff05ef0a1a2d35f46ebb84b8177c673fd2d4daf5e9c9ee0",
-        "094fdcbcecfc5f8c15246001a2b5af020a289f3a23fbe2c951655509b8623627",
         "951576354be201cb9f26b9c5e7661279289fb3b09e0eae3ca6755d38829ded12",
         "97d90e6c2b978f2bc2d2eacbcfd19aae354d562e441b34bae1cfde800d7bbb3b",
         "b459f015998667dc2dcc09b0cc71a5a7840e8c4591495d6ddd485c848a7aa422",
@@ -42339,7 +42359,7 @@
       "reason": "Reviewed v7 page-plan integration: bounded packet selection from immutable plan, inventory and state artifacts; complete native validation stays transient. T6.1-T6.7: reviewed explicit finding-version selection, mandatory exact index frame pricing and binding verification, delivered quote identities, named-gap checks, and versioned final-page composition. New helper functions and exact call edges are pinned. Reviewed the byte-measured page-room fallback: it retains the frozen allocation and current material bound; calibrated ratio adaptation is unchanged. G8 of 0.92.0 (lane g8-finding-index, for review): the finding index of a bounded chain takes the form that its stated size in inventory.fixed_bounds admits (complete, unit references or descriptor); admission lets the index give up values before other fixed fields move; answers are checked against the complete index of the plan; the finding version of a chain is fixed at its first assignment. Reviewed the merged release-candidate source and call-site changes against the declared packet members, helper targets and existing admission path. Changed AST requires declaration review."
     },
     "research_harness.review_session_v4": {
-      "ast_sha256": "b121b1e7104e77a2d3432a08a2eb28147314e4844e261471880c3befd91eecea",
+      "ast_sha256": "7ce46ce2c66f5d417556a24b47e858e48773c09dae6d9ce890d9c68af3df1866",
       "functions": {
         "_describe_json": "7c6004e53039a80228d53341ea102c68af46e1cc51855d15c96893ebef98c919",
         "build_session_inventory": "6c17080602defdf017f7d02062e97511e93f35e65de7a180d8270969f769f7f2",
@@ -42370,7 +42390,7 @@
         "_project_completed_turn": "ec81f640ee36b48f2db06e76883bf3d379489f8d34902c31c0c069aa703ecd46",
         "build_handle_packet": "e26df155093f597414140b07ccb265b476c8e471b9b09bf94c20b90513f964f5",
         "build_initial_session_state": "aca22b0fa642b84c1180347091438e45db534e866487cb214942b01d6afa41ec",
-        "prepare_session_assignment": "a210ea7023e60294926bc9eb62a972f61a081aebedcb7f072c24d2f14cf40b57",
+        "prepare_session_assignment": "48208d72ac9ee3dbf0402abd9ffe39fbf0f9f6b5219cba5ff9a1890019e1e639",
         "rebuild_session_state": "d58367aac6f9f48e66aefe80bde6e2330aca5ad0aeeab33596ef225136a43d99",
         "_authenticate_session_binding": "6138e825d354e6e90f5ab02c3db4b54f85f444667f0ce86dbd5e46302d5c3755",
         "plan_turn_recovery": "d5723d90a2d8705b819dfe27340f24e237dc0c78cca2d054f03fdd5a89158f5e",
@@ -42734,7 +42754,7 @@
       "reason": "Reviewed the pure final page planner. plan_final_turns, split_final_turn, repack_final_turns, prepare_final_turn and their helpers return numbered turns of entry handles and sizes, which the families read to choose the targets and entries of a page packet; count_final_turns returns counts or a marked forecast; allocate_final_targets divides a page room; build_page_plan returns the stored page plan of protocol exactory-final-page-plan-v1, and verify_page_plans replays a list of plans. No function receives or changes a packet. The keys split and ratio of the cause table of _validate_replacement_cause are cause kinds under non_packet_names. Changed AST requires declaration review."
     },
     "research_harness.review_codex_declarations": {
-      "ast_sha256": "92425590832a7a3be6b401b709771e07d868a25005b49a6fc0a3ca7733a6e606",
+      "ast_sha256": "e92f73207f233636f6b1ff55512715382054b398406ac10ceda1c57cfbf9c326",
       "functions": {
         "remove_model_listing": "63f97d5d51cbc16d046bb7ffa7cca92ac7231556a803b368be57fa4c0944b582"
       },
@@ -42937,7 +42957,7 @@
       "reason": "Reviewed interim result-objection validation and projection, complete final dispositions and derived session status. No reviewer call or packet mutation bypasses assignment admission. Changed AST requires declaration review."
     },
     "research_harness.review_session_v5": {
-      "ast_sha256": "c5d7e7935da963037343d548ec4bb2f0242a84b09ef96f02c048e49eb64f5fba",
+      "ast_sha256": "2152b09b4cab595a4339c03be99afaea65e1b6a08efa1b3e67ef05bf8cddbe69",
       "functions": {
         "_describe_json": "7c6004e53039a80228d53341ea102c68af46e1cc51855d15c96893ebef98c919",
         "build_session_inventory": "09f1de96b4efdb0daeb5130be56f6e0f3cb6a0c7f328c6b760096059e8c342e3",
@@ -42986,7 +43006,7 @@
         "build_initial_session_state": "ae6429d70e57e28d63ca8e023ebe9636e0d33667f08029eb919cf2db74a32588",
         "_require_assignment_id": "a97d7c051309d9bdba9a7dac5804e4921c24b9021ffda7182f9c68315b289087",
         "bind_child_identity": "b553c07ae62ad4adcd1f12de0c6f579d8a07a2ca9a1ba87ae11091994fe21cfe",
-        "prepare_session_assignment": "a2d203245e38b6c095115e9b5d214868cbd8ac51237a3edb6049e0964e436543",
+        "prepare_session_assignment": "b4b5b68ccb5f78e4983df220e43f9b3c2e605fef1151a8e30f747c836ef3aa90",
         "rebuild_session_state": "7e5f23743373ab8e4fdfbfba9bba9c602b216c26933d824532b7c1241e4c3030",
         "_authenticate_session_binding": "2f8ed78d1b9bf77af15981e40227583c6c72227fa49bf02c411f04e661b37fc7",
         "plan_turn_recovery": "d5723d90a2d8705b819dfe27340f24e237dc0c78cca2d054f03fdd5a89158f5e",
