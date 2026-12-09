@@ -1126,8 +1126,9 @@ def _prepare_math_receipt(path_arg: str | None, body: dict, report: dict) -> tup
             existing = existing.parent
         for directory in reversed(missing):
             directory.mkdir(mode=0o700, exist_ok=True)
-        # Sync from the leaf through the first existing parent so every new entry is durable.
-        for directory in missing + [existing]:
+        # Existence does not prove durability after an earlier failed fsync. Include every parent
+        # through the filesystem anchor on every attempt, before reserving the receipt or sending POST.
+        for directory in (path.parent, *path.parent.parents):
             _sync_math_directory(directory)
         # Reserve a new path exclusively. Reusing an uncertain or completed receipt could hide a duplicate post.
         descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1154,6 +1155,87 @@ def _math_css_hides(style: str) -> bool:
                      r"\s*(?:!important\s*)?(?:[;}]|$)", style, re.IGNORECASE) is not None
 
 
+def _math_css_unverifiable(style: str) -> bool:
+    """Offline CSS contract: visibility declarations must have supported, visible literal values.
+
+    There is no computed cascade, variable substitution, function evaluation or animation here.
+    KaTeX's inline dimensions and vertical alignment remain supported. For visibility properties,
+    accept positive opacity/font size, ordinary display modes, visible visibility and no effects.
+    Other properties need an explicit literal contract below. Unknown properties, escapes and
+    malformed declarations require browser resolution. Custom property definitions are inert
+    here because no supported declaration accepts variable substitution.
+    """
+    style = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+    if any(char in style for char in "\\@{}") or _math_css_hides(style):
+        return True
+    literals = {"display": {"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+                            "flow-root", "contents", "table", "inline-table", "table-row", "table-cell", "list-item"},
+                "visibility": {"visible"}, "content-visibility": {"visible"},
+                "clip": {"auto"}, "clip-path": {"none"}, "transform": {"none"}, "scale": {"none"},
+                "filter": {"none"}, "backdrop-filter": {"none"}, "mask": {"none"}, "mask-image": {"none"},
+                "animation": {"none"}, "animation-name": {"none"}, "transition": {"none"},
+                "transition-property": {"none"}, "all": set(),
+                "overflow": {"visible"}, "overflow-x": {"visible"}, "overflow-y": {"visible"},
+                "position": {"static", "relative"}, "box-sizing": {"border-box", "content-box"},
+                "white-space": {"normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"},
+                "font-style": {"normal", "italic", "oblique"},
+                "text-align": {"left", "right", "center", "justify", "start", "end"}}
+    number = r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?"
+    length_units = r"(?:em|rem|ex|ch|px|pt|pc|in|cm|mm|q|vh|vw|vmin|vmax|%)"
+    dimensions = {"width", "height", "min-width", "min-height", "max-width", "max-height",
+                  "top", "right", "bottom", "left", "vertical-align", "margin", "padding", "border-width"}
+    dimensions.update(prefix + side + suffix for side in ("top", "right", "bottom", "left")
+                      for prefix, suffix in (("margin-", ""), ("padding-", ""), ("border-", "-width")))
+    for declaration in style.split(";"):
+        if not declaration.strip():
+            continue
+        name, separator, value = declaration.partition(":")
+        if not separator or not re.fullmatch(r"[a-zA-Z-]+", name.strip()):
+            return True
+        name = name.strip().lower()
+        value = re.sub(r"\s*!important\s*$", "", value.strip(), flags=re.IGNORECASE).strip().lower()
+        if name.startswith("--"):
+            continue
+        if name in ("opacity", "font-size", "zoom", "line-height"):
+            if name == "line-height" and value == "normal":
+                continue
+            units = length_units + "?" if name in ("font-size", "line-height") else r"%?"
+            match = re.fullmatch("(" + number + ")" + units, value)
+            if match is None or not 0 < float(match.group(1)) < float("inf"):
+                return True
+        elif name in dimensions:
+            if not value or any(not re.fullmatch(r"(?:[-+]?" + number + length_units + r"|0|auto)", part)
+                                for part in value.split()):
+                return True
+        elif name in ("color", "background-color", "border-color"):
+            if value == "transparent" or not re.fullmatch(r"(?:[a-z]+|#[0-9a-f]{3}|#[0-9a-f]{6})", value):
+                return True
+        elif name == "font-weight":
+            if value not in ("normal", "bold", "bolder", "lighter") and not re.fullmatch(r"[1-9][0-9]{0,2}", value):
+                return True
+        elif name not in literals or value not in literals[name]:
+            return True
+    return False
+
+
+def _math_stylesheet_unverifiable(sheet: str) -> bool:
+    """Only flat embedded rules with supported declarations are resolved offline.
+
+    Without selector/cascade evaluation, every active rule must satisfy the contract, including
+    unused rules. At-rules (including imports), nesting and escaped CSS require browser resolution.
+    Linked sheets have no trusted URL/class-name exemption and are checked separately.
+    """
+    sheet = re.sub(r"/\*.*?\*/", "", sheet, flags=re.DOTALL)
+    if "@" in sheet or "\\" in sheet:
+        return True
+    position = 0
+    for rule in re.finditer(r"[^{}]+\{([^{}]*)\}", sheet):
+        if sheet[position:rule.start()].strip() or _math_css_unverifiable(rule.group(1)):
+            return True
+        position = rule.end()
+    return bool(sheet[position:].strip())
+
+
 class _MathHtmlElement:
     def __init__(self, tag: str, attributes: dict, parent=None):
         self.tag, self.attributes, self.parent = tag, attributes, parent
@@ -1171,7 +1253,7 @@ class _MathHtmlElement:
     def visible(self) -> bool:
         for node in self.ancestors():
             attributes = node.attributes
-            if (node.tag in ("script", "style", "template", "noscript", "head")
+            if (node.tag in ("script", "style", "template", "noscript", "textarea", "title", "head")
                     or "hidden" in attributes or "inert" in attributes
                     or ("data-placeholder" in attributes and attributes["data-placeholder"] != "false")
                     or any(node.has_class(name) for name in
@@ -1203,8 +1285,10 @@ class _MathHtmlElement:
                 return True
         return False
 
-    def text(self) -> str:
-        return "".join(child if isinstance(child, str) else child.text()
+    def text(self, *, field_owner=None) -> str:
+        if field_owner is not None and "data-math-field" in self.attributes and self is not field_owner:
+            return ""
+        return "".join(child if isinstance(child, str) else child.text(field_owner=field_owner)
                        for child in self.children if isinstance(child, str) or child.visible())
 
 
@@ -1247,12 +1331,24 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
     parser.close()
     nodes = [node for node in parser.elements if node.visible()]
     errors = []
-    # The static parser cannot establish the stylesheet cascade or computed visibility.
-    if any(node.tag == "style" and _math_css_hides(node.text()) for node in parser.elements):
-        errors.append("The public page contains stylesheet hiding rules; visibility cannot be verified.")
+    # Styles in inert/raw-text content do not participate in the page's CSS. Head styles do.
+    active = [node for node in parser.elements if not any(
+        ancestor.tag in ("template", "noscript", "script", "textarea", "title") for ancestor in node.ancestors())]
+    if any(node.tag == "link" and "stylesheet" in (node.attributes.get("rel") or "").lower().split()
+           for node in active):
+        errors.append("The public page has an unresolved linked stylesheet; visibility cannot be verified. "
+                      "The offline CSS contract requires resolved embedded CSS, not trusted sheet names or URLs.")
+    identity_nodes = {node for node in active if "data-math-problem-id" in node.attributes}
+    identity_ancestors = {ancestor for node in identity_nodes for ancestor in node.ancestors()}
+    evidence = [node for node in nodes if node in identity_ancestors
+                or any(ancestor in identity_nodes for ancestor in node.ancestors())]
+    if (any(node.tag == "style" and _math_stylesheet_unverifiable(node.text()) for node in active)
+            or any(_math_css_unverifiable(node.attributes.get("style") or "") for node in evidence)):
+        errors.append("The public page has unsupported or hiding CSS; visibility cannot be verified. "
+                      "The offline CSS contract requires supported literal visibility declarations.")
     identities = [node for node in nodes if "data-math-problem-id" in node.attributes]
     if len(identities) != 1 or identities[0].attributes["data-math-problem-id"] != public_id:
-        return ["The public page identity is absent or does not match the retained public ID."]
+        return errors + ["The public page identity is absent or does not match the retained public ID."]
     identity = identities[0]
     try:
         renderer = json.loads(identity.attributes.get("data-math-renderer", ""))
@@ -1307,7 +1403,7 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
             errors.append(f"{field}: ordered rendered formulas or display modes differ from preflight.")
         if receipt["payload"][field] and not (formulas or any(
                 not char.isspace() and unicodedata.category(char) not in ("Cf", "Cc")
-                for char in container.text())):
+                for char in container.text(field_owner=container))):
             errors.append(f"{field}: the nonempty submitted field has no visible content.")
     return errors
 

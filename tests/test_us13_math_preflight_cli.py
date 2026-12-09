@@ -373,6 +373,47 @@ class TestMathPreflightCli(unittest.TestCase):
         self.assertIn("No creation request was sent", err)
         self.assertEqual(self.creation_count(), 0)
 
+    def test_retry_syncs_previously_failed_ancestors_before_creation(self):
+        fsync = self.cli.os.fsync
+        for use_default in (False, True):
+            with self.subTest(use_default=use_default):
+                self.receipt = self.root / "retry" / "nested" / "receipt.json"
+                anchor = self.root.stat()
+                synced = set()
+                before = self.creation_count()
+
+                def fail_parent(descriptor):
+                    info = os.fstat(descriptor)
+                    if (info.st_dev, info.st_ino) == (anchor.st_dev, anchor.st_ino):
+                        raise OSError("parent sync failed")
+                    return fsync(descriptor)
+
+                with patch.object(self.cli.os, "fsync", side_effect=fail_parent):
+                    _, err = self.run_cli(self.argv(receipt=not use_default), 1)
+                self.assertIn("parent sync failed", err)
+                self.assertEqual(self.creation_count(), before)
+
+                def sync(descriptor):
+                    result = fsync(descriptor)
+                    info = os.fstat(descriptor)
+                    if stat.S_ISDIR(info.st_mode):
+                        synced.add((info.st_dev, info.st_ino))
+                    return result
+
+                def answer(request, timeout=None):
+                    if request.get_method() == "POST" and request.full_url.endswith("/math-problems"):
+                        parent = (self.root / "state" / "exactory" / "math-posts" if use_default
+                                  else self.receipt.parent)
+                        for directory in (parent, *parent.parents):
+                            info = directory.stat()
+                            self.assertIn((info.st_dev, info.st_ino), synced, str(directory))
+                    return self.answer(request, timeout)
+
+                with patch.object(self.cli.os, "fsync", side_effect=sync), patch.object(
+                        self.cli, "open_url_within_origin", answer):
+                    self.run_cli(self.argv(receipt=not use_default))
+                self.assertEqual(self.creation_count(), before + 1)
+
     def test_receipt_failure_after_creation_reports_id_and_prohibits_reposting(self):
         replace = self.cli.os.replace
         def fail_id_update(source, destination):
@@ -591,6 +632,89 @@ class TestMathPreflightCli(unittest.TestCase):
                         page_with_attribute(page, target, 'class="concealed"'))
                     _, err = self.retry(1)
                     self.assertIn("visibility cannot be verified", err)
+
+    def test_unresolved_inline_visibility_on_required_ancestors_fails_closed(self):
+        self.run_cli(self.argv())
+        declarations = ("opacity:calc(0)", "opacity:var(--alpha)", "display:var(--display)",
+                        "visibility:var(--visibility)", "clip-path:inset(calc(100%))",
+                        "transform:scale(var(--scale))", "font-size:calc(0px)",
+                        "font-size:0", "transform:scale(0)", "filter:opacity(0)")
+        for declaration in declarations:
+            for target in ('<main ', '<section data-math-field="motivation"', '<span class="katex-display"'):
+                with self.subTest(declaration=declaration, target=target):
+                    attribute = 'style="' + declaration + '"'
+                    self.html_change = lambda page: ('<div ' + attribute + '>' + page + '</div>'
+                        if target == '<main ' else page_with_attribute(page, target, attribute))
+                    _, err = self.retry(1)
+                    self.assertIn("visibility cannot be verified", err)
+                    self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"], "failed")
+        self.assertEqual(self.creation_count(), 1)
+
+    def test_stylesheet_custom_properties_cannot_hide_required_ancestors(self):
+        self.run_cli(self.argv())
+        for target in ('<main ', '<section data-math-field="motivation"', '<span class="katex-display"'):
+            with self.subTest(target=target):
+                self.html_change = lambda page: ('<head><style>:root{--alpha:0}'
+                    '.concealed{opacity:var(--alpha)}</style></head>' +
+                    page_with_attribute(page, target, 'class="concealed"'))
+                _, err = self.retry(1)
+                self.assertIn("visibility cannot be verified", err)
+
+    def test_unsupported_declarations_cannot_bypass_visibility_contract(self):
+        self.run_cli(self.argv())
+        for declaration in ("font:0px serif", "color:transparent", "width:var(--width)",
+                            "overflow:hidden", "-webkit-text-fill-color:transparent"):
+            for embedded in (False, True):
+                with self.subTest(declaration=declaration, embedded=embedded):
+                    self.html_change = lambda page: ('<style>main{' + declaration + '}</style>' + page
+                        if embedded else page_with_attribute(page, '<main ', 'style="' + declaration + '"'))
+                    _, err = self.retry(1)
+                    self.assertIn("visibility cannot be verified", err)
+
+    def test_inactive_styles_and_stylesheet_links_do_not_affect_verification(self):
+        self.run_cli(self.argv())
+        for tag in ("template", "noscript", "script", "textarea", "title"):
+            with self.subTest(tag=tag):
+                self.html_change = lambda page: ('<' + tag + '><style>main{opacity:0}</style>'
+                    '<link rel="stylesheet" href="/inactive.css"></' + tag + '>' + page)
+                self.retry()
+
+    def test_active_linked_stylesheets_require_offline_resolution(self):
+        self.run_cli(self.argv())
+        for href in ("/fake.css", "/_next/static/css/app.css", "https://example.org/katex.min.css"):
+            with self.subTest(href=href):
+                self.html_change = lambda page: ('<head><link rel="alternate StyleSheet" href="' + href +
+                    '"></head>' + page)
+                _, err = self.retry(1)
+                self.assertIn("linked stylesheet", err)
+                self.assertIn("visibility cannot be verified", err)
+
+    def test_resolved_literal_css_and_katex_layout_pass_offline_contract(self):
+        # Linked Next.js/Tailwind sheets need resolution. Names and URLs do not establish their contents.
+        self.html_change = lambda page: ('<head><link rel="preload" as="style" href="/unused.css">'
+            '<style>.flex{display:flex}.text-xl{font-size:1.25rem}.katex{opacity:1}</style></head>' +
+            page.replace('<main ', '<main class="flex text-xl" style="visibility:visible" ', 1).replace(
+                'aria-hidden="true">rendered', 'aria-hidden="true"><span class="base">'
+                '<span class="strut" style="height:1.2em;vertical-align:-0.25em"></span>'
+                '<span class="mord mathnormal" style="font-size:1.21em">x</span></span>'))
+        self.run_cli(self.argv())
+
+    def test_nested_fields_do_not_supply_text_to_empty_outer_fields(self):
+        argv = self.argv()
+        argv[argv.index("--statement") + 1] = "s" * 60
+
+        def nested(page):
+            start = page.index('<section data-math-field="statement">')
+            return (page[:start] + '<section data-math-field="statement">'
+                    '<section data-math-field="motivation"><section data-math-field="currentState">'
+                    '<section data-math-field="resolutionCriteria">Only the innermost field has text.'
+                    '</section></section></section></section></main>')
+
+        self.html_change = nested
+        _, err = self.run_cli(argv, 1)
+        for field in ("statement", "motivation", "currentState"):
+            self.assertIn(field + ": the nonempty submitted field has no visible content.", err)
+        self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"], "failed")
 
     def test_nonempty_fields_require_visible_content_inside_their_containers(self):
         self.run_cli(self.argv())
