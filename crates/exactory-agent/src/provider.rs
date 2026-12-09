@@ -1,17 +1,29 @@
 use std::fmt;
-use std::time::Duration;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use exactory_core::CLI_VERSION_STR;
+use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::http_guard::{DEFAULT_ERROR_BODY_MAX_CHARS, truncate_error_body};
 use exactory_core::secret::SecretString;
+use exactory_core::store::compute_canonical_digest;
 use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::debug;
 
+use crate::codex_declarations::{
+    CLAUDE_CLEAN_ENV_KEYS, CLAUDE_ISOLATION_FLAGS, CODEX_CLEAN_ENV_KEYS, CODEX_EXEC_CONTROLS,
+    CODEX_INPUT_CONTRACT, RolloutCheckInput, find_and_read_rollout, inspect_codex_rollout,
+};
 use crate::{AgentError, AgentResult};
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
@@ -89,6 +101,12 @@ pub struct ProviderTurn {
     pub stop_reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewTurn {
+    pub turn: ProviderTurn,
+    pub context_evidence: Option<Value>,
+}
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn provider_name(&self) -> &str;
@@ -99,6 +117,25 @@ pub trait ModelProvider: Send + Sync {
         messages: &[ChatMessage],
         tools: &[ToolSpec],
     ) -> AgentResult<ProviderTurn>;
+
+    async fn generate_isolated_review_turn(
+        &self,
+        system_prompt: &str,
+        user_packet: &str,
+        _excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
+        let turn = self
+            .generate_turn(
+                system_prompt,
+                &[ChatMessage::User(user_packet.to_string())],
+                &[],
+            )
+            .await?;
+        Ok(ReviewTurn {
+            turn,
+            context_evidence: None,
+        })
+    }
 }
 
 fn build_provider_http_client() -> AgentResult<Client> {
@@ -540,6 +577,7 @@ pub struct SubprocessCliProvider {
     kind: ProviderKind,
     binary: String,
     model: String,
+    codex_home_override: Option<PathBuf>,
 }
 
 impl SubprocessCliProvider {
@@ -549,6 +587,7 @@ impl SubprocessCliProvider {
             kind: ProviderKind::ClaudeCli,
             binary: "claude".into(),
             model,
+            codex_home_override: None,
         }
     }
 
@@ -558,8 +597,178 @@ impl SubprocessCliProvider {
             kind: ProviderKind::CodexCli,
             binary: "codex".into(),
             model,
+            codex_home_override: None,
         }
     }
+
+    #[must_use]
+    pub fn with_binary(mut self, binary: String) -> Self {
+        self.binary = binary;
+        self
+    }
+
+    #[must_use]
+    pub fn with_codex_home(mut self, codex_home: PathBuf) -> Self {
+        self.codex_home_override = Some(codex_home);
+        self
+    }
+}
+
+static CANARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn build_canary_nonce() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = CANARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let digest =
+        compute_sha256_hex(format!("canary:{}:{nanos}:{seq}", std::process::id()).as_bytes());
+    format!("EXCLUDED_PROJECT_{}", &digest[..16])
+}
+
+async fn run_subprocess_with_stdin(
+    binary: &str,
+    mut cmd: Command,
+    stdin_bytes: &[u8],
+) -> AgentResult<Output> {
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AgentError::Network(format!("failed to invoke {binary}: {e}")))?;
+    let mut stdin_opt = child.stdin.take();
+    let payload = stdin_bytes.to_vec();
+    let write_fut = async {
+        if let Some(mut stdin) = stdin_opt.take() {
+            if let Err(err) = stdin.write_all(&payload).await
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(AgentError::Network(format!("failed to write stdin: {err}")));
+            }
+            if let Err(err) = stdin.shutdown().await
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(AgentError::Network(format!("failed to close stdin: {err}")));
+            }
+        }
+        Ok(())
+    };
+    let wait_fut = async {
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| AgentError::Network(format!("failed to await {binary}: {e}")))
+    };
+    let (write_res, wait_res) =
+        tokio::time::timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS), async {
+            tokio::join!(write_fut, wait_fut)
+        })
+        .await
+        .map_err(|_| AgentError::Network(format!("{binary} subprocess timed out")))?;
+    let output = wait_res?;
+    if !output.status.success() {
+        let err_text = String::from_utf8_lossy(&output.stderr);
+        return Err(AgentError::ProviderHttp {
+            status: output.status.code().unwrap_or(1) as u16,
+            message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
+        });
+    }
+    write_res?;
+    Ok(output)
+}
+
+fn apply_clean_env(cmd: &mut Command, keys: &[&str]) {
+    cmd.env_clear();
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+struct ParsedCodexStdout {
+    thread_id: Option<String>,
+    messages: Vec<String>,
+    usage: Option<TokenUsage>,
+    usage_count: usize,
+    has_malformed_lines: bool,
+}
+
+fn parse_codex_jsonl_stdout(stdout: &str) -> ParsedCodexStdout {
+    let mut thread_ids = Vec::new();
+    let mut messages = Vec::new();
+    let mut usage = None;
+    let mut usage_count = 0usize;
+    let mut has_malformed_lines = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            has_malformed_lines = true;
+            continue;
+        };
+        if !event.is_object() {
+            has_malformed_lines = true;
+            continue;
+        }
+        match event.get("type").and_then(Value::as_str) {
+            Some("thread.started") => {
+                if let Some(id) = event.get("thread_id").and_then(Value::as_str) {
+                    thread_ids.push(id.to_string());
+                } else {
+                    has_malformed_lines = true;
+                }
+            }
+            Some("item.completed") => {
+                if event.pointer("/item/type").and_then(Value::as_str) == Some("agent_message") {
+                    if let Some(text) = event.pointer("/item/text").and_then(Value::as_str) {
+                        messages.push(text.to_string());
+                    } else {
+                        has_malformed_lines = true;
+                    }
+                }
+            }
+            Some("turn.completed") => {
+                if let Some(u) = event.get("usage").and_then(Value::as_object) {
+                    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    usage = Some(TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                    });
+                    usage_count += 1;
+                } else {
+                    has_malformed_lines = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let thread_id = if thread_ids.len() == 1 {
+        thread_ids.into_iter().next()
+    } else {
+        None
+    };
+    ParsedCodexStdout {
+        thread_id,
+        messages,
+        usage,
+        usage_count,
+        has_malformed_lines,
+    }
+}
+
+fn build_unavailable_context_evidence(excluded_controls: &[String], issue: &str) -> Value {
+    json!({
+        "input_contract": CODEX_INPUT_CONTRACT,
+        "input_verified": false,
+        "issues": [issue],
+        "excluded_controls": excluded_controls,
+    })
 }
 
 #[async_trait]
@@ -609,7 +818,6 @@ impl ModelProvider for SubprocessCliProvider {
             ProviderKind::ClaudeCli => {
                 cmd.args([
                     "-p",
-                    &transcript,
                     "--model",
                     &self.model,
                     "--output-format",
@@ -620,13 +828,7 @@ impl ModelProvider for SubprocessCliProvider {
                 ]);
             }
             ProviderKind::CodexCli => {
-                cmd.args([
-                    "exec",
-                    "--ignore-user-config",
-                    "--model",
-                    &self.model,
-                    &transcript,
-                ]);
+                cmd.args(["exec", "--ignore-user-config", "--model", &self.model, "-"]);
             }
             ProviderKind::OpenAi | ProviderKind::Anthropic => {
                 return Err(AgentError::NotConfigured(
@@ -634,19 +836,7 @@ impl ModelProvider for SubprocessCliProvider {
                 ));
             }
         }
-
-        let output = tokio::time::timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS), cmd.output())
-            .await
-            .map_err(|_| AgentError::Network(format!("{} subprocess timed out", self.binary)))?
-            .map_err(|e| AgentError::Network(format!("failed to invoke {}: {e}", self.binary)))?;
-
-        if !output.status.success() {
-            let err_text = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentError::ProviderHttp {
-                status: output.status.code().unwrap_or(1) as u16,
-                message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
-            });
-        }
+        let output = run_subprocess_with_stdin(&self.binary, cmd, transcript.as_bytes()).await?;
 
         Ok(ProviderTurn {
             text: String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -654,6 +844,173 @@ impl ModelProvider for SubprocessCliProvider {
             usage: None,
             stop_reason: "completed".into(),
         })
+    }
+
+    async fn generate_isolated_review_turn(
+        &self,
+        system_prompt: &str,
+        user_packet: &str,
+        excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
+        let work_dir = tempfile::Builder::new()
+            .prefix("review-context-")
+            .tempdir()
+            .map_err(|e| AgentError::Io(format!("failed to create review tempdir: {e}")))?;
+
+        match self.kind {
+            ProviderKind::CodexCli => {
+                let canary = build_canary_nonce();
+                fs::write(work_dir.path().join("AGENTS.md"), format!("{canary}\n")).map_err(
+                    |e| AgentError::Io(format!("failed to write canary AGENTS.md: {e}")),
+                )?;
+                let instructions_path = work_dir.path().join("review-instructions.txt");
+                fs::write(&instructions_path, system_prompt).map_err(|e| {
+                    AgentError::Io(format!("failed to write review instructions: {e}"))
+                })?;
+                let instructions_str = instructions_path.to_str().ok_or_else(|| {
+                    AgentError::InvalidResponse(
+                        "review instructions directory path is not valid UTF-8".into(),
+                    )
+                })?;
+                let instructions_json = serde_json::to_string(instructions_str)
+                    .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
+
+                let mut cmd = Command::new(&self.binary);
+                apply_clean_env(&mut cmd, CODEX_CLEAN_ENV_KEYS);
+                let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                let codex_home = if let Some(ref custom) = self.codex_home_override {
+                    cmd.env("CODEX_HOME", custom);
+                    Some(custom.clone())
+                } else if let Some(env_ch) = std::env::var_os("CODEX_HOME") {
+                    Some(PathBuf::from(env_ch))
+                } else {
+                    home_dir.as_ref().map(|h| h.join(".codex"))
+                };
+
+                cmd.current_dir(work_dir.path()).args([
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "--color",
+                    "never",
+                    "-s",
+                    "read-only",
+                    "-m",
+                    &self.model,
+                ]);
+                for control in CODEX_EXEC_CONTROLS {
+                    cmd.args(["-c", control]);
+                }
+                cmd.args([
+                    "-c",
+                    &format!("model_instructions_file={instructions_json}"),
+                    "-",
+                ]);
+                let output =
+                    run_subprocess_with_stdin(&self.binary, cmd, user_packet.as_bytes()).await?;
+
+                let stdout_text = String::from_utf8_lossy(&output.stdout);
+                let parsed = parse_codex_jsonl_stdout(&stdout_text);
+                let is_strictly_completed = !parsed.has_malformed_lines
+                    && parsed.messages.len() == 1
+                    && parsed.usage_count == 1;
+                let mut all_excluded = excluded_controls.to_vec();
+                all_excluded.push(canary);
+
+                let mut context_evidence = match (parsed.thread_id, codex_home) {
+                    (Some(thread_id), Some(ch_path)) => {
+                        match find_and_read_rollout(&thread_id, &ch_path) {
+                            Ok(events) => {
+                                let mut inspection = inspect_codex_rollout(&RolloutCheckInput {
+                                    events: &events,
+                                    expected_instructions: system_prompt,
+                                    expected_user_packet: user_packet,
+                                    expected_model: Some(&self.model),
+                                    thread_id: &thread_id,
+                                    workspace_dir: work_dir.path(),
+                                    home_dir: home_dir.as_deref(),
+                                    excluded_controls: &all_excluded,
+                                });
+                                let msg_values = Value::Array(
+                                    parsed.messages.iter().cloned().map(Value::String).collect(),
+                                );
+                                let expected_out_digest =
+                                    compute_canonical_digest(&msg_values).unwrap_or_default();
+                                if inspection.assistant_output_digest != expected_out_digest {
+                                    inspection.input_verified = false;
+                                    if !inspection
+                                        .issues
+                                        .iter()
+                                        .any(|i| i == "provider_output_mismatch")
+                                    {
+                                        inspection.issues.push("provider_output_mismatch".into());
+                                        inspection.issues.sort();
+                                    }
+                                }
+                                inspection.into_evidence_value()
+                            }
+                            Err(_) => build_unavailable_context_evidence(
+                                &all_excluded,
+                                "input_record_unavailable",
+                            ),
+                        }
+                    }
+                    _ => build_unavailable_context_evidence(
+                        &all_excluded,
+                        "input_record_unavailable",
+                    ),
+                };
+                if !is_strictly_completed && let Some(obj) = context_evidence.as_object_mut() {
+                    obj.insert("input_verified".into(), Value::Bool(false));
+                    let issues_val = obj
+                        .entry("issues")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = issues_val.as_array_mut()
+                        && !arr.iter().any(|v| v.as_str() == Some("incomplete_turn"))
+                    {
+                        arr.push(Value::String("incomplete_turn".into()));
+                    }
+                }
+
+                Ok(ReviewTurn {
+                    turn: ProviderTurn {
+                        text: parsed.messages.join("\n").trim().to_string(),
+                        tool_calls: Vec::new(),
+                        usage: parsed.usage,
+                        stop_reason: if is_strictly_completed {
+                            "completed".into()
+                        } else {
+                            "incomplete".into()
+                        },
+                    },
+                    context_evidence: Some(context_evidence),
+                })
+            }
+            ProviderKind::ClaudeCli => {
+                let transcript = format!("{system_prompt}\n\nUser:\n{user_packet}\n\n");
+                let mut cmd = Command::new(&self.binary);
+                apply_clean_env(&mut cmd, CLAUDE_CLEAN_ENV_KEYS);
+                cmd.current_dir(work_dir.path())
+                    .args(CLAUDE_ISOLATION_FLAGS)
+                    .args(["--model", &self.model]);
+                let output =
+                    run_subprocess_with_stdin(&self.binary, cmd, transcript.as_bytes()).await?;
+                Ok(ReviewTurn {
+                    turn: ProviderTurn {
+                        text: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        stop_reason: "completed".into(),
+                    },
+                    context_evidence: None,
+                })
+            }
+            ProviderKind::OpenAi | ProviderKind::Anthropic => Err(AgentError::NotConfigured(
+                "invalid subprocess provider kind".into(),
+            )),
+        }
     }
 }
 
