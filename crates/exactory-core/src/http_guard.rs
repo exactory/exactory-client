@@ -59,18 +59,19 @@ pub async fn send_same_origin_request(
             return Ok(response);
         }
 
+        let hop_number = hop + 1;
+        let current_origin = current_url.origin().ascii_serialization();
+
         if !is_read_method {
             return Err(CoreError::RefusedRedirect(format!(
-                "refused HTTP {} redirect on {} {}",
-                status.as_u16(),
-                method,
-                current_url.path()
+                "refused HTTP {} redirect at hop {hop_number} on {method} {current_origin}",
+                status.as_u16()
             )));
         }
 
         if hop == MAX_REDIRECT_HOPS_COUNT {
             return Err(CoreError::RefusedRedirect(format!(
-                "exceeded {MAX_REDIRECT_HOPS_COUNT} same-origin redirects"
+                "exceeded {MAX_REDIRECT_HOPS_COUNT} same-origin redirects at hop {hop_number} on {current_origin}"
             )));
         }
 
@@ -80,19 +81,20 @@ pub async fn send_same_origin_request(
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
                 CoreError::RefusedRedirect(format!(
-                    "HTTP {} redirect missing valid Location header",
+                    "HTTP {} redirect at hop {hop_number} on {current_origin} missing valid Location header",
                     status.as_u16()
                 ))
             })?;
 
         let next_url = current_url.join(location).map_err(|e| {
-            CoreError::RefusedRedirect(format!("invalid redirect target '{location}': {e}"))
+            CoreError::RefusedRedirect(format!(
+                "invalid redirect target at hop {hop_number} on {current_origin}: {e}"
+            ))
         })?;
 
         if !has_matching_origin(&origin, &next_url) {
             return Err(CoreError::RefusedRedirect(format!(
-                "refused cross-origin redirect from {} to {}",
-                origin.origin().ascii_serialization(),
+                "refused cross-origin redirect at hop {hop_number} from {current_origin} to {}",
                 next_url.origin().ascii_serialization()
             )));
         }
@@ -100,7 +102,10 @@ pub async fn send_same_origin_request(
         current_url = next_url;
     }
 
-    Err(CoreError::RefusedRedirect("redirect limit exceeded".into()))
+    Err(CoreError::RefusedRedirect(format!(
+        "redirect limit exceeded after {MAX_REDIRECT_HOPS_COUNT} hops on {}",
+        current_url.origin().ascii_serialization()
+    )))
 }
 
 #[must_use]

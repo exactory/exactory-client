@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::CLI_VERSION_STR;
 use crate::assets::compute_constitution_sha256;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
-    compute_sha256_hex, ensure_private_dir, read_regular_file, write_atomic_bytes,
+    compute_sha256_hex, ensure_private_dir, open_verified_regular_file, read_regular_file,
+    read_regular_file_capped, write_atomic_bytes,
 };
 use crate::lab::{RuntimeStamp, is_legacy_sqlite_workspace};
 use crate::validation::parse_strict_json;
@@ -20,9 +22,11 @@ use crate::validation::parse_strict_json;
 pub const STORE_SCHEMA_VERSION: u32 = 2;
 pub const MAX_INPUT_DEPTH: usize = 32;
 pub const MAX_STORED_DEPTH: usize = 100;
+pub const DEFAULT_CONTENTION_MAX_RETRIES: usize = 5;
+const VERIFY_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const STORE_FILE_REL: &str = ".exactory/store-v2.json";
 const STORE_LOCK_REL: &str = ".exactory/store-v2.lock";
-const OBJECTS_DIR_REL: &str = "research/sources/objects";
+pub(crate) const OBJECTS_DIR_REL: &str = "research/sources/objects";
 const SEALED_DIR_REL: &str = "research/sources/sealed";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -193,8 +197,7 @@ impl ArtifactStore {
     }
 
     pub fn verify_sealed(&self, artifact: &ArtifactRef) -> CoreResult<()> {
-        let _ = self.load_and_verify_bytes(artifact, SEALED_DIR_REL)?;
-        Ok(())
+        self.verify_stream(artifact, SEALED_DIR_REL)
     }
 
     pub fn verify_any(&self, artifact: &ArtifactRef) -> CoreResult<()> {
@@ -203,8 +206,7 @@ impl ArtifactStore {
         } else {
             OBJECTS_DIR_REL
         };
-        let _ = self.load_and_verify_bytes(artifact, prefix)?;
-        Ok(())
+        self.verify_stream(artifact, prefix)
     }
 
     fn store_blob(&self, bytes: &[u8], media_type: &str, dir_rel: &str) -> CoreResult<ArtifactRef> {
@@ -216,7 +218,11 @@ impl ArtifactStore {
         let rel_path = format!("{dir_rel}/{sha}");
 
         if target.exists() {
-            let existing = read_regular_file(&target)?;
+            let existing = read_regular_file_capped(&target, bytes.len() as u64).map_err(|_| {
+                CoreError::Validation(format!(
+                    "artifact_corrupt: existing object at {rel_path} failed digest check"
+                ))
+            })?;
             if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha {
                 return Err(CoreError::Validation(format!(
                     "artifact_corrupt: existing object at {rel_path} failed digest check"
@@ -238,11 +244,11 @@ impl ArtifactStore {
         })
     }
 
-    fn load_and_verify_bytes(
+    fn resolve_artifact_path(
         &self,
         artifact: &ArtifactRef,
         expected_dir: &str,
-    ) -> CoreResult<Vec<u8>> {
+    ) -> CoreResult<(String, PathBuf)> {
         validate_sha256_hex(&artifact.sha256)?;
         let expected_rel = format!("{expected_dir}/{}", artifact.sha256);
         if artifact.path != expected_rel {
@@ -252,9 +258,30 @@ impl ArtifactStore {
             )));
         }
         let abs = self.root.join(&expected_rel);
-        let bytes = read_regular_file(&abs).map_err(|_| {
-            CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
-        })?;
+        Ok((expected_rel, abs))
+    }
+
+    fn verify_stream(&self, artifact: &ArtifactRef, expected_dir: &str) -> CoreResult<()> {
+        let (expected_rel, abs) = self.resolve_artifact_path(artifact, expected_dir)?;
+        let (size_bytes, digest, _, _) =
+            stream_regular_file_sha256_and_prefix(&abs, Some(artifact.size))
+                .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+        if size_bytes != artifact.size || digest != artifact.sha256 {
+            return Err(CoreError::Validation(format!(
+                "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
+            )));
+        }
+        Ok(())
+    }
+
+    fn load_and_verify_bytes(
+        &self,
+        artifact: &ArtifactRef,
+        expected_dir: &str,
+    ) -> CoreResult<Vec<u8>> {
+        let (expected_rel, abs) = self.resolve_artifact_path(artifact, expected_dir)?;
+        let bytes = read_regular_file_capped(&abs, artifact.size)
+            .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
         if bytes.len() as u64 != artifact.size || compute_sha256_hex(&bytes) != artifact.sha256 {
             return Err(CoreError::Validation(format!(
                 "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
@@ -264,7 +291,65 @@ impl ArtifactStore {
     }
 }
 
-fn validate_media_type(media_type: &str) -> CoreResult<()> {
+fn map_artifact_read_error(err: CoreError, expected_rel: &str) -> CoreError {
+    match err {
+        CoreError::Io { .. } => {
+            CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
+        }
+        CoreError::Validation(msg) if msg.contains("bytes cap") => CoreError::Validation(format!(
+            "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
+        )),
+        other => other,
+    }
+}
+
+pub(crate) fn stream_regular_file_sha256_and_prefix(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> CoreResult<(u64, String, [u8; 12], usize)> {
+    let mut file = open_verified_regular_file(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; VERIFY_STREAM_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut prefix = [0u8; 12];
+    let mut prefix_len: usize = 0;
+    loop {
+        let read_count = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CoreError::format_io(path, err)),
+        };
+        let count_u64 = u64::try_from(read_count)
+            .map_err(|_| CoreError::Validation("file read size overflow".into()))?;
+        total_bytes = total_bytes
+            .checked_add(count_u64)
+            .ok_or_else(|| CoreError::Validation("file size overflow".into()))?;
+        if let Some(cap) = max_bytes
+            && total_bytes > cap
+        {
+            return Err(CoreError::Validation(format!(
+                "file {} exceeds {cap} bytes cap",
+                path.display()
+            )));
+        }
+        let slice = &buf[..read_count];
+        if prefix_len < prefix.len() {
+            let to_copy = (prefix.len() - prefix_len).min(slice.len());
+            prefix[prefix_len..prefix_len + to_copy].copy_from_slice(&slice[..to_copy]);
+            prefix_len += to_copy;
+        }
+        hasher.update(slice);
+    }
+    Ok((
+        total_bytes,
+        hex::encode(hasher.finalize()),
+        prefix,
+        prefix_len,
+    ))
+}
+
+pub(crate) fn validate_media_type(media_type: &str) -> CoreResult<()> {
     let base = media_type.split(';').next().unwrap_or("").trim();
     let Some((left, right)) = base.split_once('/') else {
         return Err(CoreError::Validation(format!(
@@ -384,6 +469,17 @@ impl ResearchStore {
             .map(|r| r.response.clone()))
     }
 
+    pub fn read_committed_request_checked(
+        &self,
+        request_id: &str,
+        operation: &str,
+        payload: &Value,
+    ) -> CoreResult<Option<Value>> {
+        validate_request_id(request_id)?;
+        let snapshot = self.load_snapshot()?;
+        resolve_checked_receipt(&snapshot, request_id, operation, payload)
+    }
+
     pub fn verify_integrity(&self) -> CoreResult<u64> {
         let snap = self.load_snapshot()?;
         Ok(snap.revision)
@@ -422,6 +518,49 @@ impl ResearchStore {
         self.mutate_inner(operation, payload, None, request_id, apply)
     }
 
+    pub fn mutate_with_revision<F>(
+        &self,
+        operation: &str,
+        payload: Value,
+        expected_revision: Option<u64>,
+        request_id: &str,
+        apply: F,
+    ) -> CoreResult<Value>
+    where
+        F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>,
+    {
+        self.mutate_inner(operation, payload, expected_revision, request_id, apply)
+    }
+
+    pub fn mutate_current_with_retry<F>(
+        &self,
+        operation: &str,
+        payload: Value,
+        request_id: &str,
+        max_retries: usize,
+        mut apply: F,
+    ) -> CoreResult<Value>
+    where
+        F: FnMut(&mut StoreTx, u64) -> CoreResult<Value>,
+    {
+        for _ in 0..=max_retries {
+            let current_revision = self.load_snapshot()?.revision;
+            match self.mutate_attempt(
+                operation,
+                payload.clone(),
+                Some(current_revision),
+                request_id,
+                &mut apply,
+            )? {
+                MutateAttempt::Committed(response) => return Ok(response),
+                MutateAttempt::StaleRevision { .. } => continue,
+            }
+        }
+        Err(CoreError::Validation(format!(
+            "contention_retry_exhausted: {operation} exceeded {max_retries} retries"
+        )))
+    }
+
     fn mutate_inner<F>(
         &self,
         operation: &str,
@@ -433,40 +572,44 @@ impl ResearchStore {
     where
         F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>,
     {
-        if request_id.trim().is_empty() {
-            return Err(CoreError::Validation("request_id must not be empty".into()));
+        match self.mutate_attempt(operation, payload, expected_revision, request_id, apply)? {
+            MutateAttempt::Committed(response) => Ok(response),
+            MutateAttempt::StaleRevision { expected, current } => {
+                Err(CoreError::Validation(format!(
+                    "stale_revision: expected revision {expected}, current revision is {current}"
+                )))
+            }
         }
+    }
+
+    fn mutate_attempt<F>(
+        &self,
+        operation: &str,
+        payload: Value,
+        expected_revision: Option<u64>,
+        request_id: &str,
+        apply: F,
+    ) -> CoreResult<MutateAttempt>
+    where
+        F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>,
+    {
+        validate_request_id(request_id)?;
         let _lock = self.acquire_lock()?;
         let mut snapshot = self.load_snapshot()?;
 
-        if let Some(existing_receipt) = snapshot.receipts.get(request_id) {
-            let matching_event = snapshot
-                .events
-                .iter()
-                .find(|ev| ev.request_id == request_id)
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "store integrity error: receipt '{request_id}' missing matching event"
-                    ))
-                })?;
-            let same_op = matching_event.operation == operation;
-            let same_payload =
-                encode_canonical_json(&matching_event.payload)? == encode_canonical_json(&payload)?;
-            if same_op && same_payload {
-                return Ok(existing_receipt.response.clone());
-            }
-            return Err(CoreError::Validation(format!(
-                "request_id_conflict: request_id '{request_id}' already committed with different operation or payload"
-            )));
+        if let Some(existing_response) =
+            resolve_checked_receipt(&snapshot, request_id, operation, &payload)?
+        {
+            return Ok(MutateAttempt::Committed(existing_response));
         }
 
         if let Some(expected) = expected_revision
             && snapshot.revision != expected
         {
-            return Err(CoreError::Validation(format!(
-                "stale_revision: expected revision {expected}, current revision is {}",
-                snapshot.revision
-            )));
+            return Ok(MutateAttempt::StaleRevision {
+                expected,
+                current: snapshot.revision,
+            });
         }
 
         check_json_depth(&payload, MAX_INPUT_DEPTH)?;
@@ -519,8 +662,49 @@ impl ResearchStore {
         snapshot.revision = next_revision;
 
         save_snapshot(&self.root.join(STORE_FILE_REL), &snapshot)?;
-        Ok(response)
+        Ok(MutateAttempt::Committed(response))
     }
+}
+
+enum MutateAttempt {
+    Committed(Value),
+    StaleRevision { expected: u64, current: u64 },
+}
+
+fn validate_request_id(request_id: &str) -> CoreResult<()> {
+    if request_id.trim().is_empty() {
+        return Err(CoreError::Validation("request_id must not be empty".into()));
+    }
+    Ok(())
+}
+
+fn resolve_checked_receipt(
+    snapshot: &StoreSnapshot,
+    request_id: &str,
+    operation: &str,
+    payload: &Value,
+) -> CoreResult<Option<Value>> {
+    let Some(existing_receipt) = snapshot.receipts.get(request_id) else {
+        return Ok(None);
+    };
+    let matching_event = snapshot
+        .events
+        .iter()
+        .find(|ev| ev.request_id == request_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "store integrity error: receipt '{request_id}' missing matching event"
+            ))
+        })?;
+    let same_op = matching_event.operation == operation;
+    let same_payload =
+        encode_canonical_json(&matching_event.payload)? == encode_canonical_json(payload)?;
+    if same_op && same_payload {
+        return Ok(Some(existing_receipt.response.clone()));
+    }
+    Err(CoreError::Validation(format!(
+        "request_id_conflict: '{request_id}' was already committed with a different operation or payload"
+    )))
 }
 
 fn save_snapshot(path: &Path, snapshot: &StoreSnapshot) -> CoreResult<()> {
@@ -746,4 +930,152 @@ pub fn find_research_workspace(start: &Path) -> CoreResult<PathBuf> {
 
 pub fn format_io_not_found_err(path: &Path) -> CoreError {
     CoreError::format_io(path, io::Error::new(io::ErrorKind::NotFound, "not found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn verifies_artifacts_via_streaming_and_detects_tampered_byte()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let artifacts = ArtifactStore::new(dir.path().to_path_buf());
+        let mut payload = vec![b'a'; VERIFY_STREAM_BUFFER_BYTES * 2 + 137];
+        payload[0] = b's';
+        payload[VERIFY_STREAM_BUFFER_BYTES] = b'm';
+
+        let pub_ref = artifacts.put_bytes(&payload, "application/octet-stream")?;
+        let sealed_ref = artifacts.put_sealed(&payload, "application/octet-stream")?;
+        artifacts.verify_any(&pub_ref)?;
+        artifacts.verify_sealed(&sealed_ref)?;
+        artifacts.verify_any(&sealed_ref)?;
+
+        let mut tampered = payload.clone();
+        tampered[VERIFY_STREAM_BUFFER_BYTES + 5] ^= 0xff;
+        let pub_abs = dir.path().join(&pub_ref.path);
+        let sealed_abs = dir.path().join(&sealed_ref.path);
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&pub_abs, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&sealed_abs, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::write(&pub_abs, &tampered)?;
+        fs::write(&sealed_abs, &tampered)?;
+
+        assert!(matches!(
+            artifacts.verify_any(&pub_ref),
+            Err(CoreError::Validation(msg)) if msg.starts_with("artifact_corrupt:")
+        ));
+        assert!(matches!(
+            artifacts.verify_sealed(&sealed_ref),
+            Err(CoreError::Validation(msg)) if msg.starts_with("artifact_corrupt:")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = dir.path().join("external.bin");
+            fs::write(&external, &payload)?;
+            fs::remove_file(&pub_abs)?;
+            symlink(&external, &pub_abs)?;
+            assert!(artifacts.verify_any(&pub_ref).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replays_receipt_after_revision_advance_and_rejects_stale_cas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let store = ResearchStore::open(dir.path(), true)?;
+
+        let first = store.mutate_with_revision(
+            "note.add",
+            json!({"id": "n1"}),
+            Some(0),
+            "req-1",
+            |tx, rev| {
+                assert_eq!(rev, 1);
+                tx.put_record("note", "n1", json!({"text": "one"}))?;
+                Ok(json!({"saved": "n1"}))
+            },
+        )?;
+        assert_eq!(first["revision"], 1);
+
+        let second = store.mutate_with_revision(
+            "note.add",
+            json!({"id": "n2"}),
+            Some(1),
+            "req-2",
+            |tx, rev| {
+                assert_eq!(rev, 2);
+                tx.put_record("note", "n2", json!({"text": "two"}))?;
+                Ok(json!({"saved": "n2"}))
+            },
+        )?;
+        assert_eq!(second["revision"], 2);
+
+        let replayed = store.mutate_with_revision(
+            "note.add",
+            json!({"id": "n1"}),
+            Some(0),
+            "req-1",
+            |_tx, _rev| {
+                Err(CoreError::Validation(
+                    "replay must not rerun closure".into(),
+                ))
+            },
+        )?;
+        assert_eq!(replayed, first);
+
+        let stale = store.mutate_with_revision(
+            "note.add",
+            json!({"id": "n3"}),
+            Some(1),
+            "req-3",
+            |_tx, _rev| Ok(json!({})),
+        );
+        assert!(matches!(
+            stale,
+            Err(CoreError::Validation(msg)) if msg.starts_with("stale_revision:")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn checks_committed_request_identity_and_rejects_conflicts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let store = ResearchStore::open(dir.path(), true)?;
+        assert!(
+            store
+                .read_committed_request_checked("missing", "item.put", &json!({}))?
+                .is_none()
+        );
+
+        let committed = store.mutate("item.put", json!({"b": 2, "a": 1}), 0, "req-1", |tx| {
+            tx.put_record("item", "i1", json!({"value": 1}))?;
+            Ok(json!({"id": "i1"}))
+        })?;
+        let replayed =
+            store.read_committed_request_checked("req-1", "item.put", &json!({"a": 1, "b": 2}))?;
+        assert_eq!(replayed, Some(committed));
+
+        let op_conflict =
+            store.read_committed_request_checked("req-1", "item.delete", &json!({"a": 1, "b": 2}));
+        assert!(matches!(
+            op_conflict,
+            Err(CoreError::Validation(msg)) if msg.starts_with("request_id_conflict:")
+        ));
+
+        let payload_conflict =
+            store.read_committed_request_checked("req-1", "item.put", &json!({"a": 1, "b": 3}));
+        assert!(matches!(
+            payload_conflict,
+            Err(CoreError::Validation(msg)) if msg.starts_with("request_id_conflict:")
+        ));
+        Ok(())
+    }
 }
