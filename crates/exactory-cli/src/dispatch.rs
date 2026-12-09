@@ -265,6 +265,7 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         Command::Cohort { action } => dispatch_cohort(ctx, action).await,
         Command::Derive { action } => dispatch_derive(&ctx.cwd, action),
         Command::Lab { action } => dispatch_lab(ctx, action).await,
+        Command::Plugin { action } => crate::run_sync_plugin_command(action),
         Command::Research { workspace, action } => dispatch_research(ctx, workspace, action).await,
         Command::Review { workspace, action } => dispatch_review(ctx, workspace, action).await,
         Command::Math {
@@ -1103,12 +1104,29 @@ async fn dispatch_research(
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
     match action {
         ResearchCommand::Init { .. } => Ok(EXIT_CODE_OK),
-        ResearchCommand::Status => {
-            print_json(&compute_workspace_status(&ws)?)?;
+        ResearchCommand::Status { summary } => {
+            let full = compute_workspace_status(&ws)?;
+            if summary {
+                print_json(&json!({
+                    "revision": full.get("revision").cloned().unwrap_or(Value::Null),
+                    "total_records": full.get("total_records").cloned().unwrap_or(Value::Null),
+                    "has_active_bundle": full.get("active_bundle").is_some_and(|v| !v.is_null()),
+                }))?;
+            } else {
+                print_json(&full)?;
+            }
             Ok(EXIT_CODE_OK)
         }
-        ResearchCommand::Next => {
-            print_json(&compute_next_action(&ws)?)?;
+        ResearchCommand::Next { summary } => {
+            let full = compute_next_action(&ws)?;
+            if summary {
+                print_json(&json!({
+                    "action": full.get("action").cloned().unwrap_or(Value::Null),
+                    "reason": full.get("reason").cloned().unwrap_or(Value::Null),
+                }))?;
+            } else {
+                print_json(&full)?;
+            }
             Ok(EXIT_CODE_OK)
         }
         ResearchCommand::Foundation { profile } => {
@@ -1139,10 +1157,12 @@ async fn dispatch_research(
             )
         }
         ResearchCommand::PopulationQuery {
-            terms,
+            mut terms,
+            extra_terms,
             limit,
             cursor,
         } => {
+            terms.extend(extra_terms);
             print_json(&query_population(&ws, &terms, limit, cursor)?)?;
             Ok(EXIT_CODE_OK)
         }
@@ -1881,6 +1901,7 @@ async fn dispatch_math(
             }
             Ok(EXIT_CODE_OK)
         }
+        MathCommand::SkillDir => crate::run_math_skill_dir(),
     }
 }
 
@@ -2361,6 +2382,7 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         | Command::Cohort { .. }
         | Command::Derive { .. }
         | Command::Lab { .. }
+        | Command::Plugin { .. }
         | Command::Research { .. }
         | Command::Review { .. }
         | Command::Math { .. }

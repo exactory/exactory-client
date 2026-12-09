@@ -290,23 +290,28 @@ pub enum Command {
         #[command(subcommand)]
         action: LabCommand,
     },
+    /// Manage shared Claude Code, Codex, and Antigravity plugin hooks and generated manifests
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
     /// Append-only v2 research store, literature, readings, gates, and claims
     Research {
-        #[arg(long)]
+        #[arg(long, global = true)]
         workspace: Option<PathBuf>,
         #[command(subcommand)]
         action: ResearchCommand,
     },
     /// Independent blind review engine (routes, probes, assignments, stops, adjudications)
     Review {
-        #[arg(long)]
+        #[arg(long, global = true)]
         workspace: Option<PathBuf>,
         #[command(subcommand)]
         action: ReviewCommand,
     },
     /// Native math-solver attack workspace harness and event-sourced objective controller
     Math {
-        #[arg(long, default_value = "attack")]
+        #[arg(long, global = true, default_value = "attack")]
         attack_root: PathBuf,
         #[command(subcommand)]
         action: MathCommand,
@@ -391,7 +396,7 @@ pub enum Command {
         /// Remote mathematical problem ID on exactory.ai
         problem_id: Option<String>,
         /// Local v2 research workspace path (for workspace subcommands)
-        #[arg(long)]
+        #[arg(long, global = true)]
         workspace: Option<PathBuf>,
         #[command(subcommand)]
         action: Option<ProblemCommand>,
@@ -819,9 +824,15 @@ pub enum ResearchCommand {
         dir: Option<PathBuf>,
     },
     /// Show revision, record counts, and active publication bundle
-    Status,
+    Status {
+        #[arg(long)]
+        summary: bool,
+    },
     /// Suggest the next mechanical step for the research workspace
-    Next,
+    Next {
+        #[arg(long)]
+        summary: bool,
+    },
     /// Compute literature foundation counts and readiness for a profile
     Foundation {
         #[arg(long, default_value = "research")]
@@ -835,6 +846,8 @@ pub enum ResearchCommand {
     PopulationQuery {
         #[arg(long = "term")]
         terms: Vec<String>,
+        #[arg(long = "terms", num_args = 1..)]
+        extra_terms: Vec<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
         #[arg(long)]
@@ -1014,7 +1027,7 @@ pub enum ReviewCommand {
     },
     /// Evaluate terminal or waiting series state for an assignment (exits 0, 3, or 4)
     Series {
-        #[arg(long)]
+        #[arg(long, alias = "assignment")]
         assignment_id: String,
         #[arg(long)]
         check: bool,
@@ -1426,6 +1439,106 @@ pub enum MathCommand {
         request_id: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Print the installed math-solver skill directory path
+    SkillDir,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PluginHostArg {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl PluginHostArg {
+    #[must_use]
+    pub const fn into_core(self) -> exactory_core::plugin::PluginHost {
+        match self {
+            Self::Claude => exactory_core::plugin::PluginHost::Claude,
+            Self::Codex => exactory_core::plugin::PluginHost::Codex,
+            Self::Antigravity => exactory_core::plugin::PluginHost::Antigravity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum HookEventArg {
+    PreToolUse,
+    PostToolUse,
+    SessionStart,
+    PreInvocation,
+    Stop,
+}
+
+impl HookEventArg {
+    #[must_use]
+    pub const fn into_core(self) -> exactory_core::plugin::HookEvent {
+        match self {
+            Self::PreToolUse => exactory_core::plugin::HookEvent::PreToolUse,
+            Self::PostToolUse => exactory_core::plugin::HookEvent::PostToolUse,
+            Self::SessionStart => exactory_core::plugin::HookEvent::SessionStart,
+            Self::PreInvocation => exactory_core::plugin::HookEvent::PreInvocation,
+            Self::Stop => exactory_core::plugin::HookEvent::Stop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum HookTargetArg {
+    GuardAttackFiles,
+    GuardExperimentExec,
+    EnforceDecisionLog,
+    EnforceUnitFlow,
+    CheckReferencesEdit,
+    RecordPaperAuthorship,
+    RecordAttackActivity,
+    SessionStart,
+    ResumeAttack,
+    FlushAdvisories,
+    ContinueAutopilot,
+    ContinueAttack,
+}
+
+impl HookTargetArg {
+    #[must_use]
+    pub const fn into_core(self) -> exactory_core::plugin::HookTarget {
+        match self {
+            Self::GuardAttackFiles => exactory_core::plugin::HookTarget::GuardAttackFiles,
+            Self::GuardExperimentExec => exactory_core::plugin::HookTarget::GuardExperimentExec,
+            Self::EnforceDecisionLog => exactory_core::plugin::HookTarget::EnforceDecisionLog,
+            Self::EnforceUnitFlow => exactory_core::plugin::HookTarget::EnforceUnitFlow,
+            Self::CheckReferencesEdit => exactory_core::plugin::HookTarget::CheckReferencesEdit,
+            Self::RecordPaperAuthorship => exactory_core::plugin::HookTarget::RecordPaperAuthorship,
+            Self::RecordAttackActivity => exactory_core::plugin::HookTarget::RecordAttackActivity,
+            Self::SessionStart => exactory_core::plugin::HookTarget::SessionStart,
+            Self::ResumeAttack => exactory_core::plugin::HookTarget::ResumeAttack,
+            Self::FlushAdvisories => exactory_core::plugin::HookTarget::FlushAdvisories,
+            Self::ContinueAutopilot => exactory_core::plugin::HookTarget::ContinueAutopilot,
+            Self::ContinueAttack => exactory_core::plugin::HookTarget::ContinueAttack,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginCommand {
+    /// Handle one lifecycle hook payload from Claude Code, Codex, or Antigravity on stdin
+    Hook {
+        #[arg(long, value_enum)]
+        host: PluginHostArg,
+        #[arg(long, value_enum)]
+        event: HookEventArg,
+        #[arg(long)]
+        plugin_root: Option<PathBuf>,
+        #[arg(value_enum)]
+        target: HookTargetArg,
+    },
+    /// Generate or verify host hook manifests and Codex skill wrappers
+    Generate {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
         #[arg(long)]
         check: bool,
     },

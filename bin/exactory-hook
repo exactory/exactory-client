@@ -1,0 +1,65 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 3 ]; then
+  printf '%s\n' 'Usage: exactory-hook <host> <event> <target>' >&2
+  exit 2
+fi
+
+HOST="$1"
+EVENT="$2"
+TARGET="$3"
+
+SCRIPT_PATH="$0"
+LINK_HOPS=0
+while :; do
+  case "$SCRIPT_PATH" in
+    -*) SCRIPT_PATH="./$SCRIPT_PATH" ;;
+  esac
+  [ -L "$SCRIPT_PATH" ] || break
+  LINK_HOPS=$((LINK_HOPS + 1))
+  if [ "$LINK_HOPS" -gt 40 ]; then
+    printf '%s\n' '[exactory] Too many symbolic links while resolving hook wrapper path.' >&2
+    exit 2
+  fi
+  SCRIPT_LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
+  LINK_TARGET=$(readlink "$SCRIPT_PATH")
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH="$LINK_TARGET" ;;
+    *) SCRIPT_PATH="${SCRIPT_LINK_DIR%/}/$LINK_TARGET" ;;
+  esac
+done
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
+PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+RESOLVE_STATUS=1
+if [ -f "$SCRIPT_DIR/_resolve_exactory.sh" ] && [ -r "$SCRIPT_DIR/_resolve_exactory.sh" ]; then
+  set +e
+  . "$SCRIPT_DIR/_resolve_exactory.sh"
+  RESOLVE_STATUS=$?
+  set -e
+fi
+
+if [ "$RESOLVE_STATUS" -eq 0 ] && [ -n "${EXACTORY_RESOLVED_BIN:-}" ]; then
+  exec env -u EXACTORY_INVOKED_AS EXACTORY_PLUGIN_ROOT="$PLUGIN_ROOT" "$EXACTORY_RESOLVED_BIN" plugin hook --host "$HOST" --event "$EVENT" --plugin-root "$PLUGIN_ROOT" "$TARGET"
+fi
+
+MISSING_MSG="[exactory] Native exactory binary not found. Install it with scripts/install.sh inside the plugin directory, build with cargo build --release --bin exactory, or set EXACTORY_BIN."
+printf '%s\n' "$MISSING_MSG" >&2
+
+if [ "$HOST" = "antigravity" ]; then
+  if [ "$EVENT" = "pre-tool-use" ]; then
+    printf '%s\n' '{"decision": "deny", "reason": "[exactory] Native exactory binary not found. Install it with scripts/install.sh inside the plugin directory, build with cargo build --release --bin exactory, or set EXACTORY_BIN. On Antigravity, the user runs `agy plugin disable exactory`."}'
+  else
+    printf '%s\n' '{}'
+  fi
+  exit 0
+fi
+
+case "$EVENT" in
+  pre-tool-use) exit 2 ;;
+  post-tool-use|session-start|pre-invocation) exit 1 ;;
+  stop) exit 0 ;;
+  *) exit 2 ;;
+esac
