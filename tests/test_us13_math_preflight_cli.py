@@ -33,6 +33,21 @@ CORRECTED = HISTORICAL.replace(r"\big\llbracket", r"\llbracket").replace(r"\big\
 # Unmodified KaTeX 0.18.4 output captured with node -e in apps/web.
 # Options from apps/web/src/app/math-text.tsx: displayMode, throwOnError: false, maxSize: 10.
 # Keep both modes as literal fixtures so these tests need no Node or KaTeX installation.
+# Exact inline (tag, class, property, unit) inventory inside katex-html in all 20 fixtures:
+# (span, "", margin-left, em), (span, "", margin-right, em), (span, "", top, em)
+# (span, arraycolsep, width, em), (span, frac-line, border-bottom-width, em)
+# (span, hide-tail, height, em), (span, hide-tail, min-width, em)
+# (span, katex-strut, height, em), (span, katex-strut, vertical-align, em)
+# (span, "mclose delimcenter", top, em), (span, "mopen delimcenter", top, em)
+# (span, "mop op-symbol small-op", position, none), with the literal value relative
+# (span, "mop op-symbol small-op", top, em), (span, mord, padding-left, em)
+# (span, "mord mathnormal", margin-right, em), (span, "mord mathnormal mtight", margin-right, em)
+# (span, mspace, margin-right, em), (span, pstrut, height, em)
+# (span, svg-align, top, em), (span, vlist, height, em)
+# Classless styled spans and svg-align spans are direct children of .vlist.
+# Operator and delimiter top values are always 0em. No inline SVG styles occur.
+# Radical SVG attributes are width="400em" and height="1.08em".
+# The largest absolute ancestor sum of top values is 5.55em.
 KATEX_0184_HTML = {
     ('x', False): (
         '<span class="katex"><span class="katex-mathml"><math '
@@ -1131,7 +1146,7 @@ class TestMathPreflightCli(unittest.TestCase):
             '<style>.flex{display:flex}.text-xl{font-size:1.25rem}.katex{opacity:1}</style></head>' +
             page.replace('<main ', '<main class="flex text-xl" style="visibility:visible;position:static" ', 1).replace(
                 'aria-hidden="true">rendered', 'aria-hidden="true"><span class="base">'
-                '<span class="strut" style="height:1.2em;vertical-align:-0.25em"></span>'
+                '<span class="katex-strut" style="height:1.2em;vertical-align:-0.25em"></span>'
                 '<span class="mord mathnormal" style="font-size:1.21em">x</span></span>'))
         self.run_cli(self.argv())
 
@@ -1375,7 +1390,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
                     changed = page_with_attribute(page, target, 'style="' + declaration + '"')
                     self.assert_css_rejected(changed, receipt)
 
-    def test_bounded_inline_geometry_is_only_allowed_inside_katex_html(self):
+    def test_geometry_on_unrecognized_katex_classes_is_rejected(self):
         page, receipt = self.page_for("x^2")
         self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
         declarations = ("height:1em", "min-width:1em", "width:50%", "top:-1em", "vertical-align:-1px",
@@ -1384,11 +1399,73 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
         for declaration in declarations:
             with self.subTest(declaration=declaration):
                 changed = page_with_attribute(page, '<span class="msupsub"', 'style="' + declaration + '"')
-                self.assertEqual(self.cli._check_math_page(changed, PUBLIC_ID, receipt), [])
+                self.assert_css_rejected(changed, receipt)
                 # The presentation root itself and its MathML sibling never receive the exception.
                 for target in ('<span class="katex-html"', '<span class="katex-mathml"'):
                     self.assert_css_rejected(page_with_attribute(page, target, 'style="' + declaration + '"'), receipt)
                 self.assert_css_rejected('<style>.msupsub{' + declaration + '}</style>' + page, receipt)
+
+    def test_nested_inline_offsets_cannot_hide_real_katex_glyphs(self):
+        page, receipt = self.page_for()
+        for declaration in ("position:relative;top:-100px", "top:-2em"):
+            with self.subTest(declaration=declaration):
+                changed = page.replace('<span class="mord mathnormal">x</span>',
+                    ('<span style="' + declaration + '">') * 20 +
+                    '<span class="mord mathnormal">x</span>' + '</span>' * 20)
+                self.assert_css_rejected(changed, receipt)
+
+    def test_vlist_row_offsets_are_bounded_across_ancestors_and_reset_for_siblings(self):
+        page, receipt = self.page_for()
+        glyph = '<span class="mord mathnormal">x</span>'
+        for offset in ("-2em", "2em"):
+            with self.subTest(offset=offset):
+                row = '<span class="vlist"><span style="top:' + offset + '">'
+                nested = page.replace(glyph, row * 20 + glyph + '</span></span>' * 20)
+                self.assert_css_rejected(nested, receipt)
+                siblings = page.replace(glyph, (row + glyph + '</span></span>') * 20)
+                self.assertEqual(self.cli._check_math_page(siblings, PUBLIC_ID, receipt), [])
+
+    def test_inline_geometry_requires_the_em_unit_and_direct_vlist_rows(self):
+        page, receipt = self.page_for("x^2")
+        for declaration in ("top:-2em", "top:-2px", "top:-2%", "left:-2px", "right:2px",
+                            "bottom:2px", "position:relative", "position:static"):
+            for tag, classes in (("span", ""), ("span", "svg-align"), ("b", "svg-align"),
+                                 ("span", "mord mathnormal")):
+                with self.subTest(declaration=declaration, tag=tag, classes=classes):
+                    changed = page.replace('<span class="mord mathnormal">x</span>',
+                        '<' + tag + ' class="' + classes + '" style="' + declaration + '">x</' + tag + '>')
+                    self.assert_css_rejected(changed, receipt)
+        for value in ("-2px", "-2%"):
+            with self.subTest(row_top=value):
+                self.assert_css_rejected(page.replace('top:-3.113em', 'top:' + value), receipt)
+
+    def test_operator_and_delimiter_positioning_exceptions_only_allow_zero_top(self):
+        for tex in (r"\sum_{k=1}^{n} \sqrt{a_k}", r"\binom{n}{k}"):
+            page, receipt = self.page_for(tex, False)
+            for value in ("1em", "-1em", "0px"):
+                with self.subTest(tex=tex, top=value):
+                    self.assert_css_rejected(page.replace('top:0em', 'top:' + value), receipt)
+
+    def test_horizontal_katex_geometry_is_bounded_across_ancestors(self):
+        page, receipt = self.page_for()
+        glyph = '<span class="mord mathnormal">x</span>'
+        for classes, declaration in (("mord", "padding-left:2em"),
+                                     ("mord mathnormal", "margin-right:2em"),
+                                     ("mord mathnormal", "margin-right:-2em")):
+            with self.subTest(classes=classes, declaration=declaration):
+                wrapper = '<span class="' + classes + '" style="' + declaration + '">'
+                self.assert_css_rejected(page.replace(glyph, wrapper * 20 + glyph + '</span>' * 20), receipt)
+
+    def test_real_radical_svg_requires_positive_inline_and_attribute_dimensions(self):
+        page, receipt = self.page_for(r"\sum_{k=1}^{n} \sqrt{a_k}")
+        for declaration in ("width:0px;height:0px", "width:0", "height:0", "width:0px", "height:0em"):
+            with self.subTest(style=declaration):
+                self.assert_css_rejected(page.replace('<svg ', '<svg style="' + declaration + '" ', 1), receipt)
+        for name, original in (("width", "400em"), ("height", "1.08em")):
+            for value in ("0", "0px", "0em", "-1em", "NaN", "1e999em"):
+                with self.subTest(attribute=name, value=value):
+                    self.assert_css_rejected(page.replace(name + '="' + original + '"',
+                                                         name + '="' + value + '"'), receipt)
 
     def test_content_cannot_claim_a_strut_opacity_exception(self):
         page, receipt = self.page_for()

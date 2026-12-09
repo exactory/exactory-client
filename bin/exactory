@@ -1155,13 +1155,14 @@ def _math_css_hides(style: str) -> bool:
                      r"\s*(?:!important\s*)?(?:[;}]|$)", style, re.IGNORECASE) is not None
 
 
-def _math_css_unverifiable(style: str, *, katex_layout: bool = False, katex_strut: bool = False) -> bool:
+def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool = False) -> bool:
     """Offline CSS contract: visibility declarations must have supported, visible literal values.
 
     There is no computed cascade, variable substitution, function evaluation or animation here.
     Offsets, constrained dimensions, paint, clipping and compositing require browser resolution.
-    Strict descendants of katex-html may use KaTeX's inline geometry with finite numeric literals
-    bounded to maxSize em, 100px or 100%. Required containers and all their ancestors stay strict.
+    Strict descendants of katex-html may use the span classes and em properties observed in the
+    KaTeX 0.18.4 fixtures, bounded to maxSize per declaration and 25em per ancestor offset sum.
+    Nonzero top requires a direct vlist row. Required containers and their ancestors stay strict.
     Empty inline struts additionally constrain vertical alignment to their own positive height.
     Neither layout exception applies to embedded rules, paint, clipping or compositing.
     Other properties need an explicit literal contract below. Unknown properties, escapes and
@@ -1186,7 +1187,21 @@ def _math_css_unverifiable(style: str, *, katex_layout: bool = False, katex_stru
     geometry = {"height", "min-width", "width", "top", "vertical-align", "margin-top", "margin-right",
                 "margin-left", "margin-bottom", "padding-left", "border-bottom-width"}
     signed_geometry = {"top", "vertical-align", "margin-top", "margin-right", "margin-left", "margin-bottom"}
-    geometry_limits = {"em": _MATH_RENDERER["options"]["maxSize"], "px": 100, "%": 100}
+    # Exact class sets matter: arbitrary descendants do not inherit a geometry exception.
+    katex_geometry = {
+        (): {"top", "margin-left", "margin-right"},
+        ("arraycolsep",): {"width"}, ("frac-line",): {"border-bottom-width"},
+        ("hide-tail",): {"height", "min-width"},
+        ("delimcenter", "mclose"): {"top"}, ("delimcenter", "mopen"): {"top"},
+        ("mop", "op-symbol", "small-op"): {"position", "top"},
+        ("mord",): {"padding-left"}, ("mathnormal", "mord"): {"margin-right"},
+        ("mathnormal", "mord", "mtight"): {"margin-right"},
+        ("mspace",): {"margin-right"}, ("pstrut",): {"height"},
+        ("svg-align",): {"top"}, ("vlist",): {"height"},
+    }
+    classes = tuple(sorted((katex_layout.attributes.get("class") or "").split())) if katex_layout else ()
+    allowed_geometry = (katex_geometry.get(classes, set())
+                        if katex_layout and katex_layout.tag == "span" else set())
     layout_seen = set()
     strut_layout = {}
     for declaration in style.split(";"):
@@ -1217,16 +1232,26 @@ def _math_css_unverifiable(style: str, *, katex_layout: bool = False, katex_stru
             if not -_MATH_RENDERER["options"]["maxSize"] <= size <= _MATH_RENDERER["options"]["maxSize"]:
                 return True
             strut_layout[name] = size
-        elif katex_layout and name in geometry:
-            match = re.fullmatch(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(em|px|%)", value)
+        elif katex_layout and (name in geometry or name == "position"):
+            if name not in allowed_geometry:
+                return True
+            if classes in ((), ("svg-align",)) and (katex_layout.parent is None
+                    or katex_layout.parent.tag != "span"
+                    or (katex_layout.parent.attributes.get("class") or "").split() != ["vlist"]):
+                return True
+            if name == "position":
+                if value != "relative":
+                    return True
+                continue
+            match = re.fullmatch(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em", value)
             if match is None or name in layout_seen:
                 return True
-            size, limit = float(match.group(1)), geometry_limits[match.group(2)]
+            size, limit = float(match.group(1)), _MATH_RENDERER["options"]["maxSize"]
             if not (-limit if name in signed_geometry else 0) <= size <= limit:
                 return True
+            if name == "top" and classes not in ((), ("svg-align",)) and size != 0:
+                return True
             layout_seen.add(name)
-        elif katex_layout and name == "position" and value == "relative":
-            continue
         elif name == "font-weight":
             if value not in ("normal", "bold", "bolder", "lighter") and not re.fullmatch(r"[1-9][0-9]{0,2}", value):
                 return True
@@ -1235,6 +1260,22 @@ def _math_css_unverifiable(style: str, *, katex_layout: bool = False, katex_stru
     if strut_layout:
         height = strut_layout.get("height", 0)
         return not (height > 0 and -height <= strut_layout.get("vertical-align", 0) <= 0)
+    if katex_layout:
+        vertical, horizontal, inside = 0.0, 0.0, False
+        for ancestor in reversed(list(katex_layout.ancestors())):
+            inside = inside or ancestor.has_class("katex-html")
+            if not inside:
+                continue
+            ancestor_style = re.sub(r"/\*.*?\*/", "", ancestor.attributes.get("style") or "", flags=re.DOTALL)
+            for match in re.finditer(r"(?:^|;)\s*(top|margin-left|margin-right|padding-left)\s*:\s*"
+                                     r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em\s*"
+                                     r"(?:!important\s*)?(?=;|$)", ancestor_style, re.IGNORECASE):
+                if match.group(1).lower() == "top":
+                    vertical += float(match.group(2))
+                else:
+                    horizontal += float(match.group(2))
+            if abs(vertical) > 25 or abs(horizontal) > 25:
+                return True
     return False
 
 
@@ -1369,11 +1410,16 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
     layout_nodes = {node for node in evidence if node not in strict_ancestors
                     and node.parent is not None
                     and any(ancestor.has_class("katex-html") for ancestor in node.parent.ancestors())}
-    struts = {node for node in layout_nodes if node.has_class("strut") or node.has_class("katex-strut")}
-    if (any(node.children for node in struts)
+    struts = {node for node in layout_nodes if node.tag == "span"
+              and (node.attributes.get("class") or "").split() == ["katex-strut"]}
+    svg_sizes = [re.fullmatch(r"([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em",
+                              (node.attributes.get(name) or "").strip())
+                 for node in layout_nodes if node.tag == "svg" for name in ("width", "height")]
+    if (any(size is None or not 0 < float(size.group(1)) < float("inf") for size in svg_sizes)
+            or any(node.children for node in struts)
             or any(node.tag == "style" and _math_stylesheet_unverifiable(node.text()) for node in active)
             or any(_math_css_unverifiable(node.attributes.get("style") or "",
-                                         katex_layout=node in layout_nodes and node not in struts,
+                                         katex_layout=node if node in layout_nodes else None,
                                          katex_strut=node in struts)
                 for node in evidence)):
         errors.append("The public page has unsupported or hiding CSS; visibility cannot be verified. "
