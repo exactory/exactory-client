@@ -10,9 +10,9 @@ use exactory_core::acquisition::{
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::openness::{GAP_BASIS_PROTOCOL, validate_gap_basis_entries};
 use exactory_core::problem::{
-    check_problem_citations, init_problem_workspace, record_problem_candidate,
-    record_problem_citation_metadata, record_problem_slate, resolve_export_citation_bindings,
-    verify_problem_export_dir,
+    check_problem_citations, compute_statement_digest, init_problem_workspace,
+    record_problem_candidate, record_problem_citation_metadata, record_problem_slate,
+    resolve_export_citation_bindings, verify_problem_export_dir,
 };
 use exactory_core::research::{
     compute_next_action, compute_workspace_status, record_literature_search,
@@ -150,9 +150,20 @@ fn capacity_probes_isolate_from_ordinary_state_but_propagate_contamination()
     cap_bad["capacity"] = json!({"input_tokens": 16_000});
     record_route_probe(dir.path(), cap_bad, current_rev(dir.path())?, "req-p5")?;
     let snap = ResearchStore::open(dir.path(), false)?.load_snapshot()?;
-    assert_eq!(
-        assess_route_state(&snap, "route-api")?["context_status"],
-        "contaminated"
+    let contaminated_state = assess_route_state(&snap, "route-api")?;
+    assert_eq!(contaminated_state["context_status"], "contaminated");
+    assert!(contaminated_state["verified_capacity_tokens"].is_null());
+
+    // Caller-supplied capacity.verified_input_tokens is rejected.
+    let mut cap_spoof = base_probe(
+        "probe-cap-spoof",
+        "route-api",
+        "completed",
+        "ALLOW-1 EVID-1",
+    );
+    cap_spoof["capacity"] = json!({"input_tokens": 1, "verified_input_tokens": 999_999});
+    assert!(
+        record_route_probe(dir.path(), cap_spoof, current_rev(dir.path())?, "req-spoof").is_err()
     );
 
     let feasible = compute_capacity_stop_plan(100_000, 10_000, 5_000, Some(200_000), Some(48_000));
@@ -309,6 +320,13 @@ fn validates_fulltext_options_search_caps_and_gap_basis() -> Result<(), Box<dyn 
     let dry = validate_fulltext_import(&txt_path, "text/plain")?;
     assert_eq!(dry["valid"], true);
     assert!(validate_fulltext_import(&txt_path, "text/html").is_err());
+    assert!(validate_fulltext_import(&txt_path, "application/pdf").is_err());
+    let html_disguised = dir.path().join("fake.txt");
+    fs::write(
+        &html_disguised,
+        "<!doctype html><html><body>oops</body></html>",
+    )?;
+    assert!(validate_fulltext_import(&html_disguised, "text/plain").is_err());
 
     let origin = FulltextOrigin {
         saved_by: "author-name".into(),
@@ -446,6 +464,11 @@ fn validates_fulltext_options_search_caps_and_gap_basis() -> Result<(), Box<dyn 
             .unwrap_or("")
             .contains("gaps[0].basis[0]")
     );
+    let unknown_unit_gaps = vec![json!({
+        "formulation": "No lower bound covers k >= 4.",
+        "basis": [{"unit": "undelivered-unit", "text": "anything"}],
+    })];
+    assert!(validate_gap_basis_entries(&unknown_unit_gaps, &units).is_err());
     Ok(())
 }
 
@@ -544,6 +567,8 @@ fn enforces_v6_candidate_fields_strict_slate_arrays_citations_and_export_verify(
         })],
     )?;
     assert!(serde_json::to_string(&checked)?.contains("verified_by_record"));
+    let bare_doi = check_problem_citations(dir.path(), &[json!({"work_id": "doi:"})])?;
+    assert!(!serde_json::to_string(&bare_doi)?.contains("verified_by_record"));
 
     // Export citation bindings keep exact acquired identifier without unrelated DOI substitution.
     store.mutate(
@@ -570,7 +595,7 @@ fn enforces_v6_candidate_fields_strict_slate_arrays_citations_and_export_verify(
     assert_eq!(bindings.len(), 1);
     assert!(!serde_json::to_string(&bindings[0])?.contains("10.9999/other"));
 
-    // Verify export directory tamper and stray-file rejection.
+    // Verify export directory required files, forged empty manifest, tamper, and stray-file rejection.
     let export_dir = dir
         .path()
         .join("final")
@@ -578,14 +603,42 @@ fn enforces_v6_candidate_fields_strict_slate_arrays_citations_and_export_verify(
         .join("exports")
         .join("exp-1");
     fs::create_dir_all(&export_dir)?;
-    let stmt_bytes = b"Statement text";
-    fs::write(export_dir.join("statement.txt"), stmt_bytes)?;
-    let stmt_digest = compute_sha256_hex(stmt_bytes);
+    let stmt_val = json!({
+        "id": "st-1",
+        "statement": "Statement text",
+        "resolution_criteria": "Proof or counterexample.",
+    });
+    let stmt_bytes = serde_json::to_vec(&stmt_val)?;
+    let readiness_bytes = br#"{"ready":true}"#;
+    let value_bytes = br#"{"accounts_version":2}"#;
+    let stmt_digest = compute_statement_digest(&stmt_val)?;
+
+    // Empty forged manifest without required files is rejected.
     fs::write(
         export_dir.join("manifest.json"),
         serde_json::to_vec(&json!({
+            "export_kind": "problem",
             "statement_digest": stmt_digest,
-            "files": {"statement.txt": stmt_digest},
+            "files": {},
+        }))?,
+    )?;
+    assert!(
+        verify_problem_export_dir(dir.path(), &export_dir, Some(&stmt_digest), None, true).is_err()
+    );
+
+    fs::write(export_dir.join("statement.json"), &stmt_bytes)?;
+    fs::write(export_dir.join("readiness.json"), readiness_bytes)?;
+    fs::write(export_dir.join("value.json"), value_bytes)?;
+    fs::write(
+        export_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "export_kind": "problem",
+            "statement_digest": stmt_digest,
+            "files": {
+                "statement.json": compute_sha256_hex(&stmt_bytes),
+                "readiness.json": compute_sha256_hex(readiness_bytes),
+                "value.json": compute_sha256_hex(value_bytes),
+            },
         }))?,
     )?;
     verify_problem_export_dir(dir.path(), &export_dir, Some(&stmt_digest), None, true)?;
@@ -594,7 +647,7 @@ fn enforces_v6_candidate_fields_strict_slate_arrays_citations_and_export_verify(
         verify_problem_export_dir(dir.path(), &export_dir, Some(&stmt_digest), None, true).is_err()
     );
     fs::remove_file(export_dir.join("stray.txt"))?;
-    fs::write(export_dir.join("statement.txt"), b"tampered")?;
+    fs::write(export_dir.join("statement.json"), b"{\"tampered\":true}")?;
     assert!(
         verify_problem_export_dir(dir.path(), &export_dir, Some(&stmt_digest), None, true).is_err()
     );

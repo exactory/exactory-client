@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -6,14 +7,15 @@ use serde_json::{Map, Value, json};
 
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::{read_regular_file, write_atomic_bytes};
+use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use crate::problem::{
     PROBLEM_CHECKS, assess_rubric_grades, assess_rubric_potential, compute_candidate_set_digest,
-    find_current_candidates, find_current_statement,
+    find_current_candidates, find_current_statement, find_current_statement_in_tx,
 };
 use crate::store::{
-    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, StoreTx, compute_canonical_digest,
-    encode_canonical_json, validate_sha256_hex,
+    ArtifactRef, ArtifactStore, OBJECTS_DIR_REL, ResearchStore, StoreSnapshot, StoreTx,
+    compute_canonical_digest, encode_canonical_json, stream_regular_file_sha256_and_prefix,
+    validate_sha256_hex,
 };
 
 pub const REVIEW_PROTOCOL: &str = "exactory-independent-review-v1";
@@ -402,7 +404,10 @@ pub fn register_review_route(
 fn is_context_evidence_verified(record: &Value, route_adapter: Option<&str>) -> bool {
     match record.get("context_evidence") {
         Some(evidence) => evidence.get("input_verified") == Some(&Value::Bool(true)),
-        None => route_adapter != Some("codex_cli_v1"),
+        None => !matches!(
+            route_adapter,
+            Some("codex_cli_v1" | "codex_cli_framed_v1" | "codex_cli_visual_v1")
+        ),
     }
 }
 
@@ -483,9 +488,8 @@ pub fn is_capacity_probe(probe: &Value) -> bool {
 
 fn extract_capacity_tokens(probe: &Value) -> Option<u64> {
     let cap = probe.get("capacity")?.as_object()?;
-    cap.get("verified_input_tokens")
+    cap.get("input_tokens")
         .and_then(Value::as_u64)
-        .or_else(|| cap.get("input_tokens").and_then(Value::as_u64))
         .filter(|tokens| *tokens > 0)
 }
 
@@ -550,9 +554,9 @@ pub fn adapter_max_media_bytes(adapter: &str) -> Option<u64> {
 
 fn has_valid_media_magic(media_type: &str, bytes: &[u8]) -> bool {
     match normalize_media_base(media_type).as_str() {
-        "image/png" => bytes.starts_with(b"\x89PNG"),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "image/gif" => bytes.starts_with(b"GIF8"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
         "application/pdf" => bytes.starts_with(b"%PDF-"),
         _ => false,
@@ -597,6 +601,21 @@ fn classify_required_display(
             effective_media,
         );
     }
+    if validate_sha256_hex(&aref.sha256).is_err() {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    }
+    let expected_rel = format!("{OBJECTS_DIR_REL}/{}", aref.sha256);
+    if aref.path != expected_rel {
+        return (
+            "invalid_bytes",
+            "display artifact path must reside under objects store",
+            effective_media,
+        );
+    }
     if let Some(limit) = max_bytes
         && aref.size > limit
     {
@@ -606,22 +625,106 @@ fn classify_required_display(
             effective_media,
         );
     }
-    if artifacts.verify_any(&aref).is_err() {
+    let Ok(canon_ws_root) = fs::canonicalize(artifacts.workspace_root()) else {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    };
+    let objects_root = canon_ws_root.join(OBJECTS_DIR_REL);
+    let Ok(canon_objects_root) = fs::canonicalize(&objects_root) else {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    };
+    if !canon_objects_root.starts_with(&canon_ws_root) {
         return (
             "invalid_bytes",
             "artifact integrity verification failed",
             effective_media,
         );
     }
-    let abs = artifacts.workspace_root().join(&aref.path);
-    let Ok(bytes) = read_regular_file(&abs) else {
+    let abs = canon_objects_root.join(&aref.sha256);
+    let Ok(meta) = fs::symlink_metadata(&abs) else {
         return (
             "invalid_bytes",
-            "failed to read verified artifact bytes",
+            "artifact integrity verification failed",
             effective_media,
         );
     };
-    if !has_valid_media_magic(&effective_media, &bytes) {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    }
+    let Ok(canon_abs) = fs::canonicalize(&abs) else {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    };
+    if !canon_abs.starts_with(&canon_objects_root) {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    }
+    if let Some(limit) = max_bytes
+        && meta.len() > limit
+    {
+        return (
+            "oversize_media",
+            "artifact exceeds adapter maximum media size",
+            effective_media,
+        );
+    }
+    let (size_bytes, sha256, prefix, prefix_len) =
+        match stream_regular_file_sha256_and_prefix(&abs, max_bytes) {
+            Ok(res) => res,
+            Err(err) => {
+                if max_bytes.is_some()
+                    && let CoreError::Validation(msg) = &err
+                    && msg.contains(" exceeds ")
+                    && msg.ends_with(" bytes cap")
+                {
+                    return (
+                        "oversize_media",
+                        "artifact exceeds adapter maximum media size",
+                        effective_media,
+                    );
+                }
+                return (
+                    "invalid_bytes",
+                    "artifact integrity verification failed",
+                    effective_media,
+                );
+            }
+        };
+    if let Some(limit) = max_bytes
+        && size_bytes > limit
+    {
+        return (
+            "oversize_media",
+            "artifact exceeds adapter maximum media size",
+            effective_media,
+        );
+    }
+    if size_bytes != aref.size || sha256 != aref.sha256 {
+        return (
+            "invalid_bytes",
+            "artifact integrity verification failed",
+            effective_media,
+        );
+    }
+    let safe_len = prefix_len.min(prefix.len());
+    if !has_valid_media_magic(&effective_media, &prefix[..safe_len]) {
         return (
             "invalid_bytes",
             "artifact header bytes do not match media type",
@@ -723,7 +826,7 @@ pub(crate) fn is_objection_applicable_to_candidate(
             target_candidate_id,
         )
     {
-        return scoped == target;
+        return scoped.trim() == target.trim();
     }
     true
 }
@@ -787,6 +890,11 @@ pub fn record_route_probe(
     }
     if let Some(cap) = obj.get("capacity") {
         let cap_obj = require_obj(cap, "capacity")?;
+        if cap_obj.contains_key("verified_input_tokens") {
+            return Err(CoreError::Validation(
+                "caller-supplied capacity.verified_input_tokens is forbidden".into(),
+            ));
+        }
         let tokens = cap_obj
             .get("input_tokens")
             .and_then(Value::as_u64)
@@ -1001,9 +1109,6 @@ fn evaluate_route_state_from_maps(
             ordinary_probes.push(*probe);
         }
     }
-    let (verified_capacity_tokens, capacity_state) =
-        summarize_capacity_state(&capacity_probes, route_digest, route_adapter);
-
     let contaminated_probe = route_probes
         .iter()
         .rev()
@@ -1017,6 +1122,19 @@ fn evaluate_route_state_from_maps(
             classify_probe_status(p, route_digest, route_adapter)
         });
         (picked, picked_status)
+    };
+    let (verified_capacity_tokens, capacity_state) = if status == "contaminated" {
+        (
+            None,
+            json!({
+                "verified_input_tokens": null,
+                "probe_id": null,
+                "execution_key": null,
+                "credits": {},
+            }),
+        )
+    } else {
+        summarize_capacity_state(&capacity_probes, route_digest, route_adapter)
     };
     Ok(json!({
         "route_id": route_id,
@@ -1103,6 +1221,23 @@ fn collect_bar_delivery_limits(
     events.into_iter().cloned().collect()
 }
 
+fn read_objection_scope_kind(val: &Value) -> Option<&str> {
+    val.get("scope")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("kind"))
+        .and_then(Value::as_str)
+}
+
+fn is_whole_slate_objection(obj: &Map<String, Value>) -> bool {
+    match obj.get("scope") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(scope)) => {
+            scope.get("kind").and_then(Value::as_str) == Some("whole_slate")
+        }
+        Some(_) => false,
+    }
+}
+
 fn filter_and_dedup_material_objections(
     raw: Option<&Value>,
     target_candidate_id: Option<&str>,
@@ -1110,8 +1245,8 @@ fn filter_and_dedup_material_objections(
     let Some(entries) = raw.and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut seen_indices: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out: Vec<Value> = Vec::new();
     for entry in entries {
         if let Some(obj) = entry.as_object() {
             if !is_objection_applicable_to_candidate(entry, target_candidate_id) {
@@ -1133,17 +1268,33 @@ fn filter_and_dedup_material_objections(
             } else {
                 encode_canonical_json(entry)?
             };
-            if seen.insert(dedup_key) {
-                let mut cloned = obj.clone();
-                if !cloned.contains_key("origin_review_id")
-                    && let Some(orig) = origin
-                {
-                    cloned.insert("origin_review_id".into(), Value::String(orig));
-                }
-                out.push(Value::Object(cloned));
+            let mut cloned = obj.clone();
+            if !cloned.contains_key("origin_review_id")
+                && let Some(orig) = origin
+            {
+                cloned.insert("origin_review_id".into(), Value::String(orig));
             }
-        } else if seen.insert(encode_canonical_json(entry)?) {
-            out.push(entry.clone());
+            let normalized = Value::Object(cloned);
+            match seen_indices.entry(dedup_key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(out.len());
+                    out.push(normalized);
+                }
+                Entry::Occupied(slot) => {
+                    let idx = *slot.get();
+                    if read_objection_scope_kind(&out[idx]) == Some("candidate")
+                        && is_whole_slate_objection(obj)
+                    {
+                        out[idx] = normalized;
+                    }
+                }
+            }
+        } else {
+            let key = encode_canonical_json(entry)?;
+            if let Entry::Vacant(slot) = seen_indices.entry(key) {
+                slot.insert(out.len());
+                out.push(entry.clone());
+            }
         }
     }
     Ok(out)
@@ -1542,16 +1693,31 @@ fn format_refusal_mismatch(detail: &str) -> CoreError {
     CoreError::Validation(format!("review_refusal_origin_mismatch: {detail}"))
 }
 
+fn parse_optional_refusal_str<'a>(
+    refusal_ctx: &'a Map<String, Value>,
+    field: &str,
+) -> CoreResult<Option<&'a str>> {
+    match refusal_ctx.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+        Some(_) => Err(format_refusal_mismatch(&format!(
+            "output_refusal.{field} must be a non-empty string"
+        ))),
+    }
+}
+
 fn resolve_stored_refusal(tx: &StoreTx, refusal_ctx: &Map<String, Value>) -> CoreResult<Value> {
-    let attempt_id = refusal_ctx
-        .get("attempt_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let refusal_id = refusal_ctx
-        .get("id")
-        .or_else(|| refusal_ctx.get("refusal_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+    let attempt_id = parse_optional_refusal_str(refusal_ctx, "attempt_id")?;
+    let id_alias = parse_optional_refusal_str(refusal_ctx, "id")?;
+    let refusal_id_alias = parse_optional_refusal_str(refusal_ctx, "refusal_id")?;
+    if let (Some(primary), Some(alias)) = (id_alias, refusal_id_alias)
+        && primary != alias
+    {
+        return Err(format_refusal_mismatch(
+            "output_refusal.id conflicts with output_refusal.refusal_id",
+        ));
+    }
+    let refusal_id = id_alias.or(refusal_id_alias);
     if let Some(aid) = attempt_id {
         let rec = tx
             .get_record("review_output_refusal", aid)
@@ -1600,9 +1766,10 @@ fn validate_output_refusal_replacement(
             .get("role")
             .is_none_or(|v| v.as_str() == Some(target.role));
     let dossier_matches = parent.get("dossier_id").and_then(Value::as_str) == target.dossier_id
-        && refusal_ctx
-            .get("dossier_id")
-            .is_none_or(|v| v.as_str() == target.dossier_id);
+        && refusal_ctx.get("dossier_id").is_none_or(|v| {
+            (v.is_null() && target.dossier_id.is_none())
+                || v.as_str().is_some_and(|s| Some(s) == target.dossier_id)
+        });
     let norm_reviewer = normalize_actor_id(target.reviewer_id);
     let reviewer_matches = parent
         .get("reviewer_id")
@@ -1630,17 +1797,30 @@ fn validate_output_refusal_replacement(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format_refusal_mismatch("predecessor assignment packet missing sha256"))?;
-    let declared_pkt_sha = refusal_ctx
-        .get("packet_sha256")
-        .or_else(|| refusal_ctx.get("packet_digest"))
-        .or_else(|| refusal_ctx.get("packet").and_then(|p| p.get("sha256")))
-        .filter(|v| !v.is_null());
-    if let Some(val) = declared_pkt_sha
-        && val.as_str() != Some(parent_pkt_sha)
+    for alias_val in [
+        refusal_ctx.get("packet_sha256"),
+        refusal_ctx.get("packet_digest"),
+    ]
+    .into_iter()
+    .flatten()
     {
-        return Err(format_refusal_mismatch(
-            "declared packet digest does not match predecessor packet sha256",
-        ));
+        if !alias_val.is_null() && alias_val.as_str() != Some(parent_pkt_sha) {
+            return Err(format_refusal_mismatch(
+                "declared packet digest does not match predecessor packet sha256",
+            ));
+        }
+    }
+    if let Some(pkt_val) = refusal_ctx.get("packet").filter(|v| !v.is_null()) {
+        let pkt_obj = pkt_val.as_object().ok_or_else(|| {
+            format_refusal_mismatch("output_refusal.packet must be a JSON object")
+        })?;
+        if let Some(sha_val) = pkt_obj.get("sha256").filter(|v| !v.is_null())
+            && sha_val.as_str() != Some(parent_pkt_sha)
+        {
+            return Err(format_refusal_mismatch(
+                "declared packet digest does not match predecessor packet sha256",
+            ));
+        }
     }
     if target.packet_sha256 != parent_pkt_sha {
         let parent_pkt_ref: ArtifactRef = serde_json::from_value(parent_pkt_val.clone())
@@ -1655,6 +1835,32 @@ fn validate_output_refusal_replacement(
                 "replacement packet diverges from predecessor assignment packet",
             ));
         }
+    }
+
+    let routes = tx.list_kind("review_route");
+    let attempts = tx.list_kind("review_attempt");
+    let refusals = tx.list_kind("review_output_refusal");
+    let invocations = tx.list_kind("review_invocation");
+    let corrections = tx.list_kind("review_output_correction");
+    let (accepted, _refused) =
+        compute_assignment_attempts(&routes, &attempts, &refusals, parent_id);
+    if !accepted.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "review_resampling_forbidden: predecessor assignment '{parent_id}' already has an accepted attempt"
+        )));
+    }
+    if corrections
+        .values()
+        .any(|c| c.get("assignment_id").and_then(Value::as_str) == Some(parent_id))
+    {
+        return Err(CoreError::Validation(format!(
+            "review_resampling_forbidden: predecessor assignment '{parent_id}' already has a review_output_correction"
+        )));
+    }
+    if has_pending_invocation(&invocations, &attempts, parent_id) {
+        return Err(format_refusal_mismatch(
+            "predecessor assignment has a pending review invocation",
+        ));
     }
 
     let stored_refusal = resolve_stored_refusal(tx, refusal_ctx)?;
@@ -1679,8 +1885,27 @@ fn validate_output_refusal_replacement(
         .ok_or_else(|| {
             format_refusal_mismatch("stored review_output_refusal missing attempt_id")
         })?;
-    let stored_attempt = tx
-        .get_record("review_attempt", stored_attempt_id)
+    let assignments = tx.list_kind("review_assignment");
+    let has_existing_replacement = assignments.values().any(|asg| {
+        if !is_refusal_replacement_assignment(asg) {
+            return false;
+        }
+        if extract_assignment_parent_id(asg) == Some(parent_id) {
+            return true;
+        }
+        asg.get("context")
+            .and_then(|c| c.get("output_refusal"))
+            .and_then(|r| r.get("attempt_id"))
+            .and_then(Value::as_str)
+            == Some(stored_attempt_id)
+    });
+    if has_existing_replacement {
+        return Err(format_refusal_mismatch(
+            "predecessor assignment or refused attempt already has a refusal-replacement assignment",
+        ));
+    }
+    let stored_attempt = attempts
+        .get(stored_attempt_id)
         .ok_or_else(|| format_refusal_mismatch("referenced review_attempt not found"))?;
     if stored_attempt.get("assignment_id").and_then(Value::as_str) != Some(parent_id) {
         return Err(format_refusal_mismatch(
@@ -1690,15 +1915,26 @@ fn validate_output_refusal_replacement(
     let attempt_out_digest = stored_attempt
         .get("output")
         .and_then(|o| o.get("sha256"))
-        .and_then(Value::as_str);
-    let refusal_out_digest = stored_refusal.get("output_digest").and_then(Value::as_str);
-    if attempt_out_digest != refusal_out_digest {
-        return Err(format_refusal_mismatch(
-            "review_output_refusal output_digest differs from review_attempt output sha256",
-        ));
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format_refusal_mismatch("referenced review_attempt missing output sha256")
+        })?;
+    match stored_refusal.get("output_digest") {
+        Some(val) if val.as_str() == Some(attempt_out_digest) => {}
+        None | Some(Value::Null) => {
+            return Err(format_refusal_mismatch(
+                "stored review_output_refusal missing output_digest",
+            ));
+        }
+        Some(_) => {
+            return Err(format_refusal_mismatch(
+                "review_output_refusal output_digest differs from review_attempt output sha256",
+            ));
+        }
     }
     if let Some(declared_out) = refusal_ctx.get("output_digest").filter(|v| !v.is_null())
-        && declared_out.as_str() != attempt_out_digest
+        && declared_out.as_str() != Some(attempt_out_digest)
     {
         return Err(format_refusal_mismatch(
             "declared output_digest differs from refused review_attempt output sha256",
@@ -1741,54 +1977,13 @@ pub fn create_review_assignment(
         .ok_or_else(|| CoreError::Validation("field 'context' must be a JSON object".into()))?;
     let parent_id_opt = resolve_parent_assignment_id(&context)?;
 
-    let store = ResearchStore::open(workspace, false)?;
-    let artifacts = store.build_artifact_store();
-    let snap = store.load_snapshot()?;
-
-    if let Some(meta) = snap.get_record("problem_meta", "workspace")
-        && let Some(authors) = meta.get("authors").and_then(Value::as_array)
-        && !authors
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|a| normalize_actor_id(a) == normalize_actor_id(&author_id))
-    {
-        return Err(CoreError::Validation(format!(
-            "invalid author_id '{author_id}': must be listed in workspace.problem.authors"
-        )));
-    }
-
-    let mut packet = build_blind_packet_inner(&BlindPacketInput {
-        problem_meta: snap.get_record("problem_meta", "workspace"),
-        problem_areas: &snap.list_kind("problem_area"),
-        candidates: &find_current_candidates_from_map(&snap.list_kind("problem_candidate")),
-        current_statement: find_current_statement(&snap).as_ref(),
-        value_reviews: &snap.list_kind("value_review"),
-        assignments: &snap.list_kind("review_assignment"),
-        carried_imports: &snap.list_kind("problem_objection_carry"),
-        context_events: &snap.list_kind("review_context_event"),
-        output_refusals: &snap.list_kind("review_output_refusal"),
-        problem_values: &snap.list_kind("problem_value"),
-        role: &role,
-        dossier_id: dossier_id.as_deref(),
-        reviewer_id: &reviewer_id,
-        context: &context,
-    })?;
     let required_displays = context
         .get("required_displays")
         .and_then(Value::as_array)
         .filter(|arr| !arr.is_empty())
         .cloned();
-    if let (Some(displays), Some(route)) = (
-        &required_displays,
-        snap.get_record("review_route", &route_id),
-    ) {
-        let delivery = preflight_required_displays(route, displays, &artifacts);
-        if let Some(map) = packet.as_object_mut() {
-            map.insert("display_delivery".into(), delivery);
-        }
-    }
-    let packet_bytes = encode_canonical_json(&packet)?;
-    let packet_ref = artifacts.put_bytes(packet_bytes.as_bytes(), "application/json")?;
+    let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
 
     store.mutate_with_revision(
         "review.assignment",
@@ -1796,11 +1991,55 @@ pub fn create_review_assignment(
         Some(expected_revision),
         request_id,
         |tx, rev| {
+            if tx.get_record("review_assignment", &id).is_some() {
+                return Err(CoreError::Validation(format!(
+                    "record_conflict: immutable record 'review_assignment/{id}' already exists"
+                )));
+            }
+            if let Some(meta) = tx.get_record("problem_meta", "workspace")
+                && let Some(authors) = meta.get("authors").and_then(Value::as_array)
+                && !authors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|a| normalize_actor_id(a) == normalize_actor_id(&author_id))
+            {
+                return Err(CoreError::Validation(format!(
+                    "invalid author_id '{author_id}': must be listed in workspace.problem.authors"
+                )));
+            }
+
+            let problem_areas = tx.list_kind("problem_area");
+            let current_candidates =
+                find_current_candidates_from_map(&tx.list_kind("problem_candidate"));
+            let current_statement = find_current_statement_in_tx(tx);
+            let value_reviews = tx.list_kind("value_review");
+            let assignments = tx.list_kind("review_assignment");
+            let carried_imports = tx.list_kind("problem_objection_carry");
+            let context_events = tx.list_kind("review_context_event");
+            let output_refusals = tx.list_kind("review_output_refusal");
+            let problem_values = tx.list_kind("problem_value");
+            let mut packet = build_blind_packet_inner(&BlindPacketInput {
+                problem_meta: tx.get_record("problem_meta", "workspace"),
+                problem_areas: &problem_areas,
+                candidates: &current_candidates,
+                current_statement: current_statement.as_ref(),
+                value_reviews: &value_reviews,
+                assignments: &assignments,
+                carried_imports: &carried_imports,
+                context_events: &context_events,
+                output_refusals: &output_refusals,
+                problem_values: &problem_values,
+                role: &role,
+                dossier_id: dossier_id.as_deref(),
+                reviewer_id: &reviewer_id,
+                context: &context,
+            })?;
+
             let routes = tx.list_kind("review_route");
             let route_state = evaluate_route_state_from_maps(
                 &routes,
                 &tx.list_kind("review_route_probe"),
-                &tx.list_kind("review_context_event"),
+                &context_events,
                 &route_id,
             )?;
             if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
@@ -1819,16 +2058,26 @@ pub fn create_review_assignment(
                 )));
             }
 
+            let display_delivery = match (&required_displays, routes.get(&route_id)) {
+                (Some(displays), Some(route)) => {
+                    let delivery = preflight_required_displays(route, displays, &artifacts);
+                    if let Some(map) = packet.as_object_mut() {
+                        map.insert("display_delivery".into(), delivery.clone());
+                    }
+                    Some(delivery)
+                }
+                _ => None,
+            };
+            let packet_bytes = encode_canonical_json(&packet)?;
+            let packet_sha256 = compute_sha256_hex(packet_bytes.as_bytes());
+
             let parent_asg = match &parent_id_opt {
                 Some(parent_id) => {
-                    let found = tx
-                        .get_record("review_assignment", parent_id)
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "review_record_missing: predecessor review_assignment '{parent_id}' not found"
-                            ))
-                        })?
-                        .clone();
+                    let found = assignments.get(parent_id).ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "review_record_missing: predecessor review_assignment '{parent_id}' not found"
+                        ))
+                    })?;
                     Some((parent_id.as_str(), found))
                 }
                 None => None,
@@ -1845,7 +2094,7 @@ pub fn create_review_assignment(
                     reviewer_id: &reviewer_id,
                     route_id: &route_id,
                     packet: &packet,
-                    packet_sha256: &packet_ref.sha256,
+                    packet_sha256: &packet_sha256,
                 };
                 validate_output_refusal_replacement(
                     tx,
@@ -1866,6 +2115,7 @@ pub fn create_review_assignment(
                 None => id.clone(),
             };
 
+            let packet_ref = artifacts.put_bytes(packet_bytes.as_bytes(), "application/json")?;
             let mut record = json!({
                 "id": id,
                 "slot_id": slot_id,
@@ -1880,10 +2130,7 @@ pub fn create_review_assignment(
                 "origin": "instrumented",
                 "recorded_revision": rev,
             });
-            if let (Some(displays), Some(route), Some(map)) =
-                (&required_displays, routes.get(&route_id), record.as_object_mut())
-            {
-                let delivery = preflight_required_displays(route, displays, &artifacts);
+            if let (Some(delivery), Some(map)) = (display_delivery, record.as_object_mut()) {
                 map.insert("display_delivery".into(), delivery);
             }
             put_immutable_record(tx, "review_assignment", &id, record.clone())?;
@@ -2460,7 +2707,74 @@ fn assess_assignment_state_from_maps(
         evaluate_route_state_from_maps(&maps.routes, &maps.probes, &maps.context_events, route_id)?;
     let mut obligations: Vec<String> = Vec::new();
 
-    if route_state.get("context_status").and_then(Value::as_str) != Some("verified_for_route") {
+    let (accepted, refused) =
+        compute_assignment_attempts(&maps.routes, &maps.attempts, &maps.refusals, assignment_id);
+    let refused_ids: Vec<String> = refused
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    let (selected_attempt, selected_is_correction) = if let Some(first) = accepted.first() {
+        (Some(first.clone()), false)
+    } else if !refused.is_empty() {
+        let cor = maps
+            .corrections
+            .values()
+            .filter(|c| {
+                let cor_adapter = c
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .and_then(|rid| maps.routes.get(rid))
+                    .and_then(|r| r.get("adapter"))
+                    .and_then(Value::as_str);
+                c.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                    && is_context_evidence_verified(c, cor_adapter)
+            })
+            .min_by_key(|c| {
+                (
+                    c.get("recorded_revision")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    c.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .cloned();
+        let is_cor = cor.is_some();
+        (cor, is_cor)
+    } else {
+        (None, false)
+    };
+
+    let eval_route_state = if selected_is_correction {
+        let sel_route_id = selected_attempt
+            .as_ref()
+            .and_then(|s| s.get("route_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if sel_route_id != route_id {
+            evaluate_route_state_from_maps(
+                &maps.routes,
+                &maps.probes,
+                &maps.context_events,
+                sel_route_id,
+            )
+            .ok()
+        } else {
+            Some(route_state.clone())
+        }
+    } else {
+        Some(route_state.clone())
+    };
+
+    if eval_route_state
+        .as_ref()
+        .and_then(|st| st.get("context_status"))
+        .and_then(Value::as_str)
+        != Some("verified_for_route")
+    {
         obligations.push("route_unverified".into());
     }
     if asg.get("route_digest") != route_state.get("route_digest") {
@@ -2475,40 +2789,14 @@ fn assess_assignment_state_from_maps(
         }
     }
 
-    let (accepted, refused) = compute_assignment_attempts(
-        &maps.routes,
-        &maps.attempts,
-        &maps.refusals,
-        assignment_id,
-    );
-    let refused_ids: Vec<String> = refused
-        .iter()
-        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-
-    let selected_attempt = if let Some(first) = accepted.first() {
-        Some(first.clone())
-    } else if !refused.is_empty() {
-        maps.corrections
-            .values()
-            .filter(|c| c.get("assignment_id").and_then(Value::as_str) == Some(assignment_id))
-            .min_by_key(|c| {
-                c.get("recorded_revision")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            })
-            .cloned()
-    } else {
-        None
-    };
-
     if let Some(ref sel) = selected_attempt {
         let sel_rev = sel
             .get("recorded_revision")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if let Some(ret_rev) = route_state
-            .get("retired_at_revision")
+        if let Some(ret_rev) = eval_route_state
+            .as_ref()
+            .and_then(|st| st.get("retired_at_revision"))
             .and_then(Value::as_u64)
             && sel_rev > ret_rev
         {
@@ -2534,6 +2822,10 @@ fn assess_assignment_state_from_maps(
 
 pub fn assess_assignment_state(snapshot: &StoreSnapshot, assignment_id: &str) -> CoreResult<Value> {
     assess_assignment_state_from_maps(&AssignmentStateMaps::from_snapshot(snapshot), assignment_id)
+}
+
+pub(crate) fn assess_assignment_state_tx(tx: &StoreTx, assignment_id: &str) -> CoreResult<Value> {
+    assess_assignment_state_from_maps(&AssignmentStateMaps::from_tx(tx), assignment_id)
 }
 
 pub(crate) fn persist_auto_refusal(
@@ -2583,6 +2875,7 @@ pub(crate) fn persist_auto_refusal(
 
 fn validate_value_review_contract(
     obj: &Map<String, Value>,
+    review_id: &str,
     is_problem: bool,
 ) -> Result<(), (&'static str, String)> {
     let stage = require_str(obj, "stage").map_err(|e| ("review.shape", e.to_string()))?;
@@ -2666,6 +2959,26 @@ fn validate_value_review_contract(
             "objection must be an object".to_string(),
         ))?;
         let _ = require_str(oobj, "id").map_err(|e| ("review.objections", e.to_string()))?;
+        if oobj.get("member_key").is_some_and(|v| !v.is_null()) {
+            return Err((
+                "review.objections",
+                "caller-supplied objection.member_key is forbidden".into(),
+            ));
+        }
+        if let Some(orig_val) = oobj.get("origin_review_id").filter(|v| !v.is_null()) {
+            let Some(orig_str) = orig_val.as_str() else {
+                return Err((
+                    "review.objections",
+                    "objection.origin_review_id must be a string matching the review id".into(),
+                ));
+            };
+            if orig_str != review_id {
+                return Err((
+                    "review.objections",
+                    "caller-supplied objection.origin_review_id must match the review id".into(),
+                ));
+            }
+        }
         if let Some(scope_val) = oobj.get("scope").filter(|v| !v.is_null()) {
             let scope = scope_val.as_object().ok_or((
                 "review.objections",
@@ -2732,7 +3045,8 @@ pub fn record_value_review(
                 .unwrap_or("")
                 .to_string();
             let is_problem = tx.get_record("problem_meta", "workspace").is_some();
-            if let Err((check, detail)) = validate_value_review_contract(&base_obj, is_problem) {
+            if let Err((check, detail)) = validate_value_review_contract(&base_obj, &id, is_problem)
+            {
                 pending_refusal = Some((attempt_id, check, detail.clone()));
                 return Err(CoreError::Validation(format!("{check}: {detail}")));
             }
@@ -2746,6 +3060,7 @@ pub fn record_value_review(
     );
     if outcome.is_err()
         && let Some((attempt_id, check, detail)) = pending_refusal
+        && !attempt_id.trim().is_empty()
     {
         persist_auto_refusal(
             &store,
@@ -2856,6 +3171,7 @@ pub fn record_review_adjudication(
     );
     if outcome.is_err()
         && let Some((attempt_id, check, detail)) = pending_refusal
+        && !attempt_id.trim().is_empty()
     {
         persist_auto_refusal(
             &store,

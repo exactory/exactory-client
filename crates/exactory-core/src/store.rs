@@ -13,7 +13,8 @@ use crate::CLI_VERSION_STR;
 use crate::assets::compute_constitution_sha256;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
-    compute_sha256_hex, ensure_private_dir, read_regular_file, write_atomic_bytes,
+    compute_sha256_hex, ensure_private_dir, open_verified_regular_file, read_regular_file,
+    read_regular_file_capped, write_atomic_bytes,
 };
 use crate::lab::{RuntimeStamp, is_legacy_sqlite_workspace};
 use crate::validation::parse_strict_json;
@@ -25,7 +26,7 @@ pub const DEFAULT_CONTENTION_MAX_RETRIES: usize = 5;
 const VERIFY_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const STORE_FILE_REL: &str = ".exactory/store-v2.json";
 const STORE_LOCK_REL: &str = ".exactory/store-v2.lock";
-const OBJECTS_DIR_REL: &str = "research/sources/objects";
+pub(crate) const OBJECTS_DIR_REL: &str = "research/sources/objects";
 const SEALED_DIR_REL: &str = "research/sources/sealed";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,7 +218,11 @@ impl ArtifactStore {
         let rel_path = format!("{dir_rel}/{sha}");
 
         if target.exists() {
-            let existing = read_regular_file(&target)?;
+            let existing = read_regular_file_capped(&target, bytes.len() as u64).map_err(|_| {
+                CoreError::Validation(format!(
+                    "artifact_corrupt: existing object at {rel_path} failed digest check"
+                ))
+            })?;
             if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha {
                 return Err(CoreError::Validation(format!(
                     "artifact_corrupt: existing object at {rel_path} failed digest check"
@@ -258,9 +263,9 @@ impl ArtifactStore {
 
     fn verify_stream(&self, artifact: &ArtifactRef, expected_dir: &str) -> CoreResult<()> {
         let (expected_rel, abs) = self.resolve_artifact_path(artifact, expected_dir)?;
-        let (size_bytes, digest) = stream_regular_file_sha256(&abs).map_err(|_| {
-            CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
-        })?;
+        let (size_bytes, digest, _, _) =
+            stream_regular_file_sha256_and_prefix(&abs, Some(artifact.size))
+                .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
         if size_bytes != artifact.size || digest != artifact.sha256 {
             return Err(CoreError::Validation(format!(
                 "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
@@ -275,9 +280,8 @@ impl ArtifactStore {
         expected_dir: &str,
     ) -> CoreResult<Vec<u8>> {
         let (expected_rel, abs) = self.resolve_artifact_path(artifact, expected_dir)?;
-        let bytes = read_regular_file(&abs).map_err(|_| {
-            CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
-        })?;
+        let bytes = read_regular_file_capped(&abs, artifact.size)
+            .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
         if bytes.len() as u64 != artifact.size || compute_sha256_hex(&bytes) != artifact.sha256 {
             return Err(CoreError::Validation(format!(
                 "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
@@ -287,25 +291,28 @@ impl ArtifactStore {
     }
 }
 
-pub(crate) fn stream_regular_file_sha256(path: &Path) -> CoreResult<(u64, String)> {
-    let meta = fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(CoreError::Validation(format!(
-            "refusing symlink or non-regular file: {}",
-            path.display()
-        )));
+fn map_artifact_read_error(err: CoreError, expected_rel: &str) -> CoreError {
+    match err {
+        CoreError::Io { .. } => {
+            CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
+        }
+        CoreError::Validation(msg) if msg.contains("bytes cap") => CoreError::Validation(format!(
+            "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
+        )),
+        other => other,
     }
-    let mut file = File::open(path).map_err(|e| CoreError::format_io(path, e))?;
-    let opened_meta = file.metadata().map_err(|e| CoreError::format_io(path, e))?;
-    if !opened_meta.is_file() {
-        return Err(CoreError::Validation(format!(
-            "refusing non-regular file: {}",
-            path.display()
-        )));
-    }
+}
+
+pub(crate) fn stream_regular_file_sha256_and_prefix(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> CoreResult<(u64, String, [u8; 12], usize)> {
+    let mut file = open_verified_regular_file(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; VERIFY_STREAM_BUFFER_BYTES];
     let mut total_bytes: u64 = 0;
+    let mut prefix = [0u8; 12];
+    let mut prefix_len: usize = 0;
     loop {
         let read_count = match file.read(&mut buf) {
             Ok(0) => break,
@@ -313,12 +320,33 @@ pub(crate) fn stream_regular_file_sha256(path: &Path) -> CoreResult<(u64, String
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(CoreError::format_io(path, err)),
         };
-        hasher.update(&buf[..read_count]);
+        let count_u64 = u64::try_from(read_count)
+            .map_err(|_| CoreError::Validation("file read size overflow".into()))?;
         total_bytes = total_bytes
-            .checked_add(read_count as u64)
+            .checked_add(count_u64)
             .ok_or_else(|| CoreError::Validation("file size overflow".into()))?;
+        if let Some(cap) = max_bytes
+            && total_bytes > cap
+        {
+            return Err(CoreError::Validation(format!(
+                "file {} exceeds {cap} bytes cap",
+                path.display()
+            )));
+        }
+        let slice = &buf[..read_count];
+        if prefix_len < prefix.len() {
+            let to_copy = (prefix.len() - prefix_len).min(slice.len());
+            prefix[prefix_len..prefix_len + to_copy].copy_from_slice(&slice[..to_copy]);
+            prefix_len += to_copy;
+        }
+        hasher.update(slice);
     }
-    Ok((total_bytes, hex::encode(hasher.finalize())))
+    Ok((
+        total_bytes,
+        hex::encode(hasher.finalize()),
+        prefix,
+        prefix_len,
+    ))
 }
 
 pub(crate) fn validate_media_type(media_type: &str) -> CoreResult<()> {
@@ -447,6 +475,7 @@ impl ResearchStore {
         operation: &str,
         payload: &Value,
     ) -> CoreResult<Option<Value>> {
+        validate_request_id(request_id)?;
         let snapshot = self.load_snapshot()?;
         resolve_checked_receipt(&snapshot, request_id, operation, payload)
     }
@@ -516,16 +545,15 @@ impl ResearchStore {
     {
         for _ in 0..=max_retries {
             let current_revision = self.load_snapshot()?.revision;
-            match self.mutate_inner(
+            match self.mutate_attempt(
                 operation,
                 payload.clone(),
                 Some(current_revision),
                 request_id,
                 &mut apply,
-            ) {
-                Ok(response) => return Ok(response),
-                Err(CoreError::Validation(msg)) if msg.starts_with("stale_revision:") => continue,
-                Err(err) => return Err(err),
+            )? {
+                MutateAttempt::Committed(response) => return Ok(response),
+                MutateAttempt::StaleRevision { .. } => continue,
             }
         }
         Err(CoreError::Validation(format!(
@@ -544,25 +572,44 @@ impl ResearchStore {
     where
         F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>,
     {
-        if request_id.trim().is_empty() {
-            return Err(CoreError::Validation("request_id must not be empty".into()));
+        match self.mutate_attempt(operation, payload, expected_revision, request_id, apply)? {
+            MutateAttempt::Committed(response) => Ok(response),
+            MutateAttempt::StaleRevision { expected, current } => {
+                Err(CoreError::Validation(format!(
+                    "stale_revision: expected revision {expected}, current revision is {current}"
+                )))
+            }
         }
+    }
+
+    fn mutate_attempt<F>(
+        &self,
+        operation: &str,
+        payload: Value,
+        expected_revision: Option<u64>,
+        request_id: &str,
+        apply: F,
+    ) -> CoreResult<MutateAttempt>
+    where
+        F: FnOnce(&mut StoreTx, u64) -> CoreResult<Value>,
+    {
+        validate_request_id(request_id)?;
         let _lock = self.acquire_lock()?;
         let mut snapshot = self.load_snapshot()?;
 
         if let Some(existing_response) =
             resolve_checked_receipt(&snapshot, request_id, operation, &payload)?
         {
-            return Ok(existing_response);
+            return Ok(MutateAttempt::Committed(existing_response));
         }
 
         if let Some(expected) = expected_revision
             && snapshot.revision != expected
         {
-            return Err(CoreError::Validation(format!(
-                "stale_revision: expected revision {expected}, current revision is {}",
-                snapshot.revision
-            )));
+            return Ok(MutateAttempt::StaleRevision {
+                expected,
+                current: snapshot.revision,
+            });
         }
 
         check_json_depth(&payload, MAX_INPUT_DEPTH)?;
@@ -615,8 +662,20 @@ impl ResearchStore {
         snapshot.revision = next_revision;
 
         save_snapshot(&self.root.join(STORE_FILE_REL), &snapshot)?;
-        Ok(response)
+        Ok(MutateAttempt::Committed(response))
     }
+}
+
+enum MutateAttempt {
+    Committed(Value),
+    StaleRevision { expected: u64, current: u64 },
+}
+
+fn validate_request_id(request_id: &str) -> CoreResult<()> {
+    if request_id.trim().is_empty() {
+        return Err(CoreError::Validation("request_id must not be empty".into()));
+    }
+    Ok(())
 }
 
 fn resolve_checked_receipt(

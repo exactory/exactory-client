@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,25 +27,54 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+pub fn open_verified_regular_file(path: &Path) -> CoreResult<File> {
+    let meta = fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "refusing symlink or non-regular file: {}",
+            path.display()
+        )));
+    }
+    let file = File::open(path).map_err(|e| CoreError::format_io(path, e))?;
+    let opened = file.metadata().map_err(|e| CoreError::format_io(path, e))?;
+    if !opened.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "refusing non-regular file: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+        return Err(CoreError::Validation(format!(
+            "refusing file replaced during open: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 pub fn compute_file_hashes(path: &Path) -> CoreResult<FileHashes> {
-    refuse_symlink_or_non_file(path)?;
-    let mut file = File::open(path).map_err(|e| CoreError::format_io(path, e))?;
+    let mut file = open_verified_regular_file(path)?;
     let mut sha_hasher = Sha256::new();
     let mut md5_hasher = Md5::new();
     let mut buf = vec![0u8; HASH_CHUNK_SIZE_BYTES];
     let mut total_bytes: u64 = 0;
 
     loop {
-        let read_count = file
-            .read(&mut buf)
-            .map_err(|e| CoreError::format_io(path, e))?;
-        if read_count == 0 {
-            break;
-        }
+        let read_count = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CoreError::format_io(path, err)),
+        };
+        let count_u64 = u64::try_from(read_count)
+            .map_err(|_| CoreError::Validation("file read size overflow".into()))?;
         let slice = &buf[..read_count];
         sha_hasher.update(slice);
         md5_hasher.update(slice);
-        total_bytes = total_bytes.saturating_add(read_count as u64);
+        total_bytes = total_bytes
+            .checked_add(count_u64)
+            .ok_or_else(|| CoreError::Validation("file size overflow".into()))?;
     }
 
     Ok(FileHashes {
@@ -140,8 +169,26 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8], is_writable: bool) -> CoreR
 }
 
 pub fn read_regular_file(path: &Path) -> CoreResult<Vec<u8>> {
-    refuse_symlink_or_non_file(path)?;
-    fs::read(path).map_err(|e| CoreError::format_io(path, e))
+    let mut file = open_verified_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| CoreError::format_io(path, e))?;
+    Ok(bytes)
+}
+
+pub fn read_regular_file_capped(path: &Path, max_bytes: u64) -> CoreResult<Vec<u8>> {
+    let file = open_verified_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| CoreError::format_io(path, e))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(CoreError::Validation(format!(
+            "file {} exceeds {max_bytes} bytes cap",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn refuse_symlink_dir(dir: &Path) -> CoreResult<()> {
@@ -169,17 +216,6 @@ fn refuse_symlink_target(path: &Path) -> CoreResult<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(CoreError::format_io(path, err)),
     }
-}
-
-fn refuse_symlink_or_non_file(path: &Path) -> CoreResult<()> {
-    let meta = fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(CoreError::Validation(format!(
-            "refusing symlink or non-regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn create_unique_temp_file(parent: &Path, file_name: &str) -> CoreResult<(PathBuf, File)> {

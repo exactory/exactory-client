@@ -50,6 +50,7 @@ pub const FULLTEXT_PURPOSES: &[&str] = &[
 ];
 const DEPENDENT_FULLTEXT_PURPOSES: &[&str] = &["lineage", "classic", "core"];
 const TERMINAL_FAILURE_HTTP_STATUSES: &[u64] = &[403, 404, 410, 451];
+const RESPONSE_RESULT_ARRAY_FIELDS: &[&str] = &["results", "rows", "entries", "items", "works"];
 const MAX_READING_BATCH_ITEMS: usize = 100;
 
 pub const RESEARCH_GATES: &[&str] = &[
@@ -182,7 +183,7 @@ pub fn record_literature_search(
     let profile = require_non_empty_str(obj, "profile")?.to_string();
     let _purpose = require_enum_str(obj, "purpose", SEARCH_PURPOSES)?;
     let _question = require_non_empty_str(obj, "question")?;
-    let _queries = require_string_array(obj, "queries")?;
+    let queries = require_string_array(obj, "queries")?;
     if !obj.get("responses").is_some_and(Value::is_array) {
         return Err(CoreError::Validation(
             "field 'responses' must be an array".into(),
@@ -194,23 +195,42 @@ pub fn record_literature_search(
         let hits_per_query = hpq_val.as_u64().ok_or_else(|| {
             CoreError::Validation("field 'hits_per_query' must be a non-negative integer".into())
         })?;
-        if (found.len() as u64) > hits_per_query {
+        let query_count = queries.len().max(1) as u64;
+        let max_found = hits_per_query.saturating_mul(query_count);
+        if (found.len() as u64) > max_found {
             return Err(CoreError::Validation(format!(
-                "hits_per_query_exceeded: found_work_ids count {} exceeds hits_per_query {hits_per_query}",
+                "hits_per_query_exceeded: found_work_ids count {} exceeds hits_per_query limit {max_found} (hits_per_query={hits_per_query}, queries={query_count})",
                 found.len()
             )));
         }
         if let Some(responses) = obj.get("responses").and_then(Value::as_array) {
+            let mut counts_by_query: BTreeMap<String, u64> = BTreeMap::new();
             for (idx, entry) in responses.iter().enumerate() {
-                for field in ["results", "rows"] {
-                    if let Some(arr) = entry.get(field).and_then(Value::as_array)
-                        && (arr.len() as u64) > hits_per_query
-                    {
-                        return Err(CoreError::Validation(format!(
-                            "hits_per_query_exceeded: responses[{idx}].{field} count {} exceeds hits_per_query {hits_per_query}",
-                            arr.len()
-                        )));
+                let raw_key = entry
+                    .get("query")
+                    .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        entry.get("query_index").filter(|v| {
+                            !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                        })
+                    });
+                let group_key = match raw_key {
+                    Some(Value::String(s)) => format!("query:{}", s.trim()),
+                    Some(other) => format!("query:{other}"),
+                    None => format!("response:{idx}"),
+                };
+                let mut entry_count: u64 = 0;
+                for field in RESPONSE_RESULT_ARRAY_FIELDS {
+                    if let Some(arr) = entry.get(*field).and_then(Value::as_array) {
+                        entry_count = entry_count.saturating_add(arr.len() as u64);
                     }
+                }
+                let total = counts_by_query.entry(group_key.clone()).or_insert(0);
+                *total = total.saturating_add(entry_count);
+                if *total > hits_per_query {
+                    return Err(CoreError::Validation(format!(
+                        "hits_per_query_exceeded: '{group_key}' returned {total} results, exceeding hits_per_query {hits_per_query}"
+                    )));
                 }
             }
         }
@@ -264,13 +284,13 @@ pub fn record_literature_search(
         })
         .unwrap_or_default();
 
-    let stored = if url_only_work_ids.is_empty() {
-        payload.clone()
+    let mut rec = obj.clone();
+    if url_only_work_ids.is_empty() {
+        rec.remove("url_only_work_ids");
     } else {
-        let mut rec = obj.clone();
         rec.insert("url_only_work_ids".into(), json!(url_only_work_ids));
-        Value::Object(rec)
-    };
+    }
+    let stored = Value::Object(rec);
 
     let store = ResearchStore::open(workspace, false)?;
     store.mutate(
@@ -838,10 +858,6 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
         "output_views_present": workspace.join(".exactory/output-views.json").is_file(),
     });
     let has_problem_meta = crate::problem::has_problem_workspace(&snap);
-    let has_problem_post = snap
-        .records
-        .get("problem_post")
-        .is_some_and(|m| !m.is_empty());
     if let Some(map) = status.as_object_mut() {
         if has_problem_meta {
             let readiness = crate::problem::compute_problem_post_readiness_from_snapshot(&snap);
@@ -849,10 +865,9 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
             map.insert("milestone".into(), readiness["milestone"].clone());
             map.insert("terminal".into(), readiness["terminal"].clone());
             map.insert("chains".into(), readiness["chains"].clone());
-        } else if has_problem_post {
-            let post = crate::problem::find_authoritative_problem_post(&snap);
-            let post_summary = post.map(crate::problem::summarize_problem_post);
-            let chains = crate::review::project_review_chains(&snap, post);
+        } else if let Some(post) = crate::problem::find_authoritative_problem_post(&snap) {
+            let post_summary = crate::problem::summarize_problem_post(post);
+            let chains = crate::review::project_review_chains(&snap, Some(post));
             map.insert("problem_post".into(), json!(post_summary));
             map.insert("milestone".into(), json!("post"));
             map.insert("terminal".into(), json!("problem_already_posted"));
@@ -909,16 +924,11 @@ fn compute_problem_next_action(snap: &StoreSnapshot, has_problem_meta: bool) -> 
     let already_posted = readiness
         .as_ref()
         .is_none_or(|r| r.get("already_posted").and_then(Value::as_bool) == Some(true));
-    if already_posted {
+    if already_posted && let Some(post) = crate::problem::find_authoritative_problem_post(snap) {
         let post_summary = readiness
             .as_ref()
             .map(|r| r["post"].clone())
-            .unwrap_or_else(|| {
-                json!(
-                    crate::problem::find_authoritative_problem_post(snap)
-                        .map(crate::problem::summarize_problem_post)
-                )
-            });
+            .unwrap_or_else(|| json!(crate::problem::summarize_problem_post(post)));
         return json!({
             "revision": snap.revision,
             "action": "problem_already_posted",
@@ -991,7 +1001,7 @@ pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
     let snap = store.load_snapshot()?;
     let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
     let has_problem_meta = crate::problem::has_problem_workspace(&snap);
-    if has_problem_meta || has("problem_post") {
+    if has_problem_meta || crate::problem::find_authoritative_problem_post(&snap).is_some() {
         return Ok(compute_problem_next_action(&snap, has_problem_meta));
     }
 

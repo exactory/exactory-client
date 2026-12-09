@@ -17,11 +17,11 @@ use crate::CLI_VERSION_STR;
 use crate::check::{RegistryEndpoints, clean_doi};
 use crate::cohort::CohortDefinition;
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::{compute_sha256_hex, read_regular_file};
+use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request};
 use crate::store::{
     ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, compute_derived_id,
-    stream_regular_file_sha256, validate_media_type,
+    validate_media_type,
 };
 use crate::validation::encode_uri_component;
 
@@ -1121,10 +1121,12 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                                         .to_string(),
                                 )
                             } else {
+                                let is_org = c.get("nameType").and_then(Value::as_str)
+                                    == Some("Organizational");
                                 c.get("name")
                                     .and_then(Value::as_str)
                                     .map(|s| {
-                                        if let Some((last, first)) = s.split_once(',') {
+                                        if !is_org && let Some((last, first)) = s.split_once(',') {
                                             format!("{} {}", first.trim(), last.trim())
                                                 .trim()
                                                 .to_string()
@@ -1403,6 +1405,72 @@ fn apply_fulltext_import_option_fields(target: &mut Value, options: FulltextImpo
     }
 }
 
+fn validate_plain_text_fulltext(bytes: &[u8]) -> CoreResult<()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        CoreError::Validation(
+            "fulltext import requires a PDF (%PDF-) or valid UTF-8 plain text file".into(),
+        )
+    })?;
+    let head = text.trim_start().to_ascii_lowercase();
+    if head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<html ") {
+        return Err(CoreError::Validation(
+            "HTML files are rejected for supplied fulltext import".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_and_validate_fulltext_file(
+    path: &Path,
+    expected_media_type: Option<&str>,
+) -> CoreResult<(Vec<u8>, &'static str, String)> {
+    if let Some(other) = expected_media_type
+        && other != "application/pdf"
+        && other != "text/plain"
+    {
+        return Err(CoreError::Validation(format!(
+            "unsupported fulltext media_type '{other}'; expected 'application/pdf' or 'text/plain'"
+        )));
+    }
+    let bytes = read_regular_file_capped(path, MAX_FULLTEXT_IMPORT_BYTES)?;
+    let is_pdf = bytes.starts_with(b"%PDF-");
+    let media_type = match expected_media_type {
+        Some("application/pdf") => {
+            if !is_pdf {
+                return Err(CoreError::Validation(
+                    "fulltext import requires %PDF- magic bytes for media_type 'application/pdf'"
+                        .into(),
+                ));
+            }
+            "application/pdf"
+        }
+        Some("text/plain") => {
+            if is_pdf {
+                return Err(CoreError::Validation(
+                    "PDF content does not match expected media_type 'text/plain'".into(),
+                ));
+            }
+            validate_plain_text_fulltext(&bytes)?;
+            "text/plain"
+        }
+        Some(other) => {
+            return Err(CoreError::Validation(format!(
+                "unsupported fulltext media_type '{other}'; expected 'application/pdf' or 'text/plain'"
+            )));
+        }
+        None => {
+            if is_pdf {
+                "application/pdf"
+            } else {
+                validate_plain_text_fulltext(&bytes)?;
+                "text/plain"
+            }
+        }
+    };
+    let sha256 = compute_sha256_hex(&bytes);
+    Ok((bytes, media_type, sha256))
+}
+
 pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Value> {
     let trimmed_media_type = media_type.trim();
     validate_media_type(trimmed_media_type)?;
@@ -1412,22 +1480,13 @@ pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Val
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if base_media_type != "application/pdf" && base_media_type != "text/plain" {
-        return Err(CoreError::Validation(format!(
-            "unsupported fulltext media_type '{media_type}'; expected 'application/pdf' or 'text/plain'"
-        )));
-    }
-    let (size_bytes, sha256) = stream_regular_file_sha256(path)?;
-    if size_bytes > MAX_FULLTEXT_IMPORT_BYTES {
-        return Err(CoreError::Validation(format!(
-            "fulltext file exceeds {MAX_FULLTEXT_IMPORT_BYTES} bytes cap"
-        )));
-    }
+    let (bytes, _detected_media_type, sha256) =
+        read_and_validate_fulltext_file(path, Some(base_media_type.as_str()))?;
     Ok(json!({
         "valid": true,
         "check_only": true,
         "media_type": trimmed_media_type,
-        "size": size_bytes,
+        "size": bytes.len() as u64,
         "sha256": sha256,
     }))
 }
@@ -1469,39 +1528,8 @@ pub fn import_fulltext_file_with_options(
             "identifier must start with 'doi:', 'openalex:', or 'url:'".into(),
         ));
     }
-    let (streamed_size_bytes, _streamed_sha256) = stream_regular_file_sha256(file_path)?;
-    if streamed_size_bytes > MAX_FULLTEXT_IMPORT_BYTES {
-        return Err(CoreError::Validation(format!(
-            "fulltext file exceeds {MAX_FULLTEXT_IMPORT_BYTES} bytes cap"
-        )));
-    }
-    let bytes = read_regular_file(file_path)?;
-    if bytes.len() as u64 > MAX_FULLTEXT_IMPORT_BYTES {
-        return Err(CoreError::Validation(format!(
-            "fulltext file exceeds {MAX_FULLTEXT_IMPORT_BYTES} bytes cap"
-        )));
-    }
-
-    let is_pdf = bytes.starts_with(b"%PDF-");
-    let media_type = if is_pdf {
-        "application/pdf"
-    } else {
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            CoreError::Validation(
-                "fulltext import requires a PDF (%PDF-) or valid UTF-8 plain text file".into(),
-            )
-        })?;
-        let head = text.trim_start().to_ascii_lowercase();
-        if head.starts_with("<!doctype html")
-            || head.starts_with("<html")
-            || head.contains("<html ")
-        {
-            return Err(CoreError::Validation(
-                "HTML files are rejected for supplied fulltext import".into(),
-            ));
-        }
-        "text/plain"
-    };
+    let (bytes, media_type, sha256) = read_and_validate_fulltext_file(file_path, None)?;
+    let is_pdf = media_type == "application/pdf";
 
     if options.check_only {
         let mut summary = json!({
@@ -1511,7 +1539,7 @@ pub fn import_fulltext_file_with_options(
             "identifier": trimmed_id,
             "media_type": media_type,
             "size": bytes.len() as u64,
-            "sha256": compute_sha256_hex(&bytes),
+            "sha256": sha256,
         });
         apply_fulltext_import_option_fields(&mut summary, options);
         return Ok(summary);

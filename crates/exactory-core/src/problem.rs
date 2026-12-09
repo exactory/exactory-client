@@ -1,26 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use chrono::Utc;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
-    compute_file_hashes, compute_sha256_hex, read_regular_file, write_atomic_bytes,
+    compute_file_hashes, compute_sha256_hex, ensure_private_dir, read_regular_file_capped,
+    write_atomic_bytes,
 };
 use crate::math_search::is_native_attempt_resolved;
 use crate::openness::assess_openness;
 use crate::review::{
     PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6, assess_assignment_state,
-    compute_carry_set_digest, is_objection_applicable_to_candidate, load_assignment_packet,
+    assess_assignment_state_tx, compute_carry_set_digest, is_objection_applicable_to_candidate,
     normalize_actor_id, project_review_chains, put_immutable_record, validate_evidence_entries,
 };
 use crate::store::{
-    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, compute_canonical_digest,
+    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, StoreTx, compute_canonical_digest,
     encode_canonical_json, validate_sha256_hex,
 };
-use crate::validation::{split_math_statement, validate_plain_text_bounds};
+use crate::validation::{
+    DEFAULT_JSON_MAX_DEPTH, parse_strict_json, split_math_statement, validate_plain_text_bounds,
+};
 
 pub const PROBLEM_CHECKS: &[&str] = &[
     "problem_statement",
@@ -105,6 +112,84 @@ const V6_VALUE_FIELDS: &[&str] = &[
     "compared_with",
 ];
 const EXPORT_KINDS: &[&str] = &["problem", "problem-override"];
+const REQUIRED_EXPORT_FILES: &[&str] = &["statement.json", "readiness.json", "value.json"];
+const MAX_EXPORT_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_AUTO_EXPORT_ATTEMPTS: u32 = 1024;
+const SOURCE_ARTIFACT_FIELDS: &[&str] =
+    &["text", "response", "original", "artifact", "body_artifact"];
+
+enum RecordSource<'a> {
+    Snapshot(&'a StoreSnapshot),
+    Tx(&'a StoreTx),
+}
+
+impl<'a> RecordSource<'a> {
+    fn get_record(&self, kind: &str, key: &str) -> Option<&'a Value> {
+        match self {
+            Self::Snapshot(snap) => snap.get_record(kind, key),
+            Self::Tx(tx) => tx.get_record(kind, key),
+        }
+    }
+
+    fn get_record_digest(&self, kind: &str, key: &str) -> CoreResult<Option<String>> {
+        match self {
+            Self::Snapshot(snap) => Ok(snap
+                .records
+                .get(kind)
+                .and_then(|m| m.get(key))
+                .map(|r| r.digest.clone())),
+            Self::Tx(tx) => tx
+                .get_record(kind, key)
+                .map(compute_canonical_digest)
+                .transpose(),
+        }
+    }
+
+    fn list_kind(&self, kind: &str) -> BTreeMap<String, Value> {
+        match self {
+            Self::Snapshot(snap) => snap.list_kind(kind),
+            Self::Tx(tx) => tx.list_kind(kind),
+        }
+    }
+
+    fn assess_assignment_state(&self, assignment_id: &str) -> CoreResult<Value> {
+        match self {
+            Self::Snapshot(snap) => assess_assignment_state(snap, assignment_id),
+            Self::Tx(tx) => assess_assignment_state_tx(tx, assignment_id),
+        }
+    }
+}
+
+fn parse_optional_non_empty_str<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    trim_output: bool,
+) -> CoreResult<Option<&'a str>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(CoreError::Validation(format!(
+                    "field '{field}' must be a non-empty string when provided"
+                )))
+            } else if trim_output {
+                Ok(Some(trimmed))
+            } else {
+                Ok(Some(s.as_str()))
+            }
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "field '{field}' must be a non-empty string when provided"
+        ))),
+    }
+}
+
+fn resolve_source_artifact(src: &Value) -> Option<&Value> {
+    SOURCE_ARTIFACT_FIELDS
+        .iter()
+        .find_map(|field| src.get(*field).filter(|v| !v.is_null()))
+}
 
 fn is_problem_review_v6(meta: &Value) -> bool {
     meta.get("review_protocol").and_then(Value::as_str) == Some(PROBLEM_REVIEW_PROTOCOL_V6)
@@ -161,8 +246,9 @@ fn parse_forming_artifact_ref(obj: &Map<String, Value>, label: &str) -> CoreResu
             "evidence.shape: {label} must be a 4-field ArtifactRef, source descriptor, or record descriptor"
         )));
     }
-    if let Ok(aref) = serde_json::from_value::<ArtifactRef>(Value::Object(obj.clone())) {
+    if let Ok(mut aref) = serde_json::from_value::<ArtifactRef>(Value::Object(obj.clone())) {
         validate_sha256_hex(&aref.sha256)?;
+        aref.media_type = aref.media_type.trim().to_string();
         return Ok(aref);
     }
     let sha256 = obj
@@ -191,42 +277,75 @@ fn parse_forming_artifact_ref(obj: &Map<String, Value>, label: &str) -> CoreResu
     })
 }
 
-fn collect_forming_slots(fc: &Value) -> Vec<(&'static str, &Map<String, Value>)> {
+fn collect_forming_slots(fc: &Value) -> CoreResult<Vec<(&'static str, &Map<String, Value>)>> {
     let mut items = Vec::new();
-    if let Some(places) = fc
-        .get("question")
-        .and_then(|q| q.get("places"))
-        .and_then(Value::as_array)
-    {
-        for entry in places {
-            if let Some(map) = entry.as_object() {
-                items.push(("question.places", map));
-            }
-        }
-    }
-    if let Some(inputs) = fc.get("inputs").and_then(Value::as_array) {
-        for entry in inputs {
-            if let Some(map) = entry.as_object() {
-                items.push(("inputs", map));
-            }
-        }
-    }
-    if let Some(forms) = fc.get("forms").and_then(Value::as_array) {
-        for form in forms {
-            if let Some(grounds) = form.get("grounds").and_then(Value::as_array) {
-                for entry in grounds {
-                    if let Some(map) = entry.as_object() {
-                        items.push(("forms.grounds", map));
+    if let Some(q_val) = fc.get("question").filter(|v| !v.is_null()) {
+        let q_obj = q_val.as_object().ok_or_else(|| {
+            CoreError::Validation(
+                "evidence.shape: forming call 'question' must be an object".into(),
+            )
+        })?;
+        if let Some(places_val) = q_obj.get("places").filter(|v| !v.is_null()) {
+            let places = places_val.as_array().ok_or_else(|| {
+                CoreError::Validation("evidence.shape: question.places must be an array".into())
+            })?;
+            for (idx, entry) in places.iter().enumerate() {
+                match entry {
+                    Value::Object(map) => items.push(("question.places", map)),
+                    // Preserve non-empty place label strings (e.g. math area names used in fixtures).
+                    Value::String(text) if !text.trim().is_empty() => {}
+                    _ => {
+                        return Err(CoreError::Validation(format!(
+                            "evidence.shape: question.places[{idx}] must be an object or non-empty string"
+                        )));
                     }
                 }
             }
         }
     }
-    items
+    if let Some(inputs_val) = fc.get("inputs").filter(|v| !v.is_null()) {
+        let inputs = inputs_val.as_array().ok_or_else(|| {
+            CoreError::Validation("evidence.shape: inputs must be an array".into())
+        })?;
+        for (idx, entry) in inputs.iter().enumerate() {
+            let map = entry.as_object().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence.shape: inputs[{idx}] must be a descriptor object"
+                ))
+            })?;
+            items.push(("inputs", map));
+        }
+    }
+    if let Some(forms_val) = fc.get("forms").filter(|v| !v.is_null()) {
+        let forms = forms_val.as_array().ok_or_else(|| {
+            CoreError::Validation("evidence.shape: forms must be an array".into())
+        })?;
+        for (fidx, form) in forms.iter().enumerate() {
+            let fobj = form.as_object().ok_or_else(|| {
+                CoreError::Validation(format!("evidence.shape: forms[{fidx}] must be an object"))
+            })?;
+            if let Some(grounds_val) = fobj.get("grounds").filter(|v| !v.is_null()) {
+                let grounds = grounds_val.as_array().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence.shape: forms[{fidx}].grounds must be an array"
+                    ))
+                })?;
+                for (gidx, entry) in grounds.iter().enumerate() {
+                    let map = entry.as_object().ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence.shape: forms[{fidx}].grounds[{gidx}] must be a descriptor object"
+                        ))
+                    })?;
+                    items.push(("forms.grounds", map));
+                }
+            }
+        }
+    }
+    Ok(items)
 }
 
-pub fn collect_and_verify_forming_evidence(
-    snap: &StoreSnapshot,
+fn collect_and_verify_forming_evidence_in_source(
+    src_store: &RecordSource<'_>,
     artifacts: &ArtifactStore,
     forming_calls: &[&Value],
 ) -> CoreResult<Value> {
@@ -237,11 +356,14 @@ pub fn collect_and_verify_forming_evidence(
 
     for fc in forming_calls {
         let fc_id = fc.get("id").and_then(Value::as_str).unwrap_or("");
-        for (idx, (slot, desc)) in collect_forming_slots(fc).into_iter().enumerate() {
+        for (idx, (slot, desc)) in collect_forming_slots(fc)?.into_iter().enumerate() {
             let label = format!("forming_call '{fc_id}' {slot}[{idx}]");
-            let (entry_kind, digest, size_bytes) = if let Some(kind) =
-                desc.get("kind").and_then(Value::as_str)
+            let (entry_kind, digest, size_bytes, entry_key) = if let Some(kind_val) =
+                desc.get("kind").filter(|v| !v.is_null())
             {
+                let kind = kind_val.as_str().ok_or_else(|| {
+                    CoreError::Validation(format!("evidence.shape: {label} kind must be a string"))
+                })?;
                 match kind {
                     "source" => {
                         let link =
@@ -251,7 +373,7 @@ pub fn collect_and_verify_forming_evidence(
                                 ))
                             })?;
                         let _ = require_str(link, "version_id")?;
-                        let _ = require_str(link, "source_id")?;
+                        let source_id = require_str(link, "source_id")?;
                         let _ = require_str(link, "locator")?;
                         let art_obj = require_obj(
                             link.get("artifact").ok_or_else(|| {
@@ -264,29 +386,63 @@ pub fn collect_and_verify_forming_evidence(
                         let aref =
                             parse_forming_artifact_ref(art_obj, &format!("{label}.link.artifact"))?;
                         artifacts.verify_any(&aref)?;
-                        ("source", aref.sha256, aref.size)
+                        let source_rec =
+                                src_store.get_record("source", source_id).ok_or_else(|| {
+                                    CoreError::Validation(format!(
+                                        "forming_evidence_missing: {label} references unknown source '{source_id}'"
+                                    ))
+                                })?;
+                        let matches_source = SOURCE_ARTIFACT_FIELDS
+                            .iter()
+                            .filter_map(|field| source_rec.get(*field).filter(|v| !v.is_null()))
+                            .any(|val| {
+                                val.get("path").and_then(Value::as_str) == Some(aref.path.as_str())
+                                    && val.get("sha256").and_then(Value::as_str)
+                                        == Some(aref.sha256.as_str())
+                            });
+                        if !matches_source {
+                            return Err(CoreError::Validation(format!(
+                                "forming_evidence_source_mismatch: {label} artifact does not match source '{source_id}'"
+                            )));
+                        }
+                        let key = compute_canonical_digest(&json!({
+                            "path": aref.path,
+                            "sha256": aref.sha256,
+                            "size": aref.size,
+                            "media_type": aref.media_type,
+                        }))?;
+                        ("source", aref.sha256, aref.size, key)
                     }
                     "record" => {
                         let record_kind = require_str(desc, "record_kind")?;
                         let rec_id = require_str(desc, "id")?;
-                        let stored = snap
-                                .records
-                                .get(record_kind)
-                                .and_then(|m| m.get(rec_id))
+                        let stored_digest = src_store
+                                .get_record_digest(record_kind, rec_id)?
                                 .ok_or_else(|| {
                                     CoreError::Validation(format!(
                                         "forming_evidence_missing: {label} references unknown record '{record_kind}/{rec_id}'"
                                     ))
                                 })?;
-                        if let Some(expected_digest) = desc.get("digest").and_then(Value::as_str) {
+                        if let Some(digest_val) = desc.get("digest").filter(|v| !v.is_null()) {
+                            let expected_digest = digest_val.as_str().ok_or_else(|| {
+                                    CoreError::Validation(format!(
+                                        "evidence.shape: {label} record digest must be a SHA-256 hex string"
+                                    ))
+                                })?;
                             validate_sha256_hex(expected_digest)?;
-                            if stored.digest != expected_digest {
+                            if stored_digest != expected_digest {
                                 return Err(CoreError::Validation(format!(
                                     "forming_evidence_digest_mismatch: {label} digest mismatch for '{record_kind}/{rec_id}'"
                                 )));
                             }
                         }
-                        ("record", stored.digest.clone(), 0)
+                        let key = compute_canonical_digest(&json!({
+                            "kind": "record",
+                            "record_kind": record_kind,
+                            "id": rec_id,
+                            "digest": stored_digest,
+                        }))?;
+                        ("record", stored_digest, 0, key)
                     }
                     _ => {
                         return Err(CoreError::Validation(format!(
@@ -297,11 +453,16 @@ pub fn collect_and_verify_forming_evidence(
             } else {
                 let aref = parse_forming_artifact_ref(desc, &label)?;
                 artifacts.verify_any(&aref)?;
-                ("artifact", aref.sha256, aref.size)
+                let key = compute_canonical_digest(&json!({
+                    "path": aref.path,
+                    "sha256": aref.sha256,
+                    "size": aref.size,
+                    "media_type": aref.media_type,
+                }))?;
+                ("artifact", aref.sha256, aref.size, key)
             };
 
             let desc_val = Value::Object(desc.clone());
-            let entry_key = compute_canonical_digest(&desc_val)?;
             if seen_entries.insert(entry_key) {
                 total_bytes = total_bytes.saturating_add(size_bytes);
                 digests.insert(digest.clone());
@@ -323,6 +484,18 @@ pub fn collect_and_verify_forming_evidence(
         "digests": digests.into_iter().collect::<Vec<String>>(),
         "entries": entries,
     }))
+}
+
+pub fn collect_and_verify_forming_evidence(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    forming_calls: &[&Value],
+) -> CoreResult<Value> {
+    collect_and_verify_forming_evidence_in_source(
+        &RecordSource::Snapshot(snap),
+        artifacts,
+        forming_calls,
+    )
 }
 
 fn require_obj<'a>(value: &'a Value, label: &str) -> CoreResult<&'a Map<String, Value>> {
@@ -393,8 +566,8 @@ pub fn compute_statement_digest(statement_record: &Value) -> CoreResult<String> 
     }))
 }
 
-pub fn find_current_candidates(snapshot: &StoreSnapshot) -> BTreeMap<String, Value> {
-    let all = snapshot.list_kind("problem_candidate");
+fn find_current_candidates_in_source(src: &RecordSource<'_>) -> BTreeMap<String, Value> {
+    let all = src.list_kind("problem_candidate");
     let superseded: BTreeSet<String> = all
         .values()
         .filter_map(|c| {
@@ -408,6 +581,10 @@ pub fn find_current_candidates(snapshot: &StoreSnapshot) -> BTreeMap<String, Val
         .collect()
 }
 
+pub fn find_current_candidates(snapshot: &StoreSnapshot) -> BTreeMap<String, Value> {
+    find_current_candidates_in_source(&RecordSource::Snapshot(snapshot))
+}
+
 pub fn compute_candidate_set_digest(candidates: &BTreeMap<String, Value>) -> CoreResult<String> {
     let mut rows = Vec::with_capacity(candidates.len());
     for (id, val) in candidates {
@@ -419,24 +596,32 @@ pub fn compute_candidate_set_digest(candidates: &BTreeMap<String, Value>) -> Cor
     compute_canonical_digest(&Value::Array(rows))
 }
 
-pub fn find_current_statement(snapshot: &StoreSnapshot) -> Option<Value> {
-    let sel = snapshot.get_record("problem_selection", "current")?;
+fn find_current_statement_in_source(src: &RecordSource<'_>) -> Option<Value> {
+    let sel = src.get_record("problem_selection", "current")?;
     let sid = sel.get("statement_id").and_then(Value::as_str)?;
-    snapshot.get_record("problem_statement", sid).cloned()
+    src.get_record("problem_statement", sid).cloned()
+}
+
+pub(crate) fn find_current_statement_in_tx(tx: &StoreTx) -> Option<Value> {
+    find_current_statement_in_source(&RecordSource::Tx(tx))
+}
+
+pub fn find_current_statement(snapshot: &StoreSnapshot) -> Option<Value> {
+    find_current_statement_in_source(&RecordSource::Snapshot(snapshot))
 }
 
 pub fn has_problem_workspace(snapshot: &StoreSnapshot) -> bool {
     snapshot.get_record("problem_meta", "workspace").is_some()
 }
 
+fn require_problem_meta_in_source<'a>(src: &RecordSource<'a>) -> CoreResult<&'a Value> {
+    src.get_record("problem_meta", "workspace").ok_or_else(|| {
+        CoreError::Validation("problem_not_initialized: run `exactory problem init` first".into())
+    })
+}
+
 fn require_problem_meta(snapshot: &StoreSnapshot) -> CoreResult<&Value> {
-    snapshot
-        .get_record("problem_meta", "workspace")
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "problem_not_initialized: run `exactory problem init` first".into(),
-            )
-        })
+    require_problem_meta_in_source(&RecordSource::Snapshot(snapshot))
 }
 
 pub fn assess_rubric_grades(grades: &Value) -> CoreResult<Vec<String>> {
@@ -688,11 +873,7 @@ pub fn record_forming_call(
     let _ = require_str(obj, "stopping_reason")?;
 
     let store = ResearchStore::open(workspace, false)?;
-    if !collect_forming_slots(&payload).is_empty() {
-        let snap = store.load_snapshot()?;
-        let artifacts = store.build_artifact_store();
-        let _ = collect_and_verify_forming_evidence(&snap, &artifacts, &[&payload])?;
-    }
+    let artifacts = store.build_artifact_store();
     store.mutate(
         "problem.forming",
         payload.clone(),
@@ -702,6 +883,11 @@ pub fn record_forming_call(
             if tx.get_record("problem_meta", "workspace").is_none() {
                 return Err(CoreError::Validation("problem_not_initialized".into()));
             }
+            let _ = collect_and_verify_forming_evidence_in_source(
+                &RecordSource::Tx(tx),
+                &artifacts,
+                &[&payload],
+            )?;
             put_immutable_record(tx, "forming_call", &id, payload.clone())?;
             Ok(payload)
         },
@@ -904,8 +1090,8 @@ pub fn record_problem_candidate_transfer(
     )
 }
 
-fn verify_independent_review_ids(
-    snap: &StoreSnapshot,
+fn verify_independent_review_ids_in_source(
+    src: &RecordSource<'_>,
     review_ids: &[String],
     expected_stage: &str,
     min_count: usize,
@@ -921,7 +1107,7 @@ fn verify_independent_review_ids(
     let mut reviewers = BTreeSet::new();
     let mut slots = BTreeSet::new();
     for rid in review_ids {
-        let vr = snap.get_record("value_review", rid).ok_or_else(|| {
+        let vr = src.get_record("value_review", rid).ok_or_else(|| {
             CoreError::Validation(format!("{err_code}: unknown value_review '{rid}'"))
         })?;
         if vr.get("stage").and_then(Value::as_str) != Some(expected_stage) {
@@ -933,17 +1119,15 @@ fn verify_independent_review_ids(
             .get("assignment_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let st = assess_assignment_state(snap, asg_id)?;
+        let st = src.assess_assignment_state(asg_id)?;
         if st.get("ready").and_then(Value::as_bool) != Some(true) {
             return Err(CoreError::Validation(format!(
                 "{err_code}: assignment '{asg_id}' is not ready"
             )));
         }
-        let asg = snap
-            .get_record("review_assignment", asg_id)
-            .ok_or_else(|| {
-                CoreError::Validation(format!("{err_code}: missing assignment '{asg_id}'"))
-            })?;
+        let asg = src.get_record("review_assignment", asg_id).ok_or_else(|| {
+            CoreError::Validation(format!("{err_code}: missing assignment '{asg_id}'"))
+        })?;
         let rev_norm =
             normalize_actor_id(asg.get("reviewer_id").and_then(Value::as_str).unwrap_or(""));
         let slot = asg
@@ -960,14 +1144,14 @@ fn verify_independent_review_ids(
     Ok(())
 }
 
-fn collect_normalized_reviewers(snap: &StoreSnapshot, review_ids: &[String]) -> BTreeSet<String> {
+fn collect_normalized_reviewers(src: &RecordSource<'_>, review_ids: &[String]) -> BTreeSet<String> {
     let mut reviewers = BTreeSet::new();
     for rid in review_ids {
-        if let Some(asg_id) = snap
+        if let Some(asg_id) = src
             .get_record("value_review", rid)
             .and_then(|vr| vr.get("assignment_id"))
             .and_then(Value::as_str)
-            && let Some(rev) = snap
+            && let Some(rev) = src
                 .get_record("review_assignment", asg_id)
                 .and_then(|a| a.get("reviewer_id"))
                 .and_then(Value::as_str)
@@ -978,12 +1162,36 @@ fn collect_normalized_reviewers(snap: &StoreSnapshot, review_ids: &[String]) -> 
     reviewers
 }
 
+fn is_first_question_objection(obj: &Value, declared_oid: Option<&str>) -> bool {
+    let Some(oid) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    if oid.is_empty() {
+        return false;
+    }
+    if declared_oid == Some(oid) {
+        return true;
+    }
+    let has_fq_tag = ["kind", "category", "topic", "check", "code"]
+        .iter()
+        .any(|field| {
+            matches!(
+                obj.get(*field).and_then(Value::as_str),
+                Some("first_question" | "within_specialist_routine" | "field_has_question")
+            )
+        });
+    has_fq_tag || oid.contains("first_question") || oid.contains("within_specialist_routine")
+}
+
 fn has_clearing_first_question_adjudication(
-    snap: &StoreSnapshot,
+    src: &RecordSource<'_>,
     meta: &Value,
     panel_reviewers: &BTreeSet<String>,
-    refusing_objection_ids: &BTreeSet<String>,
+    refusing_objections: &BTreeSet<(String, String)>,
 ) -> bool {
+    if refusing_objections.is_empty() {
+        return false;
+    }
     let authors: BTreeSet<String> = meta
         .get("authors")
         .and_then(Value::as_array)
@@ -994,25 +1202,24 @@ fn has_clearing_first_question_adjudication(
                 .collect()
         })
         .unwrap_or_default();
-    snap.list_kind("review_adjudication").values().any(|adj| {
+    src.list_kind("review_adjudication").values().any(|adj| {
         let disp = adj.get("disposition").and_then(Value::as_str).unwrap_or("");
         if disp != "not_upheld" && disp != "not_binding" {
             return false;
         }
-        let oid = adj
-            .get("objection_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let targets_fq = oid.contains("first_question")
-            || oid.contains("within_specialist_routine")
-            || refusing_objection_ids.contains(oid);
-        if !targets_fq {
+        let Some(oid) = adj.get("objection_id").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(origin_rid) = adj.get("origin_review_id").and_then(Value::as_str) else {
+            return false;
+        };
+        if !refusing_objections.contains(&(origin_rid.to_string(), oid.to_string())) {
             return false;
         }
         let Some(asg_id) = adj.get("assignment_id").and_then(Value::as_str) else {
             return false;
         };
-        let Some(asg) = snap.get_record("review_assignment", asg_id) else {
+        let Some(asg) = src.get_record("review_assignment", asg_id) else {
             return false;
         };
         if asg.get("role").and_then(Value::as_str) != Some("adjudicator") {
@@ -1023,7 +1230,7 @@ fn has_clearing_first_question_adjudication(
         if adj_rev.is_empty() || panel_reviewers.contains(&adj_rev) || authors.contains(&adj_rev) {
             return false;
         }
-        assess_assignment_state(snap, asg_id)
+        src.assess_assignment_state(asg_id)
             .ok()
             .and_then(|st| st.get("ready").and_then(Value::as_bool))
             == Some(true)
@@ -1031,13 +1238,13 @@ fn has_clearing_first_question_adjudication(
 }
 
 fn validate_v6_slate_first_questions(
-    snap: &StoreSnapshot,
+    src: &RecordSource<'_>,
     meta: &Value,
     bar_ids: &[String],
     review_ids: &[String],
 ) -> CoreResult<()> {
-    let bar_reviewers = collect_normalized_reviewers(snap, bar_ids);
-    let slate_reviewers = collect_normalized_reviewers(snap, review_ids);
+    let bar_reviewers = collect_normalized_reviewers(src, bar_ids);
+    let slate_reviewers = collect_normalized_reviewers(src, review_ids);
     if slate_reviewers.len() != 2 || slate_reviewers != bar_reviewers {
         return Err(CoreError::Validation(
             "problem_slate_first_question_unreviewed: v6 slate reviews must come from the same 2 bar reviewers"
@@ -1045,9 +1252,9 @@ fn validate_v6_slate_first_questions(
         ));
     }
     let mut routine_refusals = 0usize;
-    let mut refusing_obj_ids = BTreeSet::new();
+    let mut refusing_objs: BTreeSet<(String, String)> = BTreeSet::new();
     for rid in review_ids {
-        let rv = snap.get_record("value_review", rid).ok_or_else(|| {
+        let rv = src.get_record("value_review", rid).ok_or_else(|| {
             CoreError::Validation(format!(
                 "problem_slate_first_question_unreviewed: unknown slate value_review '{rid}'"
             ))
@@ -1076,12 +1283,35 @@ fn validate_v6_slate_first_questions(
                 == Some("within_specialist_routine");
         if is_routine {
             routine_refusals += 1;
+            let declared_oid = fq
+                .get("objection_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(objs) = rv.get("objections").and_then(Value::as_array) {
                 for o in objs {
-                    if let Some(oid) = o.get("id").and_then(Value::as_str) {
-                        refusing_obj_ids.insert(oid.to_string());
+                    if is_first_question_objection(o, declared_oid)
+                        && let Some(oid) = o.get("id").and_then(Value::as_str)
+                    {
+                        refusing_objs.insert((rid.clone(), oid.to_string()));
                     }
                 }
+            }
+        } else {
+            let explicitly_clear = fq.get("field_has_question").and_then(Value::as_bool)
+                == Some(false)
+                || matches!(
+                    fq.get("status").and_then(Value::as_str),
+                    Some("ok" | "clear" | "no_existing_question")
+                )
+                || matches!(
+                    fq.get("verdict").and_then(Value::as_str),
+                    Some("ok" | "clear" | "no_existing_question")
+                );
+            if !explicitly_clear {
+                return Err(CoreError::Validation(format!(
+                    "problem_slate_first_question_unreviewed: slate value_review '{rid}' first_question lacks explicit clearance"
+                )));
             }
         }
     }
@@ -1092,7 +1322,7 @@ fn validate_v6_slate_first_questions(
         ));
     }
     if routine_refusals == 1
-        && !has_clearing_first_question_adjudication(snap, meta, &bar_reviewers, &refusing_obj_ids)
+        && !has_clearing_first_question_adjudication(src, meta, &bar_reviewers, &refusing_objs)
     {
         return Err(CoreError::Validation(
             "problem_slate_field_has_question: disagreed within_specialist_routine refusal requires a clearing independent review_adjudication"
@@ -1102,50 +1332,98 @@ fn validate_v6_slate_first_questions(
     Ok(())
 }
 
+fn load_packet_from_assignment(asg: &Value, artifacts: &ArtifactStore) -> CoreResult<Value> {
+    let packet_ref: ArtifactRef =
+        serde_json::from_value(asg.get("packet").cloned().ok_or_else(|| {
+            CoreError::Validation("assignment missing packet artifact ref".into())
+        })?)
+        .map_err(|e| CoreError::Validation(format!("invalid assignment packet ref: {e}")))?;
+    let bytes = artifacts.read_verified(&packet_ref)?;
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|_| CoreError::Validation("invalid packet artifact: not valid UTF-8".into()))?;
+    parse_strict_json(raw, DEFAULT_JSON_MAX_DEPTH)
+}
+
 fn verify_slate_review_bindings(
-    store: &ResearchStore,
-    snap: &StoreSnapshot,
+    src: &RecordSource<'_>,
+    artifacts: &ArtifactStore,
     review_ids: &[String],
     bar_ids: &[String],
     cand_digest: &str,
     carry_digest: &str,
 ) -> CoreResult<()> {
-    let expected_bars: BTreeSet<&str> = bar_ids.iter().map(String::as_str).collect();
+    let mut expected_bars_sorted: Vec<&str> = bar_ids.iter().map(String::as_str).collect();
+    expected_bars_sorted.sort_unstable();
+    expected_bars_sorted.dedup();
     for rid in review_ids {
-        let Some(vr) = snap.get_record("value_review", rid) else {
+        let Some(vr) = src.get_record("value_review", rid) else {
             continue;
         };
-        if let Some(vr_obj) = vr.as_object()
-            && vr_obj.get("bar_ids").is_some_and(|v| !v.is_null())
-        {
-            let vr_bars = parse_non_empty_string_array(vr_obj, "bar_ids", true)?;
-            let vr_bar_set: BTreeSet<&str> = vr_bars.iter().map(String::as_str).collect();
-            if vr_bar_set != expected_bars {
-                return Err(CoreError::Validation(format!(
-                    "problem_slate_bar_mismatch: slate value_review '{rid}' bar_ids do not match slate bar_review_ids"
-                )));
+        let vr_obj = require_obj(vr, &format!("value_review '{rid}'"))?;
+        match vr_obj.get("bar_ids") {
+            None | Some(Value::Null) => {
+                if !expected_bars_sorted.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_bar_mismatch: slate value_review '{rid}' missing required bar_ids"
+                    )));
+                }
+            }
+            Some(_) => {
+                let mut vr_bars = parse_non_empty_string_array(vr_obj, "bar_ids", true)?;
+                vr_bars.sort();
+                if vr_bars
+                    .iter()
+                    .map(String::as_str)
+                    .ne(expected_bars_sorted.iter().copied())
+                {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_bar_mismatch: slate value_review '{rid}' bar_ids do not match slate bar_review_ids"
+                    )));
+                }
             }
         }
         if let Some(asg_id) = vr.get("assignment_id").and_then(Value::as_str)
-            && let Some(asg) = snap.get_record("review_assignment", asg_id)
+            && let Some(asg) = src.get_record("review_assignment", asg_id)
             && asg.get("packet").is_some_and(|v| !v.is_null())
         {
-            let pkt = load_assignment_packet(store, asg_id)?;
-            if let Some(pkt_cand) = pkt.get("candidate_set_digest").and_then(Value::as_str)
-                && pkt_cand != cand_digest
+            let pkt = load_packet_from_assignment(asg, artifacts)?;
+            let pkt_obj = require_obj(&pkt, &format!("assignment '{asg_id}' packet"))?;
+            if let Some(pkt_cand) = pkt_obj.get("candidate_set_digest").filter(|v| !v.is_null())
+                && pkt_cand.as_str() != Some(cand_digest)
             {
                 return Err(CoreError::Validation(format!(
                     "problem_slate_stale: slate value_review '{rid}' packet candidate_set_digest does not match current candidate set"
                 )));
             }
-            if let Some(pkt_carry) = pkt
-                .pointer("/problem_objection_carry/import_set_digest")
-                .and_then(Value::as_str)
-                && pkt_carry != carry_digest
+            if let Some(carry_val) = pkt_obj
+                .get("problem_objection_carry")
+                .filter(|v| !v.is_null())
             {
-                return Err(CoreError::Validation(format!(
-                    "problem_slate_stale: slate value_review '{rid}' packet import_set_digest does not match current carried objections"
-                )));
+                let carry_obj = carry_val.as_object().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "problem_slate_stale: slate value_review '{rid}' packet problem_objection_carry must be an object"
+                    ))
+                })?;
+                if let Some(pkt_carry) = carry_obj.get("import_set_digest").filter(|v| !v.is_null())
+                    && pkt_carry.as_str() != Some(carry_digest)
+                {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_stale: slate value_review '{rid}' packet import_set_digest does not match current carried objections"
+                    )));
+                }
+            }
+            if pkt_obj.get("bar_review_ids").is_some_and(|v| !v.is_null()) {
+                let mut pkt_bars = parse_non_empty_string_array(pkt_obj, "bar_review_ids", true)?;
+                pkt_bars.sort();
+                if pkt_bars
+                    .iter()
+                    .map(String::as_str)
+                    .ne(expected_bars_sorted.iter().copied())
+                {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_bar_mismatch: slate value_review '{rid}' packet bar_review_ids do not match slate bar_review_ids"
+                    )));
+                }
             }
         }
     }
@@ -1198,96 +1476,107 @@ pub fn record_problem_slate(
         ));
     }
 
+    let base_rec = obj.clone();
     let store = ResearchStore::open(workspace, false)?;
-    let snap = store.load_snapshot()?;
-    let meta = require_problem_meta(&snap)?;
-    let is_v6 = is_problem_review_v6(meta);
-    let current = find_current_candidates(&snap);
-    let mut seen = BTreeSet::new();
-    for cid in selected
-        .iter()
-        .chain(deferred.iter())
-        .chain(rejected.iter())
-    {
-        if !seen.insert(cid.clone()) {
-            return Err(CoreError::Validation(format!(
-                "problem_slate_incomplete: duplicate candidate '{cid}' in slate partition"
-            )));
-        }
-    }
-    let expected_keys: BTreeSet<String> = current.keys().cloned().collect();
-    if seen != expected_keys {
-        return Err(CoreError::Validation(
-            "problem_slate_incomplete: slate must partition every current candidate exactly once"
-                .into(),
-        ));
-    }
-    for cid in &selected {
-        let cand = &current[cid];
-        let pot = cand
-            .get("potential")
-            .ok_or_else(|| CoreError::Validation(format!("candidate '{cid}' missing potential")))?;
-        let gaps = assess_rubric_potential(pot, true)?;
-        if !gaps.is_empty() {
-            return Err(CoreError::Validation(format!(
-                "problem_slate_candidate_below_threshold: candidate '{cid}' failed {gaps:?}"
-            )));
-        }
-    }
-
-    verify_independent_review_ids(&snap, &bar_ids, "bar", 2, 2, "problem_bar_pending")?;
-    let carried = snap.list_kind("problem_objection_carry");
-    let has_carried = carried.values().any(|c| {
-        c.get("imported_ids")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-    });
-    let min_slate_reviews = if is_v6 { 2 } else { usize::from(has_carried) };
-    let slate_err_code = if is_v6 {
-        "problem_slate_first_question_unreviewed"
-    } else {
-        "problem_slate_review_pending"
-    };
-    verify_independent_review_ids(
-        &snap,
-        &review_ids,
-        "slate",
-        min_slate_reviews,
-        2,
-        slate_err_code,
-    )?;
-
-    let mut candidate_ids: Vec<String> = expected_keys.into_iter().collect();
-    candidate_ids.sort();
-    let cand_digest = compute_candidate_set_digest(&current)?;
-    let carry_digest = compute_carry_set_digest(&carried)?;
-    verify_slate_review_bindings(
-        &store,
-        &snap,
-        &review_ids,
-        &bar_ids,
-        &cand_digest,
-        &carry_digest,
-    )?;
-    if is_v6 {
-        validate_v6_slate_first_questions(&snap, meta, &bar_ids, &review_ids)?;
-    }
-
-    let mut rec = obj.clone();
-    rec.insert("candidate_ids".into(), json!(candidate_ids));
-    rec.insert("candidate_set_digest".into(), Value::String(cand_digest));
-    rec.insert(
-        "problem_objection_carry_digest".into(),
-        Value::String(carry_digest),
-    );
-    let stored = Value::Object(rec);
-
+    let artifacts = store.build_artifact_store();
     store.mutate(
         "problem.slate",
         payload,
         expected_revision,
         request_id,
         |tx| {
+            let src = RecordSource::Tx(tx);
+            let meta = require_problem_meta_in_source(&src)?.clone();
+            let is_v6 = is_problem_review_v6(&meta);
+            let current = find_current_candidates_in_source(&src);
+            let mut seen = BTreeSet::new();
+            for cid in selected
+                .iter()
+                .chain(deferred.iter())
+                .chain(rejected.iter())
+            {
+                if !seen.insert(cid.clone()) {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_incomplete: duplicate candidate '{cid}' in slate partition"
+                    )));
+                }
+            }
+            let expected_keys: BTreeSet<String> = current.keys().cloned().collect();
+            if seen != expected_keys {
+                return Err(CoreError::Validation(
+                    "problem_slate_incomplete: slate must partition every current candidate exactly once"
+                        .into(),
+                ));
+            }
+            for cid in &selected {
+                let cand = &current[cid];
+                let pot = cand.get("potential").ok_or_else(|| {
+                    CoreError::Validation(format!("candidate '{cid}' missing potential"))
+                })?;
+                let gaps = assess_rubric_potential(pot, true)?;
+                if !gaps.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_candidate_below_threshold: candidate '{cid}' failed {gaps:?}"
+                    )));
+                }
+            }
+
+            verify_independent_review_ids_in_source(
+                &src,
+                &bar_ids,
+                "bar",
+                2,
+                2,
+                "problem_bar_pending",
+            )?;
+            let carried = src.list_kind("problem_objection_carry");
+            let has_carried = carried.values().any(|c| {
+                c.get("imported_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            });
+            let min_slate_reviews = if is_v6 { 2 } else { usize::from(has_carried) };
+            let slate_err_code = if is_v6 {
+                "problem_slate_first_question_unreviewed"
+            } else {
+                "problem_slate_review_pending"
+            };
+            verify_independent_review_ids_in_source(
+                &src,
+                &review_ids,
+                "slate",
+                min_slate_reviews,
+                2,
+                slate_err_code,
+            )?;
+
+            let mut candidate_ids: Vec<String> = expected_keys.into_iter().collect();
+            candidate_ids.sort();
+            let cand_digest = compute_candidate_set_digest(&current)?;
+            let carry_digest = compute_carry_set_digest(&carried)?;
+            verify_slate_review_bindings(
+                &src,
+                &artifacts,
+                &review_ids,
+                &bar_ids,
+                &cand_digest,
+                &carry_digest,
+            )?;
+            if is_v6 {
+                validate_v6_slate_first_questions(&src, &meta, &bar_ids, &review_ids)?;
+            }
+
+            let mut rec = base_rec;
+            rec.insert("selected".into(), json!(selected));
+            rec.insert("bar_review_ids".into(), json!(bar_ids));
+            rec.insert("review_ids".into(), json!(review_ids));
+            rec.insert("candidate_ids".into(), json!(candidate_ids));
+            rec.insert("candidate_set_digest".into(), Value::String(cand_digest));
+            rec.insert(
+                "problem_objection_carry_digest".into(),
+                Value::String(carry_digest),
+            );
+            let stored = Value::Object(rec);
             put_immutable_record(tx, "problem_slate", &id, stored.clone())?;
             Ok(stored)
         },
@@ -1940,11 +2229,11 @@ fn validate_value_section(
 }
 
 fn resolve_forming_evidence_for_value(
-    snap: &StoreSnapshot,
+    src: &RecordSource<'_>,
     artifacts: &ArtifactStore,
     obj: &Map<String, Value>,
 ) -> CoreResult<Value> {
-    let all_calls = snap.list_kind("forming_call");
+    let all_calls = src.list_kind("forming_call");
     let selected: Vec<&Value> = if obj.get("forming_call_ids").is_some_and(|v| !v.is_null()) {
         let ids = parse_non_empty_string_array(obj, "forming_call_ids", true)?;
         ids.iter()
@@ -1957,11 +2246,11 @@ fn resolve_forming_evidence_for_value(
     } else {
         all_calls.values().collect()
     };
-    collect_and_verify_forming_evidence(snap, artifacts, &selected)
+    collect_and_verify_forming_evidence_in_source(src, artifacts, &selected)
 }
 
 fn validate_problem_value_payload(
-    snap: &StoreSnapshot,
+    src: &RecordSource<'_>,
     artifacts: &ArtifactStore,
     payload: &Value,
 ) -> CoreResult<(String, Value)> {
@@ -1973,7 +2262,7 @@ fn validate_problem_value_payload(
             .ok_or_else(|| CoreError::Validation("problem value requires 'accounts'".into()))?,
         "accounts",
     )?;
-    if let Some(meta) = snap.get_record("problem_meta", "workspace")
+    if let Some(meta) = src.get_record("problem_meta", "workspace")
         && is_problem_review_v6(meta)
     {
         for field in V6_VALUE_FIELDS {
@@ -1984,7 +2273,7 @@ fn validate_problem_value_payload(
             }
         }
     }
-    let stmt = find_current_statement(snap).ok_or_else(|| {
+    let stmt = find_current_statement_in_source(src).ok_or_else(|| {
         CoreError::Validation("problem_statement_missing: no current statement".into())
     })?;
     if stmt.get("id").and_then(Value::as_str) != Some(statement_id.as_str()) {
@@ -2028,7 +2317,7 @@ fn validate_problem_value_payload(
         &account_ids,
         &expected_rel_ids,
     )?;
-    let forming_evidence = resolve_forming_evidence_for_value(snap, artifacts, obj)?;
+    let forming_evidence = resolve_forming_evidence_for_value(src, artifacts, obj)?;
     Ok((id, forming_evidence))
 }
 
@@ -2036,7 +2325,8 @@ pub fn preview_problem_value(workspace: &Path, payload: &Value) -> CoreResult<Va
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
-    let (_id, forming_evidence) = validate_problem_value_payload(&snap, &artifacts, payload)?;
+    let (_id, forming_evidence) =
+        validate_problem_value_payload(&RecordSource::Snapshot(&snap), &artifacts, payload)?;
     Ok(json!({
         "valid": true,
         "evidence_count": forming_evidence["evidence_count"],
@@ -2052,26 +2342,26 @@ pub fn record_problem_value(
     request_id: &str,
 ) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
-    let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
-    let (id, forming_evidence) = validate_problem_value_payload(&snap, &artifacts, &payload)?;
-
-    let mut rec = payload.as_object().cloned().unwrap_or_default();
-    rec.insert("accounts_version".into(), json!(2));
-    if forming_evidence
-        .get("evidence_count")
-        .and_then(Value::as_u64)
-        .is_some_and(|count| count > 0)
-    {
-        rec.insert("forming_evidence".into(), forming_evidence);
-    }
-    let stored = Value::Object(rec);
+    let payload_for_tx = payload.clone();
     store.mutate(
         "problem.value",
         payload,
         expected_revision,
         request_id,
         |tx| {
+            let (id, forming_evidence) =
+                validate_problem_value_payload(&RecordSource::Tx(tx), &artifacts, &payload_for_tx)?;
+            let mut rec = payload_for_tx.as_object().cloned().unwrap_or_default();
+            rec.insert("accounts_version".into(), json!(2));
+            if forming_evidence
+                .get("evidence_count")
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count > 0)
+            {
+                rec.insert("forming_evidence".into(), forming_evidence);
+            }
+            let stored = Value::Object(rec);
             put_immutable_record(tx, "problem_value", &id, stored.clone())?;
             Ok(stored)
         },
@@ -2183,9 +2473,17 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         .filter(|(_, v)| v.get("stage").and_then(Value::as_str) == Some("bar"))
         .map(|(k, _)| k.clone())
         .collect();
+    let snap_src = RecordSource::Snapshot(snap);
     if bar_ids.len() < 2
-        || verify_independent_review_ids(snap, &bar_ids[..2], "bar", 2, 2, "problem_bar_pending")
-            .is_err()
+        || verify_independent_review_ids_in_source(
+            &snap_src,
+            &bar_ids[..2],
+            "bar",
+            2,
+            2,
+            "problem_bar_pending",
+        )
+        .is_err()
     {
         obligations.push(json!({"code": "problem_bar_pending"}));
     }
@@ -2196,8 +2494,8 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         .map(|(k, _)| k.clone())
         .collect();
     if result_ids.len() < 2
-        || verify_independent_review_ids(
-            snap,
+        || verify_independent_review_ids_in_source(
+            &snap_src,
             &result_ids[..2],
             "result",
             2,
@@ -2236,7 +2534,15 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let mut all_objections: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum ObjectionKey {
+        Local(String, String),
+        CarriedMember(String),
+        CarriedRev(Option<String>, String),
+        CarriedImport(String),
+    }
+
+    let mut all_objections: BTreeMap<ObjectionKey, (String, Option<String>)> = BTreeMap::new();
     for (rid, rv) in &vrs {
         if let Some(objs) = rv.get("objections").and_then(Value::as_array) {
             for o in objs {
@@ -2244,22 +2550,9 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                     continue;
                 }
                 if let Some(oid) = o.get("id").and_then(Value::as_str) {
-                    let origin = o
-                        .get("origin_review_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(rid.as_str())
-                        .to_string();
-                    let dedup_key = if let Some(mk) = o
-                        .get("member_key")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        format!("member:{mk}")
-                    } else {
-                        format!("rev:{origin}:{oid}")
-                    };
+                    let origin = rid.clone();
                     all_objections
-                        .entry(dedup_key)
+                        .entry(ObjectionKey::Local(origin.clone(), oid.to_string()))
                         .or_insert_with(|| (oid.to_string(), Some(origin)));
                 }
             }
@@ -2271,7 +2564,7 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
             for item in shortfalls {
                 let oid = format!("rubric:{rid}:{item}");
                 all_objections
-                    .entry(format!("rev:{rid}:{oid}"))
+                    .entry(ObjectionKey::Local(rid.clone(), oid.clone()))
                     .or_insert_with(|| (oid, Some(rid.clone())));
             }
         }
@@ -2296,9 +2589,9 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        format!("member:{mk}")
+                        ObjectionKey::CarriedMember(mk.to_string())
                     } else {
-                        format!("rev:{}:{oid}", origin.as_deref().unwrap_or(""))
+                        ObjectionKey::CarriedRev(origin.clone(), oid.to_string())
                     };
                     all_objections
                         .entry(dedup_key)
@@ -2308,22 +2601,52 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         } else if let Some(ids) = carry.get("imported_ids").and_then(Value::as_array) {
             for oid in ids.iter().filter_map(Value::as_str) {
                 all_objections
-                    .entry(format!("import:{oid}"))
+                    .entry(ObjectionKey::CarriedImport(oid.to_string()))
                     .or_insert_with(|| (oid.to_string(), None));
             }
         }
     }
 
+    let collected: Vec<(String, Option<String>)> = all_objections.into_values().collect();
+    let mut origins_by_oid: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
+    let mut counts_by_oid: BTreeMap<&str, usize> = BTreeMap::new();
+    for (oid, origin) in &collected {
+        origins_by_oid
+            .entry(oid.as_str())
+            .or_default()
+            .insert(origin.as_deref());
+        *counts_by_oid.entry(oid.as_str()).or_insert(0) += 1;
+    }
+
+    let matches_origin = |raw_origin: Option<&Value>,
+                          expected_origin: Option<&str>,
+                          requires_explicit: bool|
+     -> bool {
+        match raw_origin {
+            None | Some(Value::Null) => !requires_explicit,
+            Some(Value::String(s)) => expected_origin == Some(s.as_str()),
+            Some(_) => false,
+        }
+    };
+
     let adjs = snap.list_kind("review_adjudication");
-    for (oid, origin_review_id) in all_objections.into_values() {
+    for (oid, origin_review_id) in &collected {
         let is_rubric = oid.starts_with("rubric:");
+        let requires_explicit_origin = origins_by_oid
+            .get(oid.as_str())
+            .is_some_and(|origins| origins.len() > 1)
+            || counts_by_oid
+                .get(oid.as_str())
+                .is_some_and(|count| *count > 1);
         let cleared_by_adj = adjs.values().any(|a| {
             if a.get("objection_id").and_then(Value::as_str) != Some(oid.as_str()) {
                 return false;
             }
-            if let Some(adj_origin) = a.get("origin_review_id").and_then(Value::as_str)
-                && origin_review_id.as_deref() != Some(adj_origin)
-            {
+            if !matches_origin(
+                a.get("origin_review_id"),
+                origin_review_id.as_deref(),
+                requires_explicit_origin,
+            ) {
                 return false;
             }
             let asg_id = a.get("assignment_id").and_then(Value::as_str).unwrap_or("");
@@ -2344,6 +2667,11 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                         arr.iter().any(|f| {
                             f.get("id").and_then(Value::as_str) == Some(oid.as_str())
                                 && f.get("status").and_then(Value::as_str) == Some("resolved")
+                                && matches_origin(
+                                    f.get("origin_review_id"),
+                                    origin_review_id.as_deref(),
+                                    requires_explicit_origin,
+                                )
                         })
                     });
                 let restated = rv
@@ -2361,7 +2689,7 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                 "objection_id": oid,
             });
             if let (Some(orig), Some(map)) = (origin_review_id, item.as_object_mut()) {
-                map.insert("origin_review_id".into(), Value::String(orig));
+                map.insert("origin_review_id".into(), Value::String(orig.clone()));
             }
             obligations.push(item);
         }
@@ -2506,44 +2834,49 @@ pub fn record_problem_posted(
     let obj = require_obj(&payload, "problem posted payload")?;
     let problem_id = require_str(obj, "problem_id")?.to_string();
     let export_dir = PathBuf::from(require_str(obj, "export_directory")?);
-    let expected_export_digest = obj.get("export_digest").and_then(Value::as_str);
-    let readiness = assess_problem_post_readiness(workspace)?;
-    if readiness.get("ready").and_then(Value::as_bool) != Some(true) {
-        return Err(CoreError::Validation(format!(
-            "problem_not_ready_to_post: {}",
-            readiness["obligations"]
-        )));
+    let expected_export_digest =
+        parse_optional_non_empty_str(obj, "export_digest", false)?.map(str::to_string);
+    if let Some(ed) = expected_export_digest.as_deref() {
+        validate_sha256_hex(ed)?;
     }
     let store = ResearchStore::open(workspace, false)?;
-    let snap = store.load_snapshot()?;
-    let stmt = find_current_statement(&snap)
-        .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
-    let stmt_digest = compute_statement_digest(&stmt)?;
-    let (export_digest, _manifest) = verify_problem_export_dir(
-        workspace,
-        &export_dir,
-        Some(&stmt_digest),
-        expected_export_digest,
-        true,
-    )?;
-    let key = compute_canonical_digest(
-        &json!({"problem_id": problem_id, "export_digest": export_digest}),
-    )?;
-    let rec = json!({
-        "id": key,
-        "problem_id": problem_id,
-        "export_directory": export_dir.display().to_string(),
-        "export_digest": export_digest,
-        "statement_digest": stmt_digest,
-        "gate": "passed",
-        "recorded_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    });
     store.mutate(
         "problem.posted",
         payload,
         expected_revision,
         request_id,
         |tx| {
+            let snap = store.load_snapshot()?;
+            let _ = require_problem_meta(&snap)?;
+            let readiness = compute_problem_post_readiness_from_snapshot(&snap);
+            if readiness.get("ready").and_then(Value::as_bool) != Some(true) {
+                return Err(CoreError::Validation(format!(
+                    "problem_not_ready_to_post: {}",
+                    readiness["obligations"]
+                )));
+            }
+            let stmt = find_current_statement(&snap)
+                .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
+            let stmt_digest = compute_statement_digest(&stmt)?;
+            let (export_digest, _manifest) = verify_problem_export_dir(
+                workspace,
+                &export_dir,
+                Some(&stmt_digest),
+                expected_export_digest.as_deref(),
+                true,
+            )?;
+            let key = compute_canonical_digest(
+                &json!({"problem_id": problem_id, "export_digest": export_digest}),
+            )?;
+            let rec = json!({
+                "id": key,
+                "problem_id": problem_id,
+                "export_directory": export_dir.display().to_string(),
+                "export_digest": export_digest,
+                "statement_digest": stmt_digest,
+                "gate": "passed",
+                "recorded_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
             put_immutable_record(tx, "problem_post", &key, rec.clone())?;
             Ok(rec)
         },
@@ -2565,10 +2898,8 @@ pub fn record_problem_post_external(
     if !obj.contains_key("evidence") {
         return Err(CoreError::Validation("missing 'evidence'".into()));
     }
-    let expected_ed = obj
-        .get("export_digest")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let expected_ed =
+        parse_optional_non_empty_str(obj, "export_digest", false)?.map(str::to_string);
     if let Some(ed) = expected_ed.as_deref() {
         validate_sha256_hex(ed)?;
     }
@@ -3044,14 +3375,41 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     norm
 }
 
-fn resolve_export_destination(
+fn ensure_safe_dir_step(base: &Path, anchor: &Path, part: &std::ffi::OsStr) -> CoreResult<PathBuf> {
+    let next = base.join(part);
+    match fs::create_dir(&next) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(CoreError::format_io(&next, err)),
+    }
+    let meta = fs::symlink_metadata(&next).map_err(|e| CoreError::format_io(&next, e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "problem_export_invalid: refusing symlink or non-directory ancestor '{}'",
+            next.display()
+        )));
+    }
+    let canon_next = fs::canonicalize(&next).map_err(|e| CoreError::format_io(&next, e))?;
+    if !canon_next.starts_with(anchor) {
+        return Err(CoreError::Usage(format!(
+            "problem export destination must reside under {}",
+            anchor.display()
+        )));
+    }
+    Ok(canon_next)
+}
+
+fn claim_export_destination(
     workspace: &Path,
     destination: Option<&Path>,
     export_digest: &str,
-) -> CoreResult<(PathBuf, PathBuf)> {
-    let exports_root =
+) -> CoreResult<PathBuf> {
+    let canon_ws = fs::canonicalize(workspace).map_err(|e| CoreError::format_io(workspace, e))?;
+    let raw_exports_root =
         normalize_lexical_path(&workspace.join("final").join("problem").join("exports"));
-    let dest = match destination {
+    let canon_exports_lex = canon_ws.join("final").join("problem").join("exports");
+
+    let rel_parts_opt: Option<Vec<OsString>> = match destination {
         Some(raw) => {
             let joined = if raw.is_absolute() {
                 raw.to_path_buf()
@@ -3059,26 +3417,155 @@ fn resolve_export_destination(
                 workspace.join(raw)
             };
             let norm = normalize_lexical_path(&joined);
-            if !norm.starts_with(&exports_root) || norm == exports_root {
+            let rel = norm
+                .strip_prefix(&raw_exports_root)
+                .or_else(|_| norm.strip_prefix(&canon_exports_lex))
+                .map_err(|_| {
+                    CoreError::Usage(format!(
+                        "problem export destination must reside under {}",
+                        raw_exports_root.display()
+                    ))
+                })?;
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(part) => parts.push(part.to_os_string()),
+                    _ => {
+                        return Err(CoreError::Usage(format!(
+                            "problem export destination must reside under {}",
+                            raw_exports_root.display()
+                        )));
+                    }
+                }
+            }
+            if parts.is_empty() {
                 return Err(CoreError::Usage(format!(
                     "problem export destination must reside under {}",
-                    exports_root.display()
+                    raw_exports_root.display()
                 )));
             }
-            norm
+            Some(parts)
         }
-        None => {
-            let short = export_digest.get(..16).unwrap_or(export_digest);
-            let mut candidate = exports_root.join(short);
-            let mut suffix = 2u32;
-            while candidate.exists() {
-                candidate = exports_root.join(format!("{short}-{suffix}"));
-                suffix = suffix.saturating_add(1);
-            }
-            candidate
-        }
+        None => None,
     };
-    Ok((exports_root, dest))
+
+    let mut exports_cur = canon_ws.clone();
+    for seg in ["final", "problem"] {
+        exports_cur = ensure_safe_dir_step(&exports_cur, &canon_ws, seg.as_ref())?;
+    }
+    let exports_root = exports_cur.join("exports");
+    ensure_private_dir(&exports_root)?;
+    let canon_root =
+        fs::canonicalize(&exports_root).map_err(|e| CoreError::format_io(&exports_root, e))?;
+    if !canon_root.starts_with(&canon_ws) {
+        return Err(CoreError::Usage(format!(
+            "problem export root must reside under {}",
+            canon_ws.display()
+        )));
+    }
+
+    let claimed = if let Some(rel_parts) = rel_parts_opt {
+        let mut deepest_existing = canon_root.clone();
+        let mut probe = canon_root.clone();
+        let mut hit_missing = false;
+        for part in &rel_parts {
+            probe.push(part);
+            if hit_missing {
+                continue;
+            }
+            match fs::symlink_metadata(&probe) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(CoreError::Validation(format!(
+                            "problem_export_invalid: refusing symlink or non-directory path '{}'",
+                            probe.display()
+                        )));
+                    }
+                    deepest_existing = probe.clone();
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    hit_missing = true;
+                }
+                Err(err) => return Err(CoreError::format_io(&probe, err)),
+            }
+        }
+        let canon_ancestor = fs::canonicalize(&deepest_existing)
+            .map_err(|e| CoreError::format_io(&deepest_existing, e))?;
+        if !canon_ancestor.starts_with(&canon_root) {
+            return Err(CoreError::Usage(format!(
+                "problem export destination must reside under {}",
+                canon_root.display()
+            )));
+        }
+        let Some((leaf, parents)) = rel_parts.split_last() else {
+            return Err(CoreError::Usage(format!(
+                "problem export destination must reside under {}",
+                canon_root.display()
+            )));
+        };
+        let mut parent = canon_root.clone();
+        for part in parents {
+            parent = ensure_safe_dir_step(&parent, &canon_root, part)?;
+        }
+        let candidate = parent.join(leaf);
+        match fs::create_dir(&candidate) {
+            Ok(()) => candidate,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(CoreError::Validation(format!(
+                    "problem_export_exists: export destination '{}' already exists",
+                    candidate.display()
+                )));
+            }
+            Err(err) => return Err(CoreError::format_io(&candidate, err)),
+        }
+    } else {
+        let short = export_digest.get(..16).unwrap_or(export_digest);
+        let mut found = None;
+        let mut suffix: u32 = 1;
+        for _ in 0..MAX_AUTO_EXPORT_ATTEMPTS {
+            let name = if suffix == 1 {
+                short.to_string()
+            } else {
+                format!("{short}-{suffix}")
+            };
+            let candidate = canon_root.join(name);
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    found = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    suffix = suffix.checked_add(1).ok_or_else(|| {
+                        CoreError::Validation(
+                            "problem_export_exists: export directory suffix overflow".into(),
+                        )
+                    })?;
+                }
+                Err(err) => return Err(CoreError::format_io(&candidate, err)),
+            }
+        }
+        found.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_export_exists: exhausted {MAX_AUTO_EXPORT_ATTEMPTS} export directory attempts for '{short}'"
+            ))
+        })?
+    };
+
+    let meta = fs::symlink_metadata(&claimed).map_err(|e| CoreError::format_io(&claimed, e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "problem_export_invalid: refusing symlink or non-directory destination '{}'",
+            claimed.display()
+        )));
+    }
+    let canon_dest = fs::canonicalize(&claimed).map_err(|e| CoreError::format_io(&claimed, e))?;
+    if !canon_dest.starts_with(&canon_root) || canon_dest == canon_root {
+        return Err(CoreError::Usage(format!(
+            "problem export destination must reside under {}",
+            canon_root.display()
+        )));
+    }
+    Ok(canon_dest)
 }
 
 pub fn verify_problem_export_dir(
@@ -3121,14 +3608,8 @@ pub fn verify_problem_export_dir(
     }
 
     let manifest_path = canon_dir.join("manifest.json");
-    let manifest_hashes = compute_file_hashes(&manifest_path)?;
-    let manifest_bytes = read_regular_file(&manifest_path)?;
-    if compute_sha256_hex(&manifest_bytes) != manifest_hashes.sha256_hex {
-        return Err(CoreError::Validation(
-            "problem_export_file_corrupt: manifest.json changed during verification".into(),
-        ));
-    }
-    let export_digest = manifest_hashes.sha256_hex;
+    let manifest_bytes = read_regular_file_capped(&manifest_path, MAX_EXPORT_JSON_BYTES)?;
+    let export_digest = compute_sha256_hex(&manifest_bytes);
     if let Some(exp_ed) = expected_export_digest {
         validate_sha256_hex(exp_ed)?;
         if export_digest != exp_ed {
@@ -3138,10 +3619,31 @@ pub fn verify_problem_export_dir(
         }
     }
 
-    let manifest: Value = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| CoreError::Json(format!("invalid export manifest.json: {e}")))?;
+    let manifest_raw = std::str::from_utf8(&manifest_bytes).map_err(|_| {
+        CoreError::Validation("problem_export_invalid: manifest.json is not valid UTF-8".into())
+    })?;
+    let manifest = parse_strict_json(manifest_raw, DEFAULT_JSON_MAX_DEPTH)?;
     let mobj = require_obj(&manifest, "export manifest")?;
-    let manifest_stmt_digest = require_str(mobj, "statement_digest")?;
+    let export_kind = mobj
+        .get("export_kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "problem_export_invalid: export manifest missing string 'export_kind'".into(),
+            )
+        })?;
+    if !EXPORT_KINDS.contains(&export_kind) {
+        return Err(CoreError::Validation(format!(
+            "problem_export_invalid: invalid export_kind '{export_kind}' (expected one of: {})",
+            EXPORT_KINDS.join(", ")
+        )));
+    }
+    let manifest_stmt_digest = mobj
+        .get("statement_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation("missing or empty string field 'statement_digest'".into())
+        })?;
     validate_sha256_hex(manifest_stmt_digest)?;
     if let Some(exp_sd) = expected_stmt_digest
         && manifest_stmt_digest != exp_sd
@@ -3155,6 +3657,13 @@ pub fn verify_problem_export_dir(
             .ok_or_else(|| CoreError::Validation("export manifest missing 'files'".into()))?,
         "export manifest.files",
     )?;
+    for required in REQUIRED_EXPORT_FILES {
+        if !files_obj.contains_key(*required) {
+            return Err(CoreError::Validation(format!(
+                "problem_export_files_mismatch: export manifest.files missing required '{required}'"
+            )));
+        }
+    }
 
     let mut actual_files = BTreeSet::new();
     for entry_res in fs::read_dir(&canon_dir).map_err(|e| CoreError::format_io(&canon_dir, e))? {
@@ -3207,6 +3716,28 @@ pub fn verify_problem_export_dir(
                 hashes.sha256_hex
             )));
         }
+    }
+
+    let stmt_path = canon_dir.join("statement.json");
+    let stmt_bytes = read_regular_file_capped(&stmt_path, MAX_EXPORT_JSON_BYTES)?;
+    let expected_stmt_hash = files_obj
+        .get("statement.json")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if compute_sha256_hex(&stmt_bytes) != expected_stmt_hash {
+        return Err(CoreError::Validation(
+            "problem_export_file_corrupt: 'statement.json' changed during verification".into(),
+        ));
+    }
+    let stmt_raw = std::str::from_utf8(&stmt_bytes).map_err(|_| {
+        CoreError::Validation("problem_export_invalid: statement.json is not valid UTF-8".into())
+    })?;
+    let stmt_val = parse_strict_json(stmt_raw, DEFAULT_JSON_MAX_DEPTH)?;
+    let computed_stmt_digest = compute_statement_digest(&stmt_val)?;
+    if computed_stmt_digest != manifest_stmt_digest {
+        return Err(CoreError::Validation(format!(
+            "problem_export_statement_mismatch: statement.json digest '{computed_stmt_digest}' differs from manifest statement_digest '{manifest_stmt_digest}'"
+        )));
     }
     Ok((export_digest, manifest))
 }
@@ -3282,28 +3813,17 @@ pub fn export_problem_bundle_with_kind(
     let manifest_bytes = encode_canonical_json(&manifest)?.into_bytes();
     let export_digest = compute_sha256_hex(&manifest_bytes);
 
-    let (exports_root, dest) = resolve_export_destination(workspace, destination, &export_digest)?;
-    fs::create_dir_all(&dest).map_err(|e| CoreError::format_io(&dest, e))?;
-    let canon_root =
-        fs::canonicalize(&exports_root).map_err(|e| CoreError::format_io(&exports_root, e))?;
-    let canon_dest = fs::canonicalize(&dest).map_err(|e| CoreError::format_io(&dest, e))?;
-    if !canon_dest.starts_with(&canon_root) || canon_dest == canon_root {
-        return Err(CoreError::Usage(format!(
-            "problem export destination must reside under {}",
-            exports_root.display()
-        )));
-    }
-
-    write_atomic_bytes(&dest.join("statement.json"), &stmt_bytes, false)?;
-    write_atomic_bytes(&dest.join("readiness.json"), &read_bytes, false)?;
-    write_atomic_bytes(&dest.join("value.json"), &val_bytes, false)?;
+    let canon_dest = claim_export_destination(workspace, destination, &export_digest)?;
+    write_atomic_bytes(&canon_dest.join("statement.json"), &stmt_bytes, false)?;
+    write_atomic_bytes(&canon_dest.join("readiness.json"), &read_bytes, false)?;
+    write_atomic_bytes(&canon_dest.join("value.json"), &val_bytes, false)?;
     if let Some(cit_bytes) = citations_bytes {
-        write_atomic_bytes(&dest.join("citations.json"), &cit_bytes, false)?;
+        write_atomic_bytes(&canon_dest.join("citations.json"), &cit_bytes, false)?;
     }
-    write_atomic_bytes(&dest.join("manifest.json"), &manifest_bytes, false)?;
+    write_atomic_bytes(&canon_dest.join("manifest.json"), &manifest_bytes, false)?;
 
     Ok(json!({
-        "destination": dest.display().to_string(),
+        "destination": canon_dest.display().to_string(),
         "export_digest": export_digest,
         "export_kind": export_kind,
         "revision": snap.revision,
@@ -3394,74 +3914,71 @@ pub fn record_problem_citation_metadata(
         ));
     }
 
+    let artifact_opt = obj.get("artifact").filter(|v| !v.is_null()).cloned();
+    let source_id_opt = parse_optional_non_empty_str(obj, "source_id", true)
+        .map_err(|e| CoreError::Validation(format!("citation_metadata_invalid: {e}")))?
+        .map(str::to_string);
+    let url_opt = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let obj_for_span = obj.clone();
+
     let store = ResearchStore::open(workspace, false)?;
-    let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
-    let art_val = if let Some(av) = obj.get("artifact").filter(|v| !v.is_null()) {
-        av.clone()
-    } else if let Some(source_id) = obj.get("source_id").and_then(Value::as_str) {
-        let src = snap
-            .get_record("source", source_id)
-            .ok_or_else(|| CoreError::Validation(format!("unknown source record '{source_id}'")))?;
-        src.get("artifact")
-            .or_else(|| src.get("body_artifact"))
-            .cloned()
-            .ok_or_else(|| {
-                CoreError::Validation(format!("source '{source_id}' has no captured artifact"))
-            })?
-    } else {
-        return Err(CoreError::Validation(
-            "citation_metadata_invalid: provide 'artifact' or 'source_id'".into(),
-        ));
-    };
-    let aref: ArtifactRef = serde_json::from_value(art_val).map_err(|e| {
-        CoreError::Validation(format!(
-            "citation_metadata_invalid: invalid artifact reference: {e}"
-        ))
-    })?;
-    let raw_bytes = artifacts.read_verified(&aref)?;
-    let text = std::str::from_utf8(&raw_bytes).map_err(|_| {
-        CoreError::Validation(
-            "citation_metadata_invalid: source artifact is not valid UTF-8".into(),
-        )
-    })?;
-    let (byte_start, byte_end) = match_exact_utf8_title_span(text, &title, obj)?;
-
-    let mut rec = json!({
-        "id": id,
-        "work_id": work_id,
-        "title": title,
-        "authors": authors,
-        "artifact": aref,
-        "title_byte_start": byte_start,
-        "title_byte_end": byte_end,
-        "verification_status": "verified_by_record",
-    });
-    if let Some(map) = rec.as_object_mut() {
-        if let Some(url) = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            map.insert("url".into(), Value::String(url.to_string()));
-        }
-        if let Some(source_id) = obj
-            .get("source_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            map.insert("source_id".into(), Value::String(source_id.to_string()));
-        }
-    }
-
     store.mutate(
         "problem.citation_metadata",
         payload,
         expected_revision,
         request_id,
         |tx| {
+            let art_val = if let Some(av) = artifact_opt {
+                av
+            } else if let Some(source_id) = source_id_opt.as_deref() {
+                let src = tx.get_record("source", source_id).ok_or_else(|| {
+                    CoreError::Validation(format!("unknown source record '{source_id}'"))
+                })?;
+                resolve_source_artifact(src).cloned().ok_or_else(|| {
+                    CoreError::Validation(format!("source '{source_id}' has no captured artifact"))
+                })?
+            } else {
+                return Err(CoreError::Validation(
+                    "citation_metadata_invalid: provide 'artifact' or 'source_id'".into(),
+                ));
+            };
+            let aref: ArtifactRef = serde_json::from_value(art_val).map_err(|e| {
+                CoreError::Validation(format!(
+                    "citation_metadata_invalid: invalid artifact reference: {e}"
+                ))
+            })?;
+            let raw_bytes = artifacts.read_verified(&aref)?;
+            let text = std::str::from_utf8(&raw_bytes).map_err(|_| {
+                CoreError::Validation(
+                    "citation_metadata_invalid: source artifact is not valid UTF-8".into(),
+                )
+            })?;
+            let (byte_start, byte_end) = match_exact_utf8_title_span(text, &title, &obj_for_span)?;
+
+            let mut rec = json!({
+                "id": id,
+                "work_id": work_id,
+                "title": title,
+                "authors": authors,
+                "artifact": aref,
+                "title_byte_start": byte_start,
+                "title_byte_end": byte_end,
+                "verification_status": "verified_by_record",
+            });
+            if let Some(map) = rec.as_object_mut() {
+                if let Some(url) = url_opt {
+                    map.insert("url".into(), Value::String(url));
+                }
+                if let Some(source_id) = source_id_opt {
+                    map.insert("source_id".into(), Value::String(source_id));
+                }
+            }
             put_immutable_record(tx, "problem_citation_metadata", &id, rec.clone())?;
             Ok(rec)
         },
@@ -3500,6 +4017,46 @@ fn is_stored_citation_metadata_valid(meta: &Value, artifacts: &ArtifactStore) ->
     match_exact_utf8_title_span(text, title, obj).is_ok()
 }
 
+fn matches_static_regex(cell: &'static OnceLock<Option<Regex>>, pattern: &str, text: &str) -> bool {
+    cell.get_or_init(|| Regex::new(pattern).ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(text))
+}
+
+fn is_valid_doi_suffix(raw: &str) -> bool {
+    static DOI_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    matches_static_regex(&DOI_RE, r"^10\.\d{4,9}/\S+$", raw.trim())
+}
+
+fn is_valid_arxiv_suffix(raw: &str) -> bool {
+    static ARXIV_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    matches_static_regex(
+        &ARXIV_RE,
+        r"^(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)$",
+        raw.trim(),
+    )
+}
+
+fn has_valid_field_doi(record: &Value) -> bool {
+    record
+        .get("doi")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            is_valid_doi_suffix(trimmed.strip_prefix("doi:").unwrap_or(trimmed))
+        })
+}
+
+fn has_valid_field_arxiv(record: &Value) -> bool {
+    record
+        .get("arxiv_id")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            is_valid_arxiv_suffix(trimmed.strip_prefix("arxiv:").unwrap_or(trimmed))
+        })
+}
+
 pub fn check_problem_citations(workspace: &Path, citations: &[Value]) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
@@ -3525,41 +4082,62 @@ pub fn check_problem_citations(workspace: &Path, citations: &[Value]) -> CoreRes
             .or_else(|| work_id.starts_with("https://").then_some(work_id))
             .unwrap_or("")
             .trim();
-        let has_persistent_id = work_id.starts_with("doi:")
-            || work_id.starts_with("arxiv:")
-            || cit
-                .get("doi")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            || cit
-                .get("arxiv_id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            || work
-                .and_then(|w| w.get("doi").and_then(Value::as_str))
-                .is_some_and(|s| !s.trim().is_empty())
-            || work
-                .and_then(|w| w.get("arxiv_id").and_then(Value::as_str))
-                .is_some_and(|s| !s.trim().is_empty());
+        let has_persistent_id = work_id
+            .strip_prefix("doi:")
+            .is_some_and(is_valid_doi_suffix)
+            || work_id
+                .strip_prefix("arxiv:")
+                .is_some_and(is_valid_arxiv_suffix)
+            || has_valid_field_doi(cit)
+            || has_valid_field_arxiv(cit)
+            || work.is_some_and(has_valid_field_doi)
+            || work.is_some_and(has_valid_field_arxiv);
         let is_https_only =
             !has_persistent_id && (work_id.starts_with("url:") || url.starts_with("https://"));
 
         if is_https_only {
             let matched = metadata_records.values().find(|meta| {
-                let id_match = !work_id.is_empty()
-                    && meta.get("work_id").and_then(Value::as_str) == Some(work_id);
-                let url_match =
-                    !url.is_empty() && meta.get("url").and_then(Value::as_str) == Some(url);
-                let title_match = cit
-                    .get("title")
+                let meta_work_id = meta
+                    .get("work_id")
                     .and_then(Value::as_str)
-                    .is_none_or(|t| meta.get("title").and_then(Value::as_str) == Some(t));
-                let authors_match = cit
-                    .get("authors")
-                    .and_then(Value::as_array)
-                    .filter(|a| !a.is_empty())
-                    .is_none_or(|a| meta.get("authors").and_then(Value::as_array) == Some(a));
-                (id_match || url_match)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let meta_url = meta
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let id_match = !work_id.is_empty() && meta_work_id == work_id;
+                let url_match = !url.is_empty() && meta_url == url;
+                let locator_match = if !work_id.is_empty()
+                    && !url.is_empty()
+                    && !meta_work_id.is_empty()
+                    && !meta_url.is_empty()
+                {
+                    id_match && url_match
+                } else {
+                    id_match || url_match
+                };
+                let title_match = match cit.get("title") {
+                    None => true,
+                    Some(Value::String(t)) if !t.trim().is_empty() => {
+                        meta.get("title").and_then(Value::as_str) == Some(t.as_str())
+                    }
+                    Some(_) => false,
+                };
+                let authors_match = match cit.get("authors") {
+                    None => true,
+                    Some(Value::Array(arr))
+                        if !arr.is_empty()
+                            && arr.iter().all(|item| {
+                                item.as_str().is_some_and(|s| !s.trim().is_empty())
+                            }) =>
+                    {
+                        meta.get("authors").and_then(Value::as_array) == Some(arr)
+                    }
+                    Some(_) => false,
+                };
+                locator_match
                     && title_match
                     && authors_match
                     && is_stored_citation_metadata_valid(meta, &artifacts)
