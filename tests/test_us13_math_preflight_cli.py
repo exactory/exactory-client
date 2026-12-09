@@ -1002,6 +1002,19 @@ class TestMathPreflightCli(unittest.TestCase):
                     '<main ', '<main class="not-hidden invisible-label" style="opacity:' + opacity + '" ', 1)
                 self.retry()
 
+    def assert_retry_css_unverified(self, *expected_substrings):
+        _, err = self.retry()
+        verification = json.loads(self.receipt.read_text())["verification"]
+        self.assertEqual(verification["status"], "verified")
+        self.assertEqual(verification["scope"], "submitted-content-and-ssr-html")
+        self.assertEqual(verification["css_visibility"], "unverified_offline")
+        warnings = "\n".join(verification["css_warnings"])
+        self.assertIn("computed CSS visibility cannot be verified offline", warnings)
+        self.assertIn("computed CSS visibility cannot be verified offline", err)
+        for substring in expected_substrings:
+            self.assertIn(substring, warnings)
+            self.assertIn(substring, err)
+
     def test_stylesheet_hiding_rules_are_reported_as_unverifiable(self):
         self.run_cli(self.argv())
         for target in ('<main ', '<section data-math-field="motivation"', '<span class="katex-display"'):
@@ -1010,8 +1023,7 @@ class TestMathPreflightCli(unittest.TestCase):
                 with self.subTest(target=target, rule=rule):
                     self.html_change = lambda page: ('<style>.concealed {' + rule + '}</style>' +
                         page_with_attribute(page, target, 'class="concealed"'))
-                    _, err = self.retry(1)
-                    self.assertIn("visibility cannot be verified", err)
+                    self.assert_retry_css_unverified()
 
     def test_unresolved_inline_visibility_on_required_ancestors_fails_closed(self):
         self.run_cli(self.argv())
@@ -1025,10 +1037,22 @@ class TestMathPreflightCli(unittest.TestCase):
                     attribute = 'style="' + declaration + '"'
                     self.html_change = lambda page: ('<div ' + attribute + '>' + page + '</div>'
                         if target == '<main ' else page_with_attribute(page, target, attribute))
-                    _, err = self.retry(1)
-                    self.assertIn("visibility cannot be verified", err)
-                    self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"], "failed")
+                    self.assert_retry_css_unverified()
         self.assertEqual(self.creation_count(), 1)
+
+    def test_explicit_inline_hide_on_descendant_inside_katex_fails_closed(self):
+        self.run_cli(self.argv())
+        for declaration in ("display:none", "visibility:hidden", "visibility:collapse",
+                            "content-visibility:hidden", "opacity:0"):
+            with self.subTest(declaration=declaration):
+                self.html_change = lambda page: page.replace(
+                    '<span class="katex-html" aria-hidden="true">rendered</span>',
+                    '<span class="katex-html" aria-hidden="true">visible<span style="' + declaration + '">x</span></span>')
+                _, err = self.retry(1)
+                self.assertIn("explicit inline hiding CSS", err)
+                verification = json.loads(self.receipt.read_text())["verification"]
+                self.assertEqual(verification["status"], "failed")
+                self.assertEqual(verification["css_visibility"], "unverified_offline")
 
     def test_stylesheet_custom_properties_cannot_hide_required_ancestors(self):
         self.run_cli(self.argv())
@@ -1037,8 +1061,7 @@ class TestMathPreflightCli(unittest.TestCase):
                 self.html_change = lambda page: ('<head><style>:root{--alpha:0}'
                     '.concealed{opacity:var(--alpha)}</style></head>' +
                     page_with_attribute(page, target, 'class="concealed"'))
-                _, err = self.retry(1)
-                self.assertIn("visibility cannot be verified", err)
+                self.assert_retry_css_unverified()
 
     def test_unsupported_declarations_cannot_bypass_visibility_contract(self):
         self.run_cli(self.argv())
@@ -1048,8 +1071,7 @@ class TestMathPreflightCli(unittest.TestCase):
                 with self.subTest(declaration=declaration, embedded=embedded):
                     self.html_change = lambda page: ('<style>main{' + declaration + '}</style>' + page
                         if embedded else page_with_attribute(page, '<main ', 'style="' + declaration + '"'))
-                    _, err = self.retry(1)
-                    self.assertIn("visibility cannot be verified", err)
+                    self.assert_retry_css_unverified()
 
     def test_layout_and_paint_css_on_required_scopes_is_unverifiable(self):
         self.run_cli(self.argv())
@@ -1095,10 +1117,7 @@ class TestMathPreflightCli(unittest.TestCase):
                                         if embedded else page)
 
                             self.html_change = changed
-                            _, err = self.retry(1)
-                            self.assertIn("visibility cannot be verified", err)
-                            self.assertEqual(json.loads(self.receipt.read_text())["verification"]["status"],
-                                             "failed")
+                            self.assert_retry_css_unverified()
         self.assertEqual(self.creation_count(), 1)
 
     def test_katex_strut_layout_cannot_exempt_content_or_embedded_css(self):
@@ -1117,12 +1136,10 @@ class TestMathPreflightCli(unittest.TestCase):
                 '<span class="strut" style="height:0"></span>rendered'):
             with self.subTest(replacement=replacement):
                 self.html_change = lambda page: page.replace('>rendered</span>', '>' + replacement + '</span>')
-                _, err = self.retry(1)
-                self.assertIn("visibility cannot be verified", err)
+                self.assert_retry_css_unverified()
         self.html_change = lambda page: ('<head><style>.strut{height:1.2em;vertical-align:-0.25em}</style></head>' +
             page.replace('>rendered</span>', '><span class="strut"></span>rendered</span>'))
-        _, err = self.retry(1)
-        self.assertIn("visibility cannot be verified", err)
+        self.assert_retry_css_unverified()
 
     def test_inactive_styles_and_stylesheet_links_do_not_affect_verification(self):
         self.run_cli(self.argv())
@@ -1131,6 +1148,9 @@ class TestMathPreflightCli(unittest.TestCase):
                 self.html_change = lambda page: ('<' + tag + '><style>main{opacity:0}</style>'
                     '<link rel="stylesheet" href="/inactive.css"></' + tag + '>' + page)
                 self.retry()
+                verification = json.loads(self.receipt.read_text())["verification"]
+                self.assertEqual(verification["css_visibility"], "verified_offline")
+                self.assertEqual(verification["css_warnings"], [])
 
     def test_active_linked_stylesheets_require_offline_resolution(self):
         self.run_cli(self.argv())
@@ -1138,9 +1158,7 @@ class TestMathPreflightCli(unittest.TestCase):
             with self.subTest(href=href):
                 self.html_change = lambda page: ('<head><link rel="alternate StyleSheet" href="' + href +
                     '"></head>' + page)
-                _, err = self.retry(1)
-                self.assertIn("linked stylesheet", err)
-                self.assertIn("visibility cannot be verified", err)
+                self.assert_retry_css_unverified("linked stylesheet")
 
     def test_resolved_literal_css_and_katex_layout_pass_offline_contract(self):
         # Linked Next.js/Tailwind sheets need resolution. Names and URLs do not establish their contents.
@@ -1203,7 +1221,9 @@ class TestMathPreflightCli(unittest.TestCase):
         comparison = verification["comparisons"]["changesIfResolved"]
         self.assertIsNone(comparison["equal"])
         self.assertEqual(comparison["status"], "unsupported")
-        self.assertEqual(verification["scope"], "submitted-content")
+        self.assertEqual(verification["scope"], "submitted-content-and-ssr-html")
+        self.assertEqual(verification["css_visibility"], "verified_offline")
+        self.assertEqual(verification["css_warnings"], [])
         self.assertEqual(verification["historical_comparison"], "incomplete")
 
     def test_supported_null_sixth_field_is_a_complete_presence_comparison(self):
@@ -1335,9 +1355,12 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
                 KATEX_0184_HTML[tex, display] + '</section></main>')
         return page, receipt
 
-    def assert_css_rejected(self, page, receipt):
-        errors = self.cli._check_math_page(page, PUBLIC_ID, receipt)
-        self.assertTrue(any("visibility cannot be verified" in error for error in errors), errors)
+    def assert_css_rejected(self, page, receipt, *, expect_error=False):
+        errors, css_warnings = self.cli._check_math_page(page, PUBLIC_ID, receipt)
+        if expect_error:
+            self.assertTrue(errors, (errors, css_warnings))
+        self.assertTrue(any("computed CSS visibility cannot be verified offline" in warning for warning in css_warnings),
+                        (errors, css_warnings))
 
     def wrap_target(self, page, target, attribute):
         start = page.index(target)
@@ -1354,11 +1377,11 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
         for tex, display in KATEX_0184_HTML:
             with self.subTest(tex=tex, display=display):
                 page, receipt = self.page_for(tex, display)
-                self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+                self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
 
     def test_twelve_positioning_and_color_masking_controls_still_fail_closed(self):
         page, receipt = self.page_for()
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         for declaration in ("position:relative;left:-100000px", "color:#fff;background-color:#fff"):
             for target in ('<main ', '<section data-math-field="statement"', '<span class="katex-display"'):
                 for embedded in (False, True):
@@ -1372,7 +1395,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
 
     def test_hiding_css_inside_real_katex_layout_still_fails_closed(self):
         page, receipt = self.page_for("x^2")
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         declarations = (
             "display:none", "visibility:hidden", "visibility:collapse", "content-visibility:hidden",
             "opacity:0", "opacity:.5", "opacity:99%", "opacity:NaN", "opacity:infinity", "opacity:inherit",
@@ -1387,14 +1410,18 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
             "top:-+1em", "height:1em;height:2em",
         )
         for declaration in declarations:
+            explicit_hide = declaration in (
+                "display:none", "visibility:hidden", "visibility:collapse",
+                "content-visibility:hidden", "opacity:0",
+            )
             for target in ('<span class="msupsub"', '<span class="mord mathnormal"'):
                 with self.subTest(declaration=declaration, target=target):
                     changed = page_with_attribute(page, target, 'style="' + declaration + '"')
-                    self.assert_css_rejected(changed, receipt)
+                    self.assert_css_rejected(changed, receipt, expect_error=explicit_hide)
 
     def test_geometry_on_unrecognized_katex_classes_is_rejected(self):
         page, receipt = self.page_for("x^2")
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         declarations = ("height:1em", "min-width:1em", "width:50%", "top:-1em", "vertical-align:-1px",
                         "margin-top:1em", "margin-right:.1em", "margin-left:-.1em", "margin-bottom:1px",
                         "padding-left:.5em", "border-bottom-width:.04em", "position:relative")
@@ -1425,7 +1452,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
                 nested = page.replace(glyph, row * 20 + glyph + '</span></span>' * 20)
                 self.assert_css_rejected(nested, receipt)
                 siblings = page.replace(glyph, (row + glyph + '</span></span>') * 20)
-                self.assertEqual(self.cli._check_math_page(siblings, PUBLIC_ID, receipt), [])
+                self.assertEqual(self.cli._check_math_page(siblings, PUBLIC_ID, receipt), ([], []))
 
     def test_inline_geometry_requires_the_em_unit_and_direct_vlist_rows(self):
         page, receipt = self.page_for("x^2")
@@ -1488,7 +1515,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
                 with self.subTest(property=name, sign=sign):
                     wrapper = opening + name + ':' + str(sign * .25) + 'em">'
                     siblings = page.replace(glyph, (wrapper + glyph + closing) * 20)
-                    self.assertEqual(self.cli._check_math_page(siblings, PUBLIC_ID, receipt), [])
+                    self.assertEqual(self.cli._check_math_page(siblings, PUBLIC_ID, receipt), ([], []))
                     nested = page.replace(glyph, wrapper * 20 + glyph + closing * 20)
                     self.assert_css_rejected(nested, receipt)
             if name != "padding-left":
@@ -1525,7 +1552,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
 
     def test_content_cannot_claim_a_strut_opacity_exception(self):
         page, receipt = self.page_for()
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         for name in ("strut", "katex-strut"):
             with self.subTest(name=name):
                 changed = page.replace('class="mord mathnormal"', 'class="' + name + '" style="opacity:.5"')
@@ -1533,7 +1560,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
 
     def test_internal_svg_descendants_cannot_reduce_opacity(self):
         page, receipt = self.page_for(r"\sum_{k=1}^{n} \sqrt{a_k}")
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         for target in ("<svg ", "<path "):
             with self.subTest(target=target):
                 self.assert_css_rejected(page_with_attribute(page, target, 'style="opacity:.5"'), receipt)
@@ -1541,7 +1568,7 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
     def test_required_containers_and_all_ancestors_stay_strict_even_inside_katex_html(self):
         page, receipt = self.page_for()
         page = '<span class="katex-html">' + page + '</span>'
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         targets = ('<main ', '<section data-math-field="statement"', '<span class="katex-display"',
                    '<span class="katex"')
         for target in targets:
@@ -1557,14 +1584,14 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
 
     def test_real_katex_preserves_active_and_inactive_stylesheet_checks(self):
         page, receipt = self.page_for()
-        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), [])
+        self.assertEqual(self.cli._check_math_page(page, PUBLIC_ID, receipt), ([], []))
         for sheet in ('<style>.mord{top:calc(-100000px)}</style>',
                       '<style>.mord{height:var(--height)}</style>',
                       '<link rel="stylesheet" href="/katex.min.css">'):
             with self.subTest(sheet=sheet):
                 self.assert_css_rejected(sheet + page, receipt)
                 self.assertEqual(self.cli._check_math_page('<template>' + sheet + '</template>' + page,
-                                                          PUBLIC_ID, receipt), [])
+                                                          PUBLIC_ID, receipt), ([], []))
 
 
 if __name__ == "__main__":

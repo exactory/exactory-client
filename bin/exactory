@@ -1392,24 +1392,28 @@ class _MathPageParser(HTMLParser):
         self.current.children.append(data)
 
 
-def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
+def _check_math_page(page: str, public_id: str, receipt: dict) -> tuple[list[str], list[str]]:
     parser = _MathPageParser()
     parser.feed(page)
     parser.close()
     nodes = [node for node in parser.elements if node.visible()]
     errors = []
+    css_warnings = []
     # Styles in inert/raw-text content do not participate in the page's CSS. Head styles do.
     active = [node for node in parser.elements if not any(
         ancestor.tag in ("template", "noscript", "script", "textarea", "title") for ancestor in node.ancestors())]
     if any(node.tag == "link" and "stylesheet" in (node.attributes.get("rel") or "").lower().split()
            for node in active):
-        errors.append("The public page has an unresolved linked stylesheet; visibility cannot be verified. "
-                      "The offline CSS contract requires resolved embedded CSS, not trusted sheet names or URLs.")
+        css_warnings.append(
+            "The public page has an unresolved linked stylesheet; computed CSS visibility cannot be verified offline. "
+            "The offline CSS contract requires resolved embedded CSS, not trusted sheet names or URLs.")
     identity_nodes = {node for node in active if "data-math-problem-id" in node.attributes}
     identity_ancestors = {ancestor for node in identity_nodes for ancestor in node.ancestors()}
     # Include hidden descendants even when other glyphs still supply visible presentation.
     evidence = [node for node in active if node in identity_ancestors
                 or any(ancestor in identity_nodes for ancestor in node.ancestors())]
+    if any(_math_css_hides(node.attributes.get("style") or "") for node in evidence):
+        errors.append("The public page has explicit inline hiding CSS on problem content or mathematics.")
     required = {node for node in active if "data-math-problem-id" in node.attributes
                 or "data-math-field" in node.attributes or node.has_class("katex") or node.has_class("katex-display")}
     strict_ancestors = {ancestor for node in required for ancestor in node.ancestors()}
@@ -1428,11 +1432,12 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
                                          katex_layout=node if node in layout_nodes else None,
                                          katex_strut=node in struts)
                 for node in evidence)):
-        errors.append("The public page has unsupported or hiding CSS; visibility cannot be verified. "
-                      "The offline CSS contract requires supported literal visibility declarations.")
+        css_warnings.append(
+            "The public page has unsupported or hiding CSS; computed CSS visibility cannot be verified offline. "
+            "The offline CSS contract requires supported literal visibility declarations.")
     identities = [node for node in nodes if "data-math-problem-id" in node.attributes]
     if len(identities) != 1 or identities[0].attributes["data-math-problem-id"] != public_id:
-        return errors + ["The public page identity is absent or does not match the retained public ID."]
+        return errors + ["The public page identity is absent or does not match the retained public ID."], css_warnings
     identity = identities[0]
     try:
         renderer = json.loads(identity.attributes.get("data-math-renderer", ""))
@@ -1489,7 +1494,7 @@ def _check_math_page(page: str, public_id: str, receipt: dict) -> list[str]:
                 not char.isspace() and unicodedata.category(char) not in ("Cf", "Cc")
                 for char in container.text(field_owner=container))):
             errors.append(f"{field}: the nonempty submitted field has no visible content.")
-    return errors
+    return errors, css_warnings
 
 
 def _math_expected_detail(receipt: dict) -> dict:
@@ -1509,8 +1514,9 @@ def _math_presence(value: dict, field: str) -> dict:
 def _verify_math_receipt(path: Path, receipt: dict) -> None:
     public_id = receipt["public_id"]
     expected = _math_expected_detail(receipt)
-    observation = {"status": "failed", "scope": "submitted-content", "historical_comparison": "incomplete",
-                   "comparisons": {}, "errors": []}
+    observation = {"status": "failed", "scope": "submitted-content-and-ssr-html",
+                   "css_visibility": "unverified_offline", "css_warnings": [],
+                   "historical_comparison": "incomplete", "comparisons": {}, "errors": []}
     errors = observation["errors"]
     try:
         detail, status = _send_request("GET", _build_api_path("math-problems", public_id))
@@ -1536,7 +1542,11 @@ def _verify_math_receipt(path: Path, receipt: dict) -> None:
         if page_status != 200:
             errors.append(f"The public HTML page returned HTTP {page_status}.")
         else:
-            errors.extend(_check_math_page(page_bytes.decode("utf-8"), public_id, receipt))
+            page_errors, css_warnings = _check_math_page(page_bytes.decode("utf-8"), public_id, receipt)
+            errors.extend(page_errors)
+            observation["css_warnings"] = css_warnings
+            if not page_errors and not css_warnings:
+                observation["css_visibility"] = "verified_offline"
     except (SystemExit, RefusedRedirectError, UnicodeError, ValueError, *REQUEST_ERROR_TYPES) as error:
         errors.append(f"Readback could not be completed: {error}.")
     observation["status"] = "failed" if errors else "verified"
@@ -1550,6 +1560,8 @@ def _verify_math_receipt(path: Path, receipt: dict) -> None:
         _exit_with_error(f"Cannot save verification observations: {error}. " + _math_retry_advice(public_id, path))
     if errors:
         _exit_with_error("\n".join(errors) + "\n" + _math_retry_advice(public_id, path))
+    if observation["css_warnings"]:
+        print("\n".join(observation["css_warnings"]), file=sys.stderr)
 
 
 def _run_verify_problem(args: argparse.Namespace) -> None:
