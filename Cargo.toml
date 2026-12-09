@@ -50,6 +50,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-normalization = "0.1.26"
 url = "2.5.9"
 wiremock = "0.6.5"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"

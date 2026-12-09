@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod acquisition;
 pub mod assets;
 pub mod check;
 pub mod cohort;
@@ -14,6 +15,7 @@ pub mod http_guard;
 pub mod lab;
 pub mod market;
 pub mod secret;
+pub mod store;
 pub mod validation;
 
 pub const CLI_VERSION_STR: &str = env!("CARGO_PKG_VERSION");

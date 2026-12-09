@@ -1,0 +1,1210 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc};
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use regex::Regex;
+use reqwest::Method;
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::CLI_VERSION_STR;
+use crate::check::{RegistryEndpoints, clean_doi};
+use crate::cohort::CohortDefinition;
+use crate::error::{CoreError, CoreResult};
+use crate::fs_atomic::read_regular_file;
+use crate::http_guard::{build_no_redirect_client, send_same_origin_request};
+use crate::store::{
+    ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, compute_derived_id,
+};
+use crate::validation::encode_uri_component;
+
+pub const ARXIV_QUERY_CEILING_COUNT: u64 = 10_000;
+pub const DEFAULT_COHORT_PAGE_SIZE: usize = 100;
+pub const MAX_COHORT_PAGE_SIZE: usize = 2000;
+pub const MAX_FULLTEXT_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
+const ACQUISITION_TIMEOUT_SECS: u64 = 120;
+const SUPPLIED_TEXT_NOTE: &str =
+    "Supplied file imported locally; origin was not independently fetched over HTTP.";
+
+#[derive(Debug, Clone)]
+pub struct CollectCohortOptions {
+    pub definition: CohortDefinition,
+    pub request_id: String,
+    pub expected_revision: u64,
+    pub max_requests: Option<usize>,
+    pub page_size: usize,
+    pub arxiv_base_url: String,
+    pub pace_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResumeCohortOptions {
+    pub collection_id: String,
+    pub request_id: String,
+    pub expected_revision: u64,
+    pub max_requests: Option<usize>,
+    pub recheck: bool,
+    pub arxiv_base_url: String,
+    pub pace_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FulltextOrigin {
+    pub saved_by: String,
+    pub obtained_from: String,
+    pub obtained_at: String,
+    pub statement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CohortPartition {
+    id: String,
+    start: String,
+    end: String,
+    offset: u64,
+    total: Option<u64>,
+    seen_count: u64,
+    entries_seen: u64,
+    epoch: u64,
+    status: String,
+    restart: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CollectionRecord {
+    id: String,
+    definition: CohortDefinition,
+    page_size: usize,
+    active_operation: String,
+    sequence: u64,
+    source_count: u64,
+    returned_count: u64,
+    extraction_failures: u64,
+    pending: Vec<Value>,
+    last_attempt_at: Option<String>,
+    next_eligible_at: Option<String>,
+    partitions: Vec<CohortPartition>,
+}
+
+#[derive(Debug, Clone)]
+struct AtomEntry {
+    exact_version_id: String,
+    base_work_id: String,
+    published: String,
+    title: String,
+    summary: String,
+    authors: Vec<String>,
+    primary_category: Option<String>,
+    doi: Option<String>,
+}
+
+fn validate_cohort_definition(def: &CohortDefinition) -> CoreResult<(NaiveDate, NaiveDate)> {
+    static CAT_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    if def.corpus != "arxiv" {
+        return Err(CoreError::Validation(format!(
+            "unsupported_corpus: expected 'arxiv', got '{}'",
+            def.corpus
+        )));
+    }
+    let cat_re = CAT_RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9.-]*$").map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| CoreError::Validation(e.clone()))?;
+    if !cat_re.is_match(&def.primary_category) {
+        return Err(CoreError::Validation(format!(
+            "invalid primaryCategory '{}'",
+            def.primary_category
+        )));
+    }
+    let start = NaiveDate::parse_from_str(&def.window_start, "%Y-%m-%d").map_err(|_| {
+        CoreError::Validation(format!("invalid windowStart '{}'", def.window_start))
+    })?;
+    let end = NaiveDate::parse_from_str(&def.window_end, "%Y-%m-%d")
+        .map_err(|_| CoreError::Validation(format!("invalid windowEnd '{}'", def.window_end)))?;
+    if start > end {
+        return Err(CoreError::Validation(
+            "windowStart must be less than or equal to windowEnd".into(),
+        ));
+    }
+    Ok((start, end))
+}
+
+fn format_arxiv_minute(dt: NaiveDateTime) -> String {
+    dt.format("%Y%m%d%H%M").to_string()
+}
+
+fn parse_arxiv_minute(raw: &str) -> CoreResult<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(raw, "%Y%m%d%H%M")
+        .map_err(|_| CoreError::Validation(format!("invalid partition timestamp '{raw}'")))
+}
+
+fn split_partition(part: &CohortPartition) -> CoreResult<Option<(CohortPartition, CohortPartition)>> {
+    let start_dt = parse_arxiv_minute(&part.start)?;
+    let end_dt = parse_arxiv_minute(&part.end)?;
+    if start_dt >= end_dt {
+        return Ok(None);
+    }
+    let span_secs = (end_dt - start_dt).num_seconds();
+    let half_minutes = span_secs / 120;
+    let mid_dt = start_dt + ChronoDuration::minutes(half_minutes);
+    let next_dt = mid_dt + ChronoDuration::minutes(1);
+    let left = CohortPartition {
+        id: format!("{}.0", part.id),
+        start: format_arxiv_minute(start_dt),
+        end: format_arxiv_minute(mid_dt),
+        offset: 0,
+        total: None,
+        seen_count: 0,
+        entries_seen: 0,
+        epoch: 0,
+        status: "pending".into(),
+        restart: false,
+    };
+    let right = CohortPartition {
+        id: format!("{}.1", part.id),
+        start: format_arxiv_minute(next_dt),
+        end: format_arxiv_minute(end_dt),
+        offset: 0,
+        total: None,
+        seen_count: 0,
+        entries_seen: 0,
+        epoch: 0,
+        status: "pending".into(),
+        restart: false,
+    };
+    Ok(Some((left, right)))
+}
+
+fn parse_arxiv_feed(xml: &str) -> CoreResult<(Option<u64>, Vec<AtomEntry>)> {
+    let mut reader = Reader::from_str(xml);
+    let mut total_results: Option<u64> = None;
+    let mut in_total = false;
+    let mut total_buf = String::new();
+
+    let mut entries = Vec::new();
+    let mut in_entry = false;
+    let mut in_author = false;
+    let mut field = String::new();
+    let mut id_buf = String::new();
+    let mut pub_buf = String::new();
+    let mut title_buf = String::new();
+    let mut sum_buf = String::new();
+    let mut doi_buf = String::new();
+    let mut author_buf = String::new();
+    let mut authors = Vec::new();
+    let mut primary_cat: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = e.local_name().as_ref().to_string();
+                match name.as_str() {
+                    "totalResults" if !in_entry => {
+                        in_total = true;
+                        total_buf.clear();
+                    }
+                    "entry" => {
+                        in_entry = true;
+                        id_buf.clear();
+                        pub_buf.clear();
+                        title_buf.clear();
+                        sum_buf.clear();
+                        doi_buf.clear();
+                        authors.clear();
+                        primary_cat = None;
+                    }
+                    "author" if in_entry => {
+                        in_author = true;
+                        author_buf.clear();
+                    }
+                    "primary_category" if in_entry && primary_cat.is_none() => {
+                        primary_cat = read_attr(&e, "term");
+                    }
+                    _ if in_entry => field = name,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e))
+                if in_entry && e.local_name().as_ref() == "primary_category" && primary_cat.is_none() =>
+            {
+                primary_cat = read_attr(&e, "term");
+            }
+            Ok(Event::Text(t)) => {
+                let s = t.as_ref();
+                if in_total {
+                    total_buf.push_str(s);
+                } else if in_entry {
+                    if in_author && field == "name" {
+                        author_buf.push_str(s);
+                    } else {
+                        match field.as_str() {
+                            "id" => id_buf.push_str(s),
+                            "published" => pub_buf.push_str(s),
+                            "title" => title_buf.push_str(s),
+                            "summary" => sum_buf.push_str(s),
+                            "doi" => doi_buf.push_str(s),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "totalResults" if in_total => {
+                    in_total = false;
+                    total_results = total_buf.trim().parse::<u64>().ok();
+                }
+                "author" if in_author => {
+                    let a = author_buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !a.is_empty() {
+                        authors.push(a);
+                    }
+                    in_author = false;
+                    field.clear();
+                }
+                "entry" if in_entry => {
+                    in_entry = false;
+                    let raw_id = id_buf.trim();
+                    let short = raw_id
+                        .split("/abs/")
+                        .nth(1)
+                        .unwrap_or(raw_id)
+                        .trim()
+                        .to_string();
+                    let base = strip_version_suffix(&short);
+                    if !base.is_empty() {
+                        entries.push(AtomEntry {
+                            exact_version_id: format!("arxiv:{short}"),
+                            base_work_id: format!("arxiv:{base}"),
+                            published: pub_buf.trim().to_string(),
+                            title: title_buf.split_whitespace().collect::<Vec<_>>().join(" "),
+                            summary: sum_buf.split_whitespace().collect::<Vec<_>>().join(" "),
+                            authors: std::mem::take(&mut authors),
+                            primary_category: primary_cat.take(),
+                            doi: (!doi_buf.trim().is_empty()).then(|| clean_doi(&doi_buf)),
+                        });
+                    }
+                    field.clear();
+                }
+                _ => field.clear(),
+            },
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(CoreError::Validation(format!(
+                    "invalid arXiv Atom feed XML: {err}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok((total_results, entries))
+}
+
+fn read_attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == name {
+            let v = attr.value.as_ref().trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn strip_version_suffix(raw: &str) -> String {
+    if let Some(pos) = raw.rfind('v')
+        && pos > 0
+        && raw[pos + 1..].chars().all(|c| c.is_ascii_digit())
+        && !raw[pos + 1..].is_empty()
+    {
+        return raw[..pos].to_string();
+    }
+    raw.to_string()
+}
+
+pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) -> CoreResult<Value> {
+    if options.page_size == 0 || options.page_size > MAX_COHORT_PAGE_SIZE {
+        return Err(CoreError::Usage(format!(
+            "page_size must be in 1..={MAX_COHORT_PAGE_SIZE}"
+        )));
+    }
+    let (start_date, end_date) = validate_cohort_definition(&options.definition)?;
+    let def_val = serde_json::to_value(&options.definition)
+        .map_err(|e| CoreError::Json(e.to_string()))?;
+    let collection_id = format!("cohort:{}", compute_canonical_digest(&def_val)?);
+    let store = ResearchStore::open(workspace, true)?;
+
+    if let Some(replayed) = store.read_committed_request(&options.request_id)? {
+        return Ok(replayed["result"].clone());
+    }
+
+    let initial_rec = CollectionRecord {
+        id: collection_id.clone(),
+        definition: options.definition.clone(),
+        page_size: options.page_size,
+        active_operation: options.request_id.clone(),
+        sequence: 0,
+        source_count: 0,
+        returned_count: 0,
+        extraction_failures: 0,
+        pending: Vec::new(),
+        last_attempt_at: None,
+        next_eligible_at: None,
+        partitions: vec![CohortPartition {
+            id: "0".into(),
+            start: format!("{}0000", start_date.format("%Y%m%d")),
+            end: format!("{}2359", end_date.format("%Y%m%d")),
+            offset: 0,
+            total: None,
+            seen_count: 0,
+            entries_seen: 0,
+            epoch: 0,
+            status: "pending".into(),
+            restart: false,
+        }],
+    };
+
+    let begin_payload = json!({
+        "definition": def_val,
+        "page_size": options.page_size,
+        "max_requests": options.max_requests,
+    });
+    let expected = options.expected_revision;
+    let cid_clone = collection_id.clone();
+    let req_id_clone = options.request_id.clone();
+    store.mutate_serialized("cohort.collect", begin_payload, &options.request_id, |tx, next_rev| {
+        if expected >= next_rev {
+            return Err(CoreError::Validation(format!(
+                "stale_revision: expected_revision {expected} is ahead of store revision {}",
+                next_rev - 1
+            )));
+        }
+        if tx.get_record("collection", &cid_clone).is_some() {
+            return Err(CoreError::Validation(format!(
+                "collection_exists: {cid_clone}"
+            )));
+        }
+        tx.put_record(
+            "collection",
+            &cid_clone,
+            serde_json::to_value(&initial_rec).map_err(|e| CoreError::Json(e.to_string()))?,
+        )?;
+        tx.put_record(
+            "acquisition_operation",
+            &req_id_clone,
+            json!({
+                "operation": "cohort.collect",
+                "state": "admitted",
+                "target": cid_clone,
+                "admission_revision": next_rev,
+            }),
+        )?;
+        Ok(json!({"collection_id": cid_clone, "state": "admitted"}))
+    })?;
+
+    drive_cohort_pages(
+        &store,
+        &collection_id,
+        &options.request_id,
+        options.max_requests,
+        &options.arxiv_base_url,
+        options.pace_ms,
+    )
+    .await
+}
+
+pub async fn resume_cohort(workspace: &Path, options: &ResumeCohortOptions) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    if let Some(replayed) = store.read_committed_request(&options.request_id)? {
+        return Ok(replayed["result"].clone());
+    }
+
+    let expected = options.expected_revision;
+    let cid = options.collection_id.clone();
+    let req_id = options.request_id.clone();
+    let recheck = options.recheck;
+    store.mutate_serialized(
+        "cohort.resume",
+        json!({ "collection_id": cid, "max_requests": options.max_requests, "recheck": recheck }),
+        &options.request_id,
+        |tx, next_rev| {
+            if expected >= next_rev {
+                return Err(CoreError::Validation(format!(
+                    "stale_revision: expected_revision {expected} is ahead of store revision {}",
+                    next_rev - 1
+                )));
+            }
+            let raw_col = tx
+                .get_record("collection", &cid)
+                .cloned()
+                .ok_or_else(|| CoreError::Validation(format!("unknown collection '{cid}'")))?;
+            let mut rec: CollectionRecord = serde_json::from_value(raw_col)
+                .map_err(|e| CoreError::Json(e.to_string()))?;
+
+            if !rec.active_operation.is_empty()
+                && let Some(mut prior) =
+                    tx.get_record("acquisition_operation", &rec.active_operation).cloned()
+                && prior.get("state").and_then(Value::as_str) == Some("admitted")
+                && let Some(obj) = prior.as_object_mut()
+            {
+                obj.insert("state".into(), Value::String("superseded".into()));
+                tx.put_record("acquisition_operation", &rec.active_operation, prior)?;
+            }
+
+            if recheck {
+                rec.pending.clear();
+                for p in &mut rec.partitions {
+                    if p.offset > 0 && p.status != "complete" {
+                        p.restart = true;
+                    }
+                }
+            } else {
+                rec.pending.retain(|item| {
+                    item.get("code").and_then(Value::as_str) == Some("query_ceiling")
+                });
+            }
+
+            for p in &mut rec.partitions {
+                if p.restart {
+                    p.offset = 0;
+                    p.total = None;
+                    p.seen_count = 0;
+                    p.entries_seen = 0;
+                    p.epoch += 1;
+                    p.status = "pending".into();
+                    p.restart = false;
+                }
+            }
+            rec.active_operation.clone_from(&req_id);
+            tx.put_record(
+                "collection",
+                &cid,
+                serde_json::to_value(&rec).map_err(|e| CoreError::Json(e.to_string()))?,
+            )?;
+            tx.put_record(
+                "acquisition_operation",
+                &req_id,
+                json!({
+                    "operation": "cohort.resume",
+                    "state": "admitted",
+                    "target": cid,
+                    "admission_revision": next_rev,
+                }),
+            )?;
+            Ok(json!({"collection_id": cid, "state": "admitted"}))
+        },
+    )?;
+
+    drive_cohort_pages(
+        &store,
+        &options.collection_id,
+        &options.request_id,
+        options.max_requests,
+        &options.arxiv_base_url,
+        options.pace_ms,
+    )
+    .await
+}
+
+async fn drive_cohort_pages(
+    store: &ResearchStore,
+    collection_id: &str,
+    request_id: &str,
+    max_requests: Option<usize>,
+    arxiv_base_url: &str,
+    pace_ms: u64,
+) -> CoreResult<Value> {
+    let ua = format!("exactory-cohort/{CLI_VERSION_STR}");
+    let client = build_no_redirect_client(&ua, Duration::from_secs(ACQUISITION_TIMEOUT_SECS))?;
+    let artifacts = store.build_artifact_store();
+    let mut attempts_used: usize = 0;
+
+    loop {
+        if let Some(cap) = max_requests
+            && attempts_used >= cap
+        {
+            break;
+        }
+        let snap = store.load_snapshot()?;
+        let Some(raw_col) = snap.get_record("collection", collection_id) else {
+            return Err(CoreError::Validation(format!(
+                "missing collection '{collection_id}'"
+            )));
+        };
+        let rec: CollectionRecord = serde_json::from_value(raw_col.clone())
+            .map_err(|e| CoreError::Json(e.to_string()))?;
+
+        let Some(part_idx) = rec.partitions.iter().position(|p| p.status == "pending") else {
+            break;
+        };
+        let part = rec.partitions[part_idx].clone();
+        if pace_ms > 0 && attempts_used > 0 {
+            tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+        }
+
+        let remaining_ceiling = ARXIV_QUERY_CEILING_COUNT.saturating_sub(part.offset);
+        let req_max = (rec.page_size as u64).min(remaining_ceiling);
+        let search_query = format!(
+            "cat:{} AND submittedDate:[{} TO {}]",
+            rec.definition.primary_category, part.start, part.end
+        );
+        let query_url_str = format!(
+            "{}/api/query?search_query={}&start={}&max_results={}&sortBy=submittedDate&sortOrder=ascending",
+            arxiv_base_url.trim_end_matches('/'),
+            encode_uri_component(&search_query),
+            part.offset,
+            req_max
+        );
+        let query_url = Url::parse(&query_url_str)
+            .map_err(|e| CoreError::Validation(format!("invalid arXiv query URL: {e}")))?;
+
+        let captured_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        attempts_used += 1;
+        let attempt_ordinal = attempts_used as u64;
+        let source_id = compute_derived_id(request_id, "source", Some(json!(attempt_ordinal)))?;
+
+        let (http_status, raw_bytes, fetch_err) = match send_same_origin_request(
+            &client,
+            Method::GET,
+            &query_url,
+            HeaderMap::new(),
+            None,
+        )
+        .await
+        {
+            Ok(resp) => {
+                let st = resp.status().as_u16();
+                match resp.bytes().await {
+                    Ok(b) => (Some(st), Some(b.to_vec()), None),
+                    Err(e) => (Some(st), None, Some(e.to_string())),
+                }
+            }
+            Err(e) => (None, None, Some(e.to_string())),
+        };
+        let received_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        let resp_artifact: Option<ArtifactRef> = match &raw_bytes {
+            Some(bytes) => Some(artifacts.put_bytes(bytes, "application/atom+xml")?),
+            None => None,
+        };
+
+        let mut updated_rec = rec.clone();
+        updated_rec.sequence += 1;
+        let seq = updated_rec.sequence;
+        updated_rec.source_count += 1;
+        updated_rec.last_attempt_at = Some(received_at.clone());
+
+        let page_req_id = compute_derived_id(request_id, "page", Some(json!(seq)))?;
+        let page_key = compute_derived_id(collection_id, "page", Some(json!(seq)))?;
+        let source_record = json!({
+            "id": source_id,
+            "provider": "arxiv",
+            "operation_id": request_id,
+            "attempt_ordinal": attempt_ordinal,
+            "requested_identifier": search_query,
+            "url": query_url_str,
+            "captured_at": captured_at,
+            "response_received_at": received_at,
+            "next_eligible_at": null,
+            "capture_method": "http",
+            "content_scope": "response",
+            "origin_verified": true,
+            "http_status": http_status,
+            "status": if http_status == Some(200) && raw_bytes.is_some() { "captured" } else { "failed" },
+            "response_complete": http_status == Some(200) && raw_bytes.is_some(),
+            "response": resp_artifact,
+            "error": fetch_err,
+        });
+
+        let mut work_puts: Vec<(String, Value)> = Vec::new();
+        let mut member_puts: Vec<(String, Value)> = Vec::new();
+        let mut excl_puts: Vec<(String, Value)> = Vec::new();
+        let mut disposition = "accepted".to_string();
+        let mut reported_total: Option<u64> = None;
+        let mut returned_count: u64 = 0;
+        let mut failures: Vec<String> = Vec::new();
+
+        if let (Some(200), Some(bytes)) = (http_status, raw_bytes.as_deref()) {
+            let xml = String::from_utf8_lossy(bytes);
+            match parse_arxiv_feed(&xml) {
+                Ok((tot_opt, entries)) => {
+                    reported_total = tot_opt;
+                    returned_count = entries.len() as u64;
+                    updated_rec.returned_count += returned_count;
+
+                    if tot_opt.is_some_and(|t| t > ARXIV_QUERY_CEILING_COUNT)
+                        || part.offset >= ARXIV_QUERY_CEILING_COUNT
+                    {
+                        if let Some((left, right)) = split_partition(&part)? {
+                            updated_rec.partitions.remove(part_idx);
+                            updated_rec.partitions.insert(part_idx, right);
+                            updated_rec.partitions.insert(part_idx, left);
+                            disposition = "split".into();
+                        } else {
+                            updated_rec.partitions[part_idx].status = "blocked".into();
+                            updated_rec.pending.push(json!({
+                                "code": "query_ceiling",
+                                "partition_id": part.id,
+                                "reported_total": tot_opt,
+                                "partition": { "start": part.start, "end": part.end },
+                                "adapter_ceiling": ARXIV_QUERY_CEILING_COUNT,
+                                "retryable_with_same_configuration": false,
+                            }));
+                            disposition = "failed".into();
+                            failures.push("query_ceiling".into());
+                        }
+                    } else {
+                        let effective_total = tot_opt.unwrap_or(part.offset + returned_count);
+                        if let Some(prev_tot) = part.total
+                            && prev_tot != effective_total
+                        {
+                            updated_rec.partitions[part_idx].restart = true;
+                            updated_rec.partitions[part_idx].status = "pending".into();
+                            failures.push("changed_total".into());
+                            disposition = "failed".into();
+                        } else if returned_count == 0 && effective_total > part.offset {
+                            failures.push("empty_page".into());
+                            disposition = "failed".into();
+                        } else {
+                            for entry in entries {
+                                let abs_artifact = if entry.summary.is_empty() {
+                                    None
+                                } else {
+                                    Some(artifacts.put_bytes(entry.summary.as_bytes(), "text/plain")?)
+                                };
+                                work_puts.push((
+                                    entry.exact_version_id.clone(),
+                                    json!({
+                                        "id": entry.exact_version_id,
+                                        "work_id": entry.base_work_id,
+                                        "provider": "arxiv",
+                                        "title": entry.title,
+                                        "authors": entry.authors,
+                                        "published": entry.published,
+                                        "primary_category": entry.primary_category,
+                                        "doi": entry.doi,
+                                        "abstract_artifact": abs_artifact,
+                                        "source_id": source_id,
+                                    }),
+                                ));
+
+                                let mut reasons = Vec::new();
+                                if let Some(date_prefix) = entry.published.get(0..10)
+                                    && (date_prefix < rec.definition.window_start.as_str()
+                                        || date_prefix > rec.definition.window_end.as_str())
+                                {
+                                    reasons.push("out_of_scope_date");
+                                }
+                                match entry.primary_category.as_deref() {
+                                    None => reasons.push("missing_primary_category"),
+                                    Some(cat) if cat != rec.definition.primary_category => {
+                                        reasons.push("other_primary_category");
+                                    }
+                                    _ => {}
+                                }
+                                let mk = compute_canonical_digest(&json!([
+                                    collection_id,
+                                    entry.base_work_id
+                                ]))?;
+                                if reasons.is_empty() {
+                                    member_puts.push((
+                                        mk,
+                                        json!({
+                                            "collection_id": collection_id,
+                                            "work_id": entry.base_work_id,
+                                            "version_ids": [entry.exact_version_id],
+                                            "source_ids": [source_id],
+                                        }),
+                                    ));
+                                } else {
+                                    excl_puts.push((
+                                        mk,
+                                        json!({
+                                            "collection_id": collection_id,
+                                            "work_id": entry.base_work_id,
+                                            "version_ids": [entry.exact_version_id],
+                                            "source_ids": [source_id],
+                                            "exclusion_reasons": reasons,
+                                        }),
+                                    ));
+                                }
+                            }
+
+                            let p_mut = &mut updated_rec.partitions[part_idx];
+                            p_mut.total = Some(effective_total);
+                            p_mut.offset += returned_count;
+                            p_mut.seen_count += returned_count;
+                            p_mut.entries_seen += returned_count;
+                            if p_mut.offset >= effective_total {
+                                p_mut.status = "complete".into();
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    updated_rec.extraction_failures += 1;
+                    disposition = "failed".into();
+                    failures.push(e.to_string());
+                }
+            }
+        } else {
+            disposition = "failed".into();
+            failures.push(
+                fetch_err
+                    .clone()
+                    .unwrap_or_else(|| format!("HTTP {}", http_status.unwrap_or(0))),
+            );
+        }
+
+        let page_rec = json!({
+            "collection_id": collection_id,
+            "sequence": seq,
+            "requested": query_url_str,
+            "source_ids": [source_id],
+            "reported_total": reported_total,
+            "returned_count": returned_count,
+            "disposition": disposition,
+            "failures": failures,
+        });
+        let col_val =
+            serde_json::to_value(&updated_rec).map_err(|e| CoreError::Json(e.to_string()))?;
+        let should_stop_on_failure = disposition == "failed";
+        store.mutate_serialized(
+            "cohort.page",
+            json!({ "collection_id": collection_id, "sequence": seq }),
+            &page_req_id,
+            |tx, _| {
+                tx.put_record("source", &source_id, source_record)?;
+                tx.put_record("collection_page", &page_key, page_rec)?;
+                for (wk, wv) in work_puts {
+                    tx.put_record("work", &wk, wv)?;
+                }
+                for (mk, mv) in member_puts {
+                    tx.put_record("cohort_member", &mk, mv)?;
+                }
+                for (ek, ev) in excl_puts {
+                    tx.put_record("cohort_exclusion", &ek, ev)?;
+                }
+                tx.put_record("collection", collection_id, col_val)?;
+                Ok(json!({ "sequence": seq, "disposition": disposition }))
+            },
+        )?;
+
+        if should_stop_on_failure {
+            break;
+        }
+    }
+
+    let final_snap = store.load_snapshot()?;
+    let mut summary = build_collection_summary(&final_snap, collection_id)?;
+    let finish_req_id = compute_derived_id(request_id, "finish", None)?;
+    let finished = store.mutate_serialized(
+        "acquisition.finish",
+        json!({ "operation_id": request_id, "attempts_used": attempts_used }),
+        &finish_req_id,
+        |tx, next_rev| {
+            tx.put_record(
+                "acquisition_operation",
+                request_id,
+                json!({
+                    "operation": "cohort",
+                    "state": "finished",
+                    "target": collection_id,
+                    "attempts_used": attempts_used,
+                    "finished_revision": next_rev,
+                }),
+            )?;
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("attempts_used".into(), json!(attempts_used));
+                obj.insert("request_id".into(), Value::String(request_id.to_string()));
+                obj.insert("revision".into(), json!(next_rev));
+            }
+            Ok(summary.clone())
+        },
+    )?;
+
+    Ok(finished["result"].clone())
+}
+
+fn build_collection_summary(snap: &StoreSnapshot, collection_id: &str) -> CoreResult<Value> {
+    let raw = snap
+        .get_record("collection", collection_id)
+        .ok_or_else(|| CoreError::Validation(format!("unknown collection '{collection_id}'")))?;
+    let rec: CollectionRecord =
+        serde_json::from_value(raw.clone()).map_err(|e| CoreError::Json(e.to_string()))?;
+
+    let mut members = Vec::new();
+    let mut unique_ids = BTreeSet::new();
+    for val in snap.list_kind("cohort_member").values() {
+        if val.get("collection_id").and_then(Value::as_str) == Some(collection_id) {
+            if let Some(wid) = val.get("work_id").and_then(Value::as_str) {
+                unique_ids.insert(wid.to_string());
+            }
+            members.push(val.clone());
+        }
+    }
+
+    let mut exclusion_count: usize = 0;
+    let mut exclusion_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for val in snap.list_kind("cohort_exclusion").values() {
+        if val.get("collection_id").and_then(Value::as_str) == Some(collection_id) {
+            exclusion_count += 1;
+            if let Some(wid) = val.get("work_id").and_then(Value::as_str) {
+                unique_ids.insert(wid.to_string());
+            }
+            if let Some(reasons) = val.get("exclusion_reasons").and_then(Value::as_array) {
+                for r in reasons.iter().filter_map(Value::as_str) {
+                    *exclusion_reasons.entry(r.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let pending_parts: Vec<&CohortPartition> = rec
+        .partitions
+        .iter()
+        .filter(|p| p.status != "complete")
+        .collect();
+    let mut pending = rec.pending.clone();
+    if !pending_parts.is_empty() {
+        let part_ids: Vec<&str> = pending_parts.iter().map(|p| p.id.as_str()).collect();
+        pending.push(json!({
+            "code": "collection_incomplete",
+            "partitions": part_ids,
+        }));
+    }
+
+    let mut reading_obligations = Vec::new();
+    let existing_readings = snap.list_kind("reading");
+    let read_versions: BTreeSet<String> = existing_readings
+        .values()
+        .filter_map(|r| r.get("version_id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    for m in &members {
+        let wid = m.get("work_id").and_then(Value::as_str).unwrap_or("");
+        let vid = m
+            .get("version_ids")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .unwrap_or(wid);
+        if read_versions.contains(vid) {
+            continue;
+        }
+        let artifact = snap
+            .get_record("work", vid)
+            .and_then(|w| w.get("abstract_artifact"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let source_ids = m.get("source_ids").cloned().unwrap_or_else(|| json!([]));
+        reading_obligations.push(json!({
+            "work_id": wid,
+            "version_id": vid,
+            "depth": "abstract",
+            "artifact": artifact,
+            "source_ids": source_ids,
+        }));
+    }
+
+    let next_abstract = reading_obligations
+        .iter()
+        .find(|o| !o["artifact"].is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let status = if pending.is_empty() {
+        "complete"
+    } else {
+        "paused"
+    };
+
+    Ok(json!({
+        "collection_id": collection_id,
+        "definition": rec.definition,
+        "status": status,
+        "pending": pending,
+        "source_count": rec.source_count,
+        "returned_count": rec.returned_count,
+        "unique_count": unique_ids.len(),
+        "member_count": members.len(),
+        "exclusion_count": exclusion_count,
+        "exclusion_reasons": exclusion_reasons,
+        "extraction_failures": rec.extraction_failures,
+        "pending_partitions": pending_parts.len(),
+        "next_eligible_at": rec.next_eligible_at,
+        "reading_obligations": reading_obligations,
+        "next_abstract": next_abstract,
+    }))
+}
+
+pub fn read_collection_status(workspace: &Path, collection_id: Option<&str>) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    if let Some(cid) = collection_id {
+        let mut summary = build_collection_summary(&snap, cid)?;
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("revision".into(), json!(snap.revision));
+        }
+        return Ok(summary);
+    }
+    let mut collections = Vec::new();
+    for cid in snap.list_kind("collection").keys() {
+        collections.push(build_collection_summary(&snap, cid)?);
+    }
+    Ok(json!({
+        "revision": snap.revision,
+        "collections": collections,
+    }))
+}
+
+pub async fn acquire_work(
+    workspace: &Path,
+    provider: &str,
+    identifier: &str,
+    request_id: &str,
+    expected_revision: u64,
+    endpoints: &RegistryEndpoints,
+) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, true)?;
+    if let Some(replayed) = store.read_committed_request(request_id)? {
+        return Ok(replayed);
+    }
+
+    let ua = format!("exactory-client/{CLI_VERSION_STR}");
+    let client = build_no_redirect_client(&ua, Duration::from_secs(ACQUISITION_TIMEOUT_SECS))?;
+    let trimmed = identifier.trim();
+    let mut active_provider = provider.to_ascii_lowercase();
+
+    let (url_str, accept, media_type, extra_auth) = match active_provider.as_str() {
+        "arxiv" => (
+            format!(
+                "{}/api/query?id_list={}&max_results=1",
+                endpoints.arxiv_base.trim_end_matches('/'),
+                encode_uri_component(trimmed)
+            ),
+            "application/atom+xml",
+            "application/atom+xml",
+            None,
+        ),
+        "crossref" => (
+            format!(
+                "{}/works/{}",
+                endpoints.crossref_base.trim_end_matches('/'),
+                encode_uri_component(&clean_doi(trimmed))
+            ),
+            "application/json",
+            "application/json",
+            None,
+        ),
+        "datacite" => (
+            format!(
+                "{}/dois/{}",
+                endpoints.datacite_base.trim_end_matches('/'),
+                encode_uri_component(&clean_doi(trimmed))
+            ),
+            "application/json",
+            "application/json",
+            None,
+        ),
+        "openalex" => (
+            format!(
+                "{}/works/{}",
+                endpoints.openalex_base.trim_end_matches('/'),
+                encode_uri_component(trimmed)
+            ),
+            "application/json",
+            "application/json",
+            endpoints
+                .openalex_api_key
+                .as_deref()
+                .map(|k| format!("Bearer {k}")),
+        ),
+        other => {
+            return Err(CoreError::Usage(format!(
+                "unsupported provider '{other}'; choose arxiv, crossref, datacite, or openalex"
+            )));
+        }
+    };
+
+    let mut headers = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(accept) {
+        headers.insert(ACCEPT, hv);
+    }
+    if let Some(auth) = extra_auth
+        && let Ok(hv) = HeaderValue::from_str(&auth)
+    {
+        headers.insert(AUTHORIZATION, hv);
+    }
+
+    let mut final_url = url_str.clone();
+    let parsed_url = Url::parse(&final_url)
+        .map_err(|e| CoreError::Validation(format!("invalid provider URL: {e}")))?;
+    let captured_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut resp =
+        send_same_origin_request(&client, Method::GET, &parsed_url, headers.clone(), None).await?;
+    let mut status = resp.status().as_u16();
+
+    // Crossref 404 falls back to DataCite matching acquisition.py contract.
+    if active_provider == "crossref" && status == 404 {
+        active_provider = "datacite".into();
+        final_url = format!(
+            "{}/dois/{}",
+            endpoints.datacite_base.trim_end_matches('/'),
+            encode_uri_component(&clean_doi(trimmed))
+        );
+        let dc_url = Url::parse(&final_url)
+            .map_err(|e| CoreError::Validation(format!("invalid DataCite URL: {e}")))?;
+        resp = send_same_origin_request(&client, Method::GET, &dc_url, headers, None).await?;
+        status = resp.status().as_u16();
+    }
+
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| CoreError::Network(format!("failed reading provider body: {e}")))?
+        .to_vec();
+    let received_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let artifacts = store.build_artifact_store();
+    let artifact = artifacts.put_bytes(&body, media_type)?;
+    let source_id = compute_derived_id(request_id, "source", Some(json!(1)))?;
+    let work_key = format!("{active_provider}:{trimmed}");
+
+    let payload = json!({ "provider": provider, "identifier": trimmed });
+    store.mutate("source.acquire", payload, expected_revision, request_id, |tx| {
+        tx.put_record(
+            "source",
+            &source_id,
+            json!({
+                "id": source_id,
+                "provider": active_provider,
+                "operation_id": request_id,
+                "attempt_ordinal": 1,
+                "requested_identifier": trimmed,
+                "url": final_url,
+                "captured_at": captured_at,
+                "response_received_at": received_at,
+                "capture_method": "http",
+                "content_scope": "response",
+                "origin_verified": true,
+                "http_status": status,
+                "status": if status == 200 { "captured" } else { "failed" },
+                "response_complete": status == 200,
+                "response": artifact,
+            }),
+        )?;
+        if status == 200 {
+            tx.put_record(
+                "work",
+                &work_key,
+                json!({
+                    "id": work_key,
+                    "provider": active_provider,
+                    "identifier": trimmed,
+                    "source_id": source_id,
+                    "response": artifact,
+                }),
+            )?;
+        }
+        Ok(json!({
+            "source_id": source_id,
+            "work_id": work_key,
+            "provider": active_provider,
+            "http_status": status,
+            "artifact": artifact,
+        }))
+    })
+}
+
+pub fn import_fulltext_file(
+    workspace: &Path,
+    identifier: &str,
+    file_path: &Path,
+    origin: &FulltextOrigin,
+    request_id: &str,
+    expected_revision: u64,
+) -> CoreResult<Value> {
+    let trimmed_id = identifier.trim();
+    if !(trimmed_id.starts_with("doi:")
+        || trimmed_id.starts_with("openalex:")
+        || trimmed_id.starts_with("url:"))
+    {
+        return Err(CoreError::Validation(
+            "identifier must start with 'doi:', 'openalex:', or 'url:'".into(),
+        ));
+    }
+    let bytes = read_regular_file(file_path)?;
+    if bytes.len() as u64 > MAX_FULLTEXT_IMPORT_BYTES {
+        return Err(CoreError::Validation(format!(
+            "fulltext file exceeds {MAX_FULLTEXT_IMPORT_BYTES} bytes cap"
+        )));
+    }
+
+    let is_pdf = bytes.starts_with(b"%PDF-");
+    let media_type = if is_pdf {
+        "application/pdf"
+    } else {
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            CoreError::Validation(
+                "fulltext import requires a PDF (%PDF-) or valid UTF-8 plain text file".into(),
+            )
+        })?;
+        let head = text.trim_start().to_ascii_lowercase();
+        if head.starts_with("<!doctype html")
+            || head.starts_with("<html")
+            || head.contains("<html ")
+        {
+            return Err(CoreError::Validation(
+                "HTML files are rejected for supplied fulltext import".into(),
+            ));
+        }
+        "text/plain"
+    };
+
+    let store = ResearchStore::open(workspace, true)?;
+    let artifacts = store.build_artifact_store();
+    let artifact = artifacts.put_bytes(&bytes, media_type)?;
+    let source_id = compute_derived_id(request_id, "source", Some(json!(1)))?;
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    let payload = json!({
+        "identifier": trimmed_id,
+        "sha256": artifact.sha256,
+        "media_type": media_type,
+        "origin": origin,
+    });
+    store.mutate("source.import_fulltext", payload, expected_revision, request_id, |tx| {
+        let record = json!({
+            "id": source_id,
+            "provider": "fulltext",
+            "requested_identifier": trimmed_id,
+            "captured_at": now,
+            "capture_method": "supplied_file",
+            "content_scope": "representation",
+            "origin_verified": false,
+            "imported": true,
+            "http_status": null,
+            "status": "captured",
+            "response_complete": true,
+            "original": artifact,
+            "text": if is_pdf { Value::Null } else { json!(artifact) },
+            "availability": "available",
+            "supplied": {
+                "saved_by": origin.saved_by,
+                "obtained_from": origin.obtained_from,
+                "obtained_at": origin.obtained_at,
+                "statement": origin.statement,
+                "evidence": "reported_by_agent",
+                "note": SUPPLIED_TEXT_NOTE,
+            }
+        });
+        tx.put_record("source", &source_id, record.clone())?;
+        tx.put_record("fulltext_capture", trimmed_id, record.clone())?;
+        Ok(record)
+    })
+}
