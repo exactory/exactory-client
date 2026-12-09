@@ -47,7 +47,9 @@ CORRECTED = HISTORICAL.replace(r"\big\llbracket", r"\llbracket").replace(r"\big\
 # Classless styled spans and svg-align spans are direct children of .vlist.
 # Operator and delimiter top values are always 0em. No inline SVG styles occur.
 # Radical SVG attributes are width="400em" and height="1.08em".
-# The largest absolute ancestor sum of top values is 5.55em.
+# Maximum ancestor L1 sums: top 5.55em, padding-left 0.833em, margin-left 0em,
+# margin-right 0.2778em, vertical-align 1.3021em. No padding-right occurs.
+# The maximum combined horizontal L1 sum is 0.9145em; vertical is 5.55em.
 KATEX_0184_HTML = {
     ('x', False): (
         '<span class="katex"><span class="katex-mathml"><math '
@@ -1455,6 +1457,60 @@ class TestMathPageKatexCompatibility(unittest.TestCase):
             with self.subTest(classes=classes, declaration=declaration):
                 wrapper = '<span class="' + classes + '" style="' + declaration + '">'
                 self.assert_css_rejected(page.replace(glyph, wrapper * 20 + glyph + '</span>' * 20), receipt)
+
+    def test_padding_and_trailing_margin_cannot_cancel(self):
+        page, receipt = self.page_for()
+        glyph = '<span class="mord mathnormal">x</span>'
+        pair = ('<span class="mord" style="padding-left:10em">'
+                '<span class="mord mathnormal" style="margin-right:-10em">')
+        for count in (1, 20):
+            with self.subTest(pairs=count):
+                changed = page.replace(glyph, pair * count + glyph + '</span></span>' * count)
+                self.assert_css_rejected(changed, receipt)
+
+    def test_alternating_vertical_offsets_cannot_cancel(self):
+        page, receipt = self.page_for()
+        glyph = '<span class="mord mathnormal">x</span>'
+        pair = ('<span class="vlist"><span style="top:2em">'
+                '<span class="vlist"><span style="top:-2em">')
+        changed = page.replace(glyph, pair * 10 + glyph + '</span></span>' * 20)
+        self.assert_css_rejected(changed, receipt)
+
+    def test_each_horizontal_offset_has_a_monotone_bound_and_resets_for_siblings(self):
+        page, receipt = self.page_for()
+        glyph = '<span class="mord mathnormal">x</span>'
+        layouts = (("padding-left", '<span class="mord" style="', '</span>'),
+                   ("margin-left", '<span class="vlist"><span style="', '</span></span>'),
+                   ("margin-right", '<span class="mord mathnormal" style="', '</span>'))
+        for name, opening, closing in layouts:
+            signs = (1,) if name == "padding-left" else (1, -1)
+            for sign in signs:
+                with self.subTest(property=name, sign=sign):
+                    wrapper = opening + name + ':' + str(sign * .25) + 'em">'
+                    siblings = page.replace(glyph, (wrapper + glyph + closing) * 20)
+                    self.assertEqual(self.cli._check_math_page(siblings, PUBLIC_ID, receipt), [])
+                    nested = page.replace(glyph, wrapper * 20 + glyph + closing * 20)
+                    self.assert_css_rejected(nested, receipt)
+            if name != "padding-left":
+                with self.subTest(property=name, alternating=True):
+                    pair = opening + name + ':0.25em">' + opening + name + ':-0.25em">'
+                    changed = page.replace(glyph, pair * 10 + glyph + closing * 20)
+                    self.assert_css_rejected(changed, receipt)
+        pair = ('<span class="mord" style="padding-left:0.25em">'
+                '<span class="mord mathnormal" style="margin-right:-0.25em">')
+        self.assert_css_rejected(page.replace(glyph, pair * 20 + glyph + '</span></span>' * 20), receipt)
+
+    def test_horizontal_declarations_are_limited_to_one_em(self):
+        page, receipt = self.page_for()
+        glyph = '<span class="mord mathnormal">x</span>'
+        for replacement in (
+                '<span class="mord" style="padding-left:1.01em">' + glyph + '</span>',
+                '<span class="vlist"><span style="margin-left:1.01em">' + glyph + '</span></span>',
+                '<span class="vlist"><span style="margin-left:-1.01em">' + glyph + '</span></span>',
+                '<span class="mord mathnormal" style="margin-right:1.01em">x</span>',
+                '<span class="mord mathnormal" style="margin-right:-1.01em">x</span>'):
+            with self.subTest(replacement=replacement):
+                self.assert_css_rejected(page.replace(glyph, replacement), receipt)
 
     def test_real_radical_svg_requires_positive_inline_and_attribute_dimensions(self):
         page, receipt = self.page_for(r"\sum_{k=1}^{n} \sqrt{a_k}")

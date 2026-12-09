@@ -1161,7 +1161,8 @@ def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool =
     There is no computed cascade, variable substitution, function evaluation or animation here.
     Offsets, constrained dimensions, paint, clipping and compositing require browser resolution.
     Strict descendants of katex-html may use the span classes and em properties observed in the
-    KaTeX 0.18.4 fixtures, bounded to maxSize per declaration and 25em per ancestor offset sum.
+    KaTeX 0.18.4 fixtures, bounded to maxSize for dimensions. Each offset property has an
+    independent L1 ancestor bound: 6em for top, 2em for vertical-align and 1em for lateral offsets.
     Nonzero top requires a direct vlist row. Required containers and their ancestors stay strict.
     Empty inline struts additionally constrain vertical alignment to their own positive height.
     Neither layout exception applies to embedded rules, paint, clipping or compositing.
@@ -1187,6 +1188,9 @@ def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool =
     geometry = {"height", "min-width", "width", "top", "vertical-align", "margin-top", "margin-right",
                 "margin-left", "margin-bottom", "padding-left", "border-bottom-width"}
     signed_geometry = {"top", "vertical-align", "margin-top", "margin-right", "margin-left", "margin-bottom"}
+    # Rounded above the maximum L1 sums in all 20 genuine KaTeX 0.18.4 fixtures.
+    offset_limits = {"top": 6, "vertical-align": 2, "margin-left": 1, "margin-right": 1,
+                     "padding-left": 1, "padding-right": 1}
     # Exact class sets matter: arbitrary descendants do not inherit a geometry exception.
     katex_geometry = {
         (): {"top", "margin-left", "margin-right"},
@@ -1229,7 +1233,8 @@ def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool =
             if match is None or name in strut_layout:
                 return True
             size = float(match.group(1))
-            if not -_MATH_RENDERER["options"]["maxSize"] <= size <= _MATH_RENDERER["options"]["maxSize"]:
+            limit = offset_limits.get(name, _MATH_RENDERER["options"]["maxSize"])
+            if not -limit <= size <= limit:
                 return True
             strut_layout[name] = size
         elif katex_layout and (name in geometry or name == "position"):
@@ -1246,7 +1251,7 @@ def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool =
             match = re.fullmatch(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em", value)
             if match is None or name in layout_seen:
                 return True
-            size, limit = float(match.group(1)), _MATH_RENDERER["options"]["maxSize"]
+            size, limit = float(match.group(1)), offset_limits.get(name, _MATH_RENDERER["options"]["maxSize"])
             if not (-limit if name in signed_geometry else 0) <= size <= limit:
                 return True
             if name == "top" and classes not in ((), ("svg-align",)) and size != 0:
@@ -1259,23 +1264,24 @@ def _math_css_unverifiable(style: str, *, katex_layout=None, katex_strut: bool =
             return True
     if strut_layout:
         height = strut_layout.get("height", 0)
-        return not (height > 0 and -height <= strut_layout.get("vertical-align", 0) <= 0)
+        if not (height > 0 and -height <= strut_layout.get("vertical-align", 0) <= 0):
+            return True
     if katex_layout:
-        vertical, horizontal, inside = 0.0, 0.0, False
+        offset_l1 = dict.fromkeys(offset_limits, 0.0)
+        inside = False
         for ancestor in reversed(list(katex_layout.ancestors())):
             inside = inside or ancestor.has_class("katex-html")
             if not inside:
                 continue
             ancestor_style = re.sub(r"/\*.*?\*/", "", ancestor.attributes.get("style") or "", flags=re.DOTALL)
-            for match in re.finditer(r"(?:^|;)\s*(top|margin-left|margin-right|padding-left)\s*:\s*"
-                                     r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))em\s*"
+            for match in re.finditer(r"(?:^|;)\s*(" + "|".join(offset_limits) + r")\s*:\s*"
+                                     r"([+-]?" + number + r")em\s*"
                                      r"(?:!important\s*)?(?=;|$)", ancestor_style, re.IGNORECASE):
-                if match.group(1).lower() == "top":
-                    vertical += float(match.group(2))
-                else:
-                    horizontal += float(match.group(2))
-            if abs(vertical) > 25 or abs(horizontal) > 25:
-                return True
+                name = match.group(1).lower()
+                # Leading padding, trailing margins and opposite signs never cancel.
+                offset_l1[name] += abs(float(match.group(2)))
+                if offset_l1[name] > offset_limits[name]:
+                    return True
     return False
 
 
