@@ -250,7 +250,7 @@ class UnboundClosureTests(ClosureCase):
                                                                                 staged_review=malformed)
                 child = dict(root, staged_review=dict(kind='task', controller_assignment_id='controller'))
                 with self.assertRaises(ResearchError):
-                    problem_delivery.find_review_closure_root(records, child)
+                    problem_delivery.find_review_closure_root(records, child, self.artifacts)
 
     def test_unbound_retained_slot_root_predates_legacy_post_even_when_head_is_newer(self):
         root = dict(id='unbound-root', role='bar', route_id='route', dossier_id=None,
@@ -263,11 +263,13 @@ class UnboundClosureTests(ClosureCase):
         head['staged_review'] = dict(kind='controller')
         self.put('review_assignment', head['id'], head)
         records = self.store.snapshot()['records']
-        self.assertIsNotNone(problem_delivery.find_review_post(records, head))
-        self.assertEqual(problem_delivery.find_review_closure_root(records, head)['id'], root['id'])
-        child = dict(head, id='staged-child', staged_review=dict(kind='task', controller_assignment_id=head['id']))
-        records['review_assignment'][child['id']] = child
-        self.assertEqual(problem_delivery.find_review_closure_root(records, child)['id'], root['id'])
+        self.assertIsNotNone(problem_delivery.find_review_post(records, head, self.artifacts))
+        self.assertEqual(problem_delivery.find_review_closure_root(records, head, self.artifacts)['id'], root['id'])
+        child = dict(head, id='staged-child', recorded_revision=self.store.revision + 1,
+                     staged_review=dict(kind='task', controller_assignment_id=head['id']))
+        self.put('review_assignment', child['id'], child)
+        records = self.store.snapshot()['records']
+        self.assertEqual(problem_delivery.find_review_closure_root(records, child, self.artifacts)['id'], root['id'])
         for row in (root, head, child):
             with self.subTest(head=row['id']):
                 plan = review_continuation.plan_next(records, self.artifacts, row['id'])
@@ -336,4 +338,4 @@ class SlateClosureSlotTests(unittest.TestCase):
         self.assertEqual(old['slot_id'], 'bar-first')
         self.assertEqual(new['slot_id'], 'bar-second')
         self.assertIsNone(problem_delivery.find_review_post(case.read_records(), new, case.artifacts))
-        self.assertEqual(problem_delivery.find_review_closure_root(case.read_records(), new)['id'], new['id'])
+        self.assertEqual(problem_delivery.find_review_closure_root(case.read_records(), new, case.artifacts)['id'], new['id'])

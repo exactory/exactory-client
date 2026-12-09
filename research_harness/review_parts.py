@@ -289,6 +289,44 @@ def _read_entry_bytes(entry):
     return data
 
 
+def classify_required_body(entry, original):
+    """Authenticate a prospective representation without changing released planning."""
+    if entry is None:
+        return dict(representation='omitted', reason='missing_representation')
+    if not isinstance(entry, dict):
+        return dict(representation='invalid', reason='invalid_representation')
+    encoding = entry.get('encoding')
+    if encoding == 'omitted':
+        return dict(representation='omitted', reason='omitted_representation')
+    content = entry.get('content')
+    reason = None
+    if not isinstance(content, str):
+        reason = 'invalid_content'
+    elif encoding == 'base64':
+        try:
+            data = base64.b64decode(content.encode('ascii'), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError):
+            reason = 'invalid_base64'
+    elif encoding == 'utf-8':
+        try:
+            data = content.encode('utf-8')
+        except UnicodeEncodeError:
+            reason = 'invalid_utf8'
+    else:
+        reason = 'unsupported_encoding'
+    if reason is None:
+        reference = entry.get('artifact')
+        if not isinstance(reference, dict):
+            reason = 'invalid_artifact_binding'
+        elif reference.get('size') != len(original) or len(data) != len(original):
+            reason = 'size_mismatch'
+        elif (reference.get('sha256') != hashlib.sha256(original).hexdigest()
+              or hashlib.sha256(data).hexdigest() != reference['sha256']):
+            reason = 'digest_mismatch'
+    return (dict(representation='invalid', reason=reason) if reason is not None
+            else dict(representation='complete', reason='authenticated'))
+
+
 def read_delivered_items(packet):
     """Read the actual projected address, with separate list and object addressing."""
     result = {}

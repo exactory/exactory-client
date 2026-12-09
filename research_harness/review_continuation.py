@@ -85,7 +85,11 @@ def _find_parent(records, assignment):
     # different phase, not another turn of the result chain.
     if history_parent.get('role') != assignment['role']:
         history_id = None
-    return (assignment.get('capacity_replacement_of') or context.get('prior_assignment_id') or history_id
+    from .review_refusal_replacement import read_replacement_link, read_recovery_closure_edge
+    reason, replacement_parent = read_replacement_link(assignment)
+    if reason == 'output_refusal_recovery':
+        read_recovery_closure_edge(records, assignment)
+    return (replacement_parent or context.get('prior_assignment_id') or history_id
             or (context.get('unread') or {}).get('assignment_id')
             or (context.get('context_repair') or {}).get('assignment_id')
             or (context.get('staged_upgrade') or {}).get('assignment_id'))
@@ -109,12 +113,24 @@ def _list_lineage(records, assignment):
             raise ResearchError('invalid_review_context', 'Review ancestry contains a cycle')
         seen.add(assignment['id'])
         result.insert(0, assignment)
-        assignment = records.get('review_assignment', {}).get(_find_parent(records, assignment))
+        identifier = _find_parent(records, assignment)
+        parent = records.get('review_assignment', {}).get(identifier)
+        if identifier is not None and (parent is None or
+                parent.get('recorded_revision', 0) >= assignment.get('recorded_revision', 0)):
+            raise ResearchError('invalid_review_context', 'Review ancestry needs a retained, earlier parent.')
+        assignment = parent
     return result
 
 
 def list_chain_heads(records, artifacts, *, context_failures=None):
     """List current terminal assignment IDs; staged children belong to their controller."""
+    if records.get('problem_post'):
+        from .problem_delivery import _select_review_chain_heads
+        if artifacts is None:
+            reference = getattr(records, '_review_evaluation', None)
+            artifacts = reference() if callable(reference) else None
+        failures = [] if context_failures is None else context_failures
+        return _select_review_chain_heads(records, artifacts, context_failures=failures)
     assignments, parents = {}, set()
     for identifier, row in records.get('review_assignment', {}).items():
         with _collect_context_failure(context_failures, identifier):
@@ -151,11 +167,14 @@ def _find_head(records, artifacts, identifier, *, context_failures=None):
         assignment = assignments.get(identifier)
         if not isinstance(assignment, dict):
             raise ResearchError('invalid_review_context', 'The review controller is missing')
-    if assignment.get('capacity_plan') and assignment.get('reading_chain'):
+    seen = set()
+    replacement = protocol.find_replacement(records, assignment)
+    while replacement is not None:
+        if assignment['id'] in seen or replacement.get('recorded_revision', 0) <= assignment.get('recorded_revision', 0):
+            raise ResearchError('invalid_review_context', 'Replacement ancestry must be acyclic and ordered.')
+        seen.add(assignment['id'])
+        identifier, assignment = replacement['id'], replacement
         replacement = protocol.find_replacement(records, assignment)
-        while replacement is not None:
-            identifier, assignment = replacement['id'], replacement
-            replacement = protocol.find_replacement(records, assignment)
     candidates = []
     for head in list_chain_heads(records, artifacts, context_failures=context_failures):
         row = assignments[head]
@@ -167,7 +186,9 @@ def _find_head(records, artifacts, identifier, *, context_failures=None):
                         and row.get('dossier_id') == assignment.get('dossier_id'))):
                 candidates.append(row)
     if len(candidates) > 1:
-        raise ResearchError('review_source_continuation_fork', 'The review has more than one live continuation',
+        from .review_refusal_replacement import read_recovery_binding
+        recovery = any(read_recovery_binding(row) is not None for head in candidates for row in _list_lineage(records, head))
+        raise ResearchError('review_refusal_recovery_conflict' if recovery else 'review_source_continuation_fork', 'The review has more than one live continuation',
                             dict(assignment_ids=sorted(row['id'] for row in candidates)))
     return candidates[0] if candidates else assignment
 
@@ -268,6 +289,10 @@ def _describe_progress(records, artifacts, assignment, *, context_failures=None)
               and assignment.get('slot_id') is not None and row.get('slot_id') == assignment['slot_id']
               and _find_parent(records, row) == _find_parent(records, assignment)):
             position.add(row['id'])
+    from .review_refusal_replacement import read_recovery_binding
+    if any(read_recovery_binding(row) is not None for row in lineage):
+        from .review_failure_class import list_turn_assignments
+        position.update(list_turn_assignments(records, assignment))
     task_ids = {key for key, row in records.get('review_task', {}).items() if row.get('epoch_id') in epochs}
     tasks = sorted([key for key, row in records.get('review_task_execution', {}).items()
                     if key in task_ids and row.get('state') == 'accepted'])
@@ -545,6 +570,11 @@ def describe_checked_math_export(records, artifacts, assignment, native, step, m
     # then covers the rest of the export, and the choice and its prerequisite stay.
     open_minimum = 'openness' not in step['payload']
     step['payload'], _, search_ids = check_export(records, artifacts, native, step['payload'], refresh=not open_minimum)
+    from .review_plan_steps import PLAN_STEPS
+    from .openness_successor import MATH_REVIEWER_PREREQUISITE, MATH_FRESH_ATTESTATION
+    completed = [dict(condition=condition) for condition in PLAN_STEPS[5]['prerequisites'] + (
+        MATH_REVIEWER_PREREQUISITE, MATH_FRESH_ATTESTATION)]
+    step['prerequisites'] = [row for row in step['prerequisites'] if row not in completed]
     step['chooses'] = ['openness'] if open_minimum else []
     if mode == 'nonapproval':
         step['prerequisites'].append(dict(condition=MATH_REVIEW_REVISION_PREREQUISITE))
@@ -760,8 +790,8 @@ def _plan_session_refresh(records, artifacts, assignment):
     slate assignment, recorded is a new chain in its slot, which names the head in the context member session_refresh.
     Its route record is the one that select_step_route gives for the route of the head. While the store lacks that
     record or its probe, the plan is the step that gives it, then review-series. After retirement, complete_plan uses
-    this payload for the handoff. The refresh of an ordinary slate is checked first with the capacity admission of
-    review-assignment; when that admission refuses it, the plan is the capacity stop, whose steps complete_plan names."""
+    this payload for the handoff. Every refresh is checked with the normal preparation of review-assignment;
+    complete_plan names the registered stop when that preparation refuses it."""
     from .review_route_plan import plan_retired_route, select_step_route
     found = select_step_route(records, artifacts, assignment['route_id'])
     if found['lacks'] is not None:
@@ -773,10 +803,13 @@ def _plan_session_refresh(records, artifacts, assignment):
     if found['route_id'] is None:
         return dict(plan_retired_route(assignment), payload=payload)
     payload['route_id'] = found['route_id']
-    if not assignment.get('session_chain'):
-        refusal = protocol.check_assignment_capacity(records, artifacts, payload)
-        if refusal is not None:
-            return dict(state='stop', code=refusal.code, details=refusal.details, payload=payload)
+    refusal = protocol.check_assignment_admission(records, artifacts, payload)
+    if refusal is not None:
+        from .stop_classes import REPLAN_CODES
+        if refusal.code in REPLAN_CODES:
+            raise refusal
+        return dict(state='stop', code=refusal.code,
+                    details=dict(refusal.details or {}, message=refusal.message), payload=payload)
     return dict(state='continue', command='review-assignment', payload=payload)
 
 
@@ -1058,6 +1091,14 @@ def _plan_head(records, artifacts, assignment):
                     dict(error.details or {}, refusal=error.code))
                 return dict(state='stop', code=decision['code'], details=dict(decision['details'],
                     decision={key: decision[key] for key in ('owner_decides', 'then')}))
+        elif not assignment.get('session_chain'):
+            refusal = protocol.check_assignment_admission(records, artifacts, payload)
+            if refusal is not None:
+                from .stop_classes import REPLAN_CODES
+                if refusal.code in REPLAN_CODES:
+                    raise refusal
+                return dict(state='stop', code=refusal.code,
+                            details=dict(refusal.details or {}, message=refusal.message), payload=payload)
         return dict(state='continue', command='review-assignment', payload=payload)
     return _plan_recording(records, artifacts, assignment, state)
 
@@ -1107,7 +1148,10 @@ def _plan_next(records, artifacts, head_id, *, context_failures=None):
             result.update(state='handoff', command='review-stop', code='review_chain_stopped',
                           details=dict(stop_id=stop['id'], **describe_stop(records, stop)))
         else:
-            action = _plan_head(records, artifacts, assignment)
+            from .review_failure_class import plan_origin_recovery
+            action = plan_origin_recovery(records, artifacts, assignment)
+            if action is None:
+                action = _plan_head(records, artifacts, assignment)
             if (action['state'] == 'run' and action.get('command') == 'review-run'
                     and not assignment.get('staged_review')):
                 action = _plan_ordinary_call(records, artifacts, assignment, action)
@@ -1398,6 +1442,9 @@ def annotate_review_obligations(records, artifacts, report, *, context_failures=
                         result['next'] = dict(upcoming, next=describe_next_actions(
                             records, artifacts, identifier, upcoming.get('next', []),
                             context_failures=context_failures, plan=plans.get(identifier)))
+    if records.get('problem_post'):
+        from .problem_delivery import _apply_authoritative_post, _project_authoritative_post, find_current_statement
+        result = _apply_authoritative_post(result, _project_authoritative_post(records, find_current_statement(records)))
     if context_failures:
         result['review_context_failures'] = list(context_failures)
     return result

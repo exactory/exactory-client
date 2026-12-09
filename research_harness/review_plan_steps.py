@@ -303,7 +303,7 @@ def describe_serving_repair_steps(records, artifacts, assignment, route, repair_
 
 
 def describe_capacity_steps(records, artifacts, assignment, serving_routes, probe_tokens=None, *, body=None,
-                            packet=None, series_body=False, repair_plan=None, public_assignment=None):
+                            packet=None, series_body=False, repair_plan=None, public_assignment=None, probe_offer=None):
     """Resume a refused first assignment without inventing a slot or a repair event."""
     answers = []
     if public_assignment is None:
@@ -338,6 +338,12 @@ def describe_capacity_steps(records, artifacts, assignment, serving_routes, prob
         bound_repair = parent is not None and bool(find_capacity_repair_binding(assignment, parent))
         answers.append(dict(answer='Probe this route', steps=[probe],
                             condition=CAPACITY_PROBE_REPAIR_CONDITION if bound_repair else CAPACITY_PROBE_CONDITION))
+        if probe_offer is not None:
+            from .review_route_capacity import describe_capacity_probe_message
+            answers[-1].update(kind=probe_offer['kind'], message=describe_capacity_probe_message(probe_offer))
+        else:
+            from .review_route_capacity import describe_capacity_probe_message
+            answers[-1].update(kind='calibration', message=describe_capacity_probe_message(dict(kind='calibration')))
     for route in choices:
         probe_at = None
         if parent is None or (route.get('delivery') in ('single', 'parts', 'session') and route not in conditional):
@@ -452,6 +458,10 @@ def describe_renewal_step(records, artifacts, assignment, renewal):
     if renewal['lacks'] == 'capacity':
         step = describe_step(records, artifacts, candidate, 16)
         step['payload']['capacity'] = dict(input_tokens=renewal['capacity']['input_tokens'])
+        if 'offer' in renewal['capacity']:
+            from .review_route_capacity import describe_capacity_probe_message
+            step.update(kind=renewal['capacity']['offer']['kind'],
+                        message=describe_capacity_probe_message(renewal['capacity']['offer']))
     else:
         step = describe_step(records, artifacts, candidate, 7)
         step.update(command='review-probe', payload=dict(route_id=renewal['route_id']), chooses=['id'])
@@ -607,6 +617,13 @@ def complete_plan(records, artifacts, assignment, plan):
     plan = copy.deepcopy(plan)
     details = plan.setdefault('details', {})
     code = plan.get('code')
+    from .review_size_correction import PROTOCOL as SIZE_PROTOCOL
+    if plan.get('command') == 'review-output-correction' and details.get('protocol') == SIZE_PROTOCOL:
+        details['step'] = dict(id='review-output-correction', command='review-output-correction',
+            payload=dict(assignment_id=assignment['id'], route_id=details.get('correction_route_id', assignment['route_id']),
+                         protocol=SIZE_PROTOCOL), chooses=['id'],
+            prerequisites=[dict(condition='Use the retained size correction for this position.')])
+        return plan
     if (plan['state'] == 'handoff' and 'turn' in details
             and code in ('review_context_unverified', 'review_context_contaminated')):
         return _complete_context_handoff(records, artifacts, assignment, plan)
@@ -697,8 +714,24 @@ def complete_plan(records, artifacts, assignment, plan):
             capture_answer = SESSION_CAPTURE_ANSWER
         answers = [dict(answer=capture_answer, steps=captures)] if has_captures else []
         if details['capacity_forecast']['reason'] == 'projected_input':
+            from .review_route_capacity import describe_capacity_probe_offer, describe_capacity_probe_message
+            route = records['review_route'][assignment['route_id']]
+            offer = describe_capacity_probe_offer(records, artifacts, route, forecast['projected_final'])
+            details['probe_offer'] = offer
+            if offer['input_tokens'] is not None:
+                step = describe_step(records, artifacts, assignment, 16)
+                step['payload']['capacity'] = dict(input_tokens=offer['input_tokens'])
+                step['then'] = [dict(command='review-series', assignment_id=assignment['id'])]
+                answer = dict(answer='Probe this route', kind=offer['kind'],
+                    message=describe_capacity_probe_message(offer), steps=[step],
+                    condition='Run this capacity probe, then run review-series again for the same head. '
+                              'The next plan recomputes the projected final input.')
+                if offer['kind'] == 'recovery':
+                    answers.insert(0, answer)
             answers.append(dict(answer=SESSION_ROUTE_ANSWER,
                                 steps=_describe_session_route_steps(records, artifacts, assignment)))
+            if offer['kind'] == 'calibration' and offer['input_tokens'] is not None:
+                answers.append(answer)
         details['decision'] = dict(owner_decides=SESSION_FORECAST_DECISION, then=answers)
         details['step'] = answers[0]['steps'][0]
         plan.update(state='stop', command=details['step']['command'])
@@ -872,12 +905,24 @@ def complete_plan(records, artifacts, assignment, plan):
             details.setdefault('decision', terminal['details'].get('decision', dict(
                 owner_decides='How should the retained review record be repaired?',
                 then=[dict(answer='Inspect the record', steps=[dict(command='record-check')])])))
-    elif 'step' not in details and 'payload' in terminal['details'].get('next', {}):
+    elif code == 'review_source_no_progress' and (details.get('requests') or details.get('pending_source_requests')):
+        from .review_source_handoff import describe_source_handoff
+        raw_requests = details.get('requests') if 'requests' in details else details.get('pending_source_requests')
+        groups = describe_source_handoff(records, artifacts, raw_requests) if isinstance(raw_requests, list) else []
+        if groups:
+            details['then'] = groups
+            steps = [step for group in groups for step in group.get('steps', [])]
+            if steps:
+                details['step'] = copy.deepcopy(steps[0])
+                if len(steps) > 1:
+                    details['steps'] = copy.deepcopy(steps)
+                plan.update(state='handoff', command=steps[0]['command'])
+    if plan['state'] != 'stop' and 'step' not in details and 'payload' in terminal['details'].get('next', {}):
         rule = terminal['details']['next']
         details['step'] = dict(id=plan['command'], command=plan['command'],
             payload=copy.deepcopy(rule['payload']), chooses=copy.deepcopy(rule['chooses']),
             prerequisites=copy.deepcopy(rule.get('prerequisites', [])))
-    elif 'step' not in details:
+    elif plan['state'] != 'stop' and 'step' not in details:
         # Existing recording boundaries retain their command-specific input choices.
         command = plan.get('command')
         payload = dict(assignment_id=assignment['id'])

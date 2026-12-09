@@ -916,7 +916,7 @@ class RouteRenewalCapacityTests(RouteRenewalFixture):
         self.make_stale()
         self.renew()
         self.run_capacity_step(self.read_capacity_plan(first['id']), 'short-capacity', 0.45)
-        self.run_capacity_step(self.read_capacity_plan(first['id']), 'short-again', 0.3)
+        self.run_capacity_step(self.read_capacity_plan(first['id']), 'short-again', 0.1)
         # The count reads the key: the second slot counts both probes, which were recorded after its refusal.
         for head in (first, second):
             stop = self.plan(head['id'])
@@ -939,11 +939,13 @@ class RouteRenewalCapacityTests(RouteRenewalFixture):
         capacity = again['details']['renewal']['capacity']
         trial = next(row for row in again['details']['trials'] if row['form'] == capacity['form'])
         self.assertEqual(again['details']['step']['payload']['capacity'],
-                         dict(input_tokens=capacity['request_tokens'] + trial['request_measure']['output_reservation_tokens']))
+                         dict(input_tokens=capacity['request_tokens'] + trial['request_measure']['output_reservation_tokens']
+                              + capacity['offer']['margin_tokens']))
         self.run_capacity_step(again, 'enough-capacity', 0.45)
         plan = self.plan(first['id'])
         self.assertEqual((plan['state'], plan['payload']['route_id']), ('replace', 'route-renewed'), plan)
-        self.assertEqual(plan['details']['form'], capacity['form'])
+        # The added shortfall margin can also admit the preferred whole notice.
+        self.assertEqual(plan['details']['form'], 'whole')
 
 
     def test_probe_that_cannot_run_gives_the_step_of_the_role(self):

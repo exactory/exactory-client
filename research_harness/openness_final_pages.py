@@ -449,9 +449,12 @@ def build_final_packet(records, artifacts, route, logical, chain, number, invent
     if requests and turn['kind'] != 'combine':
         if turn['kind'] != 'closing':
             used = v7._measure_final_material(route, {key: binding.get(key, []) for key in v7.FINAL_MATERIAL_FIELDS})
+        responses = []
         now, evidence, _ = v7._pack_deliveries(artifacts, route, inventory, dict(state, _plan=plan),
             max(0, binding['capacity']['material_allowance'] - used), requests, include_remaining=False,
-            unread_value=unread_value)
+            unread_value=unread_value, passage_responses=responses)
+        if responses:
+            binding['passage_responses'] = responses
         binding['plan'] = dict(now=now)
         packet['evidence'] = evidence
     packet.pop('digest', None)

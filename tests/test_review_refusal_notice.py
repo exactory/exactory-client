@@ -119,7 +119,7 @@ class WireNoticeTests(unittest.TestCase):
                 records, artifacts, diagnoses = self.build_records(self.build_refused_output(shape, characters))
                 for form in ('whole', 'bounded'):
                     with self.subTest(shape=shape, characters=characters, form=form):
-                        notice = notices.build_refusal_notice(records, artifacts, ('attempt',), form=form, diagnoses=diagnoses)
+                        notice = notices.build_refusal_notice(records, artifacts, ('attempt',), form=form, diagnoses=diagnoses, protocol=notices.PROTOCOL)
                         actual = hashlib.sha256(notices._serialize_value(notice).encode('utf-8')).hexdigest()
                         self.assertEqual(actual, baseline['notices']['%s-%d' % (shape, characters)][form])
 
@@ -137,13 +137,13 @@ class WireNoticeTests(unittest.TestCase):
                 old_digest = digest(records)
                 bodies = copy.deepcopy(artifacts.bodies)
                 if expected['accepted']:
-                    notice = notices.build_refusal_notice(records, artifacts, ('attempt',), form='bounded', diagnoses=diagnoses)
+                    notice = notices.build_refusal_notice(records, artifacts, ('attempt',), form='bounded', diagnoses=diagnoses, protocol=notices.PROTOCOL)
                     actual = notices._serialize_value(notice).encode('utf-8')
                     self.assertGreater(len(actual), 45000)
                     self.assertEqual(hashlib.sha256(actual).hexdigest(), expected['sha256'])
                 else:
                     with self.assertRaises(ResearchError) as caught:
-                        notices.build_refusal_notice(records, artifacts, ('attempt',), form='bounded', diagnoses=diagnoses)
+                        notices.build_refusal_notice(records, artifacts, ('attempt',), form='bounded', diagnoses=diagnoses, protocol=notices.PROTOCOL)
                     self.assertEqual(caught.exception.as_dict(), expected['error'])
                 self.assertEqual(serialize(records).encode('utf-8'), before)
                 self.assertEqual(digest(records), old_digest)
@@ -183,7 +183,7 @@ class WireNoticeTests(unittest.TestCase):
         old_digest = digest(records)
         bodies = copy.deepcopy(artifacts.bodies)
         options = dict(route=fixture.route, role='native_math', prompt='Return JSON.', packet=packet,
-                       forms=('bounded',), diagnoses=diagnoses, turn_kind='reading')
+                       forms=('bounded',), diagnoses=diagnoses, turn_kind='reading', protocol=notices.PROTOCOL)
         legacy = notices.select_refusal_notice(records, artifacts, ('attempt',), **options)
         self.assertIsNotNone(legacy['notice'])
         self.assertGreater(len(notices._serialize_value(legacy['notice'])), 45000)
@@ -296,7 +296,7 @@ class RefusalNoticeTests(RefusalCase):
         frozen = {kind: digest(value) for kind, value in before.items()}
         stored = self.artifacts.read(before['review_attempt']['first']['output'])
         notice = self.build_notice()
-        self.assertEqual(notice['protocol'], 'exactory-review-output-refusal-notice-v1')
+        self.assertEqual(notice['protocol'], self.notices.CURRENT_PROTOCOL)
         self.assertEqual(notice['form'], 'whole')
         self.assertEqual(notice['output'], self.output)
         row = notice['refused'][0]
@@ -346,13 +346,30 @@ class RefusalNoticeTests(RefusalCase):
             with self.subTest(check=check):
                 owned = {field: 'Own output or frozen packet ' + field
                          for field in refusal.CONTRACT_CHECKS[check]['notice_fields']}
+                records, artifacts = self.records, self.artifacts
+                attempt_id = 'first'
+                if check == 'review.shape':
+                    from test_us03_refusal_replacement_recovery import ProspectiveRefusalTests
+                    helper = ProspectiveRefusalTests()
+                    self.addCleanup(helper.doCleanups)
+                    case, root = helper.refused_root('length')
+                    records, artifacts = case.store.snapshot()['records'], case.artifacts
+                    attempt_id = 'attempt-' + root['id']
+                    certificate = records['review_output_refusal'][attempt_id]
+                    diagnostics, _ = self.notices.read_cap_notice_diagnostics(records, artifacts, certificate)
+                    owned.update(diagnostics)
                 details = dict(owned, message='Correct the output shape.', path='/value',
                                other_review=self.records['value_review']['other'],
                                other_assignment=self.records['review_assignment']['other'],
                                other_output={'reason': 'OTHER-REVIEWER-OUTPUT'})
-                self.add_refusal('first', self.output, check=check, details=details)
+                if check == 'review.shape':
+                    certificate['details'] = details
+                else:
+                    self.add_refusal('first', self.output, check=check, details=details)
                 for form in ('whole', 'bounded'):
-                    notice = self.build_notice(form)
+                    notice = self.notices.build_refusal_notice(records, artifacts, (attempt_id,),
+                        form=form, diagnoses={attempt_id: dict(code=records['review_output_refusal'][attempt_id]['code'],
+                                                              check=check, details=details)})
                     text = serialize(notice)
                     self.assertNotIn('OTHER-REVIEWER', text)
                     self.assertEqual(notice['refused'][0]['details']['other_review'],

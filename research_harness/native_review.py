@@ -375,18 +375,85 @@ def accepts_unread_ground(ground, finding_version):
     return ground.get('kind') in (('reviewer_gap', 'packet_defect') if finding_version == 2 else ('reviewer_gap',))
 
 
-def _matches_gap_basis(quotation, delivered):
+GAP_BASIS_KEYS = ('unit', 'text', 'handle', 'start', 'end', 'sha256', 'kind')
+GAP_BASIS_MESSAGE = (
+    "The quotation at {path} does not match a retained entry under this assignment's basis rules. "
+    'Reason: {reason}. Accepted keys: {accepted_keys}.')
+
+
+def uses_gap_basis_contract(assignment):
+    """Callers authenticate the assignment before its recorded paragraph selects this rule."""
+    from .review_prompt_paragraphs import GAP_BASIS_VERSION, PARAMETER
+    return GAP_BASIS_VERSION in (assignment or {}).get('prompt', {}).get('parameters', {}).get(PARAMETER, [])
+
+
+def _matches_gap_basis(quotation, delivered, *, extended=False):
     from . import review_excerpts
     if 'unit' in quotation:
+        if extended:
+            return ({'unit', 'text'} <= set(quotation) <= set(GAP_BASIS_KEYS)
+                    and all(key in delivered and type(quotation[key]) is type(delivered[key])
+                            and quotation[key] == delivered[key] for key in quotation if key != 'text')
+                    and all(type(quotation[key]) is int for key in ('start', 'end') if key in quotation))
         return set(quotation) == {'unit', 'text'} and quotation['unit'] == delivered.get('unit')
     required, optional = review_excerpts.find_identity_fields(quotation, review_excerpts.IDENTITY_FIELDS)
     return (set(required) <= set(quotation) and set(quotation) <= set(required + optional) | {'text'}
         and all(quotation[key] == delivered.get(key) for key in required + optional if key in quotation))
 
 
-def _validate_named_gap(packet, ground, path, require):
-    """Apply the six mechanical named-gap rules in their specified order."""
+def _normalize_gap_quote(value, assignment):
+    from .review_prompt_paragraphs import uses_normalized_quotes
+    if uses_normalized_quotes(assignment):
+        from .review_text_matching import normalize_with_intervals
+        return normalize_with_intervals(value)[0]
     from .review_excerpts import normalize_with_offsets
+    return normalize_with_offsets(value)[0]
+
+
+def _gap_quote_occurs(passage, source, assignment):
+    from .review_prompt_paragraphs import uses_normalized_quotes
+    if uses_normalized_quotes(assignment):
+        from .review_text_matching import find_text_match
+        return find_text_match(source, passage) is not None
+    return _normalize_gap_quote(passage, assignment) in _normalize_gap_quote(source, assignment)
+
+
+def diagnose_gap_quotation(quotation, sources, *, extended=False, assignment=None):
+    """Describe the first mechanical failure under the saved quotation contract."""
+    from . import review_excerpts
+    accepted = list(GAP_BASIS_KEYS if extended else ('unit', 'text'))
+    diagnosis = dict(accepted_keys=accepted)
+    if not isinstance(quotation, dict):
+        return dict(diagnosis, reason='keys')
+    if 'unit' in quotation:
+        if not {'unit', 'text'} <= set(quotation) <= set(accepted):
+            return dict(diagnosis, reason='keys')
+    else:
+        required, optional = review_excerpts.find_identity_fields(quotation, review_excerpts.IDENTITY_FIELDS)
+        if not required or not set(required) <= set(quotation) <= set(required + optional) | {'text'}:
+            return dict(diagnosis, reason='keys')
+    matching = [row for row in sources if _matches_gap_basis(quotation, row, extended=extended)]
+    if not matching:
+        if 'unit' in quotation:
+            candidates = [row for row in sources if row.get('unit') == quotation['unit']]
+            member = 'unit'
+            if candidates:
+                member = next((key for key in GAP_BASIS_KEYS if key in quotation and key != 'text'
+                    and not any(_matches_gap_basis({k: v for k, v in quotation.items()
+                        if k in ('unit', 'text', key)}, row, extended=True) for row in candidates)), 'unit')
+            diagnosis['member'] = member
+        return dict(diagnosis, reason='entry')
+    passage = quotation.get('text')
+    if not _nonempty(passage) or len(_normalize_gap_quote(passage, assignment)) < 20:
+        return dict(diagnosis, reason='text_too_short')
+    if not any(isinstance(row.get('text'), str)
+               and _gap_quote_occurs(passage, row['text'], assignment) for row in matching):
+        return dict(diagnosis, reason='text_not_in_entry')
+    return None
+
+
+def _validate_named_gap(packet, ground, path, require, *, assignment=None, forecast=None):
+    """Apply the six mechanical named-gap rules in their specified order."""
     required = {'kind', 'text', 'formulation', 'basis', 'need', 'unsettled'}
     allowed = required | {'turns', 'refs', 'work', 'search'}
     work, search = ground.get('work'), ground.get('search')
@@ -408,11 +475,20 @@ def _validate_named_gap(packet, ground, path, require):
     require(ground['formulation'] in [minimum['statement']] + minimum['neighbours'], 'gap_formulation', path + '/formulation')
     basis = ground['basis']
     sources = _list_gap_basis(packet)
-    require(isinstance(basis, list) and bool(basis) and all(isinstance(quote, dict)
-        and _nonempty(quote.get('text')) and len(normalize_with_offsets(quote['text'])[0]) >= 20
-        and any(_matches_gap_basis(quote, row) and isinstance(row.get('text'), str)
-            and normalize_with_offsets(quote['text'])[0] in normalize_with_offsets(row['text'])[0]
-            for row in sources) for quote in basis), 'gap_basis', path + '/basis')
+    if uses_gap_basis_contract(assignment):
+        require(isinstance(basis, list) and bool(basis), 'gap_basis', path + '/basis')
+        for number, quotation in enumerate(basis):
+            diagnosis = diagnose_gap_quotation(quotation, sources, extended=True, assignment=assignment)
+            if diagnosis is not None:
+                location = path + '/basis/' + str(number)
+                raise ResearchError('openness_finding_invalid', GAP_BASIS_MESSAGE.format(path=location, **diagnosis),
+                    dict(rule='gap_basis', path=location, forecast=forecast, **diagnosis))
+    else:
+        require(isinstance(basis, list) and bool(basis) and all(isinstance(quote, dict)
+            and _nonempty(quote.get('text')) and len(_normalize_gap_quote(quote['text'], assignment)) >= 20
+            and any(_matches_gap_basis(quote, row) and isinstance(row.get('text'), str)
+                and _gap_quote_occurs(quote['text'], row['text'], assignment)
+                for row in sources) for quote in basis), 'gap_basis', path + '/basis')
     index = packet['finding_index']
     if work is not None:
         identifiers = {normalize_gap_identifier(value) for value in work.get('identifiers', [])}
@@ -432,7 +508,7 @@ def _validate_named_gap(packet, ground, path, require):
         require(bool(set(term) - GAP_FUNCTION_WORDS - tokens), 'gap_term_bound', path + '/search/missing_term')
 
 
-def validate_finding(packet, output, *, finding_version=1, artifacts=None):
+def validate_finding(packet, output, *, finding_version=1, artifacts=None, assignment=None):
     """Check a v3 answer using only its immutable assignment packet and output."""
     from .review_refusal import contract_check
     native = packet.get("native", packet)
@@ -480,7 +556,7 @@ def validate_finding(packet, output, *, finding_version=1, artifacts=None):
             path = base + "/grounds/" + str(index)
             gap = finding_version == 2 and isinstance(ground, dict) and ground.get('kind') == 'reviewer_gap'
             if gap:
-                _validate_named_gap(packet, ground, path, require)
+                _validate_named_gap(packet, ground, path, require, assignment=assignment, forecast=forecast)
             require(isinstance(ground, dict) and {"kind", "text"} <= set(ground)
                     and set(ground) <= ({"kind", "text", "work_id", "refs"} if v7
                                         else {"kind", "text", "work_id", "turns"}) | (

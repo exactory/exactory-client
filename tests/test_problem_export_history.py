@@ -37,6 +37,15 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
             records, self.artifacts, problem_delivery.find_post_override(records), include_references=True)
         return Path(problem_delivery.write_problem_export(self.store, records, files, manifest, None)['destination'])
 
+    def post_export(self, directory):
+        files = {path.name: path.read_bytes() for path in directory.iterdir() if not path.name.startswith('.')}
+        manifest = json.loads(files['problem-export.json'])
+        return self.mutate(problem_claims.record_post_external, dict(
+            id='posted-export', problem_id='656c336e-e892-4c47-80d2-a71d022f4116',
+            statement_digest=manifest['statement_digest'],
+            export_digest=problem_delivery.compute_export_digest(files),
+            reason='The owner ordered this post.', evidence='The server accepted the post.'))
+
     def change_value(self, text=None, identifier='value-after-export'):
         value = copy.deepcopy(problem_claims.find_value(self.store.snapshot()['records']))
         value.pop('recorded_revision')
@@ -49,20 +58,20 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
         response = self.invoke_command('problem-value', value, check=False, request=identifier)
         self.assertEqual(response[0], 0, response[2])
 
-    def test_changed_value_archives_the_first_export_and_post_names_the_second(self):
+    def test_changed_value_retains_the_first_export_and_post_names_the_second(self):
         first = self.export()
         original = {path.name: path.read_bytes() for path in first.iterdir()}
         (first / '.DS_Store').write_bytes(b'finder metadata')
         self.change_value('The record also excludes the first candidate formulation.')
         historical = self.root / 'final/history/problem/exports' / first.name
-        self.assertFalse(first.exists())
-        self.assertEqual({name: (historical / name).read_bytes() for name in original}, original)
-        self.assertEqual((historical / '.DS_Store').read_bytes(), b'finder metadata')
+        self.assertTrue(first.is_dir())
+        self.assertEqual({name: (first / name).read_bytes() for name in original}, original)
+        self.assertEqual((first / '.DS_Store').read_bytes(), b'finder metadata')
         second = self.export()
         self.assertNotEqual(first, second)
-        self.assertEqual(list(second.parent.iterdir()), [second])
+        self.assertEqual(set(second.parent.iterdir()), {first, second})
         index = json.loads((self.root / 'final/index.json').read_text())
-        self.assertIn({'path': 'history/problem/exports/' + first.name, 'type': 'export'}, index['files'])
+        self.assertIn({'path': 'problem/exports/' + first.name, 'type': 'export'}, index['files'])
         self.assertIn({'path': 'problem/exports/' + second.name, 'type': 'export'}, index['files'])
         self.assertFalse(index['unowned'])
         post = self.mutate(problem_claims.record_post_external, dict(
@@ -73,29 +82,43 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
         self.assertEqual(post['gate'], 'bypassed')
         render_all(self.store)
         self.assertTrue(second.is_dir())
-        self.assertTrue(historical.is_dir())
+        self.assertTrue(first.is_dir())
+        self.assertFalse(historical.exists())
 
-    def test_new_source_identity_retires_an_export_even_when_its_text_is_unchanged(self):
+    def test_new_source_identity_retains_unchanged_text_and_original_receipt(self):
         first = self.export()
+        receipt, = (self.root / '.exactory/problem-export-sources').glob('*.json')
+        original_receipt = receipt.read_bytes()
         self.change_value()
-        self.assertFalse(first.exists())
-        historical = self.root / 'final/history/problem/exports' / first.name
-        self.assertTrue(historical.is_dir())
+        render_all(self.store)
+        self.assertTrue(first.is_dir())
+        self.assertFalse((self.root / 'final/history/problem/exports').exists())
+        self.assertEqual(receipt.read_bytes(), original_receipt)
         self.assertEqual(self.export(), first)
-        self.assertTrue(historical.is_dir())
+        self.assertEqual(receipt.read_bytes(), original_receipt)
 
-    def test_a_recreated_equal_export_can_be_retired_again(self):
+    def test_repeated_source_changes_retain_an_unposted_equal_export(self):
         first = self.export()
         self.change_value()
         self.assertEqual(self.export(), first)
         self.change_value(identifier='third-value')
+        self.assertTrue(first.is_dir())
+        self.assertFalse((self.root / 'final/history/problem/exports').exists())
+
+    def test_a_matching_post_allows_equal_exports_to_archive_with_a_suffix(self):
+        first = self.export()
+        self.post_export(first)
+        self.change_value()
+        self.assertFalse(first.exists())
+        self.assertEqual(self.export(), first)
+        self.change_value(identifier='third-value')
         self.assertFalse(first.exists())
         history = self.root / 'final/history/problem/exports'
-        self.assertEqual(len(list(history.iterdir())), 2)
+        self.assertEqual({path.name for path in history.iterdir()}, {first.name, first.name + '-2'})
         self.assertTrue(all((path / 'state.md').read_text() == CURRENT_STATE_TEXT + '\n'
                             for path in history.iterdir()))
 
-    def test_source_change_during_export_returns_its_retained_history_destination(self):
+    def test_source_change_during_export_returns_its_retained_issuing_destination(self):
         original = problem_delivery.write_problem_export
 
         def change_before_write(*args):
@@ -105,9 +128,9 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
         with patch.object(problem_delivery, 'write_problem_export', side_effect=change_before_write):
             directory = self.export()
         self.assertTrue(directory.is_dir())
-        self.assertEqual(directory.parent, self.store.root / 'final/history/problem/exports')
+        self.assertEqual(directory.parent, self.store.root / 'final/problem/exports')
         self.assertEqual((directory / 'state.md').read_text(), CURRENT_STATE_TEXT + '\n')
-        self.assertFalse(list((self.root / 'final/problem/exports').iterdir()))
+        self.assertFalse((self.root / 'final/history/problem/exports').exists())
 
     def test_busy_renderer_refuses_export_before_writing_its_file_set(self):
         with _hold_lock(self.store.root), contextlib.redirect_stderr(io.StringIO()):
@@ -138,6 +161,7 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
 
     def test_renderer_never_moves_an_export_through_a_symlinked_parent(self):
         first = self.export()
+        self.post_export(first)
         self.assertEqual(len(list((self.root / '.exactory/problem-export-sources').glob('*.json'))), 1)
         outside = self.root.parent / 'outside-problem'
         (self.root / 'final/problem').rename(outside)
@@ -156,6 +180,7 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
 
     def test_default_export_refuses_a_symlinked_exports_folder_before_writing(self):
         first = self.export()
+        self.post_export(first)
         outside = self.root.parent / 'outside-exports'
         first.parent.rename(outside)
         first.parent.symlink_to(outside, target_is_directory=True)
@@ -226,6 +251,7 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
 
     def test_history_conflict_preserves_both_folders_and_reports_the_view_error(self):
         first = self.export()
+        self.post_export(first)
         historical = self.root / 'final/history/problem/exports' / first.name
         historical.mkdir(parents=True)
         (historical / 'notes.txt').write_text('Do not replace this folder.')
@@ -254,20 +280,15 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
         self.assertEqual(problem_delivery.compute_export_digest(
             {path.name: path.read_bytes() for path in directory.iterdir()}), legacy_digest)
         self.change_value('The changed value retires this legacy export.')
+        self.assertTrue(directory.is_dir())
+        self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, legacy_files)
+        self.post_export(directory)
+        render_all(self.store)
         self.assertFalse(directory.exists())
         archived = self.root / 'final/history/problem/exports/legacy-export'
         self.assertEqual({path.name: path.read_bytes() for path in archived.iterdir()}, legacy_files)
 
-    def test_stored_legacy_and_new_v2_override_exports_retire_on_source_identity_change(self):
-        fixture = Path(__file__).parent / 'fixtures/problem_override_export_0_85_3.py.txt'
-        namespace = vars(problem_delivery).copy()
-        namespace['write_problem_export'] = lambda store, files, manifest, destination: (files, manifest)
-        exec(compile(fixture.read_bytes(), str(fixture), 'exec'), namespace)
-        legacy_files, _ = namespace['export_problem_override'](self.store)
-        legacy = self.root / 'final/problem/exports/legacy-export'
-        legacy.mkdir(parents=True)
-        for name, data in legacy_files.items():
-            (legacy / name).write_bytes(data)
+    def test_v2_override_export_retains_bytes_until_matching_post(self):
         current = self.export_v2()
         manifest = json.loads((current / 'problem-export.json').read_bytes())
         self.assertEqual(manifest['schema'], 'exactory-problem-export-v2')
@@ -275,20 +296,17 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
             'referenceString': 'A. Researcher. An authored example',
             'bibliography': {'arxivId': '2601.00001v1', 'title': 'An authored example',
                              'authors': ['A. Researcher']}}])
-        current_files = {path.name: path.read_bytes() for path in current.iterdir()}
-        render_all(self.store)
-        self.assertTrue(legacy.is_dir())
-        self.assertEqual({path.name: path.read_bytes() for path in legacy.iterdir()}, legacy_files)
-        self.assertEqual({path.name: path.read_bytes() for path in current.iterdir()}, current_files)
-        self.assertEqual(problem_delivery.compute_export_digest(current_files), current.name)
+        files = {path.name: path.read_bytes() for path in current.iterdir()}
+        self.assertEqual(problem_delivery.compute_export_digest(files), current.name)
         self.change_value()
-        for directory, files in [(legacy, legacy_files), (current, current_files)]:
-            self.assertFalse(directory.exists())
-            historical = self.root / 'final/history/problem/exports' / directory.name
-            retained = {path.name: path.read_bytes() for path in historical.iterdir()}
-            self.assertEqual(retained, files)
-            self.assertEqual(problem_delivery.compute_export_digest(retained),
-                             problem_delivery.compute_export_digest(files))
+        self.assertEqual({path.name: path.read_bytes() for path in current.iterdir()}, files)
+        self.post_export(current)
+        render_all(self.store)
+        self.assertFalse(current.exists())
+        historical = self.root / 'final/history/problem/exports' / current.name
+        retained = {path.name: path.read_bytes() for path in historical.iterdir()}
+        self.assertEqual(retained, files)
+        self.assertEqual(problem_delivery.compute_export_digest(retained), current.name)
 
     def test_retirement_leaves_unknown_or_incomplete_v2_exports_in_place(self):
         current = self.export_v2()
@@ -315,12 +333,16 @@ class OverrideExportHistoryTests(override_fixtures.OverrideCommandMixin, Problem
             for name, data in files.items():
                 (directory / name).write_bytes(data)
             altered.append((directory, files))
+        self.post_export(current)
         self.change_value('A changed value retires only the complete supported export.')
         self.assertFalse(current.exists())
         historical = self.root / 'final/history/problem/exports' / current.name
         self.assertEqual({path.name: path.read_bytes() for path in historical.iterdir()}, original)
+        from research_harness import problem_export_history as export_history
+        records = self.store.snapshot()['records']
         for directory, files in altered:
             with self.subTest(export=directory.name):
+                self.assertIsNone(export_history.read_problem_export(directory, records))
                 self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, files)
                 self.assertFalse((historical.parent / directory.name).exists())
 
@@ -333,7 +355,7 @@ class ReviewedExportHistoryTests(ProblemDeliveryCase):
         self.addCleanup(released.stop)
         super().setUp()
 
-    def test_stored_legacy_and_new_v2_reviewed_exports_retire_without_changing_bytes(self):
+    def test_stored_legacy_and_new_v2_reviewed_exports_remain_unposted_without_changing_bytes(self):
         self.prepare_ready()
         self.record_post_decision()
         records = self.store.snapshot()['records']
@@ -362,11 +384,10 @@ class ReviewedExportHistoryTests(ProblemDeliveryCase):
         self.mutate(problem_claims.record_value, value)
         render_all(self.store)
         for directory, files in [(legacy, legacy_files), (v2, v2_files), (current, current_files)]:
-            self.assertFalse(directory.exists())
-            historical = self.root / 'final/history/problem/exports' / directory.name
-            self.assertEqual({path.name: path.read_bytes() for path in historical.iterdir()}, files)
+            self.assertTrue(directory.is_dir())
+            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, files)
 
-    def test_changed_evidence_retires_an_approved_export_without_changing_its_bytes(self):
+    def test_changed_evidence_retains_an_unposted_approved_export_without_changing_its_bytes(self):
         self.prepare_ready()
         self.record_post_decision()
         first = Path(problem_delivery.export_problem(self.store)['destination'])
@@ -379,6 +400,5 @@ class ReviewedExportHistoryTests(ProblemDeliveryCase):
         value['current_state'][0]['text'] = CURRENT_STATE_TEXT + ' ' + 'A later source changes the current state.'
         self.mutate(problem_claims.record_value, value)
         render_all(self.store)
-        self.assertFalse(first.exists())
-        historical = self.root / 'final/history/problem/exports' / first.name
-        self.assertEqual({path.name: path.read_bytes() for path in historical.iterdir()}, original)
+        self.assertTrue(first.is_dir())
+        self.assertEqual({path.name: path.read_bytes() for path in first.iterdir()}, original)

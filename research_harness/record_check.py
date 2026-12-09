@@ -255,8 +255,10 @@ def _rebuild_invocation(records, artifacts, invocation, *, kind):
             from . import review_output_correction as correction
             historical = records.read_snapshot(invocation['recorded_revision'] - 1) if hasattr(
                 records, 'read_snapshot') else records
-            packet = correction.prepare_packet(historical, artifacts, assignment['id'])
-            prompt, history = correction.PROMPT, []
+            packet = correction.prepare_packet(historical, artifacts, assignment['id'],
+                protocol=correction.read_protocol(invocation), invocation_id=invocation['id'],
+                as_of_revision=invocation['recorded_revision'])
+            prompt, history = correction.prompt_for_protocol(correction.read_protocol(invocation)), []
     from .review_request_restoration import list_pinned_requests
     candidates = list_pinned_requests(route, prompt, packet, history,
                                       assignment.get('request_policy') if kind == 'review_invocation' else None)

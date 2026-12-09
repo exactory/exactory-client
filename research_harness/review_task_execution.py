@@ -271,6 +271,10 @@ def rebuild_call_payload(operation, record):
                           "review.route_probe": protocol.PROBE_PAYLOAD_FIELDS,
                           "review.output_correction": correction.PAYLOAD_FIELDS}[operation]
     members = required + tuple(key for key in optional if key in record)
+    if operation == 'review.output_correction':
+        from .review_size_correction import PROTOCOL as SIZE_PROTOCOL
+        if record.get('protocol') == SIZE_PROTOCOL:
+            members += ('protocol',)
     return {key: record[key] for key in members}
 
 

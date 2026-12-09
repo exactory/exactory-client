@@ -571,6 +571,11 @@ def validate_page_citations(records, artifacts, assignment, output, *, attempt):
         series = review_problem_parts.find_stage(frozen) is not None or parts_kind is not None
         packets, _ = _read_contract_packets(records, artifacts, assignment, frozen, series=series, parts_kind=parts_kind)
         rows = list_page_evidence(output)
+        for pointer, path, evidence in rows:
+            if pointer.startswith('/support/'):
+                continue
+            with describe_error_at(path):
+                validate_evidence_contract(records, artifacts, evidence, required=False, packets=packets)
         support_rows = [(path, evidence) for pointer, path, evidence in rows if pointer.startswith('/support/')]
         delivery = _validate_cited_evidence(records, artifacts, assignment, frozen, packets,
             [(path, evidence) for pointer, path, evidence in rows if not pointer.startswith('/support/')], support_rows,

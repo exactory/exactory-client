@@ -66,8 +66,8 @@ def resolve_part_source_link(link, packets):
     the bound full-text artifact and the corresponding offsets in that text.
     """
     from .review_supplied_evidence import list_delivered_parts
-    from .review_refusal_notice import PROTOCOL as REFUSAL_NOTICE_PROTOCOL
-    if not any(packet.get('output_refusal', {}).get('protocol') == REFUSAL_NOTICE_PROTOCOL for packet in packets):
+    from .review_refusal_notice import SUPPORTED_PROTOCOLS
+    if not any(packet.get('output_refusal', {}).get('protocol') in SUPPORTED_PROTOCOLS for packet in packets):
         return link
     locator = link.get('locator', {})
     if locator.get('kind') != 'span':

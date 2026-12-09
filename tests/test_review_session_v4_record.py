@@ -652,9 +652,9 @@ class SessionAllowancePlanTests(unittest.TestCase):
         self.assertEqual(following['rows'][0]['handle'], 't%d' % len(page['rows']))
 
     def test_v7_fixture_admission_plan_artifacts_keep_their_digests(self):
-        from research_harness import openness_reading_v7 as v7
+        from research_harness import openness_reading_v7 as v7, review_prompt_paragraphs as paragraphs
         from test_openness_reading_v7_turns import MemoryArtifacts, build_native
-        # Pin the new-chain admission frames, including the unread-final, finding-index, notes-cost and list reserves.
+        # Replay admission before saved prompt contracts, preserving every historical plan and artifact digest.
         cases = [
             ('claude_cli_v1', 'claude-opus-5-5', 1,
              '1453db876c2c3e4de90e5cefaf4d937db8f38c316bfeb40d74384be3aaa62006',
@@ -670,7 +670,8 @@ class SessionAllowancePlanTests(unittest.TestCase):
              'faef2270231dcc4e73aaa1051ddcd7a1dae30bac35452577f1169b94a1bc9cf0')]
         for adapter, model, targets, expected, expected_artifact in cases:
             with self.subTest(adapter=adapter, targets=targets), patch.object(v7, 'build_inventory',
-                    return_value=v7.plan_inventory([], {})):
+                    return_value=v7.plan_inventory([], {})), patch.object(paragraphs, 'select_chain_prompt_contracts',
+                    return_value=dict(protocol=paragraphs.PROMPT_CONTRACTS_PROTOCOL, paragraph_versions=[])):
                 result = v7.check_v7_admission({}, MemoryArtifacts(), build_route(adapter, model, effort='xhigh'),
                                                 build_native(targets))
                 self.assertEqual(result['state'], 'record')

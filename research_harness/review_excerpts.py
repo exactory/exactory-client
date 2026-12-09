@@ -17,6 +17,12 @@ import unicodedata
 from .errors import ResearchError, describe_error_at
 from .operations import describe_received_value, fields, text
 
+
+# After two unsuccessful passage rounds, another absent anchor is an output
+# failure. A delivered passage ends the consecutive failure run.
+PASSAGE_MISS_TURN_LIMIT = 2
+
+
 KEY = 'reviewer_excerpts'
 PROTOCOL_V1 = 'exactory-review-excerpts-v1'
 PROTOCOL = 'exactory-review-excerpts-v2'
@@ -101,6 +107,87 @@ PHASE_PROMPT = (
     'from it as an excerpt. Your final assessment rests on your own earlier responses, your checked excerpts and '
     'passages, and the full texts that the final input can hold.')
 PHASE_PROMPTS = {PROTOCOL_V1: PHASE_PROMPT_V1, PROTOCOL: PHASE_PROMPT}
+
+
+def count_passage_miss_turns(state, misses, *, progressed):
+    """Include the current authenticated responses before considering new requests."""
+    return 0 if progressed else state.get('consecutive_passage_misses', 0) + bool(misses)
+
+
+def record_passage_misses(state, misses, *, progressed):
+    """Retain raw miss evidence and bounded failure accounting before settlement."""
+    count = count_passage_miss_turns(state, misses, progressed=progressed)
+    if misses:
+        state.setdefault('passage_misses', []).extend(dict(miss) for miss in misses)
+    if misses or 'consecutive_passage_misses' in state:
+        state['consecutive_passage_misses'] = count
+
+
+def find_delivered_excerpt(deliveries, unit, text, *, contract):
+    """Match only one delivered {unit, start, content} span under the new contract.
+
+    Spans are never joined, including adjacent spans of the same unit. The result
+    holds the unit's original characters and absolute half-open source offsets.
+    Legacy callers and their normalization remain unchanged.
+    """
+    from .review_text_matching import NORMALIZED_QUOTES_CONTRACT, find_text_match
+    if contract != NORMALIZED_QUOTES_CONTRACT:
+        raise ValueError('This helper requires the normalized quotations contract.')
+    found = None
+    for delivery in deliveries:
+        if delivery['unit'] != unit:
+            continue
+        match = find_text_match(delivery['content'], text, start=delivery['start'])
+        if match is not None and (found is None or match['start'] < found['start']):
+            found = dict(unit=unit, **match)
+    return found
+
+
+def describe_delivered_excerpt_mismatch(deliveries, unit, text, *, contract):
+    """Describe the longest prefix inside a single eligible delivered span.
+
+    Equal normalized prefixes select the earliest original source offset. A unit
+    with no delivered span has no source position or source window. See
+    describe_text_mismatch for the two prefix counts and the bounded window.
+    """
+    from .review_text_matching import NORMALIZED_QUOTES_CONTRACT, describe_text_mismatch
+    if contract != NORMALIZED_QUOTES_CONTRACT:
+        raise ValueError('This helper requires the normalized quotations contract.')
+    found = None
+    for delivery in deliveries:
+        if delivery['unit'] != unit:
+            continue
+        details = describe_text_mismatch(delivery['content'], text, start=delivery['start'])
+        key = (-details['normalized_matching_prefix_characters'], details['source_start'])
+        if found is None or key < (-found['normalized_matching_prefix_characters'], found['source_start']):
+            found = details
+    if found is None:
+        found = dict(normalized_matching_prefix_characters=0, matching_prefix_characters=0,
+                     source_start=None, source_window_start=None, source_window='')
+    return dict(unit=unit, **found)
+
+
+def answer_normalized_passage(source, anchor, characters, *, contract, start=0):
+    """Answer an anchor inside one contiguous source span without changing state.
+
+    An absent anchor returns only not_found and anchor_not_found. It provides no
+    text, span, evidence credit, completed coverage or pending retry. The caller
+    must settle that response under its existing progress and failure limits.
+    None starts at the source's beginning. A delivered answer preserves at most
+    ``characters`` original source characters and absolute half-open offsets.
+    """
+    from .review_text_matching import NORMALIZED_QUOTES_CONTRACT, find_text_match
+    if contract != NORMALIZED_QUOTES_CONTRACT:
+        raise ValueError('This helper requires the normalized quotations contract.')
+    if type(characters) is not int or characters < 1:
+        raise ValueError('Passage characters must be a positive integer.')
+    match = (dict(start=start) if anchor is None and source else
+             find_text_match(source, anchor, start=start) if anchor is not None else None)
+    if match is None:
+        return dict(status='not_found', reason='anchor_not_found')
+    low = match['start'] - start
+    high = min(len(source), low + characters)
+    return dict(status='delivered', start=start + low, end=start + high, text=source[low:high])
 
 
 def create_allowances():
