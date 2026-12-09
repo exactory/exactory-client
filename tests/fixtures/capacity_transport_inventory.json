@@ -1875,7 +1875,7 @@
     "skills/math-solver/harness/search_controller/deferrals.py": "8b0a7321da7b1773709642d28a67d1edfa667fa6f210c29aba54473dbd4f35d5",
     "skills/math-solver/harness/search_controller/research.py": "c6f108b7728d5060732d5da1fa1cf9e658af2518a83faf497ce1214746101f64",
     "skills/math-solver/harness/search_controller/output_views.py": "08b9082723860ce9bf98e0025c8efc387a84bbd32a4203d58e6f0b971f29aae5",
-    "skills/math-solver/harness/search_controller/discovery.py": "c136cb176dd270beb30cf7cda986b9876f000e0228c81c61966a5efd6f0be7cd",
+    "skills/math-solver/harness/search_controller/discovery.py": "6a4477049646b425fd9f76b78d79dda598cd0065fb63378dcb846e04d13c6525",
     "skills/math-solver/harness/search_controller/render.py": "304d723d594fce8cedc17618fb308cc3f28cabe84f905e90370723bd792b65e3",
     "skills/math-solver/harness/search_controller/problem_records.py": "cf2dc7a9ce2a31fa79d591651b420cea92a93812aa11ebd8692bfaa36ba31f6e",
     "skills/math-solver/harness/search_controller/dispositions.py": "19eae998379431d3c62bd698e0cf9733afac33e49effd9cc98d31e370178f439",

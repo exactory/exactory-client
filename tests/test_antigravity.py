@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +14,6 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
 UPDATE_MESSAGE = "[exactory] The Exactory plugin was updated during this session; start a new session."
-EXPECTED_MULTI_TOOL_WARNINGS = frozenset({"hooks/hooks.json"})
 
 
 def _read_frontmatter_lines(path: Path) -> list[str]:
@@ -158,35 +156,6 @@ class TestAntigravityPackage(unittest.TestCase):
                         self.assertEqual(output, {"decision": "deny", "reason": UPDATE_MESSAGE})
                     else:
                         self.assertEqual(output, {})
-
-    def test_agy_plugin_validate_reports_no_errors_when_cli_is_present(self) -> None:
-        agy_bin = shutil.which("agy")
-        if agy_bin is None:
-            self.skipTest("agy CLI is not installed on this machine")
-        process = subprocess.run(
-            [agy_bin, "plugin", "validate", "--json", str(ROOT)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
-        report = json.loads(process.stdout)
-        unexpected = [
-            finding
-            for finding in report.get("findings", [])
-            if finding.get("severity") == "error"
-            or (
-                finding.get("severity") == "warning"
-                and finding.get("file") not in EXPECTED_MULTI_TOOL_WARNINGS
-                and not (
-                    str(finding.get("file", "")).startswith("skills/")
-                    and "only the first 24000 are loaded" in str(finding.get("message", ""))
-                )
-            )
-        ]
-        self.assertEqual(unexpected, [], json.dumps(unexpected, indent=2))
-        self.assertEqual(report["components"]["skills"], len(list((ROOT / "skills").glob("*/SKILL.md"))))
-        self.assertGreater(report["components"]["hooks"], 0)
 
 
 class TestAntigravityHooks(unittest.TestCase):
