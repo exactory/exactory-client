@@ -31,9 +31,7 @@ use exactory_core::derive::check_derivation_steps_file;
 use exactory_core::draft::{
     DepositOptions, ZenodoEnvironment, attach_problem_deposit, deposit_draft, init_draft_workspace,
 };
-use exactory_core::error::{
-    CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK, EXIT_CODE_RESPONSE_ECHO_MISMATCH,
-};
+use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
 use exactory_core::execution::{
     DEFAULT_COLAB_POLL_SECS, DEFAULT_STREAM_LIMIT_BYTES, ProbeOptions, RunBindingInput,
     RunExperimentOptions, bind_experiment_run, run_admitted_experiment, run_exploratory_probe,
@@ -47,6 +45,10 @@ use exactory_core::lab::{
     update_study_state,
 };
 use exactory_core::market::{MarketClient, Method};
+use exactory_core::math_preflight::{
+    format_origin, format_retry_advice, load_math_receipt_for_verify,
+    post_math_problem_with_receipt, verify_math_receipt,
+};
 use exactory_core::math_search::{
     SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
     check_problem, compute_attack_budget, compute_attack_status, execute_search_command,
@@ -94,7 +96,7 @@ use crate::cli::{
     DeriveCommand, DraftCommand, LabCommand, LabStateCommand, MathCommand, MathJournalCommand,
     MathTaskCommand, MathVerifyCommand, OnOff, PostChallengeArgs, PostLeanCheckArgs,
     PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand, ReviewCommand,
-    SkillsCommand, SubmitArgs,
+    SkillsCommand, SubmitArgs, VerifyProblemArgs,
 };
 
 pub struct RuntimeContext {
@@ -2061,7 +2063,7 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
             Ok(EXIT_CODE_OK)
         }
         Command::Reconcile { intent_id, .. } => Err(CoreError::Validation(format!(
-            "cannot reconcile v1 SQLite intent '{intent_id}' in exactory-rust Stage 1; finish active v1 workspaces with Python exactory-client 0.93.x"
+            "cannot reconcile v1 SQLite intent '{intent_id}' in exactory-rust; finish active v1 workspaces with Python exactory-client exactory--v0.94.2"
         ))),
         Command::Vote { verdict_id, value } => {
             dispatch_vote(&client, "verdicts", &verdict_id, value).await
@@ -2183,6 +2185,7 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
             Ok(EXIT_CODE_OK)
         }
         Command::PostProblem(args) => dispatch_post_problem(&client, *args).await,
+        Command::VerifyProblem(args) => dispatch_verify_problem(&client, args).await,
         Command::VoteProblem { problem_id, value } => {
             dispatch_vote(&client, "math-problems", &problem_id, value).await
         }
@@ -2641,12 +2644,44 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
         }
     }
 
-    let (resp, is_echo_ok) = client.post_math_problem(&payload).await?;
-    print_json(&resp.body)?;
-    if !is_echo_ok {
-        eprintln!("Warning: server response did not echo the exact changesIfResolved text.");
-        return Ok(EXIT_CODE_RESPONSE_ECHO_MISMATCH);
+    let outcome =
+        post_math_problem_with_receipt(client, &payload, args.receipt_file.as_deref()).await?;
+    print_json(&outcome.creation_response)?;
+    if !outcome.css_warnings.is_empty() {
+        eprintln!("{}", outcome.css_warnings.join("\n"));
     }
+    if let Some(msg) = outcome.error_message {
+        eprintln!("{msg}");
+    }
+    Ok(outcome.exit_code)
+}
+
+async fn dispatch_verify_problem(
+    client: &MarketClient,
+    args: VerifyProblemArgs,
+) -> CoreResult<i32> {
+    let origin = format_origin(client.base_url().as_str())?;
+    let (path, mut receipt) = load_math_receipt_for_verify(
+        &args.receipt_file,
+        &origin,
+        &args.problem_id,
+        args.bind_public_id,
+    )?;
+    let outcome = verify_math_receipt(client, &path, &mut receipt).await?;
+    if !outcome.css_warnings.is_empty() {
+        eprintln!("{}", outcome.css_warnings.join("\n"));
+    }
+    if !outcome.errors.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "{}\n{}",
+            outcome.errors.join("\n"),
+            format_retry_advice(&outcome.public_id, &outcome.receipt_path, false)
+        )));
+    }
+    print_json(&json!({
+        "id": outcome.public_id,
+        "verification": outcome.verification,
+    }))?;
     Ok(EXIT_CODE_OK)
 }
 

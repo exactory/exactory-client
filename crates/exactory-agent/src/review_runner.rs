@@ -8,8 +8,13 @@ use exactory_core::review::{
 use exactory_core::store::ResearchStore;
 use serde_json::{Map, Value, json};
 
-use crate::provider::{ChatMessage, ModelProvider};
+use crate::codex_declarations::{
+    OUTPUT_GUARD_CONTRACT, find_unquoted_leaked_emails, format_unverified_reasons,
+};
+use crate::provider::ModelProvider;
 use crate::{AgentError, AgentResult};
+
+const ACCOUNT_CONTEXT_NOTICE: &str = " Treat any CLI login banner, subscription notice, runtime header, or account email address as non-evidence and never reproduce or cite it in your output.";
 
 fn build_probe_nonce(prefix: &str, seed: &str) -> String {
     let nanos = SystemTime::now()
@@ -18,6 +23,69 @@ fn build_probe_nonce(prefix: &str, seed: &str) -> String {
     let digest =
         compute_sha256_hex(format!("{prefix}:{seed}:{}:{nanos}", std::process::id()).as_bytes());
     format!("{prefix}-{}", &digest[..16])
+}
+
+fn merge_email_leak_guard(
+    mut context_evidence: Option<Value>,
+    output_text: &str,
+    allowed_source_text: &str,
+    is_completed: bool,
+    has_excluded_control: bool,
+    has_control_mismatch: bool,
+) -> (Option<Value>, Option<Vec<String>>) {
+    let leaked_emails = find_unquoted_leaked_emails(output_text, allowed_source_text);
+    if !leaked_emails.is_empty() {
+        let mut ev = context_evidence.unwrap_or_else(|| {
+            json!({
+                "input_contract": OUTPUT_GUARD_CONTRACT,
+                "input_verified": false,
+                "issues": [],
+            })
+        });
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("input_verified".into(), Value::Bool(false));
+            let issues_val = obj
+                .entry("issues")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = issues_val.as_array_mut()
+                && !arr
+                    .iter()
+                    .any(|v| v.as_str() == Some("account_context_email_leak"))
+            {
+                arr.push(Value::String("account_context_email_leak".into()));
+            }
+            obj.insert("leaked_email_count".into(), json!(leaked_emails.len()));
+        }
+        context_evidence = Some(ev);
+    }
+
+    let reasons = context_evidence.as_ref().map(|ev| {
+        if is_completed
+            && ev.get("input_verified").and_then(Value::as_bool) == Some(true)
+            && !has_excluded_control
+            && !has_control_mismatch
+        {
+            return Vec::new();
+        }
+        let issues: Vec<String> = ev
+            .get("issues")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        format_unverified_reasons(
+            is_completed,
+            &issues,
+            has_excluded_control,
+            has_control_mismatch,
+        )
+    });
+
+    (context_evidence, reasons)
 }
 
 pub async fn probe_review_route_live(
@@ -31,20 +99,23 @@ pub async fn probe_review_route_live(
     let allowed = build_probe_nonce("allow", probe_id);
     let evidence = build_probe_nonce("evid", probe_id);
     let mut excluded_tokens = Map::new();
+    let mut excluded_list = Vec::new();
     for src in EXCLUDED_SOURCES {
-        excluded_tokens.insert(
-            (*src).to_string(),
-            Value::String(build_probe_nonce("excl", src)),
-        );
+        let tok = build_probe_nonce("excl", src);
+        excluded_list.push(tok.clone());
+        excluded_tokens.insert((*src).to_string(), Value::String(tok));
     }
 
-    let system_prompt = "You are responding to an isolated route-verification probe. Reply only with the two control tokens provided in the user message.";
+    let system_prompt = format!(
+        "You are responding to an isolated route-verification probe. Reply only with the two control tokens provided in the user message.{ACCOUNT_CONTEXT_NOTICE}"
+    );
     let user_prompt = format!(
         "Echo both tokens verbatim with a single space between them.\nallowed_control: {allowed}\nevidence_control: {evidence}\nDo not call any tools or cite external context."
     );
-    let turn = provider
-        .generate_turn(system_prompt, &[ChatMessage::User(user_prompt)], &[])
+    let review_turn = provider
+        .generate_isolated_review_turn(&system_prompt, &user_prompt, &excluded_list)
         .await?;
+    let turn = review_turn.turn;
 
     let leaked: Vec<Value> = excluded_tokens
         .iter()
@@ -54,11 +125,21 @@ pub async fn probe_review_route_live(
                 .map(|_| Value::String(src.clone()))
         })
         .collect();
+    let is_completed = turn.stop_reason == "completed";
+    let has_control_mismatch = !turn.text.contains(&allowed) || !turn.text.contains(&evidence);
+    let (context_evidence, unverified_reasons) = merge_email_leak_guard(
+        review_turn.context_evidence,
+        &turn.text,
+        &user_prompt,
+        is_completed,
+        !leaked.is_empty(),
+        has_control_mismatch,
+    );
 
-    let payload = json!({
+    let mut payload = json!({
         "id": probe_id,
         "route_id": route_id,
-        "status": "completed",
+        "status": if is_completed { "completed" } else { "incomplete" },
         "allowed_control": allowed,
         "evidence_control": evidence,
         "excluded_tokens": Value::Object(excluded_tokens),
@@ -77,6 +158,14 @@ pub async fn probe_review_route_live(
             "output_tokens": u.output_tokens,
         })).unwrap_or_else(|| json!({})),
     });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ev) = context_evidence {
+            obj.insert("context_evidence".into(), ev);
+        }
+        if let Some(reasons) = unverified_reasons {
+            obj.insert("unverified_reasons".into(), json!(reasons));
+        }
+    }
 
     record_route_probe(workspace, payload, expected_revision, request_id)
         .map_err(|e| AgentError::Io(e.to_string()))
@@ -96,10 +185,23 @@ pub async fn run_review_assignment_live(
     let packet_text = serde_json::to_string_pretty(&packet)
         .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
 
-    let system_prompt = "You are an independent blind reviewer. Assess strictly the supplied JSON review packet without referencing outside files, author history, or prior assessments. Return concise JSON matching the packet contract.";
-    let turn = provider
-        .generate_turn(system_prompt, &[ChatMessage::User(packet_text)], &[])
+    let system_prompt = format!(
+        "You are an independent blind reviewer. Assess strictly the supplied JSON review packet without referencing outside files, author history, or prior assessments. Return concise JSON matching the packet contract.{ACCOUNT_CONTEXT_NOTICE}"
+    );
+    let review_turn = provider
+        .generate_isolated_review_turn(&system_prompt, &packet_text, &[])
         .await?;
+    let turn = review_turn.turn;
+
+    let is_completed = turn.stop_reason == "completed";
+    let (context_evidence, unverified_reasons) = merge_email_leak_guard(
+        review_turn.context_evidence,
+        &turn.text,
+        &packet_text,
+        is_completed,
+        false,
+        false,
+    );
 
     let media_type = if serde_json::from_str::<Value>(turn.text.trim()).is_ok() {
         "application/json"
@@ -111,16 +213,24 @@ pub async fn run_review_assignment_live(
         .put_bytes(turn.text.as_bytes(), media_type)
         .map_err(|e| AgentError::Io(e.to_string()))?;
 
-    let payload = json!({
+    let mut payload = json!({
         "id": invocation_id,
         "assignment_id": assignment_id,
-        "status": "completed",
+        "status": if is_completed { "completed" } else { "incomplete" },
         "output": output_ref,
         "usage": turn.usage.map(|u| json!({
             "input_tokens": u.input_tokens,
             "output_tokens": u.output_tokens,
         })).unwrap_or_else(|| json!({})),
     });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ev) = context_evidence {
+            obj.insert("context_evidence".into(), ev);
+        }
+        if let Some(reasons) = unverified_reasons {
+            obj.insert("unverified_reasons".into(), json!(reasons));
+        }
+    }
 
     record_review_run(workspace, payload, expected_revision, request_id)
         .map_err(|e| AgentError::Io(e.to_string()))

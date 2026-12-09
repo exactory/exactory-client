@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod codex_declarations;
 pub mod provider;
 pub mod repl;
 pub mod review_runner;

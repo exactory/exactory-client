@@ -349,7 +349,7 @@ pub enum Command {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Legacy v1 SQLite intent reconciliation notice (handled by Python 0.93.x)
+    /// Legacy v1 SQLite intent reconciliation notice (handled by Python exactory--v0.94.2)
     Reconcile {
         intent_id: String,
         #[arg(long)]
@@ -411,6 +411,8 @@ pub enum Command {
     },
     /// Post a new mathematical problem
     PostProblem(Box<PostProblemArgs>),
+    /// Verify a retained mathematical problem using GET requests only
+    VerifyProblem(VerifyProblemArgs),
     /// Vote on a mathematical problem (1, -1, or 0 to remove)
     VoteProblem {
         problem_id: String,
@@ -1258,6 +1260,21 @@ pub struct PostProblemArgs {
     pub papers: Vec<String>,
     #[arg(long = "github-link", num_args = 2, value_names = ["URL", "LABEL"])]
     pub github_links: Vec<String>,
+    /// Path for a new durable submission receipt (defaults to XDG state directory)
+    #[arg(long)]
+    pub receipt_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyProblemArgs {
+    /// Retained public mathematical problem ID
+    pub problem_id: String,
+    /// Durable submission receipt to verify
+    #[arg(long)]
+    pub receipt_file: PathBuf,
+    /// Bind a reported public ID into an outcome_unknown receipt with null public_id before GET readback
+    #[arg(long)]
+    pub bind_public_id: bool,
 }
 
 #[derive(Debug, Args)]
