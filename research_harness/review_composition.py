@@ -1746,7 +1746,7 @@ def _strip_ground_formulations(row):
                               if isinstance(ground, dict) else ground for ground in row['grounds']])
 
 
-def _validate_finding_fields(packet, rows=None, closing=None, *, finding_version=1, row_formulations=()):
+def _validate_finding_fields(packet, rows=None, closing=None, *, finding_version=1, row_formulations=(), assignment=None):
     from . import native_review
     from .review_refusal import contract_check
     # The full finding validator is the only home of these checks. A blocked
@@ -1804,7 +1804,7 @@ def _validate_finding_fields(packet, rows=None, closing=None, *, finding_version
     findings['openness'] = openness
     output = dict(schema_version=3, findings=findings, **{key: native[key] for key in ('subject_digest', 'claim_digest', 'reviewer')})
     try:
-        native_review.validate_finding(neutral, output, finding_version=finding_version)
+        native_review.validate_finding(neutral, output, finding_version=finding_version, assignment=assignment)
     except ResearchError as error:
         path = (error.details or {}).get('path')
         parts = path.split('/') if rows is not None and closing is None and isinstance(path, str) else []
@@ -1821,6 +1821,10 @@ def _validate_finding_fields(packet, rows=None, closing=None, *, finding_version
                 row_index, ground_index = places[int(parts[4])]
                 error.details['path'] = '/'.join(['', 'targets', str(row_index), 'grounds', str(ground_index)]
                                                  + parts[5:])
+        if (error.details or {}).get('rule') == 'gap_basis' and 'reason' in error.details:
+            if closing is not None and isinstance(path, str) and path.startswith('/findings/openness/'):
+                error.details['path'] = path[len('/findings/openness'):]
+            error.message = native_review.GAP_BASIS_MESSAGE.format(**error.details)
         raise
 
 
@@ -1944,7 +1948,7 @@ def _validate_historical_fields(packet, output, required=None):
 
 
 @refuse_unreadable_answer()
-def validate_page_output(rule, packet, targets, output, *, finding_version=1):
+def validate_page_output(rule, packet, targets, output, *, finding_version=1, assignment=None):
     """Check the expanded page size before scientific validation reads evidence."""
     from .review_refusal import contract_check
     definitions = list_targets(rule, packet)
@@ -1977,7 +1981,7 @@ def validate_page_output(rule, packet, targets, output, *, finding_version=1):
                                    'page_fields')
             _check_serialized_size(row, PAGE_ROW_CHARACTERS, path, 'page_row')
     if finding:
-        _validate_finding_fields(packet, output['targets'], finding_version=finding_version, row_formulations=actual)
+        _validate_finding_fields(packet, output['targets'], finding_version=finding_version, row_formulations=actual, assignment=assignment)
     elif math:
         from . import native_review
         with contract_check('native.output'):
@@ -2124,7 +2128,7 @@ def build_decision_rows(rule, packet, page_outputs, *, measure=None):
 
 
 @refuse_unreadable_answer()
-def validate_closing_output(rule, packet, rows, output, *, finding_version=1):
+def validate_closing_output(rule, packet, rows, output, *, finding_version=1, assignment=None):
     """Check closing fields; cross-page scientific checks run on composition."""
     from . import native_review
     from .operations import strings
@@ -2137,7 +2141,7 @@ def validate_closing_output(rule, packet, rows, output, *, finding_version=1):
     if rule['id'].endswith('/problem-openness'):
         check_fields(output, native_review.RESULT_FINDINGS + ('outcome', 'reason', 'grounds'), ('coverage_format',),
                      code='review_composition_conflict')
-        _validate_finding_fields(packet, closing=output, finding_version=finding_version)
+        _validate_finding_fields(packet, closing=output, finding_version=finding_version, assignment=assignment)
         with contract_check('review.shape'):
             _validate_answer_schema(rule, rule['closing_schema'], output)
         return

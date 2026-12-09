@@ -182,6 +182,17 @@ def read_attempt_evidence(artifacts, attempt):
     return response, answer
 
 
+def describe_probe_failure(route, artifacts, probe):
+    """Classify a failed probe from retained evidence without granting any credit."""
+    if probe.get('status') != 'failed':
+        return None
+    try:
+        response, answer = read_attempt_evidence(artifacts, probe)
+        return find_capacity_signal(route, probe, response, answer) if response else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def parse_observation_time(attempt):
     value = attempt.get('observed_at')
     if value is None:
@@ -371,7 +382,16 @@ def classify_attempt(records, artifacts, attempt):
 
 def is_math_request_final(assignment):
     """Identify the stored template of the one-request math v2 final."""
-    return assignment.get('prompt', {}).get('template_id') == MATH_REQUEST_FINAL_TEMPLATE
+    prompt = assignment.get('prompt', {})
+    if prompt.get('template_id') == MATH_REQUEST_FINAL_TEMPLATE:
+        return True
+    from .review_prompt_paragraphs import strip_prompt_paragraphs
+    if not all(key in prompt for key in ('template_id', 'text', 'parameters')):
+        return False
+    envelope = dict(prompt, parameters={key: value for key, value in prompt['parameters'].items()
+                                      if key != 'capacity'})
+    base = strip_prompt_paragraphs(envelope, 'native_math')
+    return base is not None and base['template_id'] == MATH_REQUEST_FINAL_TEMPLATE
 
 
 def math_final_cap_exhausted(position):
@@ -412,13 +432,15 @@ def classify_final_capacity_attempt(records, artifacts, attempt):
 
 def read_position_origin(records, assignment):
     """The first assignment of a turn position, reached by following the refusal links back."""
-    from .review_refusal_replacement import KEY
+    from .review_refusal_replacement import read_replacement_link
     seen = {assignment['id']}
     while True:
-        prior = records.get('review_assignment', {}).get(
-            (assignment.get('context', {}).get(KEY) or {}).get('assignment_id'))
-        if prior is None or prior['id'] in seen:
+        parent = read_replacement_link(assignment)[1]
+        if parent is None:
             return assignment
+        prior = records.get('review_assignment', {}).get(parent)
+        if prior is None or prior['id'] in seen or prior['recorded_revision'] >= assignment['recorded_revision']:
+            raise ResearchError('invalid_review_context', 'Failure position ancestry must be complete and ordered.')
         seen.add(prior['id'])
         assignment = prior
 
@@ -426,7 +448,7 @@ def read_position_origin(records, assignment):
 def list_turn_assignments(records, assignment):
     """Group replacements of the same initial context or the same continuation parent. A first-turn position also
     holds every assignment that a refusal link ties to one of its members, whatever route record it names."""
-    from .review_refusal_replacement import KEY, read_position_context
+    from .review_refusal_replacement import KEY, read_position_context, read_replacement_link
     position = assignment.get('reading_chain', {}).get('final_position')
     if position is not None:
         chain = assignment['reading_chain']['first_assignment_id']
@@ -473,7 +495,7 @@ def list_turn_assignments(records, assignment):
         grown = False
         for other in records.get('review_assignment', {}).values():
             if (other['id'] not in members and other.get('role') == assignment['role']
-                    and (other.get('context', {}).get(KEY) or {}).get('assignment_id') in members):
+                    and read_replacement_link(other)[1] in members):
                 result.append(other['id'])
                 members.add(other['id'])
                 grown = True
@@ -492,7 +514,8 @@ def list_capacity_chain_assignments(records, assignment):
         identifiers.add(identifier)
         member = assignment if identifier == assignment['id'] else records['review_assignment'][identifier]
         remaining.extend(list_turn_assignments(records, member))
-        link = member.get('capacity_replacement_of') or member.get('context', {}).get('output_refusal', {}).get('assignment_id')
+        from .review_refusal_replacement import read_replacement_link
+        link = read_replacement_link(member)[1]
         if link is not None:
             remaining.append(link)
     return identifiers if assignment['id'] in records.get('review_assignment', {}) else identifiers - {assignment['id']}
@@ -813,11 +836,23 @@ def count_position(records, artifacts, assignment):
         if link is None and (assignment.get('reading_chain', {}).get('final_position') is not None
                              or read_paged_position(artifacts, member) is not None):
             continue
-        replacements[reason] += 1
+        if reason in replacements:
+            replacements[reason] += 1
+    from .review_size_correction import read_position_allowance
+    size_allowance = read_position_allowance(records, artifacts, assignment)
+    replacements['output_refused'] += size_allowance['size_corrections_used']
     counts, provider_count, eligible = {}, 0, False
     sequence_ends, attempt_rows = {}, []
     for revision, kind, row in ordered:
         if kind == 'assignment':
+            reason, parent = read_replacement_link(row)
+            if reason == 'output_refusal_recovery':
+                from .review_refusal_replacement import validate_recovery_origin
+                validate_recovery_origin(records, artifacts, row)
+                levels[row['id']] = levels[parent]
+                level = levels[parent]
+                previous_member = row
+                continue
             if previous_member is not None and has_smaller_task(artifacts, previous_member, row):
                 level += 1
                 if ended and len(failures) < TURN_FAILURE_LIMIT and failures[-1][1]['outcome'] in (
@@ -867,7 +902,8 @@ def count_position(records, artifacts, assignment):
                 provider_count=provider_count, provider_eligible=eligible, complete=complete,
                 over_cap_attempts=over_cap, over_cap_by_assignment=over_cap_by_assignment,
                 over_cap_by_level=over_cap_by_level, level=levels.get(assignment['id'], 0),
-                replacements=replacements)
+                replacements=replacements, size_corrections_used=size_allowance['size_corrections_used'],
+                remaining_replacements=size_allowance['remaining_replacements'])
 
 
 def _plan_sequence_end(last, classification, position):
@@ -932,6 +968,55 @@ def plan_refusal_recovery(records, artifacts, assignment):
     if not completed:
         return dict(result, state='run')
     latest = review_refusal.classify_observed_output(records, artifacts, completed[-1]['id'])
+    from .review_page_ownership import find_refusal_page
+    owner = find_refusal_page(records, artifacts, assignment, completed[-1], latest)
+    if owner is not None:
+        details.update(owner, refusal=copy.deepcopy(latest))
+        details['message'] = ('The refused value belongs to accepted page {page_assignment_id} at {path}. '
+            'A replacement closing answer cannot change that page. This position requires the reported '
+            'recovery decision.').format(**owner)
+        return result
+    try:
+        review_refusal_replacement.require_correctable_refusal(records, artifacts, completed[-1])
+    except ResearchError as error:
+        if error.code != 'review_slot_exhausted':
+            raise
+        return dict(result, details=dict(details, **error.details))
+    from . import review_size_correction as size
+    allowance = size.read_position_allowance(records, artifacts, assignment)
+    details.update(allowance)
+    source = protocol._read_json(artifacts, assignment['packet'])
+    supported_size_answer = (source.get('reading_turn', source.get('reading_final', {})).get('protocol')
+                             == 'exactory-openness-reading-v7'
+        or source.get('source_rules') == 'exactory-independent-review-sources-v4'
+        and ('session_turn' in source or 'session_final' in source))
+    if allowance['size_corrections_used']:
+        details['message'] = size.FAILURE_EXPLANATION
+    elif allowance['remaining_replacements'] > 0 and supported_size_answer:
+        # Eligibility runs every non-size check before proposing the bounded correction.
+        try:
+            packet = correction.prepare_packet(records, artifacts, assignment['id'], protocol=size.PROTOCOL)
+        except ResearchError:
+            packet = None
+        if packet is not None:
+            from .review_route_plan import CORRECTION_ROUTE_MSG, select_step_route
+            found = select_step_route(records, artifacts, assignment['route_id'])
+            if found['lacks'] is not None:
+                details.update(route_id=assignment['route_id'], renewal=dict(admitted=True, **found),
+                               message=CORRECTION_ROUTE_MSG)
+                return dict(result, state='handoff', command='review-route', code='review_route_runtime_stale')
+            route_id = found['route_id'] or assignment['route_id']
+            try:
+                measured = correction.build_request(records, artifacts, assignment['id'], route_id, protocol=size.PROTOCOL)
+            except ResearchError as error:
+                if error.code == 'review_input_too_large':
+                    details['correction_preflight'] = error.details
+                else:
+                    raise
+            else:
+                details.update(protocol=size.PROTOCOL, correction_route_id=route_id, preflight=measured['preflight'],
+                    message=size.PLANNER_EXPLANATION.format(path=packet['diagnostic']['size']['path']))
+                return dict(result, state='handoff', command='review-output-correction')
     correction_used = any(row['assignment_id'] == assignment['id']
                           for row in records.get('review_output_correction_invocation', {}).values())
     reassessment = (assignment['role'] == 'result' and assignment.get('subject', {}).get('kind') == 'problem'
@@ -962,7 +1047,7 @@ def plan_refusal_recovery(records, artifacts, assignment):
             if correction_route_id != assignment['route_id']:
                 details['correction_route_id'] = correction_route_id
             return dict(result, state='handoff', command='review-output-correction')
-    if sum(read_replacement_link(member)[0] == 'output_refused' for member in members) >= 2:
+    if allowance['remaining_replacements'] <= 0:
         return result
     payload = {key: copy.deepcopy(assignment[key]) for key in
                ('role', 'route_id', 'dossier_id', 'reviewer_id', 'author_id', 'context')}
@@ -1210,3 +1295,39 @@ def plan_after_failure(records, artifacts, assignment_id, *, check_recovered_cal
     if result['state'] == 'stop' and outcome == 'provider_refused':
         result['stop_class'] = 'decision'
     return result
+
+
+
+def plan_origin_recovery(records, artifacts, assignment):
+    """Preview the single deterministic administrative repair of an unused malformed v3 turn."""
+    from . import review_refusal_replacement as recovery
+    from .review_staged_protocol import ControllerArtifacts
+    from .storage import Store
+    if (assignment.get('review_parts', {}).get('protocol') != 'exactory-review-parts-v3'
+            or 'slot_id' in assignment or 'capacity_replacement_of' in assignment
+            or recovery.read_recovery_binding(assignment) is not None):
+        return None
+    binding = assignment.get('context', {}).get(recovery.KEY)
+    if not isinstance(binding, dict) or set(binding) != {'assignment_id'}:
+        return None
+    prior = records.get('review_assignment', {}).get(binding['assignment_id'])
+    if prior is None or protocol.context_repair.slot_id(records, prior) == protocol.context_repair.slot_id(records, assignment):
+        return None
+    stops = [row for row in records.get('review_series_stop', {}).values()
+             if row.get('assignment_id') == assignment['id']
+             and row.get('code') == 'review_refusal_replacement_origin_invalid']
+    if not stops:
+        raise ResearchError('review_refusal_recovery_invalid', recovery.RECOVERY_MESSAGE)
+    stop = max(stops, key=lambda row: (row['recorded_revision'], row['id']))
+    identifier = 'refusal-recovery-' + digest([recovery.RECOVERY_PROTOCOL, assignment['id'], digest(assignment)])[:32]
+    payload = {key: copy.deepcopy(assignment[key]) for key in ('route_id', 'dossier_id', 'role', 'reviewer_id', 'author_id')}
+    payload.update(id=identifier, context=copy.deepcopy(recovery.read_position_context(assignment)))
+    payload['context'][recovery.KEY] = dict(assignment_id=prior['id'], recovery_protocol=recovery.RECOVERY_PROTOCOL,
+        assignment_digest=digest(prior), malformed_assignment_id=assignment['id'], malformed_assignment_digest=digest(assignment),
+        stop_id=stop['id'], stop_digest=digest(stop), replacement_ordinal=recovery._replacement_ordinal(records, assignment))
+    revision = max([row.get('recorded_revision', 0) for kind in ('review_assignment', 'review_series_stop')
+                    for row in records.get(kind, {}).values()]) + 1
+    recovery.prepare_origin_recovery(records, ControllerArtifacts(artifacts), payload, revision,
+                                    read_committed_request=Store(artifacts.root).committed_request)
+    return dict(state='replace', command='review-assignment', payload=payload,
+                request_id='review-refusal-recovery:' + digest(payload['context'][recovery.KEY]))

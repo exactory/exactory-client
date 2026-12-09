@@ -698,14 +698,17 @@ class CapacityPublicEntryTests(CapacityAnswers, unittest.TestCase):
             statement='A further candidate statement.', source=dict(kind='computation', reference='notes',
             evidence=[cite]), observation='An observation.', neighbours=[], potential='A potential.',
             notes='', evidence=[binary]))
-        payload = fixture.plan(final['id'])['payload']
+        planned = fixture.plan(final['id'])
+        self.assertEqual(planned['state'], 'stop')
+        self.assertEqual(planned['code'], 'review_route_capacity_below_floor')
         self.record_route('wide', 3000000, model='gpt-6-astra')
         self.record_route('tiny', 130000, model='fixture-tiny')
-        # The binary forming body stops the refresh for its text form first, under the capture id the step fixes.
-        capture = self.capture_stop(dict(payload, route_id='tiny'))
+        # The binary forming body stops the refresh during planning under D3/D4, before a payload is emitted.
+        capture = planned['details']
         self.assertEqual(capture['reason'], 'body_without_text_form')
         [step] = [step for answer in capture['then'] for step in answer['steps']]
         self.execute_repair([step], 'tiny')
+        payload = fixture.plan(final['id'])['payload']
         stop = self.capture_stop(dict(payload, route_id='tiny'))
         results = self.take_answers(stop, observed=300000)
         self.assertIn('route', results)

@@ -578,129 +578,165 @@ def describe_review_receipt(store, command, payload, receipt):
         return dict(result, capacity_forecast=forecast) if forecast is not None else result
     routes = records.get('review_route', {})
     route = routes.get(payload['id'], payload) if command == 'review-route' else routes[payload['route_id']]
-    return dict(receipt, **describe_route_report(records, route, store.build_artifact_store()))
+    from .evaluation import Evaluation
+    artifacts = Evaluation(records, store.build_artifact_store())
+    report = dict(receipt, **describe_route_report(records, route, artifacts))
+    if command == 'review-probe' and receipt.get('result', {}).get('status') == 'failed':
+        from .review_failure_class import describe_probe_failure
+        from .review_route_capacity import describe_probe_recovery
+        report.update(probe_diagnosis=describe_probe_failure(route, artifacts, receipt['result']),
+                      probe_recovery=describe_probe_recovery(records, artifacts, route, receipt['result']))
+    return report
 
 
-def _review_status(records, artifacts):
+def _review_status(records, artifacts, *, context_failures=None):
     from . import review_parts, review_refusal
     from .report_views import describe_parts_turn
-    from .problem_delivery import collect_review_outcomes, collect_staged_slots, describe_review_tasks, find_review_post
+    from .problem_delivery import (collect_review_outcomes, collect_staged_slots, describe_review_tasks,
+        find_review_post, _record_review_context_failure, _project_authoritative_post, _read_scoped_review_closure)
+    from .problem_claims import find_current_statement
     from .review_continuation import describe_next_actions
-    completed = sorted((attempt for attempt in records.get("review_attempt", {}).values()
-                        if attempt["status"] == "completed"), key=lambda attempt: attempt["recorded_revision"])
+    posted = _project_authoritative_post(records, find_current_statement(records))
+    def read(component, reader, identifier=None):
+        try:
+            return reader()
+        except (ResearchError, json.JSONDecodeError) as error:
+            _record_review_context_failure(context_failures, error, identifier, component=component, post=posted)
+            return None
+    assignments = records.get('review_assignment', {})
+    completed = sorted((attempt for attempt in records.get('review_attempt', {}).values()
+                        if attempt['status'] == 'completed'), key=lambda attempt: attempt['recorded_revision'])
     by_assignment = {}
     for attempt in completed:
-        by_assignment.setdefault(attempt["assignment_id"], []).append(attempt)
-    result = {"assignments": {identifier: {"refused_attempts": review_refusal.refused_attempts(
-                                records, artifacts, by_assignment.get(identifier, []))}
-                            for identifier in records.get("review_assignment", {})}}
+        by_assignment.setdefault(attempt['assignment_id'], []).append(attempt)
+    result = dict(assignments={identifier: {} for identifier in assignments})
     from .review_refusal_replacement import find_output_successor, NOT_SELECTED_MSG
-    for identifier in by_assignment:
-        successor = find_output_successor(records, records['review_assignment'][identifier])
+    for identifier, assignment in sorted(assignments.items()):
+        entry = result['assignments'][identifier]
+        refused = read('reviews.refusals', lambda: review_refusal.refused_attempts(
+            records, artifacts, by_assignment.get(identifier, [])), identifier)
+        if refused is not None:
+            entry['refused_attempts'] = refused
+        def find_successor():
+            successor = find_output_successor(records, assignment)
+            if successor is not None and records.get('problem_post'):
+                closure = _read_scoped_review_closure(records, successor, artifacts)
+                if not any(edge['supersedes'] and edge['parent_id'] == identifier for edge in closure['edges']):
+                    return None
+            return successor
+        successor = read('reviews.successor', find_successor, identifier)
         if successor is not None:
-            result['assignments'][identifier]['not_selected'] = dict(
-                assignment_id=successor['id'], message=NOT_SELECTED_MSG)
+            entry['not_selected'] = dict(assignment_id=successor['id'], message=NOT_SELECTED_MSG)
     from .review_call_admission import list_waiting_calls, list_active_calls, describe_capacity_wait
-    queue = list_waiting_calls(records)
+    def queue_status():
+        queue, active = list_waiting_calls(records), list_active_calls(records)
+        return [dict(row, **describe_capacity_wait(records, artifacts, row['route_id'], active, queue)) for row in queue]
+    queue = read('reviews.queue', queue_status)
     if queue:
-        active = list_active_calls(records)
-        result['queue'] = [dict(row, **describe_capacity_wait(records, artifacts, row['route_id'], active, queue))
-                           for row in queue]
+        result['queue'] = queue
     from .review_stop import find_stop, describe_stop, list_live_drivers, _matches_call_scope
-    running_drivers = list_live_drivers(records, dict(kind='store'))
-    scoped_entries = result['assignments'].items() if records.get('review_stop') or running_drivers else ()
-    for identifier, entry in scoped_entries:
-        stop = (find_stop(records, assignment_id=identifier)
-                or find_stop(records, standing=False, assignment_id=identifier))
-        if stop is not None:
-            entry['last_stop'] = describe_stop(records, stop)
-        drivers = [row for row in running_drivers
-                   if _matches_call_scope(records, row['scope'], dict(assignment_id=identifier))]
-        if drivers:
-            entry['drivers'] = drivers
-    if any('protocol_selection' in assignment for assignment in records.get('review_assignment', {}).values()):
+    drivers = read('reviews.drivers', lambda: list_live_drivers(records, dict(kind='store')))
+    if records.get('review_stop') or drivers:
+        for identifier, entry in result['assignments'].items():
+            def stop_status():
+                stop = (find_stop(records, assignment_id=identifier)
+                        or find_stop(records, standing=False, assignment_id=identifier))
+                if stop is not None:
+                    entry['last_stop'] = describe_stop(records, stop)
+                selected = [row for row in drivers or []
+                            if _matches_call_scope(records, row['scope'], dict(assignment_id=identifier))]
+                if selected:
+                    entry['drivers'] = selected
+            read('reviews.stop', stop_status, identifier)
+    if any('protocol_selection' in assignment for assignment in assignments.values()):
         from .openness_reading import NEW_PROBLEM_CHAIN_PROTOCOLS, NEW_PROBLEM_CHAIN_TEXT
         result['new_problem_chain_protocols'] = dict(protocols=list(NEW_PROBLEM_CHAIN_PROTOCOLS),
             message=NEW_PROBLEM_CHAIN_TEXT.format(protocols=', '.join(NEW_PROBLEM_CHAIN_PROTOCOLS)))
     from .review_provider_usage import describe_usage
-    usage = describe_usage(records, artifacts)
-    if usage['windows']:
+    usage = read('reviews.provider_usage', lambda: describe_usage(records, artifacts))
+    if usage and usage['windows']:
         result['provider_usage'] = usage
     for attempt in completed:
         if 'answer_recovery' in attempt:
             result['assignments'][attempt['assignment_id']].setdefault('answer_recoveries', {})[
                 attempt['id']] = attempt['answer_recovery']
-    parts_assignments = sorted((assignment for assignment in records.get('review_assignment', {}).values()
-                                if review_parts.KEY in assignment),
-                               key=lambda row: row['recorded_revision'])
-    latest_turns = {assignment[review_parts.KEY]['series_assignment_id']: assignment
-                    for assignment in parts_assignments}
-    series_results = {identifier: review_parts.verify_series(records, artifacts, assignment['id'])
-                      for identifier, assignment in latest_turns.items()}
-    for assignment in parts_assignments:
+    parts = sorted((assignment for assignment in assignments.values() if review_parts.KEY in assignment),
+                   key=lambda row: row['recorded_revision'])
+    latest = {assignment[review_parts.KEY]['series_assignment_id']: assignment for assignment in parts}
+    series = {identifier: read('reviews.parts', lambda assignment=assignment:
+              review_parts.verify_series(records, artifacts, assignment['id']), assignment['id'])
+              for identifier, assignment in latest.items()}
+    for assignment in parts:
         identifier = assignment['id']
-        try:
-            state = review_protocol.assignment_state(records, artifacts, identifier)
-        except (ResearchError, json.JSONDecodeError):
-            state = dict(ready=False)
-        series = series_results[assignment[review_parts.KEY]['series_assignment_id']]
-        is_posted = find_review_post(records, assignment, artifacts) is not None
-        result['assignments'][identifier]['review_parts'] = describe_parts_turn(
-            assignment, state, series,
-            is_posted=is_posted,
-            ended_without_output=review_protocol.has_ended_without_output(records, identifier))
-        progress = result['assignments'][identifier]['review_parts']
-        if (not is_posted and not progress['complete']
-                and progress.get('blocked') == 'review_output_refused'):
-            progress['next'] = describe_next_actions(records, artifacts, identifier)
-            selected = progress['next'][0]
-            progress.pop('blocked')
-            if selected['state'] in ('stop', 'handoff'):
-                progress['blocked'] = selected.get('code', 'review_output_refused')
-            if selected['state'] == 'stop' and 'command' not in selected:
-                progress['next'] = []
-        elif progress['next']:
-            progress['next'] = describe_next_actions(records, artifacts, identifier, progress['next'])
+        state = read('reviews.state', lambda: review_protocol.assignment_state(records, artifacts, identifier), identifier)
+        verified = series[assignment[review_parts.KEY]['series_assignment_id']]
+        is_posted = read('closure', lambda: find_review_post(records, assignment, artifacts) is not None, identifier)
+        if state is None or verified is None or is_posted is None:
+            continue
+        def parts_status():
+            progress = describe_parts_turn(assignment, state, verified, is_posted=is_posted,
+                ended_without_output=review_protocol.has_ended_without_output(records, identifier))
+            result['assignments'][identifier]['review_parts'] = progress
+            if not is_posted and not progress['complete'] and progress.get('blocked') == 'review_output_refused':
+                actions = describe_next_actions(records, artifacts, identifier)
+                progress.update(next=actions)
+                progress.pop('blocked')
+                if actions[0]['state'] in ('stop', 'handoff'):
+                    progress['blocked'] = actions[0].get('code', 'review_output_refused')
+                if actions[0]['state'] == 'stop' and 'command' not in actions[0]:
+                    progress['next'] = []
+            elif progress['next']:
+                progress['next'] = describe_next_actions(records, artifacts, identifier, progress['next'])
+        read('reviews.parts_actions', parts_status, identifier)
     from .review_route_capacity import describe_open_route_reports, describe_unsolved_reviews
     if records.get('review_route'):
         result['outside_solved_part'] = describe_unsolved_reviews()
-    routes = describe_open_route_reports(records, artifacts)
+    routes = read('reviews.routes', lambda: describe_open_route_reports(records, artifacts))
     if routes:
         result['routes'] = routes
-    # Legacy status remains a cheap refusal listing. Staged science is selected
-    # by assignment_state, never by treating a raw answer page as a final.
-    if not records.get("review_epoch"):
+    if not records.get('review_epoch'):
         return result
-    rows = collect_review_outcomes(records, artifacts)
-    result["slot_outcomes"] = collect_staged_slots(rows)
-    for row in rows:
-        if row["epoch"] is None:
+    outcome_failures = []
+    rows = read('reviews.outcomes', lambda: collect_review_outcomes(records, artifacts, context_failures=outcome_failures))
+    outcomes_failed = bool(outcome_failures)
+    for failure in outcome_failures:
+        detail = failure['details']
+        _record_review_context_failure(context_failures, ResearchError(failure['code'], detail['cause_message'],
+            detail['cause_details']), failure['assignment_id'], component=detail['component'], post=posted)
+    if rows is not None and not outcomes_failed:
+        slots = read('reviews.slots', lambda: collect_staged_slots(rows))
+        if slots is not None:
+            result['slot_outcomes'] = slots
+    for row in rows or []:
+        if row['epoch'] is None:
             continue
-        assignment, state, effective = row["assignment"], row["state"], row["effective"] or {}
-        tasks = describe_review_tasks(records, row["epoch"], state)
-        if find_review_post(records, assignment, artifacts) is not None:
-            tasks = [dict(task, next=[]) for task in tasks]
-        result["assignments"][assignment["id"]].update(
-            epoch_id=row["epoch"]["id"], kind=effective.get("kind", "pending"),
-            raw_output_digest=None if state.get("raw_output") is None else digest(state["raw_output"]),
-            effective_output_digest=effective.get("effective_output_digest"),
-            composition_root=effective.get("composition_root"),
-            incomplete_outcome=effective.get("incomplete_outcome"),
-            tasks=tasks)
+        assignment, state, effective = row['assignment'], row['state'], row['effective'] or {}
+        identifier = assignment['id']
+        tasks = read('reviews.tasks', lambda: describe_review_tasks(records, row['epoch'], state), identifier)
+        is_posted = read('closure', lambda: find_review_post(records, assignment, artifacts) is not None, identifier)
+        entry = result['assignments'][identifier]
+        entry.update(epoch_id=row['epoch']['id'], kind=effective.get('kind', 'pending'),
+            raw_output_digest=None if state.get('raw_output') is None else digest(state['raw_output']),
+            effective_output_digest=effective.get('effective_output_digest'), composition_root=effective.get('composition_root'),
+            incomplete_outcome=effective.get('incomplete_outcome'))
+        if tasks is not None and is_posted is not None:
+            entry['tasks'] = [dict(task, next=[]) for task in tasks] if is_posted else tasks
         if 'answer_recovery' in state:
-            result['assignments'][assignment['id']]['answer_recovery'] = state['answer_recovery']
-    for identifier, assignment in records.get('review_assignment', {}).items():
-        binding = assignment.get('staged_review', {})
-        if binding.get('kind') != 'task':
-            continue
-        execution = records.get('review_task_execution', {}).get(binding.get('task_id'), {})
-        capture = records.get('review_observation', {}).get(execution.get('reservation_id'), {})
-        if (not result['assignments'][identifier].get('answer_recoveries')
-                and 'answer_recovery' not in capture.get('observation', {})):
-            continue
-        state = review_protocol.assignment_state(records, artifacts, identifier)
-        if 'answer_recovery' in state:
-            result['assignments'][identifier]['answer_recovery'] = state['answer_recovery']
+            entry['answer_recovery'] = state['answer_recovery']
+    for identifier, assignment in assignments.items():
+        def recovery_status():
+            binding = assignment.get('staged_review', {})
+            if binding.get('kind') != 'task':
+                return
+            execution = records.get('review_task_execution', {}).get(binding.get('task_id'), {})
+            capture = records.get('review_observation', {}).get(execution.get('reservation_id'), {})
+            if (not result['assignments'][identifier].get('answer_recoveries')
+                    and 'answer_recovery' not in capture.get('observation', {})):
+                return
+            state = review_protocol.assignment_state(records, artifacts, identifier)
+            if 'answer_recovery' in state:
+                result['assignments'][identifier]['answer_recovery'] = state['answer_recovery']
+        read('reviews.answer_recovery', recovery_status, identifier)
     return result
 
 
@@ -711,16 +747,32 @@ def status_report(store, *, counters=False):
     failures = []
     snapshot = store.snapshot()
     records = snapshot['records']
+    posted_workspace = 'problem' in records.get('workspace', {}) and bool(records.get('problem_post'))
     examined_id = None
+    completed_report = {}
     try:
         # Read bindings at this inspection's edge, before legacy gate readers
         # dereference retained containers as mappings.
-        for examined_id, assignment in records.get('review_assignment', {}).items():
+        for examined_id, assignment in (() if posted_workspace else records.get('review_assignment', {}).items()):
             validate_context_bindings(records, store.build_artifact_store(), assignment)
         examined_id = None
-        return _build_status_report(store, counters=counters, context_failures=failures,
-                                    snapshot=snapshot, started=started)
+        result = _build_status_report(store, counters=counters, context_failures=failures,
+                                      snapshot=snapshot, started=started, completed_report=completed_report)
+        return result
     except (ResearchError, json.JSONDecodeError) as error:
+        from .problem_delivery import (_project_authoritative_post, _apply_authoritative_post,
+                                       _record_review_context_failure)
+        from .problem_claims import find_current_statement
+        posted = (_project_authoritative_post(records, find_current_statement(records))
+                  if posted_workspace else None)
+        if posted is not None:
+            evaluation = Evaluation(records, store.build_artifact_store())
+            if not completed_report:
+                _build_posted_status_report(store, snapshot, evaluation, posted, failures,
+                    completed_report, counters=counters, started=started)
+            _record_review_context_failure(failures, error, examined_id, component='status', post=posted)
+            completed_report['review_context_failures'] = list(failures)
+            return _apply_authoritative_post(completed_report, posted)
         # Gate readers can encounter a damaged context before annotation starts.
         # The inspection still names every failed context and the healthy heads'
         # obligations; it does not claim that the interrupted gate is ready.
@@ -766,7 +818,71 @@ def status_report(store, *, counters=False):
         return report
 
 
-def _build_status_report(store, *, counters=False, context_failures=None, snapshot=None, started=None):
+def _build_posted_status_report(store, snapshot, evaluation, posted, failures, result, *, counters, started):
+    from .problem_delivery import (_apply_authoritative_post, _record_review_context_failure,
+                                   assess_post, describe_review_chains)
+    records = snapshot['records']
+    result.update(_apply_authoritative_post(dict(revision=snapshot['revision'], profile='research',
+        problem=records['workspace']['problem'], review=dict(assignments={}), advisories=[],
+        candidates={}, slate_id=None), posted))
+    def collect(component, reader):
+        try:
+            return reader()
+        except (ResearchError, json.JSONDecodeError) as error:
+            _record_review_context_failure(failures, error, component=component, post=posted)
+            return None
+    runtime = collect('runtime', store.describe_runtime)
+    if runtime is not None:
+        result['runtime'] = runtime
+    assessment = collect('minimum.assessment', lambda: assess_post(records, evaluation, context_failures=failures))
+    if assessment is not None:
+        result.update(assessment)
+    review = collect('reviews.status', lambda: _review_status(records, evaluation, context_failures=failures))
+    if review is not None:
+        result['review'] = review
+    projections = (
+        ('advisories', lambda: find_view_advisories(store, snapshot['revision']) + describe_report_advisories(records)),
+        ('resources', lambda: resources.account_report(records, 'research')),
+        ('limits', lambda: dict(depth=describe_depth(records))),
+        ('source_deferrals', lambda: assess_deferrals(records, evaluation, 'research')),
+        ('literature_digest', lambda: synthesis.synthesis_state(records, evaluation, 'research')['literature_digest']),
+        ('candidates', lambda: problem_candidates.count_candidates(records)),
+        ('slate_id', lambda: (problem_candidates.find_slate(records) or {}).get('id')),
+        ('search', lambda: describe_search(records)),
+    )
+    for component, reader in projections:
+        value = collect(component, reader)
+        if value is not None:
+            result[component] = value
+    override_status = collect('overrides', lambda: overrides.describe_overrides(records, store.root, artifacts=evaluation))
+    if override_status is not None:
+        result.update(override_status)
+    supplied = collect('sources.supplied', lambda: acquisition.describe_supplied_texts(records))
+    if supplied:
+        result['supplied_texts'] = supplied
+    authority = collect('overrides.authority', lambda: overrides.assess_write_authority(records,
+        overrides.read_unrecorded_overrides(store.root) or [], dict(kind='problem-override'), artifacts=evaluation))
+    if authority is not None and (authority['override_ids'] or 'authority' in posted):
+        result['override_export_authority'] = authority
+    if records.get('forming_call'):
+        value = collect('forming', lambda: problem_forming.count_forming(records))
+        if value is not None:
+            result['forming'] = value
+    if records.get('problem_objection_carry'):
+        result['problem_objection_carries'] = [{key: carry[key] for key in
+            ('id', 'source_workspace', 'source_origin', 'source_revision')}
+            for _, carry in sorted(records['problem_objection_carry'].items())]
+    if 'review_chains' not in result:
+        result['review_chains'] = describe_review_chains(records, evaluation, context_failures=failures)
+    result['review_context_failures'] = failures
+    if counters:
+        result['evaluation'] = dict(evaluation.counters, elapsed_seconds=round(time.monotonic() - started, 3),
+                                    retention=evaluation.retention_report())
+    return _apply_authoritative_post(result, posted)
+
+
+def _build_status_report(store, *, counters=False, context_failures=None, snapshot=None, started=None,
+                         completed_report=None):
     from .review_state_evaluation import runtime_scope
     from .review_continuation import annotate_review_obligations, describe_next_actions
     started = time.monotonic() if started is None else started
@@ -775,12 +891,23 @@ def _build_status_report(store, *, counters=False, context_failures=None, snapsh
     runtime = store.describe_runtime()
     with runtime_scope(snapshot['records'], evaluation) as scoped_evaluation, ExitStack() as status_scope:
         scope = scoped_evaluation.find_root()._runtime_scope[0]
-        if 'review_closure_roots' in scope:
-            status_scope.callback(scope.__setitem__, 'review_closure_roots', scope['review_closure_roots'])
-        else:
-            status_scope.callback(scope.pop, 'review_closure_roots', None)
-        scope['review_closure_roots'] = {}
+        for cache_name in ('review_closure_roots', 'review_closure_creation_revisions'):
+            if cache_name in scope:
+                status_scope.callback(scope.__setitem__, cache_name, scope[cache_name])
+            else:
+                status_scope.callback(scope.pop, cache_name, None)
+            scope[cache_name] = {}
         records = snapshot["records"]
+        from .problem_delivery import (_project_authoritative_post, _apply_authoritative_post,
+            _record_review_context_failure, assess_post, describe_review_chains)
+        from .problem_claims import find_current_statement
+        posted = (_project_authoritative_post(records, find_current_statement(records))
+                  if 'problem' in records.get('workspace', {}) else None)
+        if posted is not None:
+            failures = [] if context_failures is None else context_failures
+            result = {} if completed_report is None else completed_report
+            return _build_posted_status_report(store, snapshot, evaluation, posted, failures, result,
+                                               counters=counters, started=started)
         override_status = overrides.describe_overrides(records, store.root, artifacts=evaluation)
         supplied_texts = acquisition.describe_supplied_texts(records)
         if supplied_texts:
@@ -789,6 +916,11 @@ def _build_status_report(store, *, counters=False, context_failures=None, snapsh
         advisories = find_view_advisories(store, snapshot["revision"])
         if "problem" in records.get("workspace", {}):
             advisories += describe_report_advisories(records)
+            from .problem_claims import find_latest
+            from .problem_openness import refused_answers_advisory
+            refusal_advisory = refused_answers_advisory(find_latest(records, 'problem_openness') or {})
+            if refusal_advisory:
+                advisories.append(dict(code='openness_refused_answers', reason=refusal_advisory))
             report = gate_state(records, evaluation, "post")
             export_authority = overrides.assess_write_authority(records,
                 overrides.read_unrecorded_overrides(store.root) or [], dict(kind="problem-override"), artifacts=evaluation)
@@ -847,6 +979,9 @@ def _build_status_report(store, *, counters=False, context_failures=None, snapsh
                            for action in describe_next_actions(records, evaluation, assignment['id'])]
                 if actions:
                     result['next'] = dict(upcoming, next=actions)
+            if records.get('problem_post'):
+                result['review_chains'] = describe_review_chains(records, evaluation, context_failures=context_failures)
+                result['review_context_failures'] = context_failures or []
             return dict(result, **override_status)
         config = records.get("configuration", {}).get("research")
         profile = config["profile"] if config else "research"

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "exactory",
   "displayName": "Exactory",
-  "version": "0.93.2",
+  "version": "0.93.3",
   "description": "Write and verify research papers, run research studies, and solve mathematical propositions with Exactory.",
   "logo": "media/exactory-mark.svg",
   "suggestedPrompts": [

@@ -131,6 +131,66 @@ def collect_reading_artifacts(records, artifacts, reading):
     return list(found.values())
 
 
+def derive_refused_answers(records, artifacts, assignment):
+    """Project authenticated refusals in this position's ancestry, including its own attempts."""
+    from . import review_protocol as protocol, review_refusal, review_refusal_replacement as replacement
+    from .review_failure_class import list_failure_position_assignments
+    position = set(list_failure_position_assignments(records, artifacts, assignment))
+    members, seen = [], set()
+    while True:
+        if assignment['id'] in seen or assignment['id'] not in position:
+            raise ResearchError('openness_refused_answers_invalid', 'The refusal ancestry leaves this review position.')
+        seen.add(assignment['id'])
+        members.append(assignment['id'])
+        kind, parent = replacement.read_replacement_link(assignment)
+        if parent is None:
+            break
+        prior = records.get('review_assignment', {}).get(parent)
+        if prior is None or prior['recorded_revision'] >= assignment['recorded_revision']:
+            raise ResearchError('openness_refused_answers_invalid', 'The refusal ancestry is not chronological.')
+        if kind == 'output_refused':
+            replacement.validate_replacement_origin(records, artifacts, assignment)
+        assignment = prior
+    rows = []
+    certificates = sorted((row for row in records.get('review_output_refusal', {}).values()
+                           if row['assignment_id'] in members),
+                          key=lambda row: (row['recorded_revision'], row['attempt_id']))
+    descriptive = {'kind', 'text', 'work_id', 'turns', 'refs', 'formulation', 'basis', 'need', 'unsettled', 'work', 'search'}
+    for certificate in certificates:
+        attempt = records.get('review_attempt', {}).get(certificate['attempt_id'])
+        owner = records['review_assignment'][certificate['assignment_id']]
+        failure = review_refusal.reproduce_refusal(records, artifacts, certificate)
+        if (attempt is None or not protocol.authenticate_attempt(records, artifacts, owner, attempt)
+                or failure is None or any(certificate.get(key) != failure.get(key) for key in ('code', 'check', 'details'))
+                or attempt['request_digest'] != certificate['request_digest']):
+            raise ResearchError('openness_refused_answers_invalid', 'A retained refusal no longer reproduces.')
+        output = json.loads(artifacts.read(attempt['output']))
+        if digest(output) != certificate['output_digest']:
+            raise ResearchError('openness_refused_answers_invalid', 'The refused output differs from its certificate.')
+        wrapper = output.get('findings') if isinstance(output, dict) else None
+        finding = wrapper.get('openness', {}) if isinstance(wrapper, dict) else {}
+        if isinstance(output, dict) and 'closing' in protocol._read_json(artifacts, owner['packet']).get('reading_final', {}):
+            finding = output
+        finding = finding if isinstance(finding, dict) else {}
+        grounds = finding.get('grounds')
+        grounds = [{key: copy.deepcopy(value) for key, value in ground.items() if key in descriptive}
+                   for ground in grounds if isinstance(ground, dict)] if isinstance(grounds, list) else []
+        details = failure.get('details') or {}
+        rows.append(dict(assignment_id=owner['id'], attempt_id=attempt['id'], output=copy.deepcopy(attempt['output']),
+            code=failure['code'], rule=details.get('rule'), path=details.get('path', ''),
+            outcome=copy.deepcopy(finding.get('outcome')), grounds=grounds))
+    return rows
+
+
+def refused_answers_advisory(finding):
+    """Describe retained grounds without changing the openness obligations."""
+    identifiers = [row['attempt_id'] for row in finding.get('refused_answers', []) if row.get('grounds')]
+    if not identifiers:
+        return None
+    return ('Earlier openness answers contained grounds and were refused for their form. Attempts: '
+            + ', '.join(identifiers) + '. Read refused_answers in the openness finding and the referenced original outputs.')
+
+
 def prepare_openness(records, artifacts, value, revision):
     require_problem(records)
     fields(value, ("assignment_id",))
@@ -255,6 +315,7 @@ def prepare_openness(records, artifacts, value, revision):
                                 {"artifact_digests": sorted(required_artifacts - delivered)})
     record = dict(finding, id=value["assignment_id"], assignment_id=value["assignment_id"],
                   statement_id=statement["id"], review=output, recorded_revision=revision)
+    record['refused_answers'] = derive_refused_answers(records, artifacts, assignment)
     if composite is not None:
         record['composite'] = dict(id=composite['id'], digest=digest(composite))
     if stage in ("final", "closing"):
@@ -281,6 +342,14 @@ def assess_openness(records, artifacts):
     affected = {"openness_id": finding["id"], "statement_id": None if statement is None else statement["id"]}
     if statement is None or finding["statement_digest"] != compute_statement_digest(statement):
         return [obligation("problem_openness_stale", "Reassess openness of the current exact claim.", **affected)]
+    if 'refused_answers' in finding:
+        try:
+            assignment = records['review_assignment'][finding['assignment_id']]
+            if derive_refused_answers(records, artifacts, assignment) != finding['refused_answers']:
+                raise ResearchError('openness_refused_answers_invalid', 'The retained refusal projection changed.')
+        except (ResearchError, KeyError, ValueError, TypeError) as error:
+            return [obligation('problem_openness_stale', 'Reassess changed or unavailable refused openness answers.',
+                               cause=getattr(error, 'code', 'openness_refused_answers_invalid'), **affected)]
     verified = None
     minimum = finding.get("minimum")
     if minimum and minimum.get("results"):

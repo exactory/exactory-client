@@ -4,13 +4,16 @@ Append a new version beside the earlier bytes in a paragraph's versions tuple.
 Only new assignments select the last version; recognition replays the recorded id.
 The carry keeps its original envelope parameter and suffix for 0.82.0 replay.
 """
+from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Callable, Tuple
 
 from .errors import ResearchError
 from .evidence import digest
 from .operations import fields
+from .review_text_matching import NORMALIZED_QUOTES_CONTRACT, NORMALIZED_QUOTES_PARAGRAPH
 from .problem_objection_carry import (PROMPT as CARRY_PROMPT, PROTOCOL as CARRY_PROTOCOL,
                                      PROMPT_PARAMETER as CARRY_PARAMETER)
 
@@ -72,8 +75,155 @@ REFUSAL_BOUNDED_PROMPT = (_REFUSAL_COMMON_PROMPT +
     'output_refusal.refused_part holds the part of that answer at the path of the last entry; an empty path '
     'selects the whole answer. Its value is that part, and complete false means that value holds only the start '
     'of the part or that the path names nothing in the answer.')
-REFUSAL_PARAGRAPH_VERSIONS = {'whole': 'exactory-review-output-refusal-whole-v1',
-                              'bounded': 'exactory-review-output-refusal-bounded-v1'}
+REFUSAL_PARAGRAPH_VERSIONS = MappingProxyType({
+    'whole': 'exactory-review-output-refusal-whole-v1',
+    'bounded': 'exactory-review-output-refusal-bounded-v1',
+})
+
+
+REFUSAL_PARAGRAPH_VERSIONS_V2 = MappingProxyType({
+    'whole': 'exactory-review-output-refusal-whole-v2',
+    'bounded': 'exactory-review-output-refusal-bounded-v2',
+})
+REFUSAL_PARAGRAPH_VERSIONS_BY_NOTICE = MappingProxyType({
+    'exactory-review-output-refusal-notice-v1': REFUSAL_PARAGRAPH_VERSIONS,
+    'exactory-review-output-refusal-notice-v2': REFUSAL_PARAGRAPH_VERSIONS_V2,
+})
+_REFUSAL_COMMON_PROMPT_V2 = (
+    '\n\nOutput refusal (exactory-review-output-refusal-notice-v2). '
+    'A harness check refused an earlier answer of this turn; this is not a scientific judgment. '
+    'output_refusal.refused lists earlier answers in recording order. Correct the last entry and avoid the '
+    'defects of the other refused entries. '
+    'check names the check, path is a JSON Pointer (empty means the whole answer), message states the failed '
+    'rule, and details gives its values. '
+    'A details value containing only sha256 is omitted; head with complete false is a prefix. '
+    'An entry with status not_refused has nothing to correct. '
+    'When details.measurement is route-framed-serialized-characters-v1, whole_answer_characters and '
+    'cards_characters are route-framed JSON character counts. They must not exceed whole_answer_allowance '
+    'and cards_allowance respectively. These are not token counts or artifact byte lengths. '
+    'cap_diagnostics_source is refusal_certificate for recorded measurements or authenticated_output for '
+    'newly derived measurements. '
+    'Return the complete corrected answer of this turn.'
+)
+REFUSAL_WHOLE_PROMPT_V2 = (
+    _REFUSAL_COMMON_PROMPT_V2
+    + ' output_refusal.output contains the last refused answer in full.'
+)
+REFUSAL_BOUNDED_PROMPT_V2 = (
+    _REFUSAL_COMMON_PROMPT_V2
+    + ' output_refusal.output_ref identifies the last refused answer; its characters member counts the '
+      'stored text. output_refusal.refused_part gives the value at the last entry path. An empty path '
+      'selects the whole answer. complete false means the value is shortened or the path was absent.'
+)
+
+
+def refusal_paragraph_version(notice):
+    """Select the exact paragraph belonging to a stored notice version and form."""
+    try:
+        return REFUSAL_PARAGRAPH_VERSIONS_BY_NOTICE[notice['protocol']][notice['form']]
+    except (KeyError, TypeError):
+        raise ResearchError('invalid_review_context', INVALID_CONTEXT)
+
+GAP_BASIS_VERSION = 'exactory-openness-gap-basis-v1'
+GAP_NOTICE_VERSION = 'exactory-openness-gap-basis-notice-v1'
+REFUSED_GROUNDS_VERSION = 'exactory-openness-refused-grounds-v1'
+PROMPT_CONTRACTS_PROTOCOL = 'exactory-review-prompt-contracts-v1'
+
+NORMALIZED_QUOTES_PROMPT = '\n\n' + NORMALIZED_QUOTES_PARAGRAPH
+NEW_PROMPT_CONTRACTS = (GAP_BASIS_VERSION, NORMALIZED_QUOTES_CONTRACT)
+GAP_BASIS_PROMPT = (
+    '\n\nA basis quotation cites a retained entry; it is not a copy of the entry. '
+    'Use {"unit": "{entry_unit}", "text": "{supporting_passage}"}. '
+    'You may also include handle, start, end, sha256 or kind, but each supplied value must equal the value '
+    'in the same entry. Include no other keys. The normalized passage must contain at least 20 characters '
+    "and occur in that entry's text. A catalogue entry can identify a work. It does not establish that the "
+    'full work was delivered or read. State the need, interpretation and outcome yourself.')
+GAP_NOTICE_PROMPT = (
+    '\n\nThe named-gap basis was refused at the path shown in this notice. The example, when present, '
+    'demonstrates quotation syntax using retained evidence from this assignment. It supplies no scientific '
+    "judgment. Return the complete answer under this assignment's saved rules. Preserve the evidence role of each source.")
+REFUSED_GROUNDS_PROMPT = (
+    '\n\nopenness.refused_answers lists grounds from earlier answers at the same openness-review position that '
+    'the harness refused for their form. These are retained statements by the reviewer, not accepted findings. '
+    'Judge whether each ground still holds against the delivered evidence. The accepted openness finding '
+    'remains the finding recorded in openness.')
+ALL_REFUSAL_PARAGRAPH_VERSIONS = (
+    tuple(REFUSAL_PARAGRAPH_VERSIONS.values()) + tuple(REFUSAL_PARAGRAPH_VERSIONS_V2.values())
+    + (GAP_NOTICE_VERSION,)
+)
+
+class _ContractPacket(dict):
+    """Carry admission-only prompt selection without adding delivered packet members."""
+
+    def __init__(self, packet, versions):
+        super().__init__(packet)
+        self.prompt_contract_versions = tuple(versions)
+
+
+def _has_gap_basis(role, packet):
+    if ('finding_index' in packet and (
+            GAP_BASIS_VERSION in getattr(packet, 'prompt_contract_versions', ())
+            or GAP_BASIS_VERSION in packet.get('_prompt_contract_versions', ()))):
+        return True
+    return (not any(key in packet for key in ('reading_turn', 'reading_final', 'reading_record'))
+            and packet.get('native', {}).get('scientific_context', {}).get('openness_minimum', {}).get('schema_version') == 2)
+
+
+def _has_normalized_quotes(role, packet):
+    return NORMALIZED_QUOTES_CONTRACT in getattr(packet, 'prompt_contract_versions', ())
+
+
+def uses_normalized_quotes(assignment):
+    """Select matching only from an exact registered addition in the saved prompt."""
+    prompt = (assignment or {}).get('prompt', {})
+    if NORMALIZED_QUOTES_CONTRACT not in prompt.get('parameters', {}).get(PARAMETER, []):
+        return False
+    from . import review_session_v4 as session
+    if prompt.get('parameters', {}).get('source_rules') == session.PROTOCOL:
+        return session.matches_turn_prompt(assignment)
+    if prompt.get('parameters', {}).get('reading_stage') is not None:
+        from .openness_reading_v7 import matches_turn_prompt
+        return matches_turn_prompt(assignment)
+    return strip_prompt_paragraphs(prompt, assignment['role']) is not None
+
+
+def _has_gap_notice(role, packet):
+    return 'quotation_path' in packet.get('output_refusal', {}).get('guidance', {})
+
+
+def _has_refused_grounds(role, packet):
+    return 'refused_answers' in (packet.get('problem_evidence', {}).get('openness') or {})
+
+
+def select_chain_prompt_contracts():
+    """Freeze prospective additions once, at admission, rather than at replay."""
+    return dict(protocol=PROMPT_CONTRACTS_PROTOCOL, paragraph_versions=sorted(set(NEW_PROMPT_CONTRACTS)))
+
+
+def apply_chain_prompt_contracts(packet, plan):
+    """Use the saved plan to select additions without upgrading a historical chain."""
+    contracts = plan.get('prompt_contracts')
+    if contracts is None:
+        return packet
+    versions = contracts.get('paragraph_versions')
+    if (contracts.get('protocol') != PROMPT_CONTRACTS_PROTOCOL or not isinstance(versions, list)
+            or not all(isinstance(version, str) for version in versions)
+            or versions != sorted(set(versions))
+            or not set(versions) <= {version for paragraph in list_prompt_paragraphs() for version, _ in paragraph.versions}):
+        raise ResearchError('invalid_review_context', INVALID_CONTEXT)
+    applicable = tuple(version for version in versions if version != GAP_BASIS_VERSION or 'finding_index' in packet)
+    return _ContractPacket(packet, applicable)
+
+
+def validate_chain_prompt_contracts(assignment, plan, packet):
+    """Check the recorded selection against the immutable plan, including legacy absence."""
+    if 'prompt' not in assignment:
+        return
+    planned = apply_chain_prompt_contracts(packet, plan)
+    expected = set(getattr(planned, 'prompt_contract_versions', ())) & set(NEW_PROMPT_CONTRACTS)
+    actual = set(assignment['prompt']['parameters'].get(PARAMETER, [])) & set(NEW_PROMPT_CONTRACTS)
+    if actual != expected:
+        raise ResearchError('invalid_review_context', 'The prompt additions differ from the saved chain contract.')
 
 
 UNREAD_FINAL_PARAGRAPH_VERSION = 'exactory-openness-unread-final-v1'
@@ -152,7 +302,30 @@ LIST_ROWS_PROMPT = (
     'of a block, where the instructions above offer one, is not in lists.')
 # The paragraphs that a packet without a problem subject can select, such as a turn of a v7 reading chain.
 SHARED_PARAGRAPH_NAMES = ('delivery-notice', 'output-refusal-whole', 'output-refusal-bounded', 'unread-final',
-                          'finding-units', 'reading-notes-cost', 'reading-list-rows')
+                          'finding-units', 'reading-notes-cost', 'reading-list-rows', 'openness-gap-basis',
+                          'openness-gap-basis-notice', 'session-closing-notes', 'math-v2-handle-roles', 'normalized-quotes')
+
+SESSION_CLOSING_NOTES_VERSION = 'exactory-session-closing-notes-v1'
+SESSION_CLOSING_NOTES_PROMPT = (
+    '\n\nIf you return a request answer in this closing turn, notes must be nonblank, but no later turn reads them. '
+    'A short remark is enough.')
+MATH_V2_HANDLE_ROLES_VERSION = 'exactory-math-v2-handle-roles-v1'
+MATH_V2_HANDLE_ROLES_PROMPT = (
+    '\n\nOne record may appear under two handles: a handle for the body delivered in a reading turn and a handle '
+    'for its inventory unit. Each handle keeps its meaning throughout the chain. In a final, page or closing '
+    'answer, use the inventory citation handle allowed by that turn\'s instructions. A delivery handle is not '
+    'interchangeable with it.')
+
+
+def _has_session_closing_notes(role, packet):
+    return packet.get('_prompt_turn_kind') == 'closing' and SESSION_CLOSING_NOTES_VERSION in packet.get(
+        '_prompt_contract_versions', ())
+
+
+def _has_math_v2_handle_roles(role, packet):
+    from .openness_reading import MATH_PROTOCOL_V2, find_protocol
+    return (MATH_V2_HANDLE_ROLES_VERSION in packet.get('_prompt_contract_versions', ())
+            and find_protocol(packet) == MATH_PROTOCOL_V2)
 
 
 def _has_unread_final(role, packet):
@@ -514,6 +687,26 @@ AREAS_PROMPT_V2 = (
     'No item, level or threshold changes. '
     'The response shape of this turn is unchanged: an intermediate, source-request or staged task response gives '
     'only the fields that its task owns.')
+
+
+AREAS_PARAGRAPH_VERSION_V3 = 'exactory-problem-areas-v3'
+AREAS_PROMPT_V3 = (
+    '\n\nThe further areas of this record were delivered as units in the reading turns of this series. '
+    "Find them through their inventory handles and retained cards. Their reasons are the author's "
+    'descriptions and are not evidence of value.\n\n'
+    "For a bar, state the standard of the record's subject class and each further area separately. "
+    'Address the six bar questions for each area: active work, nearby problems, substantial advances, '
+    'levels of significance and comparative priority, uninteresting questions, and questions opened by '
+    'refutations. Use delivered sources of that area. Identify any area whose standard the evidence '
+    'does not establish. In a refreshed bar, retain the earlier standards that still apply and give '
+    'the resulting standards in full.\n\n'
+    'For a result review, judge each relation, earlier statement and alternative by the standard of '
+    'its own area. Identify that area and explain its contribution in value.rubric_evidence. Give each '
+    "grade in value.rubric by the standard of the record's subject class. A contribution in a further "
+    "area counts only to the extent established by evidence and that area's standard. A missing area "
+    'standard remains a limitation. No item, level or threshold changes.\n\n'
+    'A page answers only its assigned targets. A closing turn answers only its closing fields and '
+    'does not rewrite page judgments.')
 
 
 # Written in the second writer pass of 0.93.0 (forms T17). A later edit of the text requires a new registered version.
@@ -917,7 +1110,8 @@ PARAGRAPHS = (
           'No item, level or threshold changes. '
           'The response shape of this turn is unchanged: an intermediate, source-request or staged task response gives '
           'only the fields that its task owns.'),
-         ('exactory-problem-areas-v2', AREAS_PROMPT_V2))),
+         ('exactory-problem-areas-v2', AREAS_PROMPT_V2),
+         (AREAS_PARAGRAPH_VERSION_V3, AREAS_PROMPT_V3))),
     PromptParagraph('refresh-chain', ('bar', 'slate', 'result'), _has_refresh_chain,
                     (('exactory-problem-refresh-chain-v1', REFRESH_CHAIN_PROMPT),)),
     PromptParagraph('capacity-notice', ('bar', 'slate', 'result'), _has_capacity_notice,
@@ -934,10 +1128,48 @@ PARAGRAPHS = (
                     ((NOTES_COST_PARAGRAPH_VERSION, NOTES_COST_PROMPT),)),
     PromptParagraph('reading-list-rows', ('native_math',), _has_list_rows,
                     ((LIST_ROWS_PARAGRAPH_VERSION, LIST_ROWS_PROMPT),)),
+    PromptParagraph('session-closing-notes', ('bar', 'slate', 'result'), _has_session_closing_notes,
+                    ((SESSION_CLOSING_NOTES_VERSION, SESSION_CLOSING_NOTES_PROMPT),)),
+    PromptParagraph('math-v2-handle-roles', ('native_math',), _has_math_v2_handle_roles,
+                    ((MATH_V2_HANDLE_ROLES_VERSION, MATH_V2_HANDLE_ROLES_PROMPT),)),
     PromptParagraph('output-refusal-whole', ('bar', 'slate', 'result', 'adjudicator', 'verification', 'native_math', 'manuscript', 'standalone'),
-                    _has_whole_refusal, ((REFUSAL_PARAGRAPH_VERSIONS['whole'], REFUSAL_WHOLE_PROMPT),)),
+                    _has_whole_refusal, ((REFUSAL_PARAGRAPH_VERSIONS['whole'], REFUSAL_WHOLE_PROMPT),
+                                        (REFUSAL_PARAGRAPH_VERSIONS_V2['whole'], REFUSAL_WHOLE_PROMPT_V2))),
     PromptParagraph('output-refusal-bounded', ('bar', 'slate', 'result', 'adjudicator', 'verification', 'native_math', 'manuscript', 'standalone'),
-                    _has_bounded_refusal, ((REFUSAL_PARAGRAPH_VERSIONS['bounded'], REFUSAL_BOUNDED_PROMPT),)))
+                    _has_bounded_refusal, ((REFUSAL_PARAGRAPH_VERSIONS['bounded'], REFUSAL_BOUNDED_PROMPT),
+                                          (REFUSAL_PARAGRAPH_VERSIONS_V2['bounded'], REFUSAL_BOUNDED_PROMPT_V2))))
+
+
+# Preserve the released registry view for consumers that inventory its frozen bytes. Runtime selection and replay
+# use the complete registry below; capacity planners adopting these additions must use the same complete view.
+SUPPLEMENTAL_PARAGRAPHS = (
+    PromptParagraph('normalized-quotes', ('native_math', 'bar', 'slate', 'result'), _has_normalized_quotes,
+                    ((NORMALIZED_QUOTES_CONTRACT, NORMALIZED_QUOTES_PROMPT),)),
+    PromptParagraph('openness-gap-basis', ('native_math',), _has_gap_basis,
+                    ((GAP_BASIS_VERSION, GAP_BASIS_PROMPT),)),
+    PromptParagraph('openness-refused-grounds', ('result',), _has_refused_grounds,
+                    ((REFUSED_GROUNDS_VERSION, REFUSED_GROUNDS_PROMPT),)),
+    PromptParagraph('openness-gap-basis-notice', ('native_math',), _has_gap_notice,
+                    ((GAP_NOTICE_VERSION, GAP_NOTICE_PROMPT),)))
+
+
+def list_prompt_paragraphs():
+    """Return all supported versions in runtime order, retaining the released registry interface."""
+    result, inserted = [], False
+    for paragraph in PARAGRAPHS:
+        if paragraph.name.startswith('output-refusal-'):
+            if not inserted:
+                result.extend(SUPPLEMENTAL_PARAGRAPHS)
+                inserted = True
+            form = paragraph.name[len('output-refusal-'):]
+            version = REFUSAL_PARAGRAPH_VERSIONS_V2[form]
+            if not any(key == version for key, _ in paragraph.versions):
+                paragraph = PromptParagraph(paragraph.name, paragraph.roles, paragraph.condition,
+                    paragraph.versions + ((version, REFUSAL_WHOLE_PROMPT_V2 if form == 'whole' else REFUSAL_BOUNDED_PROMPT_V2),))
+        result.append(paragraph)
+    if not inserted:
+        result.extend(SUPPLEMENTAL_PARAGRAPHS)
+    return tuple(result)
 
 
 # The forms of a turn to which a paragraph version can be limited (rows S22 and P11 of the second writer pass): a
@@ -954,6 +1186,7 @@ VERSION_FORMS = {
     SLATE_PLACES_PROTOCOL: (BASE_FORM, SESSION_V4_FORM),
     'exactory-problem-slate-places-v2': (PARTS_V3_FINAL_FORM,),
     'exactory-problem-areas-v2': (SESSION_V4_FORM,),
+    AREAS_PARAGRAPH_VERSION_V3: (PARTS_V3_FINAL_FORM,),
     'exactory-problem-refresh-chain-v1': (BASE_FORM,)}
 
 
@@ -977,23 +1210,36 @@ def serves_form(version, form):
 
 
 def has_only_shared_paragraphs(versions):
-    shared = [version for paragraph in PARAGRAPHS if paragraph.name in SHARED_PARAGRAPH_NAMES
+    shared = [version for paragraph in list_prompt_paragraphs() if paragraph.name in SHARED_PARAGRAPH_NAMES
               for version, _ in paragraph.versions]
     return isinstance(versions, list) and all(version in shared for version in versions)
 
 
 def has_capacity_paragraph(versions):
-    return any(version in versions for paragraph in PARAGRAPHS if paragraph.name == 'capacity-notice'
+    return any(version in versions for paragraph in list_prompt_paragraphs() if paragraph.name == 'capacity-notice'
                for version, _ in paragraph.versions)
 
 
-def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=None):
+def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=None, capacity_plan=None,
+                             turn_kind=None):
     """Select the paragraphs called for by this delivered packet, including compact task contexts, in the versions
     that serve the form of its turn (find_turn_form, with session_rules)."""
+    contracts = (capacity_plan or {}).get('prompt_contracts', {})
+    enabled = contracts.get('paragraph_versions', []) if contracts.get('protocol') == PROMPT_CONTRACTS_PROTOCOL else []
+    if capacity_plan is None and prior_prompt is not None:
+        # A prompt-only replay retains its recorded additions. Chain authentication separately checks its plan.
+        enabled = prior_prompt.get('parameters', {}).get(PARAMETER, [])
+    merged_contracts = tuple(dict.fromkeys(
+        tuple(getattr(packet, 'prompt_contract_versions', ())) + tuple(enabled)))
+    packet = _ContractPacket(
+        dict(packet, _prompt_contract_versions=merged_contracts, _prompt_turn_kind=turn_kind),
+        merged_contracts)
     problem = packet.get('subject', {}).get('kind') == 'problem'
     if (not problem and not _has_delivery_notice(role, packet) and 'output_refusal' not in packet
             and not _has_unread_final(role, packet) and not _has_finding_units(role, packet)
-            and not _has_notes_cost(role, packet) and not _has_list_rows(role, packet)):
+            and not _has_notes_cost(role, packet) and not _has_list_rows(role, packet)
+            and not _has_gap_basis(role, packet) and not _has_normalized_quotes(role, packet)
+            and not _has_session_closing_notes(role, packet) and not _has_math_v2_handle_roles(role, packet)):
         return {}
     conditions = (packet.get(CONDITIONS) if 'value' not in packet.get('problem_evidence', {}) else None)
     from .bar_sources import PROTOCOL_V3
@@ -1001,15 +1247,32 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
     previous = set((prior_prompt or {}).get('parameters', {}).get(PARAMETER, []))
     form = find_turn_form(packet, session_rules)
     versions = []
-    for paragraph in PARAGRAPHS[1:]:
+    for paragraph in list_prompt_paragraphs()[1:]:
         if role not in paragraph.roles or (not problem and paragraph.name not in SHARED_PARAGRAPH_NAMES):
             continue
-        if conditions is not None and paragraph.name not in (
-                'delivery-notice', 'capacity-notice', 'output-refusal-whole', 'output-refusal-bounded'):
+        if (paragraph.name == 'areas' and form == PARTS_V3_FINAL_FORM
+                and 'areas' in packet.get(CONDITIONS, [])):
+            applies = True
+        elif conditions is not None and paragraph.name not in (
+                'delivery-notice', 'capacity-notice', 'output-refusal-whole', 'output-refusal-bounded',
+                'openness-gap-basis-notice', 'session-closing-notes', 'math-v2-handle-roles', 'normalized-quotes'):
             applies = paragraph.name in conditions
         else:
             applies = paragraph.condition(role, packet)
+        if paragraph.name == 'openness-gap-basis' and prior_prompt is not None and 'reading_final' in packet:
+            applies = GAP_BASIS_VERSION in previous
         if not applies:
+            continue
+        if paragraph.name in ('openness-gap-basis', 'openness-refused-grounds', 'normalized-quotes') and prior_prompt is not None:
+            if not any(version in previous for version, _ in paragraph.versions):
+                continue
+        if paragraph.name in ('output-refusal-whole', 'output-refusal-bounded'):
+            versions.append(refusal_paragraph_version(packet['output_refusal']))
+            continue
+        if paragraph.name == 'areas' and form == PARTS_V3_FINAL_FORM:
+            # The frame keeps this condition only when its saved plan selects v3.
+            versions.append(AREAS_PARAGRAPH_VERSION_V3 if 'areas' in packet.get(CONDITIONS, [])
+                            else paragraph.versions[0][0])
             continue
         if paragraph.name == 'unread-final':
             # The kind of the turn decides this text, also in a replacement that changes the kind.
@@ -1021,17 +1284,20 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
             versions.append(paragraph.versions[-1 if _has_notes_cost(role, packet) else 0][0])
             continue
         served = [version for version, _ in paragraph.versions if serves_form(version, form)]
+        if paragraph.name in ('session-closing-notes', 'math-v2-handle-roles'):
+            versions.extend(version for version in served if version in enabled)
+            continue
         if not served:
             continue
             continue
         earlier = paragraph.name == 'slate-forming' and packet.get('source_rules') != PROTOCOL_V3
         versions.append(next((version for version in served if version in previous), served[0 if earlier else -1]))
-    if role in PARAGRAPHS[0].roles and _has_carry(role, packet):
-        carry_version = PARAGRAPHS[0].versions[-1][0]
+    if role in list_prompt_paragraphs()[0].roles and _has_carry(role, packet):
+        carry_version = list_prompt_paragraphs()[0].versions[-1][0]
         if carry_version != CARRY_PROTOCOL:
             versions.insert(0, carry_version)
     parameters = {PARAMETER: versions} if versions else {}
-    if role in PARAGRAPHS[0].roles and _has_carry(role, packet):
+    if role in list_prompt_paragraphs()[0].roles and _has_carry(role, packet):
         parameters[CARRY_PARAMETER] = packet[CARRY_PARAMETER]
     if has_capacity_paragraph(versions):
         parameters[CAPACITY_PARAMETER] = packet[CAPACITY_NOTICE_KEY]
@@ -1041,7 +1307,7 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
 def preserve_prompt_conditions(role, source, packet):
     """Keep the applicability facts when a staged task or continuation elides the delivered value."""
     selected = select_prompt_parameters(role, source).get(PARAMETER, [])
-    names = [paragraph.name for paragraph in PARAGRAPHS[1:]
+    names = [paragraph.name for paragraph in list_prompt_paragraphs()[1:]
              if any(version in selected for version, _ in paragraph.versions)]
     if names:
         packet[CONDITIONS] = names
@@ -1058,27 +1324,27 @@ def _select_versions(role, carried, versions):
         versions = []
     if not isinstance(versions, list) or not all(isinstance(version, str) for version in versions):
         raise ResearchError('invalid_review_context', INVALID_CONTEXT)
-    carry_versions = [version for version, _ in PARAGRAPHS[0].versions if version in versions]
+    carry_versions = [version for version, _ in list_prompt_paragraphs()[0].versions if version in versions]
     # The original text version is implicit in the 0.82.0 marker; later text ids are explicit.
     if CARRY_PROTOCOL in versions or carry_versions and carried is None:
         raise ResearchError('invalid_review_context', INVALID_CONTEXT)
     if carried is not None:
         fields(carried, ('protocol', 'import_set_digest'))
-        if carried['protocol'] != CARRY_PROTOCOL or role not in PARAGRAPHS[0].roles:
+        if carried['protocol'] != CARRY_PROTOCOL or role not in list_prompt_paragraphs()[0].roles:
             raise ResearchError('invalid_review_context', 'Carried objection prompts belong to slate and result assignments')
     requested = ([CARRY_PROTOCOL] if carried is not None and not carry_versions else []) + versions
-    selected = [(version, text) for paragraph in PARAGRAPHS if role in paragraph.roles
+    selected = [(version, text) for paragraph in list_prompt_paragraphs() if role in paragraph.roles
                 for version, text in paragraph.versions if version in requested]
     if requested != [version for version, _ in selected]:
         raise ResearchError('invalid_review_context', INVALID_CONTEXT)
     # Two historical versions of one paragraph cannot appear on the same prompt.
-    if any(sum(version in requested for version, _ in paragraph.versions) > 1 for paragraph in PARAGRAPHS):
+    if any(sum(version in requested for version, _ in paragraph.versions) > 1 for paragraph in list_prompt_paragraphs()):
         raise ResearchError('invalid_review_context', INVALID_CONTEXT)
     return selected
 
 
 def _render_selected_paragraphs(selected, capacity):
-    capacity_versions = [version for paragraph in PARAGRAPHS if paragraph.name == 'capacity-notice'
+    capacity_versions = [version for paragraph in list_prompt_paragraphs() if paragraph.name == 'capacity-notice'
                          for version, _ in paragraph.versions]
     has_capacity = has_capacity_paragraph([version for version, _ in selected])
     if has_capacity:
@@ -1116,7 +1382,8 @@ def _append_selected_paragraphs(base, carried, versions, selected, capacity=None
 def _describe_template_suffix(selected):
     return ''.join('/' + version[len('exactory-problem-') if version.startswith('exactory-problem-')
                                else len('exactory-'):] for version, _ in selected
-                   if version not in tuple(REFUSAL_PARAGRAPH_VERSIONS.values()) + (UNREAD_FINAL_PARAGRAPH_VERSION,
+                   if version not in tuple(ALL_REFUSAL_PARAGRAPH_VERSIONS) + (GAP_BASIS_VERSION, NORMALIZED_QUOTES_CONTRACT,
+                                                                                    UNREAD_FINAL_PARAGRAPH_VERSION,
                                                                                     UNREAD_CLOSING_PARAGRAPH_VERSION,
                                                                                     FINDING_UNITS_PARAGRAPH_VERSION,
                                                                                     FINDING_UNITS_PARAGRAPH_VERSION_V2,
@@ -1148,27 +1415,30 @@ def strip_prompt_paragraphs(prompt, role):
                                               parameters.get(CAPACITY_PARAMETER)) == prompt else None
 
 
-def matches_packet_paragraphs(prompt, role, packet):
+def matches_packet_paragraphs(prompt, role, packet, *, capacity_plan=None):
     """Check applicability by paragraph family, retaining any admitted historical version."""
     actual = prompt.get('parameters', {})
-    expected = select_prompt_parameters(role, packet)
+    expected = select_prompt_parameters(role, packet, prior_prompt=prompt, capacity_plan=capacity_plan)
     if actual.get(CARRY_PARAMETER) != expected.get(CARRY_PARAMETER):
         return False
     if actual.get(CAPACITY_PARAMETER) != expected.get(CAPACITY_PARAMETER):
         return False
     versions = actual.get(PARAMETER, [])
     wanted = expected.get(PARAMETER, [])
+    if ([v for v in versions if v in ALL_REFUSAL_PARAGRAPH_VERSIONS]
+            != [v for v in wanted if v in ALL_REFUSAL_PARAGRAPH_VERSIONS]):
+        return False
     return all(any(version in versions for version, _ in paragraph.versions)
-               == any(version in wanted for version, _ in paragraph.versions) for paragraph in PARAGRAPHS[1:])
+               == any(version in wanted for version, _ in paragraph.versions) for paragraph in list_prompt_paragraphs()[1:])
 
 
 def append_rubric_definition(packet):
     """Refresh the applicable paragraph beside the retained normative anchor for a new assignment."""
     definition = packet['rubric_definition']['definition']
-    for paragraph in reversed(PARAGRAPHS):
+    for paragraph in reversed(list_prompt_paragraphs()):
         for _, text in paragraph.versions:
             if definition.endswith(text):
                 definition = definition[:-len(text)]
     selected = select_prompt_parameters('adjudicator', packet).get(PARAMETER, [])
     packet['rubric_definition']['definition'] = definition + ''.join(
-        text for paragraph in PARAGRAPHS for version, text in paragraph.versions if version in selected)
+        text for paragraph in list_prompt_paragraphs() for version, text in paragraph.versions if version in selected)

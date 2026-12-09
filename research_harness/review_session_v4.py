@@ -142,20 +142,30 @@ def project_session_turn(inventory, observation):
         deliveries.append(dict(unit=unit['handle'], part=row['part'], start=row['start'], end=row['end'],
             sha256=hashlib.sha256(row['text'].encode('utf-8')).hexdigest(),
             **{key: row[key] for key in ('request_id', 'request_complete') if key in row}))
+    from .review_prompt_paragraphs import uses_normalized_quotes
+    normalized = uses_normalized_quotes(observation.get('assignment'))
     excerpts = []
     for index, value in enumerate(output['excerpts'], 1):
         unit = units[value['unit']]['handle']
         entry = dict(handle='e%d_%d' % (number, index), unit=unit, start=None, end=None,
             sha256=hashlib.sha256(value['text'].encode('utf-8')).hexdigest(), text=value['text'],
             purpose=value['purpose'], targets=copy.deepcopy(value['targets']), status='unmatched')
-        for row in observation['deliveries']:
+        if normalized:
+            from .review_excerpts import find_delivered_excerpt
+            from .review_text_matching import NORMALIZED_QUOTES_CONTRACT
+            match = find_delivered_excerpt([dict(unit=row['unit'], start=row['start'], content=row['text'])
+                                           for row in observation['deliveries']], unit, value['text'],
+                                           contract=NORMALIZED_QUOTES_CONTRACT)
+            if match is not None:
+                entry.update(match, status='verified', sha256=hashlib.sha256(match['text'].encode('utf-8')).hexdigest())
+        for row in (() if normalized else observation['deliveries']):
             offset = row['text'].find(value['text']) if row['unit'] == unit else -1
             if offset >= 0:
                 entry.update(start=row['start'] + offset, end=row['start'] + offset + len(value['text']),
                              status='verified')
                 break
         excerpts.append(entry)
-    return dict(turn=dict(number=number, assignment_id=observation['assignment_id'],
+    result = dict(turn=dict(number=number, assignment_id=observation['assignment_id'],
                          attempt_id=observation['attempt_id'], kind=output['stage']),
         deliveries=deliveries, notes=dict(turn=number, text=output['notes']), excerpts=excerpts,
         requests=[dict(copy.deepcopy(row), turn=number,
@@ -167,6 +177,9 @@ def project_session_turn(inventory, observation):
         list_pages=copy.deepcopy(observation.get('list_pages', [])),
         passage_characters=sum(row['end'] - row['start'] for row in observation['deliveries']
                                if row.get('request_kind') == 'passage'))
+    if observation.get('request_statuses'):
+        result['request_statuses'] = copy.deepcopy(observation['request_statuses'])
+    return result
 
 
 def build_session_state(inventory, turns, route, plan, *, initial_state=None):
@@ -222,6 +235,11 @@ def build_session_state(inventory, turns, route, plan, *, initial_state=None):
                     for row in targets:
                         row['used'] += charge
             state['excerpts'].append(entry)
+        misses = [dict(unit=pending[row['request_id']]['unit'], anchor=pending[row['request_id']]['anchor'])
+                  for row in projected.get('request_statuses', [])
+                  if row['status'] == 'not_found' and row['request_id'] in pending]
+        review_excerpts.record_passage_misses(state, misses,
+            progressed=projected['passage_characters'] > 0)
         for identifier in projected['settled_requests']:
             request = pending.pop(identifier)
             request['status'] = 'settled'
@@ -229,7 +247,8 @@ def build_session_state(inventory, turns, route, plan, *, initial_state=None):
         for identifier in projected['completed_requests']:
             request = pending.pop(identifier, None)
             if request is not None:
-                request['status'] = 'delivered'
+                status = next((row for row in projected.get('request_statuses', []) if row['request_id'] == identifier), None)
+                request['status'] = status['status'] if status is not None else 'delivered'
         for request in projected['requests']:
             if plan['allocation'].get('session_source_rows') and any(
                     row['id'] == request['id'] and row['status'] != 'over_allowance' for row in state['requests']):
@@ -648,7 +667,7 @@ def _select_repair_suffix(logical):
     return repair.EXHAUSTION_PROMPT_V1 if 'exhaustion' in binding else repair.PROMPT
 
 
-def matches_turn_prompt(assignment, packet=None, logical=None):
+def matches_turn_prompt(assignment, packet=None, logical=None, *, capacity_plan=None):
     """Rebuild the recorded prompt of a v4 turn from its parameters and compare it whole (rule V2). logical, the
     logical packet of the chain, is given where a caller authenticates the turn: the paragraphs that the turn
     recorded, beside a refusal paragraph, are then exactly those that the logical packet selects."""
@@ -681,16 +700,28 @@ def matches_turn_prompt(assignment, packet=None, logical=None):
         return False
     if expected != assignment['prompt']:
         return False
+    refusals = selection.ALL_REFUSAL_PARAGRAPH_VERSIONS
+    if packet is not None:
+        notice = packet.get('output_refusal')
+        actual = [version for version in recorded.get(selection.PARAMETER, []) if version in refusals]
+        try:
+            wanted = ([selection.refusal_paragraph_version(notice)]
+                      + ([selection.GAP_NOTICE_VERSION] if 'quotation_path' in notice.get('guidance', {}) else [])
+                      if notice is not None else [])
+        except ResearchError:
+            return False
+        if set(actual) != set(wanted) or len(actual) != len(wanted):
+            return False
     if logical is None:
         return True
     if refresh != ('problem_refresh' in logical):
         return False
-    refusals = set(selection.REFUSAL_PARAGRAPH_VERSIONS.values())
     own = dict(recorded, **{selection.PARAMETER: [version for version in recorded.get(selection.PARAMETER, [])
                                                   if version not in refusals]})
     if not own[selection.PARAMETER]:
         del own[selection.PARAMETER]
-    return own == selection.select_prompt_parameters(assignment['role'], logical, session_rules=PROTOCOL)
+    return own == selection.select_prompt_parameters(assignment['role'], logical, session_rules=PROTOCOL,
+        capacity_plan=capacity_plan, turn_kind=kind)
 
 
 def _describe_logical_fields(packet):
@@ -742,9 +773,12 @@ def check_v4_admission(records, artifacts, route, role, packet):
     moved = {kind: set() for kind in ('request', 'final')}
     profile = capacity.read_output_profile(records, route)
     outer_identity = capacity.measure_capacity_value(route, _build_session_identity(packet))
-    reserve = (FRAME_ENVELOPE_CHARACTERS - OUTER_IDENTITY_CHARACTERS
+    from .review_prompt_paragraphs import NORMALIZED_QUOTES_CONTRACT, NORMALIZED_QUOTES_PROMPT
+    reserve = (capacity.measure_capacity_value(route, NORMALIZED_QUOTES_PROMPT)
+               - capacity.measure_capacity_value(route, '') + FRAME_ENVELOPE_CHARACTERS - OUTER_IDENTITY_CHARACTERS
                + max(OUTER_IDENTITY_CHARACTERS, outer_identity) + measure_base_prompt(role, packet))
     from .review_prompt_paragraphs import SLATE_DELIVERY_KEY
+    from . import review_prompt_paragraphs as paragraphs
     cited = {(work['version_id'], work['depth']) for work in packet.get(SLATE_DELIVERY_KEY, {}).get('cited_works', [])}
     try:
         while True:
@@ -752,6 +786,8 @@ def check_v4_admission(records, artifacts, route, role, packet):
             # Reserve the base prompt, turn text, binding, delivery descriptors and bounded source rows.
             for fields in frames.values():
                 fields[classes.FRAME_DESCRIPTOR_FIELD] += reserve
+            frames['final'][classes.FRAME_DESCRIPTOR_FIELD] += capacity.measure_capacity_value(
+                route, paragraphs.SESSION_CLOSING_NOTES_PROMPT) - capacity.measure_capacity_value(route, '')
             declarations = {}
             for kind in frames:
                 for row in classes.list_frame_units(route, role, logical, frames[kind]):
@@ -786,6 +822,8 @@ def check_v4_admission(records, artifacts, route, role, packet):
             raise
         return dict(state='stop', protocol=PROTOCOL, reason='below_floor', code=error.code, details=error.details)
     plan['allocation']['session_source_rows'] = True
+    plan['prompt_contracts'] = dict(protocol=paragraphs.PROMPT_CONTRACTS_PROTOCOL,
+                                   paragraph_versions=sorted([paragraphs.SESSION_CLOSING_NOTES_VERSION, NORMALIZED_QUOTES_CONTRACT]))
     plan['allocation']['session_passage_characters'] = review_excerpts.SESSION_PASSAGE_CHARACTERS
     members['capacity_plan'] = dict(protocol=capacity.CAPACITY_PLAN_PROTOCOL, digest=digest(plan),
         artifact=overlay.put(serialize_record(plan), 'application/json'))
@@ -839,7 +877,8 @@ def require_session_capacity(records, artifacts, value, logical, admission, *, p
 def _require_session_members(value, *keys):
     from .errors import ResearchError
     if not isinstance(value, dict) or any(value.get(key) is None for key in keys):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'missing_member'})
 
 
 def _require_bound_references(value, *keys):
@@ -853,7 +892,8 @@ def _require_bound_assignment(assignment):
     _require_session_members(assignment, 'id', 'recorded_revision', 'route_id', 'role', 'reviewer_id', 'author_id',
                              'context', 'prompt', 'session_chain', 'capacity_plan', 'capacity_plan_kind')
     if 'dossier_id' not in assignment or not isinstance(assignment['context'], dict):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'invalid_assignment_shape'})
     _require_bound_references(assignment, 'packet')
     _require_session_members(assignment['capacity_plan'], 'protocol', 'digest')
     _require_bound_references(assignment['capacity_plan'], 'artifact')
@@ -931,6 +971,8 @@ def _pack_session_deliveries(artifacts, route, inventory, state, plan, allowance
 
     def build_status_pair(request, status):
         row = dict(kind='request_status', request_id=request['id'], status=status, request_complete=True)
+        if status == 'not_found':
+            row['reason'] = 'anchor_not_found'
         entry = dict(artifact=describe_artifact(b'{}', 'application/json'), content='{}', encoding='utf-8')
         return dict(row=row, evidence=entry)
 
@@ -965,6 +1007,8 @@ def _pack_session_deliveries(artifacts, route, inventory, state, plan, allowance
                 high = length - 1
         return pair, charge
 
+    from .openness_reading_v7 import _find_anchor, _plan_uses_normalized_quotes
+    normalized = _plan_uses_normalized_quotes(plan)
     passage_left = max(0, state['allowances']['passages']['characters'] - state['allowances']['passages']['used'])
     candidates = [(unit, start, unit['characters'], None) for unit, start in _list_remaining_units(inventory, state)]
     for request in state['pending_requests']:
@@ -998,6 +1042,16 @@ def _pack_session_deliveries(artifacts, route, inventory, state, plan, allowance
             from .openness_final_pages import resolve_entry_request
             entry = resolve_entry_request(state, artifacts, request)
             requested = [entry] if entry is not None else []
+        if normalized and request['kind'] == 'passage' and requested and request.get('anchor') is not None:
+            source = artifacts.read(requested[0]['artifact']).decode('utf-8')
+            if not source or _find_anchor(source, request.get('anchor'), True) is None:
+                pair = build_status_pair(request, 'not_found')
+                charge = capacity.measure_capacity_value(route, pair)
+                if occupied + charge <= allowance:
+                    rows.append(pair['row'])
+                    evidence.append(pair['evidence'])
+                    occupied += charge
+                continue
         unavailable = not requested or (request['kind'] == 'passage' and requested[0]['characters'] == 0)
         if unavailable or (request['kind'] != 'passage' and all(
                 _find_covered_end(state, unit['handle']) >= unit['characters'] for unit in requested)):
@@ -1013,7 +1067,8 @@ def _pack_session_deliveries(artifacts, route, inventory, state, plan, allowance
             end = unit['characters']
             if request['kind'] == 'passage':
                 text = artifacts.read(unit['artifact']).decode('utf-8')
-                begin = text.find(request['anchor']) if request.get('anchor') else 0
+                begin = (_find_anchor(text, request.get('anchor'), True) if normalized else
+                         text.find(request['anchor']) if request.get('anchor') else 0)
                 start = begin + sum(row['end'] - row['start'] for row in state['deliveries']
                                     if row.get('request_id') == request['id'])
                 end = min(len(text), begin + request['characters'], start + passage_left)
@@ -1138,6 +1193,22 @@ def measure_passage_room(state, now):
 
 
 def validate_request_output(artifacts, assignment, packet, output):
+    return _validate_request_output(artifacts, assignment, packet, output)
+
+
+def collect_size_failures(records, artifacts, assignment, packet, output):
+    from .review_handles import expand_handles
+    output = expand_handles(packet, output, artifacts=artifacts, assignment=assignment, raw=True)
+    failures = []
+    _require_turn(isinstance(output, dict) and output.get('stage') == 'request', path='/stage')
+    if find_session_kind(packet) == 'request':
+        _validate_request_output(artifacts, assignment, packet, output, size_failures=failures)
+    else:
+        _validate_final_turn_output(records, artifacts, assignment, packet, output, size_failures=failures)
+    return failures
+
+
+def _validate_request_output(artifacts, assignment, packet, output, *, size_failures=None):
     from contextlib import contextmanager
     from .errors import ResearchError, describe_error_at
     from .operations import describe_json_type, fields, text
@@ -1172,7 +1243,11 @@ def validate_request_output(artifacts, assignment, packet, output):
         text(output['notes'], 'Session notes')
     notes_cost = capacity.measure_capacity_value(route, output['notes']) - capacity.measure_capacity_value(route, '')
     bound = binding['allowances']['notes']
-    _require_turn(notes_cost <= bound, path='/notes', notes_cost=notes_cost, bound=bound)
+    if size_failures is None:
+        _require_turn(notes_cost <= bound, path='/notes', notes_cost=notes_cost, bound=bound)
+    else:
+        from .review_size_correction import collect_size_failure
+        collect_size_failure(size_failures, route, output['notes'], path='/notes', maximum_cost=bound)
     for member in ('excerpts', 'requests', 'settled_requests'):
         _require_turn(isinstance(output[member], list), path='/' + member, expected_type='array',
                       received_type=describe_json_type(output[member]))
@@ -1191,8 +1266,12 @@ def validate_request_output(artifacts, assignment, packet, output):
             _require_turn(isinstance(value, str), path=path + '/' + member, expected_type='string',
                           received_type=describe_json_type(value))
             bounds = dict(minimum_characters=minimum) if minimum else {}
-            _require_turn(minimum <= len(value) <= maximum, path=path + '/' + member,
-                          characters=len(value), maximum_characters=maximum, **bounds)
+            if size_failures is not None and member == 'purpose':
+                collect_size_failure(size_failures, route, value, path=path + '/' + member,
+                                     maximum_characters=PURPOSE_CHARACTERS)
+            else:
+                _require_turn(minimum <= len(value) <= maximum, path=path + '/' + member,
+                              characters=len(value), maximum_characters=maximum, **bounds)
         named = row['targets']
         _require_turn(isinstance(named, list), path=path + '/targets', expected_type='array',
                       received_type=describe_json_type(named))
@@ -1203,9 +1282,24 @@ def validate_request_output(artifacts, assignment, packet, output):
                           path='%s/targets/%d' % (path, target_index), target=target)
             seen_targets.add(target)
         # Offsets and span digests are projected from this turn's exact bytes.
-        delivered = (entry['content'] for delivery, entry in zip(now, packet['evidence'])
-                     if delivery.get('unit') == unit)
-        _require_turn(any(row['text'] in content for content in delivered), path=path + '/text', unit=unit)
+        from .review_prompt_paragraphs import uses_normalized_quotes
+        delivered = [dict(unit=delivery['unit'], start=delivery.get('start', 0), content=entry['content'])
+                     for delivery, entry in zip(now, packet['evidence']) if delivery.get('unit') == unit]
+        details = dict(unit=unit)
+        if uses_normalized_quotes(assignment):
+            from .review_excerpts import find_delivered_excerpt, describe_delivered_excerpt_mismatch
+            from .review_text_matching import NORMALIZED_QUOTES_CONTRACT, EXCERPT_MISMATCH_MESSAGE
+            matched = find_delivered_excerpt(delivered, unit, row['text'], contract=NORMALIZED_QUOTES_CONTRACT) is not None
+            if not matched:
+                details.update(describe_delivered_excerpt_mismatch(delivered, unit, row['text'],
+                                                                  contract=NORMALIZED_QUOTES_CONTRACT))
+                from .review_refusal import contract_check
+                with contract_check('review.session_turn'):
+                    raise ResearchError('invalid_review_session_turn',
+                        EXCERPT_MISMATCH_MESSAGE.format(path=path + '/text', **details), dict(path=path + '/text', **details))
+        else:
+            matched = any(row['text'] in entry['content'] for entry in delivered)
+        _require_turn(matched, path=path + '/text', **details)
 
     pending = {row['id'] for row in state['pending_requests']}
     settled = set()
@@ -1237,6 +1331,11 @@ def validate_request_output(artifacts, assignment, packet, output):
         'inventory_page': ('page',),
         'list_page': ('list', 'after'),
     }
+    missing_ids = {row['request_id'] for row in now if row.get('status') == 'not_found'}
+    anchor_misses = list(state.get('passage_misses', [])) + [row for row in state['pending_requests']
+                                                         if row['id'] in missing_ids]
+    miss_turns = review_excerpts.count_passage_miss_turns(state, missing_ids,
+        progressed=any(row.get('request_kind') == 'passage' and row['characters'] > 0 for row in now))
     seen = set()
     for index, row in enumerate(output['requests']):
         path = '/requests/%d' % index
@@ -1291,7 +1390,41 @@ def validate_request_output(artifacts, assignment, packet, output):
                     _require_turn(0 < len(anchor) <= 600, path=path + '/anchor', characters=len(anchor),
                                   minimum_characters=1, maximum_characters=600)
                     body = artifacts.read(units[unit]['artifact']).decode('utf-8')
-                    _require_turn(anchor in body, path=path + '/anchor', unit=unit, predicate='occurs_in_unit')
+                    from .review_prompt_paragraphs import uses_normalized_quotes
+                    if not uses_normalized_quotes(assignment):
+                        _require_turn(anchor in body, path=path + '/anchor', unit=unit, predicate='occurs_in_unit')
+                    else:
+                        from .openness_reading_v7 import _find_anchor
+                        if _find_anchor(body, anchor, True) is None:
+                            from .review_refusal import contract_check
+                            from .review_text_matching import (
+                                CONSECUTIVE_ANCHOR_MISS_ERR_MSG,
+                                NORMALIZED_QUOTES_CONTRACT,
+                                REPEATED_ANCHOR_MISS_ERR_MSG,
+                                passage_miss_seen,
+                            )
+                            if passage_miss_seen(anchor_misses, row, contract=NORMALIZED_QUOTES_CONTRACT):
+                                details = dict(
+                                    path=path + '/anchor',
+                                    unit=unit,
+                                    reason='repeated_anchor_not_found',
+                                    recovery='Request an anchor that occurs in that unit or request a different unit.',
+                                )
+                                with contract_check('review.session_turn'):
+                                    raise ResearchError('invalid_review_session_turn',
+                                                        REPEATED_ANCHOR_MISS_ERR_MSG.format(**details), details)
+                            if miss_turns >= review_excerpts.PASSAGE_MISS_TURN_LIMIT:
+                                details = dict(
+                                    path=path + '/anchor',
+                                    unit=unit,
+                                    reason='consecutive_anchor_not_found',
+                                    consecutive_passage_misses=miss_turns,
+                                    limit=review_excerpts.PASSAGE_MISS_TURN_LIMIT,
+                                    recovery='Deliver a matching passage to reset consecutive_passage_misses to 0.',
+                                )
+                                with contract_check('review.session_turn'):
+                                    raise ResearchError('invalid_review_session_turn',
+                                                        CONSECUTIVE_ANCHOR_MISS_ERR_MSG.format(**details), details)
         elif kind == 'inventory_page':
             size = bar_sources.PAGE_SIZE
             maximum = max(0, (len(inventory['units']) - 1) // size)
@@ -1326,8 +1459,10 @@ def _project_completed_turn(artifacts, assignment, packet, attempt, output):
             binding['capacity']['material_allowance'] - measure_final_material(route, dict(binding, notes=output['notes']))))
     deliveries = [dict(row, text=entry['content']) for row, entry in zip(rows, packet['evidence']) if 'unit' in row]
     observation = dict(number=binding['turn'], assignment_id=assignment['id'], attempt_id=attempt['id'],
-        deliveries=deliveries, output=output, delivery_only=delivery_only,
+        deliveries=deliveries, output=output, delivery_only=delivery_only, assignment=assignment,
         excerpt_allowance=(binding.get('excerpt_room', binding['allowances']['excerpts'])),
+        request_statuses=[copy.deepcopy(row) for row in rows
+                          if row['kind'] == 'request_status' and row['status'] == 'not_found'],
         list_pages=[{key: row['page'][key] for key in ('list', 'after', 'next')}
                     for row in rows if row['kind'] == 'list_page' and 'list' in row['page']])
     # Inventory/list requests have no text unit but settle at the same projection boundary.
@@ -1533,7 +1668,8 @@ def prepare_session_assignment(records, artifacts, value, route, revision, *, lo
                                       inventory, state, plan, limits, kind, notice=notice)
     from .review_prompt_paragraphs import select_prompt_parameters
     prompt = build_turn_prompt(value['role'], find_session_form(packet), read_session_binding(packet)['capacity'],
-        orchestration=find_base_orchestration(value), paragraphs=select_prompt_parameters(value['role'], logical, session_rules=PROTOCOL),
+        orchestration=find_base_orchestration(value), paragraphs=select_prompt_parameters(value['role'], logical,
+            session_rules=PROTOCOL, capacity_plan=plan, turn_kind=find_session_form(packet)),
         common_version=protocol.find_common_prompt_version(parent['prompt']) if parent else None,
         repair_suffix=_select_repair_suffix(logical), refresh='problem_refresh' in logical)
     for entry in packet['evidence']:
@@ -1573,7 +1709,8 @@ def rebuild_session_state(records, artifacts, assignment, inventory, plan, route
     packet = protocol._read_json(artifacts, assignment['packet'])
     attempt, output = protocol.read_assignment_output(records, artifacts, assignment['id'])
     if attempt is None or not protocol.authenticate_attempt(records, artifacts, assignment, attempt):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'attempt_unauthenticated'})
     require_final_capacity(records, artifacts, assignment, attempt)
     _, _, state = read_bound_session(artifacts, assignment)
     observation = _project_completed_turn(artifacts, assignment, packet, attempt, output)
@@ -1620,23 +1757,27 @@ def _authenticate_session_binding(records, artifacts, assignment, packet):
             or assignment['capacity_plan'] != root['capacity_plan']
             or any(assignment[key] != root[key] for key in
                    ('role', 'reviewer_id', 'author_id', 'route_id', 'dossier_id'))):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'chain_binding_differs'})
     parent_id = assignment.get('history_assignment_id')
     parent = assignments.get(parent_id)
     if parent_id is not None:
         _require_bound_assignment(parent)
     if parent is not None and parent['recorded_revision'] >= assignment['recorded_revision']:
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'parent_revision_invalid'})
     before = (rebuild_session_state(records, artifacts, parent, inventory, plan, route) if parent_id else
               build_initial_session_state(records, artifacts, root, inventory, plan, route, logical))
     if (state != before or binding.get('plan_digest') != digest(plan)
             or binding.get('inventory_digest') != digest(inventory) or binding.get('state_digest') != digest(state)
             or binding.get('chain') != chain['first_assignment_id'] or binding.get('turn') != chain['turn']):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'state_binding_differs'})
     kind = find_session_kind(packet)
     # The stored kind chooses which observations size later turns (derive_session_task_limits).
     if assignment['capacity_plan_kind'] != dict(request='request', final='final', combine='final').get(kind):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'capacity_kind_differs'})
     if chain.get('final_page_plan'):
         return authenticate_final_binding(records, artifacts, assignment, packet)
     replacement = assignment.get('capacity_replacement_of')
@@ -1651,7 +1792,8 @@ def _authenticate_session_binding(records, artifacts, assignment, packet):
     expected_kind = (find_session_kind(protocol._read_json(artifacts, prior['packet'])) if same_position else
                      'request' if prior is None or _list_remaining_units(inventory, state) or state['pending_requests'] else 'final')
     if chain['turn'] != expected_turn or kind != expected_kind or protocol.read_history(artifacts, assignment) != []:
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'turn_binding_differs'})
     # Only observations preceding this assignment choose its allowance.
     if prior is not None:
         limits = derive_session_task_limits(records, artifacts, prior, kind,
@@ -1661,7 +1803,8 @@ def _authenticate_session_binding(records, artifacts, assignment, packet):
     if refusal and not replacement:
         notice = packet.get('output_refusal')
         if not isinstance(notice, dict) or not notice:
-            raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+            raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'refusal_notice_missing'})
         previous = protocol._read_json(artifacts, prior['packet'])
         limits = _derive_refusal_limits(plan, kind, previous, notice, route)
     if replacement and kind == 'request' and packet.get('output_refusal'):
@@ -1674,8 +1817,9 @@ def _authenticate_session_binding(records, artifacts, assignment, packet):
                                      frozen['session_final']['capacity']['answer_bound'] // 2)
     expected = build_session_packet(artifacts, route, logical, chain['first_assignment_id'], chain['turn'],
                                     inventory, state, plan, limits, kind, notice=packet.get('output_refusal'))
-    if expected != packet or not matches_turn_prompt(assignment, packet, logical):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+    if expected != packet or not matches_turn_prompt(assignment, packet, logical, capacity_plan=plan):
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'packet_or_prompt_differs'})
     return True
 
 
@@ -1789,10 +1933,11 @@ def prepare_refusal_assignment(records, artifacts, value, revision, prior, froze
         else:
             packet = build_session_packet(artifacts, route, logical, chain['first_assignment_id'], chain['turn'],
                                        inventory, state, plan, limits, kind, notice=notice)
-        chosen = paragraphs.select_prompt_parameters(prior['role'], logical, session_rules=PROTOCOL)
+        chosen = paragraphs.select_prompt_parameters(prior['role'], logical, session_rules=PROTOCOL,
+            capacity_plan=plan, turn_kind=find_session_form(packet))
         # The refusal paragraph follows the selected paragraphs in their registered order.
         chosen[paragraphs.PARAMETER] = (chosen.get(paragraphs.PARAMETER, [])
-                                        + [paragraphs.REFUSAL_PARAGRAPH_VERSIONS[notice['form']]])
+                                        + [paragraphs.refusal_paragraph_version(notice)])
         prompt = build_turn_prompt(prior['role'], find_session_form(packet), read_session_binding(packet)['capacity'],
                                     orchestration=find_base_orchestration(prior), paragraphs=chosen,
                                     common_version=protocol.find_common_prompt_version(prior['prompt']),
@@ -2193,6 +2338,12 @@ def measure_final_material(route, binding):
 
 def validate_final_turn_output(records, artifacts, assignment, packet, output, *, expanded=False, attempt=None):
     """Validate a written or explicitly expanded answer before cross-page validation."""
+    return _validate_final_turn_output(records, artifacts, assignment, packet, output,
+                                       expanded=expanded, attempt=attempt)
+
+
+def _validate_final_turn_output(records, artifacts, assignment, packet, output, *, expanded=False, attempt=None,
+                                size_failures=None):
     if not expanded:
         from .review_handles import expand_handles
         output = expand_handles(packet, output, artifacts=artifacts, assignment=assignment, raw=True)
@@ -2212,7 +2363,10 @@ def validate_final_turn_output(records, artifacts, assignment, packet, output, *
             # The rule of the turn comes before the form of an excerpt: a page and a closing turn take none.
             if isinstance(output.get('excerpts'), list):
                 _require_turn(not output['excerpts'], path='/excerpts', items=len(output['excerpts']), bound=0)
-            validate_request_output(artifacts, assignment, adapted, output)
+            if size_failures is None:
+                validate_request_output(artifacts, assignment, adapted, output)
+            else:
+                _validate_request_output(artifacts, assignment, adapted, output, size_failures=size_failures)
     else:
         _, _, state = read_bound_session(artifacts, assignment)
         completed = {row['request_id'] for row in binding.get('plan', {}).get('now', [])
@@ -2274,7 +2428,8 @@ def read_composite_currency(records, artifacts, assignment):
     currency = dict(packet_digest=digest(logical), inventory_digest=digest(inventory))
     if (currency != page_plan.get('currency') or read_session_binding(protocol._read_json(
             artifacts, assignment['packet'])).get('page_plan_digest') != digest(page_plan)):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'page_plan_currency_differs'})
     return currency
 
 
@@ -2335,15 +2490,18 @@ def authenticate_final_binding(records, artifacts, assignment, packet):
     if assignment.get('context', {}).get('output_refusal') and not assignment.get('capacity_replacement_of'):
         notice = packet.get('output_refusal')
         if not isinstance(notice, dict) or not notice:
-            raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+            raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'refusal_notice_missing'})
         expected = copy.deepcopy(frozen)
         expected.pop('output_refusal', None)
         from .review_refusal_notice import attach_refusal_notice
         expected = attach_refusal_notice(expected, notice)
         if (expected != packet or assignment['session_chain'] != prior['session_chain']
                 or not matches_turn_prompt(assignment, packet,
-                                           protocol._read_json(artifacts, assignment['session_chain']['logical']))):
-            raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+                    protocol._read_json(artifacts, assignment['session_chain']['logical']),
+                    capacity_plan=capacity.read_chain_capacity_plan(artifacts, assignment))):
+            raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'replacement_binding_differs'})
         return True
     value = {key: copy.deepcopy(assignment[key]) for key in
              ('id', 'route_id', 'dossier_id', 'role', 'reviewer_id', 'author_id', 'context')}
@@ -2357,7 +2515,8 @@ def authenticate_final_binding(records, artifacts, assignment, packet):
         replay_state=json.loads(artifacts.read(assignment['session_chain']['state'])),
         notice=frozen.get('output_refusal') if assignment.get('capacity_replacement_of') else None)
     if rebuilt is None or any(rebuilt[key] != assignment[key] for key in ('packet', 'session_chain', 'prompt')):
-        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE)
+        raise ResearchError('review_invocation_unverified', TURN_BINDING_MESSAGE,
+                            {'cause': 'rebuilt_assignment_differs'})
     return True
 
 

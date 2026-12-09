@@ -17,6 +17,7 @@ from test_openness_reading_v7_turns import MemoryArtifacts, build_inventory, bui
 from v7_capacity_fixtures import build_route
 
 MEMBER_VERSIONS = ['exactory-openness-notes-cost-v1', 'exactory-openness-list-rows-v1']
+READING_VERSIONS = MEMBER_VERSIONS + ['exactory-review-normalized-quotes-v1']
 
 
 class MemberCase(unittest.TestCase):
@@ -187,8 +188,10 @@ class PromptAndFrameTests(MemberCase):
     def test_a_turn_with_the_members_carries_their_two_paragraphs(self):
         for packet in (self.packet, self.build(kind='final')):
             prompt = self.render(packet)
-            self.assertEqual(prompt['parameters'].get(paragraphs.PARAMETER), MEMBER_VERSIONS)
-            self.assertTrue(prompt['text'].endswith(paragraphs.NOTES_COST_PROMPT + paragraphs.LIST_ROWS_PROMPT))
+            expected = READING_VERSIONS + ([paragraphs.GAP_BASIS_VERSION] if 'finding_index' in packet else [])
+            self.assertEqual(prompt['parameters'].get(paragraphs.PARAMETER), expected)
+            self.assertIn(paragraphs.NOTES_COST_PROMPT + paragraphs.LIST_ROWS_PROMPT, prompt['text'])
+            self.assertIn(paragraphs.NORMALIZED_QUOTES_PROMPT, prompt['text'])
             self.assertTrue(v7.matches_turn_prompt(dict(role='native_math', prompt=prompt), packet))
             bare = protocol.canonical_prompt('native_math', reading_stage=reading.find_stage(packet),
                 reading_protocol=v7.PROTOCOL, capacity=packet.get('reading_turn', packet.get('reading_final'))['capacity'])
@@ -227,6 +230,7 @@ class PromptAndFrameTests(MemberCase):
 
     def test_a_chain_whose_plan_reserves_no_member_keeps_its_packet_and_its_prompt(self):
         stored = copy.deepcopy(self.plan)
+        stored.pop('prompt_contracts', None)
         for kind in ('reading', 'final'):
             for field in ('notes_cost', 'lists'):
                 stored['frame'][kind]['fields'].pop(field, None)
@@ -306,7 +310,8 @@ class PagedMembersTests(MemberCase):
         binding = self.assert_members(packet)
         self.assertEqual(binding['notes_cost']['used'], 0)
         self.assertEqual(binding['lists'], [dict(list='allowances', rows=9, after=None)])
-        self.assertEqual(self.render(packet)['parameters'].get(paragraphs.PARAMETER), MEMBER_VERSIONS)
+        self.assertEqual(self.render(packet)['parameters'].get(paragraphs.PARAMETER),
+                         READING_VERSIONS + [paragraphs.GAP_BASIS_VERSION])
         bound = self.plan['allocation']['notes']
         self.assertEqual(binding['allowances']['notes'], bound)
         request = dict(id='ask', kind='list_page', list='allowances', after=None)
@@ -344,6 +349,7 @@ class PagedMembersTests(MemberCase):
 
     def test_an_earlier_paged_plan_keeps_its_page_combine_and_closing_forms(self):
         stored = copy.deepcopy(self.plan)
+        stored.pop('prompt_contracts', None)
         for field in ('notes_cost', 'lists'):
             stored['frame']['final']['fields'].pop(field, None)
         for kind in ('combine', 'page', 'closing'):
@@ -369,7 +375,7 @@ class MathMembersTests(MemberCase):
     def test_math_v2_reading_uses_the_same_members_and_paragraphs(self):
         self.assertEqual(reading.find_protocol(self.packet), reading.MATH_PROTOCOL_V2)
         self.assert_members(self.packet)
-        self.assertEqual(self.render(self.packet)['parameters'].get(paragraphs.PARAMETER), MEMBER_VERSIONS)
+        self.assertEqual(self.render(self.packet)['parameters'].get(paragraphs.PARAMETER), READING_VERSIONS)
 
 
 if __name__ == '__main__':

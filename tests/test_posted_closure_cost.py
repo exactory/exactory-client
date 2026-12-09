@@ -17,12 +17,6 @@ from research_harness.evaluation import Evaluation
 from research_harness.review_state_evaluation import runtime_scope
 
 
-CLOSURE_FIELDS = (
-    'id', 'role', 'dossier_id', 'context', 'staged_review', 'slot_id',
-    'history_assignment_id', 'recorded_revision',
-)
-
-
 class WeakRecords(dict):
     pass
 
@@ -41,19 +35,19 @@ class PostedClosureCostTests(unittest.TestCase):
         self.assignment = self.case.assign(
             'openness-head', reference, prior=root['id'])
         self.case.post(legacy=True)
+        # Assignment receipts also carry transient forecasts. Cache reuse compares retained bytes.
+        self.assignment = self.case.store.snapshot()['records']['review_assignment'][self.assignment['id']]
 
     @contextmanager
     def count_walks(self):
-        original = problem_delivery.find_review_closure_root
+        original = problem_delivery._read_review_closure
         walks = []
 
-        def walk(records, assignment):
-            binding = {name: assignment[name] for name in CLOSURE_FIELDS
-                       if name in assignment}
-            walks.append((records, json.dumps(binding, sort_keys=True)))
-            return original(records, assignment)
+        def walk(records, assignment, artifacts):
+            walks.append((records, json.dumps(assignment, sort_keys=True)))
+            return original(records, assignment, artifacts)
 
-        with patch.object(problem_delivery, 'find_review_closure_root',
+        with patch.object(problem_delivery, '_read_review_closure',
                           side_effect=walk):
             yield walks
 
@@ -75,7 +69,7 @@ class PostedClosureCostTests(unittest.TestCase):
         root = dict(id='candidate', role='bar', dossier_id=None, context={},
                     subject=dict(kind='problem', statement_id=None),
                     recorded_revision=3)
-        earlier = dict(root, id='earlier', recorded_revision=1)
+        earlier = dict(root, id='earlier', slot_id='earlier', recorded_revision=1)
         return {
             'workspace': {'problem': {'orchestration': 'problem_creation'}},
             'review_assignment': {'candidate': root, 'earlier': earlier},
@@ -108,11 +102,15 @@ class PostedClosureCostTests(unittest.TestCase):
         self.assert_walks_once(second_walks)
 
     def test_same_assignment_in_distinct_record_views_resolves_distinct_roots(self):
-        first = self.build_unbound_records()
+        from research_harness.storage import _PostCreationSnapshot
+        first = _PostCreationSnapshot(self.build_unbound_records(), creation_revisions={
+            ('review_assignment', 'candidate'): 3, ('review_assignment', 'earlier'): 1,
+            ('problem_post', 'post'): 2}, revision=4)
         first['review_assignment']['candidate']['context'] = dict(
             prior_assignment_id='earlier')
         second = copy.deepcopy(first)
         second['review_assignment']['earlier']['recorded_revision'] = 4
+        second._creation_revisions['review_assignment', 'earlier'] = 4
         assignment = first['review_assignment']['candidate']
 
         def inspect(evaluation):
@@ -161,7 +159,7 @@ class PostedClosureCostTests(unittest.TestCase):
 
         self.run_status(inspect)
 
-    def test_unrelated_transport_history_does_not_repeat_a_closure_walk(self):
+    def test_changed_transport_history_recomputes_the_full_assignment_digest(self):
         def inspect(evaluation):
             records = self.build_unbound_records()
             assignment = records['review_assignment']['candidate']
@@ -172,7 +170,7 @@ class PostedClosureCostTests(unittest.TestCase):
                     records, assignment, evaluation))
                 self.assertIsNone(problem_delivery.find_review_post(
                     records, with_history, evaluation))
-            self.assertEqual(len(walks), 1)
+            self.assertEqual(len(walks), 2)
 
         self.run_status(inspect)
 
@@ -181,7 +179,7 @@ class PostedClosureCostTests(unittest.TestCase):
             with self.count_walks() as walks:
                 with self.assertRaises(ResearchError) as caught:
                     problem_delivery.require_unposted_review(
-                        evaluation.records, self.assignment, evaluation)
+                        evaluation.records.copy(), self.assignment, evaluation)
             self.assertEqual(caught.exception.code, 'problem_already_posted')
             self.assertEqual(caught.exception.details['closure_root_id'], 'openness-root')
             self.assertEqual(len(walks), 1)
@@ -230,7 +228,7 @@ class PostedClosureCostTests(unittest.TestCase):
 
         self.run_status(inspect)
 
-    def test_memo_retains_each_records_view_only_until_status_returns(self):
+    def test_arbitrary_mutable_mapping_is_not_retained_by_the_status_memo(self):
         references = []
 
         def inspect(evaluation):
@@ -240,7 +238,7 @@ class PostedClosureCostTests(unittest.TestCase):
                 records, records['review_assignment']['candidate'], evaluation))
             del records
             gc.collect()
-            self.assertIsNotNone(references[0]())
+            self.assertIsNone(references[0]())
 
         self.run_status(inspect)
         gc.collect()

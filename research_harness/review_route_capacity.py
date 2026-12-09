@@ -17,6 +17,7 @@ from . import review_transport as transport
 from .review_capacity_evidence import (DEFAULT_PROBE_INPUT_TOKENS as DEFAULT_INPUT_TOKENS,
                                        describe_capacity_key, has_capacity_key, read_capacity_priors)
 from .evidence import digest
+from .errors import ResearchError
 POLICY = 'exactory-route-capacity-policy-v1'
 VERIFICATION_CALLS_PER_OVER_LIMIT = 20
 VERIFICATION_POSITION_OVER_LIMIT = 1
@@ -202,7 +203,8 @@ def select_capacity_probe_size(records, route, request_tokens, *, artifacts=None
               if key is not None and 'capacity' in row and describe_capacity_key(records['review_route'][row['route_id']]) == describe_capacity_key(route)]
     last = max(probes, key=lambda row: row['recorded_revision'], default=None)
     if last is not None:
-        return request_tokens + route['configuration']['max_output_tokens'] if last.get('capacity_verified') else max(1, last['capacity']['input_tokens'] // 2)
+        reservation = describe_route_capacity(route, records=records, artifacts=artifacts)['input_tokens']['output_reservation_tokens']
+        return request_tokens + reservation if last.get('capacity_verified') else max(1, last['capacity']['input_tokens'] // 2)
     return describe_route_capacity(route, records=records, artifacts=artifacts)['capacity_evidence']['probe_input_tokens']
 
 
@@ -216,7 +218,8 @@ def describe_floor_probe_tokens(records, artifacts, route, floor):
     if floor.get('room') != text['value'] or limits['input_tokens']['source'] not in ('observed', 'default'):
         return None
     tokens = math.ceil(floor['minimum'] / (text['characters_per_token'] or 1))
-    return select_capacity_probe_size(records, route, tokens, artifacts=artifacts)
+    return describe_capacity_probe_offer(records, artifacts, route,
+        dict(tokens_upper=tokens, characters=floor.get('frame_maximum_characters', 0)))['input_tokens']
 
 
 def build_capacity_probe_request(route, prompt, packet, tokens):
@@ -257,19 +260,253 @@ def build_capacity_probe_request(route, prompt, packet, tokens):
                         dict(input_tokens=tokens, character_limit=limit))
 
 
-def scale_capacity_probe_size(records, artifacts, route, tokens):
-    """Keep the requested token target while correcting padding from an exact earlier send."""
+def _matching_capacity_probes(records, route):
     key = describe_capacity_key(route)
-    previous = max((row for row in records.get('review_route_probe', {}).values()
-                    if key is not None and row.get('capacity_verified') and (row.get('usage', {}).get('input_tokens') or 0) > 0
-                    and describe_capacity_key(records['review_route'][row['route_id']]) == key),
-                   key=lambda row: row['recorded_revision'], default=None)
-    if previous is None:
-        return tokens
-    request = json.loads(artifacts.read(previous['request']))
-    measured = measure_request(route, request)['tokens_upper']
-    actual = previous['usage']['input_tokens']
-    return (tokens * measured + actual - 1) // actual
+    return [row for row in records.get('review_route_probe', {}).values()
+            if key is not None and row.get('route_id') in records.get('review_route', {})
+            and describe_capacity_key(records['review_route'][row['route_id']]) == key
+            and (row.get('capacity_evidence') or {}).get('key', key) == key]
+
+
+def _probe_padding(route, request):
+    """Separate the stored padding form and frame measure without rebuilding history."""
+    from .review_excerpts import read_sent_packet
+    packet = read_sent_packet(request)
+    if not isinstance(packet, dict) or not isinstance(packet.get('evidence'), str):
+        return None
+    form = 'utf8' if any(ord(char) > 127 for char in packet['evidence']) else 'ascii'
+    empty = copy.deepcopy(packet)
+    empty['evidence'] = ''
+    frame = transport.request_body(route, request['instructions'], empty)
+    measure = measure_request(route, request)
+    empty_measure = measure_request(route, frame)
+    measured = measure['tokens_upper']
+    frame_measure = empty_measure['tokens_upper']
+    # A UTF-8 request uses the byte measure even when its empty frame is ASCII.
+    if measure['measure'] == 'bytes':
+        frame_measure = empty_measure['utf8_bytes']
+    return dict(form=form, measure=measured, frame=frame_measure, basis=measure['measure'])
+
+
+def _describe_probe_scaling(records, artifacts, route, request, tokens):
+    current = _probe_padding(route, request)
+    result = dict(measure_tokens=tokens, calibrated=False, padding_form=current['form'],
+                  calibration_id=None, frame_probe_id=None, margin_basis='initial_empirical_allowance')
+    if artifacts is None:
+        return result
+    probes = sorted(_matching_capacity_probes(records, route), key=lambda row: row['recorded_revision'], reverse=True)
+    frame = None
+    from .review_excerpts import read_sent_packet
+    for row in probes:
+        if ('capacity' in row or not row.get('capacity_evidence') or not row.get('request')
+                or type((row.get('usage') or {}).get('input_tokens')) is not int
+                or row['usage']['input_tokens'] <= 0):
+            continue
+        try:
+            frame_request = json.loads(artifacts.read(row['request']))
+            frame_packet = read_sent_packet(frame_request)
+            if (frame_request['instructions'] == request['instructions']
+                    and isinstance(frame_packet, dict)
+                    and set(frame_packet) == {'allowed_control', 'evidence_control', 'evidence'}
+                    and frame_packet['evidence'] == 'Both control strings are permitted primary evidence.'
+                    and all(isinstance(frame_packet[key], str) and len(frame_packet[key]) == 32
+                            for key in ('allowed_control', 'evidence_control'))):
+                frame = row
+                break
+        except (ResearchError, KeyError, TypeError, ValueError):
+            continue
+    for previous in probes:
+        actual = (previous.get('usage') or {}).get('input_tokens')
+        if not previous.get('capacity_verified') or type(actual) is not int or actual <= 0 or not previous.get('request'):
+            continue
+        try:
+            measured = _probe_padding(route, json.loads(artifacts.read(previous['request'])))
+        except (KeyError, TypeError, ValueError, ResearchError):
+            continue
+        if measured is None or any(measured[name] != current[name] for name in ('form', 'basis')):
+            continue
+        result['calibration_id'] = previous['id']
+        if frame is not None and actual > frame['usage']['input_tokens'] and measured['measure'] > measured['frame']:
+            estimate = frame['usage']['input_tokens']
+            result.update(measure_tokens=current['frame'] + math.ceil(
+                max(0, tokens - estimate) * (measured['measure'] - measured['frame']) / (actual - estimate)),
+                calibrated=True, frame_probe_id=frame['id'], frame_estimate_tokens=estimate,
+                margin_basis='same_key_same_form_with_frame_estimate')
+        else:
+            # Without a compatible frame observation this is a calibration hint.
+            result['measure_tokens'] = math.ceil(tokens * measured['measure'] / actual)
+        return result
+    return result
+
+
+def prepare_capacity_probe_request(records, artifacts, route, prompt, packet, target_tokens):
+    """Prepare the exact prospective send and report the limits of its calibration."""
+    request = build_capacity_probe_request(route, prompt, copy.deepcopy(packet), target_tokens)
+    sizing = _describe_probe_scaling(records, artifacts, route, request, target_tokens)
+    if sizing['measure_tokens'] != target_tokens:
+        scaled = build_capacity_probe_request(route, prompt, copy.deepcopy(packet), sizing['measure_tokens'])
+        scaled_padding, initial_padding = _probe_padding(route, scaled), _probe_padding(route, request)
+        if all(scaled_padding[name] == initial_padding[name] for name in ('form', 'basis')):
+            request = scaled
+        else:
+            sizing.update(measure_tokens=target_tokens, calibrated=False, calibration_id=None,
+                          frame_probe_id=None, margin_basis='padding_form_changed')
+    sizing['target_tokens'] = target_tokens
+    return request, sizing
+
+
+def scale_capacity_probe_size(records, artifacts, route, tokens):
+    """Use the same form-aware prospective preparation as planning and dispatch."""
+    from .review_protocol import build_probe_prompt
+    _, sizing = prepare_capacity_probe_request(records, artifacts, route, build_probe_prompt(route),
+        dict(allowed_control='a' * 32, evidence_control='b' * 32, evidence=''), tokens)
+    return sizing['measure_tokens']
+
+
+def _describe_probe_margin(probes, artifacts, route, form):
+    margin = 32 if route['adapter'] == 'claude_cli_v1' else 0
+    basis = dict(initial_tokens=margin, shortfall_probe_id=None, padding_form=form)
+    if route['adapter'] != 'claude_cli_v1' or artifacts is None:
+        return margin, basis
+    from .review_protocol import _read_json
+    for row in probes:
+        actual = (row.get('usage') or {}).get('input_tokens')
+        if not row.get('capacity_verified') or type(actual) is not int or not row.get('request'):
+            continue
+        previous = _probe_padding(route, _read_json(artifacts, row['request']))
+        if previous and previous['form'] == form:
+            shortfall = row['capacity']['input_tokens'] - actual
+            unit = 3 if form == 'utf8' else 1
+            if shortfall + unit > margin:
+                margin = shortfall + unit
+                basis = dict(initial_tokens=32, shortfall_probe_id=row['id'],
+                    observed_shortfall_tokens=shortfall, padding_unit_tokens=unit, padding_form=form)
+    return margin, basis
+
+
+def describe_capacity_probe_offer(records, artifacts, route, measure):
+    """Describe one buildable recovery or calibration, with no writes or sends."""
+    from .review_protocol import build_probe_prompt
+    from .evaluation import Evaluation
+    if artifacts is not None:
+        artifacts = Evaluation.of(records, artifacts)
+    limits = describe_route_capacity(route, records=records, artifacts=artifacts)
+    reservation = limits['input_tokens']['output_reservation_tokens']
+    documented = limits['input_limits']['documented']
+    ceiling = documented['value'] if documented else None
+    needed = measure.get('tokens_upper')
+    margin = 32 if route['adapter'] == 'claude_cli_v1' else 0
+    offer = dict(kind='unavailable', input_tokens=None, required_input_tokens=needed or 0,
+                 reservation_tokens=reservation, margin_tokens=margin, documented_limit=ceiling,
+                 reason='not_input_capacity', margin_basis=dict(initial_tokens=margin, shortfall_probe_id=None))
+    if type(needed) is not int or needed <= 0 or measure.get('binary_inputs'):
+        return offer
+    if needed <= limits['input_tokens']['value']:
+        sources = limits['capacity_evidence']['evidence']
+        same_key = bool(sources) and all(row['key'] == limits['capacity_evidence']['key'] for row in sources)
+        return dict(offer, reason='matching_measurement' if same_key else 'request_already_admitted',
+                    input_limit=limits['input_tokens']['value'])
+    if route['adapter'] == 'codex_cli_visual_v1':
+        return dict(offer, reason='visual_route')
+    character_limit = limits['input_characters']['value']
+    if character_limit is not None and measure.get('characters', 0) > character_limit:
+        return dict(offer, reason='character_limit')
+    if ceiling is not None and needed > ceiling:
+        return dict(offer, reason='documented_limit')
+    target = select_capacity_probe_size(records, route, needed, artifacts=artifacts)
+    probes = _matching_capacity_probes(records, route)
+    # Shortfalls are empirical, and only the same padding form can enlarge the allowance.
+    packet = dict(allowed_control='a' * 32, evidence_control='b' * 32, evidence='')
+    try:
+        trial = build_capacity_probe_request(route, build_probe_prompt(route), copy.deepcopy(packet), target)
+        form = _probe_padding(route, trial)['form']
+        margin, basis = _describe_probe_margin(probes, artifacts, route, form)
+        offer = dict(offer, margin_tokens=margin, margin_basis=basis)
+        required = needed + reservation + margin
+        sized = [row for row in probes if 'capacity' in row]
+        latest = max(sized, key=lambda row: row['recorded_revision'], default=None)
+        if latest is None or latest.get('capacity_verified'):
+            target = required if latest is not None else max(target, required)
+        request, sizing = prepare_capacity_probe_request(records, artifacts, route, build_probe_prompt(route), packet, target)
+        if sizing['padding_form'] != form:
+            form = sizing['padding_form']
+            margin, basis = _describe_probe_margin(probes, artifacts, route, form)
+            offer = dict(offer, margin_tokens=margin, margin_basis=basis)
+            required = needed + reservation + margin
+            if latest is None or latest.get('capacity_verified'):
+                target = required if latest is not None else max(target, required)
+            request, sizing = prepare_capacity_probe_request(records, artifacts, route, build_probe_prompt(route), packet, target)
+            if sizing['padding_form'] != form:
+                sizing.update(calibrated=False, margin_basis='padding_form_changed')
+    except (ResearchError, KeyError, TypeError, ValueError) as error:
+        return dict(offer, reason='probe_unavailable', code=getattr(error, 'code', 'retained_evidence_unavailable'),
+                    requested_input_tokens=target, message=getattr(error, 'message', str(error)),
+                    details=getattr(error, 'details', None))
+    if target <= limits['input_tokens']['value'] + reservation:
+        return dict(offer, reason='calibration_cannot_raise_bound', margin_tokens=margin)
+    from .review_probe_reasons import is_non_generating_capacity_refusal
+    refused = [row['capacity']['input_tokens'] for row in probes if 'capacity' in row
+               and is_non_generating_capacity_refusal(artifacts, records['review_route'][row['route_id']], row)]
+    recovery = sizing['calibrated'] and target >= required and not any(target >= size for size in refused)
+    if refused and target >= min(refused):
+        return dict(offer, reason='previous_size_refusal', margin_tokens=margin)
+    return dict(offer, kind='recovery' if recovery else 'calibration', input_tokens=target,
+                required_input_tokens=required, margin_tokens=margin,
+                reason='calibrated_recovery' if recovery else 'capacity_calibration', sizing=sizing)
+
+
+def describe_capacity_probe_message(offer):
+    """Use the approved capacity text for the prospective offer."""
+    if offer['kind'] == 'recovery':
+        return ('This probe targets at least {required_input_tokens} provider input tokens, including '
+                '{reservation_tokens} tokens reserved for output and a planning margin of {margin_tokens} '
+                'tokens. Only the verified provider count can raise the route limit. After the probe, '
+                'run the stopped command again with --check.').format(**offer)
+    if offer['kind'] == 'calibration':
+        return ('This is a capacity calibration probe. It may not clear this stop. Use its verified provider '
+                'count and the reported sizing details to calculate the next step.')
+    if offer['reason'] == 'matching_measurement':
+        return ('A successful measurement under the same execution key already provides {input_limit} '
+                'admitted input tokens. Recheck the stopped operation. This measurement does not establish '
+                'independent context for another route.').format(**offer)
+    if offer['reason'] == 'request_already_admitted':
+        return ('The current admission already covers this request. Recheck the stopped operation. '
+                'The capacity evidence records its scope separately from independent route context.')
+    if offer['reason'] == 'documented_limit':
+        return ('No capacity probe can clear this stop within the known route limits. The request needs '
+                '{required_input_tokens} input tokens; the documented admitted limit is {documented_limit}. '
+                'Follow one of the other listed steps.').format(**offer)
+    return 'No useful capacity probe is available. Follow one of the other listed steps.'
+
+
+def describe_probe_recovery(records, artifacts, route, probe):
+    """Project current capacity and independent context outside an immutable receipt."""
+    from . import review_protocol as protocol
+    from .evaluation import Evaluation
+    artifacts = Evaluation.of(records, artifacts)
+    limits = describe_route_capacity(route, records=records, artifacts=artifacts)
+    state = protocol.route_state(records, artifacts, route['id'])
+    tokens = (probe.get('capacity') or {}).get('input_tokens')
+    reservation = limits['input_tokens']['output_reservation_tokens']
+    required = max(1, (tokens or reservation + 1) - reservation)
+    offer = describe_capacity_probe_offer(records, artifacts, route, dict(tokens_upper=required, characters=0))
+    result = dict(route_context=state, route_capacity=limits, offer=offer,
+                  failed_probe_capacity_credit=0)
+    from .review_probe_reasons import is_non_generating_capacity_refusal
+    preserved = is_non_generating_capacity_refusal(artifacts, route, probe)
+    result.update(context_preserved=preserved, message=describe_capacity_probe_message(offer),
+        context_message=(
+            "This authenticated refusal occurred before generation and does not change the route's previous "
+            'context verification. It does not verify a route that was previously unverified.' if preserved else
+            'This failure does not meet every condition for preserving prior context verification. It adds no '
+            'context-verification credit. Follow the reported route status and any required '
+            'context-verification step.'))
+    if state['context_status'] != 'verified_for_route':
+        result['context_step'] = dict(command='review-probe', payload=dict(route_id=route['id']), chooses=['id'])
+    if offer['input_tokens'] is not None:
+        result['payload'] = dict(route_id=route['id'], capacity=dict(input_tokens=offer['input_tokens']))
+        result['chooses'] = ['id']
+    return result
 
 
 def describe_route_capacity(route, profile=None, *, records=None, artifacts=None):
@@ -747,39 +984,38 @@ def require_covered_assignment(records, artifacts, assignment, packet, prompt, r
                                       public_assignment=public_assignment, trial_assignment=trial_assignment)
     probe = None
     unavailable_probe = None
+    offer = None
     if planner_floor is not None and complete and route['adapter'] != 'codex_cli_visual_v1':
-        # The probe of the route verifies the room that the floor of the series planner needs, where it can.
-        probe = describe_floor_probe_tokens(records, artifacts, route, planner_floor)
+        text = capacity['input_text_characters']
+        if planner_floor.get('room') == text['value'] and capacity['input_tokens']['source'] in ('observed', 'default'):
+            floor_measure = dict(tokens_upper=math.ceil(planner_floor['minimum'] / (text['characters_per_token'] or 1)),
+                                 characters=planner_floor.get('frame_maximum_characters', 0))
+            offer = describe_capacity_probe_offer(records, artifacts, route, floor_measure)
     elif (planner_floor is None and reason == 'no_parts_delivery' and complete
             and route['adapter'] != 'codex_cli_visual_v1'
             and (measure['character_limit'] is None or measure['characters'] <= measure['character_limit'])
             and measure['tokens_upper'] is not None and measure['tokens_upper'] > measure['token_limit']
             and capacity['input_tokens']['source'] in ('observed', 'default')):
-        probe = select_capacity_probe_size(records, route, measure['tokens_upper'] or measure['text_tokens_upper'], artifacts=artifacts)
-    if probe is not None:
-        from .review_protocol import build_probe_prompt
-        size = scale_capacity_probe_size(records, artifacts, route, probe)
-        try:
-            build_capacity_probe_request(route, build_probe_prompt(route),
-                dict(allowed_control='a'*32, evidence_control='b'*32, evidence=''), size)
-        except ResearchError as error:
-            if error.code != 'invalid_review_capacity_probe':
-                raise
-            unavailable_probe = dict(input_tokens=probe, measure_tokens=size,
-                                     code=error.code, message=error.message, details=error.details)
-            probe = None
+        offer = describe_capacity_probe_offer(records, artifacts, route, measure)
+    if offer is not None:
+        probe = offer['input_tokens']
+        if offer['reason'] == 'probe_unavailable':
+            unavailable_probe = dict(offer, input_tokens=offer.get('requested_input_tokens'))
     details = dict(reason=reason, measure=measure, capacity_source=capacity['input_tokens']['source'],
                    serving_routes=serving, owner_decides=CAPACITY_OWNER_DECISION,
                    then=describe_capacity_steps(records, artifacts, assignment, serving, probe, body=body,
                                                 packet=trial_packet, series_body=series_body is not None,
-                                                repair_plan=repair_plan, public_assignment=public_assignment))
+                                                repair_plan=repair_plan, public_assignment=public_assignment,
+                                                probe_offer=offer))
+    if offer is not None:
+        details['probe_offer'] = offer
     if planner_floor is not None:
         for key, value in planner_floor.items():
             details.setdefault(key, value)
         details['planner_floor'] = planner_floor
     if unavailable_probe is not None:
         details['probe_unavailable'] = unavailable_probe
-    details['closing_unit'] = ('capacity-probe' if probe is not None or unavailable_probe is not None else 'visual-series'
+    details['closing_unit'] = ('capacity-probe' if probe is not None else 'visual-series'
         if reason != 'no_parts_delivery' else 'paper-series' if assignment['role'] in ('manuscript', 'standalone')
         else 'https-series' if route['adapter'] == transport.ADAPTER else 'single-request-series')
     if not serving and not any(answer.get('route_id') for answer in details['then']):
@@ -937,7 +1173,8 @@ def describe_text_room(route, instructions_characters=0, *, legacy_protocol=Fals
 def describe_task_kind(role, packet, operation='review.invoke'):
     if operation == 'review.route_probe' or 'visual_probe' in packet or ('allowed_control' in packet and 'evidence_control' in packet):
         return 'probe'
-    if operation == 'review.output_correction' or packet.get('protocol') == 'exactory-reassessment-disposition-correction-v1':
+    if operation == 'review.output_correction' or packet.get('protocol') in (
+            'exactory-reassessment-disposition-correction-v1', 'exactory-review-reading-size-correction-v1'):
         return 'correction'
     if 'staged_review' in packet:
         return 'staged'
@@ -1852,6 +2089,8 @@ def describe_open_route_reports(records, artifacts=None):
 def describe_work_units(role, packet):
     """Count existing work units without inventing a new partition protocol."""
     from . import openness_reading, review_problem_parts
+    if packet.get('protocol') == 'exactory-review-reading-size-correction-v1':
+        return {'type': 'correction', 'unit': 'string', 'count': 1}
     if packet.get('protocol') == 'exactory-reassessment-disposition-correction-v1':
         return {'type': 'correction', 'unit': 'finding', 'count': len(packet['diagnostic']['findings'])}
     plan = packet.get(review_problem_parts.KEY, {})
@@ -2585,6 +2824,8 @@ def list_capacity_recovery_rows():
     rows.append(dict(kind='staged', protocol=review_staged.PROTOCOL, handler='staged_controller'))
     rows.append(dict(kind='correction', protocol=review_output_correction.PROTOCOL, handler='nothing',
                      next='refusal_replacement'))
+    from .review_size_correction import PROTOCOL as SIZE_PROTOCOL
+    rows.append(dict(kind='correction', protocol=SIZE_PROTOCOL, handler='nothing', next='refusal_replacement'))
     for adapter in tuple(transport.LOCAL_ADAPTERS) + (transport.ADAPTER,):
         rows.append(dict(kind='probe', protocol=adapter, handler='nothing', next='route_unverified'))
     return rows
@@ -2691,9 +2932,9 @@ def describe_capacity_decision(records, artifacts, assignment, outcome, details)
             try:
                 steps[index] = describe_checked_math_export(records, artifacts, assignment, native, steps[index], 'cap')
             except ResearchError as error:
-                blocked = describe_native_math_stop({}, error, native=native)['details']
-                details['export_refusal'] = blocked['refusal']
-                answers = [dict(answer=blocked['message'], steps=[blocked['step']])]
+                blocked = describe_native_math_stop({}, error, native=native)
+                details['export_refusal'] = dict(blocked['details']['refusal'], message=error.message)
+                answers = blocked['details']['decision']['then']
     if outcome == 'output_over_cap' and assignment.get('reading_chain'):
         from .openness_successor import (describe_successor_handoff, describe_math_successor_answer,
                                          is_math_successor_installed, MATH_PROTOCOLS, MATH_SUCCESSOR_ANSWER,

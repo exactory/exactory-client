@@ -238,6 +238,16 @@ def find_reusable_override_export(store_root, records, manifest):
     return None
 
 
+def collect_posted_export_identities(records):
+    """Collect exact export identities from all durable posts, including older statements."""
+    identities = set()
+    for post in records.get('problem_post', {}).values():
+        identity = tuple(post.get(key) for key in ('statement_id', 'statement_digest', 'export_digest'))
+        if all(isinstance(value, str) and value for value in identity):
+            identities.add(identity)
+    return identities
+
+
 def archive_problem_exports(store_root, workspace_root, records, artifacts):
     """Move only complete generated exports, preserving conflicts and every historical byte."""
     from .output_views import PROBLEM_EXPORTS_FOLDER, PROBLEM_EXPORT_HISTORY_FOLDER
@@ -248,6 +258,7 @@ def archive_problem_exports(store_root, workspace_root, records, artifacts):
         if not folder.is_dir() or find_entry_kind(workspace_root, PROBLEM_EXPORTS_FOLDER) != 'other':
             return {}
     artifacts = Evaluation.of(records, artifacts)
+    posted_export_identities = collect_posted_export_identities(records)
     current, errors = {}, {}
     source_digest, override_source_digest = None, None
     for path in sorted(folder.rglob('problem-export.json')):
@@ -303,6 +314,9 @@ def archive_problem_exports(store_root, workspace_root, records, artifacts):
                     stale = (receipt['export_digest'] != compute_export_digest(files)
                              or receipt['source_digest'] != bound_source_digest)
             if stale:
+                export_identity = (manifest['statement_id'], manifest['statement_digest'], compute_export_digest(files))
+                if export_identity not in posted_export_identities:
+                    continue
                 history = workspace_root / PROBLEM_EXPORT_HISTORY_FOLDER / directory.relative_to(folder)
                 destination, number = history, 1
                 while destination.exists() or destination.is_symlink():

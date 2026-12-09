@@ -140,13 +140,13 @@ def _prepare_packet(records, artifacts, assignment_id):
             'historical_reviews': historical, 'diagnostic': diagnostic}
 
 
-def prepare_packet(records, artifacts, assignment_id):
+def _legacy_prepare_packet(records, artifacts, assignment_id):
     artifacts = Evaluation.of(records, artifacts)
     return artifacts.once(('correction-packet', assignment_id),
                           lambda: _prepare_packet(records, artifacts, assignment_id))
 
 
-def build_request(records, artifacts, assignment_id, route_id):
+def _legacy_build_request(records, artifacts, assignment_id, route_id):
     """Build and measure the same complete correction request for planning and admission."""
     from . import review_preflight
     from .review_route_capacity import measure_request
@@ -168,7 +168,7 @@ def build_request(records, artifacts, assignment_id, route_id):
     return dict(packet=packet, route=route, request=request, preflight=preflight)
 
 
-def validate_output(records, artifacts, assignment, packet, output):
+def _legacy_validate_output(records, artifacts, assignment, packet, output):
     from .research_decisions import validate_review_contract
     expected = copy.deepcopy(packet['original_output'])
     if digest(expected) != packet['diagnostic']['original_output_digest']:
@@ -191,7 +191,7 @@ def validate_output(records, artifacts, assignment, packet, output):
     return expected
 
 
-def _authenticate_observation(records, artifacts, invocation, observation):
+def _legacy_authenticate_observation(records, artifacts, invocation, observation):
     """Authenticate one correction observation from the stored records and artifacts alone. Its recorded runtime is
     the runtime that its route record pins. The installed runtime decides only whether a new call starts."""
     from . import review_protocol as protocol
@@ -230,6 +230,8 @@ def invoke_correction(store, payload, *, expected_revision, request_id, credenti
     artifacts = store.build_artifact_store()
 
     def start(records, value):
+        selected_protocol = read_protocol(value)
+        value = {key: item for key, item in value.items() if key != 'protocol'}
         fields(value, *PAYLOAD_FIELDS)
         from .problem_delivery import require_unposted_review
         assignment = protocol._get(records, 'review_assignment', value['assignment_id'])
@@ -239,7 +241,7 @@ def invoke_correction(store, payload, *, expected_revision, request_id, credenti
             raise ResearchError('review_correction_exhausted', 'One correction invocation exhausts this assignment, including failure or decline.')
         from .review_visual_sources import require_installed_renderer
         require_installed_renderer(records, artifacts, assignment)
-        built = build_request(records, artifacts, value['assignment_id'], value['route_id'])
+        built = build_request(records, artifacts, value['assignment_id'], value['route_id'], protocol=selected_protocol)
         packet, route, request = (built['packet'], built['route'], built['request'])
         # Rule PC3: the packet checks the context of the result itself; the earlier turns of its review also have a
         # verified context at the time of the call.
@@ -249,18 +251,19 @@ def invoke_correction(store, payload, *, expected_revision, request_id, credenti
         # program is read here as the sender reads it.
         protocol._require_route_runtime(route)
         protocol.retry_runtime_check(read_installed_cli_version, route)
-        invocation = dict(value, protocol=PROTOCOL, diagnostic=packet['diagnostic'], packet_digest=digest(packet),
+        invocation = dict(value, protocol=selected_protocol, diagnostic=packet['diagnostic'], packet_digest=digest(packet),
             preflight=built['preflight'],
-            prompt_hash=digest(PROMPT), route_digest=digest(route), request=protocol._put_json(artifacts, request),
+            prompt_hash=digest(prompt_for_protocol(selected_protocol)), route_digest=digest(route), request=protocol._put_json(artifacts, request),
             recorded_revision=expected_revision + 1)
         return [immutable_record(records, 'review_output_correction_invocation', value['id'], invocation)], invocation
 
     def finish(records, value, invocation, observation, revision):
+        value = {key: item for key, item in value.items() if key != 'protocol'}
         result = dict(observation, **value, origin='instrumented', invocation_id=invocation['id'],
                       preflight=invocation['preflight'],
-                      protocol=PROTOCOL, diagnostic=invocation['diagnostic'],
+                      protocol=invocation['protocol'], diagnostic=invocation['diagnostic'],
                       recorded_revision=revision, correction_status='failed', correction_error=None,
-                      corrected_output=None, composition='original-output-plus-observed-metadata-delta')
+                      corrected_output=None, composition=composition_for_protocol(invocation['protocol']))
         if observation['status'] == 'completed':
             try:
                 if observation.get('native_rollout_error') is not None:
@@ -277,13 +280,17 @@ def invoke_correction(store, payload, *, expected_revision, request_id, credenti
                         'for the next step.')
                 origin = protocol.read_origin(records, artifacts, invocation['recorded_revision'])
                 assignment, packet, output = _authenticate_observation(origin.records, origin, invocation, result)
-                if set(output) == {'correction', 'reason'} and output['correction'] == 'declined':
+                if (invocation['protocol'] == PROTOCOL and set(output) == {'correction', 'reason'}
+                        and output['correction'] == 'declined'):
                     text(output['reason'], 'Decline reason')
                     result['correction_status'] = 'declined'
                 else:
                     corrected = validate_output(origin.records, origin, assignment, packet, output)
-                    result['corrected_output'] = protocol._put_json(artifacts, corrected)
-                    result['correction_status'] = 'accepted'
+                    if corrected is None:
+                        result['correction_status'] = 'declined'
+                    else:
+                        result['corrected_output'] = protocol._put_json(artifacts, corrected)
+                        result['correction_status'] = 'accepted'
             except (ResearchError, ValueError, TypeError, KeyError, OSError) as error:
                 result['correction_status'] = 'invalid'
                 result['correction_error'] = {'code': getattr(error, 'code', 'review_correction_invalid'), 'reason': str(error)}
@@ -294,7 +301,7 @@ def invoke_correction(store, payload, *, expected_revision, request_id, credenti
                                 after_start=after_start)
 
 
-def selected_correction(records, artifacts, assignment_id):
+def _legacy_selected_correction(records, artifacts, assignment_id):
     """Return only an exact authenticated observed correction; raw attempts remain refused. The correction is
     authenticated against the records as they stood when its call was admitted, as an attempt is: a record that came
     later does not unselect it and acts in the state of the assignment."""
@@ -324,3 +331,92 @@ def selected_correction(records, artifacts, assignment_id):
                 'corrected_raw_output_digest': digest(corrected)}
     except (ResearchError, ValueError, TypeError, KeyError):
         return None
+
+
+
+def read_protocol(payload):
+    """An omitted selector preserves the released reassessment operation."""
+    from .review_size_correction import PROTOCOL as SIZE_PROTOCOL
+    selected = payload.get('protocol', PROTOCOL)
+    if selected not in (PROTOCOL, SIZE_PROTOCOL):
+        raise ResearchError('review_correction_ineligible', 'Select a supported correction protocol.')
+    return selected
+
+
+def prompt_for_protocol(selected):
+    from . import review_size_correction as size
+    return size.PROMPT if read_protocol(dict(protocol=selected)) == size.PROTOCOL else PROMPT
+
+
+def composition_for_protocol(selected):
+    from . import review_size_correction as size
+    return size.COMPOSITION if read_protocol(dict(protocol=selected)) == size.PROTOCOL else 'original-output-plus-observed-metadata-delta'
+
+
+def collect_failures(records, artifacts, assignment, original_packet, output):
+    """Collect upper bounds only after the complete original non-size contract passes."""
+    from . import openness_reading_v7 as v7, review_session_v4 as session
+    if original_packet.get('reading_turn', original_packet.get('reading_final', {})).get('protocol') == v7.PROTOCOL:
+        return v7.collect_size_failures(records, artifacts, assignment, original_packet, output)
+    if original_packet.get('source_rules') == session.PROTOCOL:
+        return session.collect_size_failures(records, artifacts, assignment, original_packet, output)
+    raise ResearchError('review_size_correction_ineligible', 'Retain a supported reading or session request contract.')
+
+
+def validate_answer(records, artifacts, assignment, original_packet, output):
+    """Run the original public validator, including the request rules of a final turn."""
+    from . import openness_reading_v7 as v7, review_session_v4 as session
+    from .review_handles import expand_handles
+    output = expand_handles(original_packet, output, artifacts=artifacts, assignment=assignment, raw=True)
+    if original_packet.get('reading_turn', original_packet.get('reading_final', {})).get('protocol') == v7.PROTOCOL:
+        v7.validate_turn_output(original_packet, output, artifacts=artifacts, assignment=assignment, records=records)
+        return v7.validate_passage_progress(records, artifacts, assignment, original_packet, output)
+    if original_packet.get('source_rules') == session.PROTOCOL:
+        if session.find_session_kind(original_packet) == 'request':
+            return session.validate_request_output(artifacts, assignment, original_packet, output)
+        return session.validate_final_turn_output(records, artifacts, assignment, original_packet, output)
+    raise ResearchError('review_size_correction_ineligible', 'Retain the original answer validator.')
+
+
+def prepare_packet(records, artifacts, assignment_id, *, protocol=PROTOCOL, invocation_id=None, as_of_revision=None):
+    from . import review_size_correction as size
+    if read_protocol(dict(protocol=protocol)) == size.PROTOCOL:
+        return size.prepare_packet(records, artifacts, assignment_id, collect_failures=collect_failures,
+                                   invocation_id=invocation_id, as_of_revision=as_of_revision)
+    return _legacy_prepare_packet(records, artifacts, assignment_id)
+
+
+def build_request(records, artifacts, assignment_id, route_id, *, protocol=PROTOCOL):
+    from . import review_size_correction as size
+    if read_protocol(dict(protocol=protocol)) == size.PROTOCOL:
+        return size.build_request(records, artifacts, assignment_id, route_id, collect_failures=collect_failures)
+    return _legacy_build_request(records, artifacts, assignment_id, route_id)
+
+
+def validate_output(records, artifacts, assignment, packet, output):
+    from . import review_size_correction as size
+    if read_protocol(packet) == size.PROTOCOL:
+        return size.validate_output(records, artifacts, assignment, packet, output, validate_answer=validate_answer)
+    return _legacy_validate_output(records, artifacts, assignment, packet, output)
+
+
+def _authenticate_observation(records, artifacts, invocation, observation):
+    from . import review_size_correction as size
+    if read_protocol(invocation) == size.PROTOCOL:
+        return size.authenticate_observation(records, artifacts, invocation, observation, collect_failures=collect_failures)
+    return _legacy_authenticate_observation(records, artifacts, invocation, observation)
+
+
+def selected_correction(records, artifacts, assignment_id):
+    from . import review_size_correction as size
+    invocations = [row for row in records.get('review_output_correction_invocation', {}).values()
+                   if row['assignment_id'] == assignment_id]
+    if len(invocations) != 1:
+        return None
+    selected = invocations[0].get('protocol', PROTOCOL)
+    if selected == size.PROTOCOL:
+        return size.selected_correction(records, artifacts, assignment_id, collect_failures=collect_failures,
+                                        validate_answer=validate_answer)
+    if selected == PROTOCOL:
+        return _legacy_selected_correction(records, artifacts, assignment_id)
+    return None

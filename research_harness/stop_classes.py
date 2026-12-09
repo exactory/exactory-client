@@ -65,6 +65,8 @@ STOP_REGISTRY.update({
         owner='D1', next=dict(kind='handoff', step=16, command='review-probe')),
     'review_route_capacity_below_floor': dict(code='review_route_capacity_below_floor', **{'class': 'decision'},
         owner='D1', next=dict(kind='handoff', step=14, command='review-assignment')),
+    'review_required_media_unavailable': dict(code='review_required_media_unavailable', **{'class': 'decision'},
+        owner='D1', next=dict(kind='handoff', command='status')),
     'review_series_no_progress': dict(code='review_series_no_progress', **{'class': 'harness_defect'},
         owner='D2', proof='test_automatic_gate_override.RecordedSeriesStopTests.'
                          'test_unchanged_repeat_records_the_harness_stop_and_ended_schedule',
@@ -84,6 +86,12 @@ STOP_REGISTRY['review_route_capacity_below_floor']['problem_chain_next'] = dict(
                  dict(command='review-assignment', check=True)]),
           dict(answer=ADMISSION_ROUTE_ANSWER, steps=[dict(id=7, command='review-route'),
                  dict(command='review-probe'), dict(id=4, command='export')])])
+for _code in ('review_refusal_recovery_invalid', 'review_refusal_recovery_conflict',
+              'review_refusal_recovery_ambiguous'):
+    STOP_REGISTRY[_code] = dict(code=_code, **{'class': 'decision'}, owner='D2', next=dict(
+        kind='decision', owner_decides='How should the state of the record that the refusal reports be treated?',
+        then=[dict(answer='Check the retained record', steps=[dict(command='record-check')])]))
+
 for _code, _outcome in (
         ('review_provider_refused', 'provider_refused'), ('review_output_over_cap', 'output_over_cap'),
         ('review_response_too_large', 'response_over_limit'),

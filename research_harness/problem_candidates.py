@@ -6,8 +6,6 @@ potential grades. Selection authorizes further research expenditure; it
 establishes neither openness nor significance.
 """
 
-import json
-
 from .artifacts import ArtifactStore
 from .errors import ResearchError
 from .evidence import digest
@@ -16,7 +14,7 @@ from .operations import fields, immutable_record, normalized_text, prepared_muta
 from .problem_claims import RETIRED_KINDS, find_current_statement, find_latest, has_retired_kind, require_problem
 from .research_decisions import _independence, _pair
 from .review_context_repair import slot_id
-from .review_protocol import build_problem_subject, is_previous_prompt, validate_problem_bars
+from .review_protocol import build_problem_subject, is_previous_prompt, validate_problem_bars, read_slate_scientific_packet
 from . import problem_rubric, strategy
 
 SOURCE_KINDS = ("own_record", "literature", "computation", "section", "user", "thought_experiment", "phenomenon")
@@ -114,14 +112,51 @@ def _collect_candidate_lineage(records, identifiers):
 
 
 def collect_bound_slate_reviews(records, artifacts):
-    """The observed slate reviews whose objections name the candidates they concern, in recorded order. A slate review
-    recorded before candidates were bound to objections is not current."""
+    """Retain authenticated historical scope without requiring today's selection currency."""
+    from .evaluation import Evaluation
+    from .review_protocol import read_assignment_output, authenticate_provenance
+    from .review_composite import read_final_output
+    from .research_decisions import _response
+    evaluation = Evaluation.of(records, artifacts)
     bound = []
     for review in sorted(records.get("value_review", {}).values(), key=lambda row: (row["recorded_revision"], row["id"])):
         if review["payload"]["stage"] != "slate" or review.get("subject", {}).get("kind") != "problem":
             continue
-        packet = json.loads(artifacts.read(records["review_assignment"][review["assignment_id"]]["packet"]))
-        if "candidate_set_digest" in packet and all("candidate_ids" in objection for objection in review["payload"]["objections"]):
+        if not all('candidate_ids' in objection for objection in review['payload']['objections']):
+            assignment = records.get('review_assignment', {}).get(review['assignment_id'], {})
+            parameters = assignment.get('prompt', {}).get('parameters', {})
+            from .review_session_v4 import PROTOCOL as SESSION_PROTOCOL
+            if not ('session_chain' in assignment or 'review_parts' in assignment
+                    or 'review_parts' in parameters or parameters.get('source_rules') == SESSION_PROTOCOL):
+                continue
+
+        def authenticate():
+            # Later contamination and successors cannot remove an observed finding.
+            # Retain the same artifact arena without reopening a store per review.
+            historical = {kind: {key: row for key, row in rows.items()
+                                if row.get('recorded_revision', 0) <= review['recorded_revision']}
+                          for kind, rows in records.items()}
+            retained = Evaluation.of(historical, evaluation)
+            try:
+                assignment = historical['review_assignment'][review['assignment_id']]
+                packet = read_slate_scientific_packet(historical, retained, assignment)
+                if 'candidate_set_digest' not in packet:
+                    return False
+                attempt, _ = read_assignment_output(historical, retained, assignment['id'])
+                output, composite = read_final_output(historical, retained, assignment)
+                identity = None if composite is None else dict(id=composite['id'], digest=digest(composite))
+                if (assignment.get('subject') != review['subject'] or packet.get('subject') != review['subject']
+                        or attempt is None or not authenticate_provenance(historical, retained, assignment, attempt)
+                        or output != _response(review['payload']) or digest(output) != review['output_digest']
+                        or review.get('composite') != identity):
+                    raise ResearchError('research_review_binding_stale', 'The retained slate observation does not verify',
+                                        {'review_id': review['id']})
+                return True
+            except (KeyError, TypeError, ValueError) as error:
+                raise ResearchError('research_review_binding_stale', 'The retained slate binding is incomplete',
+                                    {'review_id': review['id']}) from error
+
+        if evaluation.once(('bound_slate_review', digest(review)), authenticate):
             bound.append(review)
     return bound
 
@@ -183,7 +218,32 @@ def _is_current_review(records, artifacts, review, bar_review_ids, candidate_ids
             or review.get("subject") != build_problem_subject(records, "slate")):
         return False
     findings = review["payload"]["value"]
-    packet = json.loads(artifacts.read(records["review_assignment"][review["assignment_id"]]["packet"]))
+    from .evaluation import Evaluation
+    from .review_protocol import find_current_problem_bar_ids
+    artifacts = Evaluation.of(records, artifacts)
+    assignment = records['review_assignment'][review['assignment_id']]
+    packet = read_slate_scientific_packet(records, artifacts, assignment)
+    current = find_current_candidates(records)
+    if (assignment.get('subject') != review['subject'] or packet.get('subject') != review['subject']
+            or sorted(candidate_ids) != sorted(current)
+            or sorted((row['id'], row['digest']) for row in packet.get('candidates', []))
+            != sorted((identifier, digest(row)) for identifier, row in current.items())
+            or sorted(packet.get('bar_ids', [])) != sorted(bar_review_ids)
+            or sorted(bar_review_ids) != sorted(find_current_problem_bar_ids(records, artifacts))):
+        return False
+    delivered_bars = packet.get('bars')
+    if delivered_bars is None:
+        # Earlier ordinary continuations retain bar IDs and replay their actual
+        # earlier deliveries instead of repeating the bar records in this turn.
+        from .research_decisions import read_review_citation_delivery
+        delivered = {bar['id']: bar for observed in read_review_citation_delivery(
+            records, artifacts, assignment)['packets'] for bar in observed.get('bars', [])}
+        delivered_bars = [delivered[identifier] for identifier in bar_review_ids if identifier in delivered]
+    references = [row.get('record_reference') for row in delivered_bars]
+    expected = [dict(kind='record', record_kind='value_review', id=identifier,
+                     digest=digest(records['value_review'][identifier])) for identifier in bar_review_ids]
+    if sorted(references, key=lambda row: (row or {}).get('id', '')) != sorted(expected, key=lambda row: row['id']):
+        return False
     if records.get('problem_objection_carry'):
         from .problem_objection_carry import import_set_digest, has_imported_objections
         if has_imported_objections(records) and packet.get('problem_objection_carry', {}).get('import_set_digest') != import_set_digest(records):

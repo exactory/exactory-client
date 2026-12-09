@@ -2301,11 +2301,13 @@ def prepare_packet(records, artifacts, value, route, packet, *, receipt=None):
                 return prepared, chain
             if receipt is not None:
                 receipt['protocol_selection'] = {key: item for key, item in selection.items() if key != 'result'}
+        from .review_prompt_paragraphs import select_prompt_parameters
+        initial_prompt = canonical_prompt('native_math', version=7 if is_openness_packet(native) else 6,
+            finding_version=2 if 'finding_index' in packet else 1,
+            **select_prompt_parameters('native_math', packet))
         if ((PROTOCOL_V7 not in NEW_PROBLEM_CHAIN_PROTOCOLS or is_math_openness_packet(native))
                 and characters <= review_excerpts.TURN_FULLTEXT_CHARACTERS
-                and _fits(route, canonical_prompt('native_math', version=7 if is_openness_packet(native) else 6,
-                    finding_version=2 if 'finding_index' in packet else 1)['text'],
-                          packet, [row['artifact'] for row in rows])):
+                and _fits(route, initial_prompt['text'], packet, [row['artifact'] for row in rows])):
             return packet, None
         protocol = find_chain_protocol(native)
         selection = None
@@ -2485,7 +2487,8 @@ def validate_turn_output(packet, output, *, artifacts=None, assignment=None, exp
         if find_protocol(packet) == PROTOCOL_V6:
             from .native_review import validate_finding
             from .native_review import find_finding_version
-            validate_finding(packet, output, finding_version=find_finding_version(assignment), artifacts=artifacts)
+            validate_finding(packet, output, finding_version=find_finding_version(assignment), artifacts=artifacts,
+                             assignment=assignment)
         else:
             validate_output(packet['native'], output)
         return

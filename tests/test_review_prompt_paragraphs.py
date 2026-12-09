@@ -173,7 +173,7 @@ class OptionalParagraphTests(unittest.TestCase):
         old = paragraphs.UNREAD_FINAL_PARAGRAPH_VERSION
         new = paragraphs.UNREAD_CLOSING_PARAGRAPH_VERSION
         whole = paragraphs.REFUSAL_PARAGRAPH_VERSIONS['whole']
-        closing = dict(finding_index={}, reading_final=dict(closing={}, unread={}), output_refusal=dict(form='whole'))
+        closing = dict(finding_index={}, reading_final=dict(closing={}, unread={}), output_refusal=dict(protocol='exactory-review-output-refusal-notice-v1', form='whole'))
         prior = dict(parameters={paragraphs.PARAMETER: [old, whole]})
         self.assertEqual(paragraphs.select_prompt_parameters('native_math', closing, prior_prompt=prior),
                          {paragraphs.PARAMETER: [new, whole]})
@@ -249,8 +249,19 @@ class OptionalParagraphTests(unittest.TestCase):
             'exactory-openness-notes-cost-v1': '18e527365a4e9e096195d7f25e69ca0bd0977c397ac0997c99fc5ed08c4fe1f3',
             'exactory-openness-list-rows-v1': 'eb8bcad695a1bb273841e83d6b3594be9bf0b43336f3095fb93b2aa367b729e2',
             'exactory-review-output-refusal-bounded-v1': '61d96ac0b67b91f1890d4c5c8216fc7e995b85859e1afeaf744f2dedafa4db65'}
+        expected.update({
+            'exactory-review-normalized-quotes-v1': 'eb7dfceff5aebadaa6a50d082d6ad18619a8870e011b706416cadcf8f2367e7a',
+            'exactory-problem-areas-v3': 'b4f9955c60e77c1a3cd9c1d0feafe33e8316771ea3950a0aa7ccbbddfcb6eebc',
+            'exactory-session-closing-notes-v1': '57e5590e75f0ee3b8f55ed4bbf75a861b13d6804119b09f2b87fee2ca8a6bfd3',
+            'exactory-math-v2-handle-roles-v1': '4b2c7c62042c822166934e2b4e14b6e652eec7a9f3502138ee2d1f22085fb363',
+            'exactory-openness-gap-basis-v1': 'bc9e3709d3a016cd432f66e3d5b7ac528413b729565341419d8b8735721acdf3',
+            'exactory-openness-refused-grounds-v1': 'e6e7c65ea169d46e792b25a32ac34097946628f6c9a69eab0e250cea1621da92',
+            'exactory-openness-gap-basis-notice-v1': '8127407bdff89557c9f1247f781c6c1286b5271cc7a7c2f4578658a864dbc8d5',
+            'exactory-review-output-refusal-whole-v2': 'cb490f39cf8c1de00ec11fb39279cf133332d84c2d09a9e12c16e4c13dec95f0',
+            'exactory-review-output-refusal-bounded-v2': 'e52a56ac986c67a48a9f4038435690be200c9b7657a1e8f4029976c70f6c793a',
+        })
         actual = {version: hashlib.sha256(text.encode()).hexdigest()
-                  for paragraph in paragraphs.PARAGRAPHS[1:] for version, text in paragraph.versions}
+                  for paragraph in paragraphs.list_prompt_paragraphs()[1:] for version, text in paragraph.versions}
         self.assertEqual(actual, expected)
 
     def test_accounts_render_when_delivered_value_holds_accounts(self):

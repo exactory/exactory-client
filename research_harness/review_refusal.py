@@ -1,9 +1,12 @@
 """Authenticated output-contract refusals and bounded recovery audit records."""
 
+from __future__ import annotations
+
 import json
 from collections import ChainMap
 from contextlib import contextmanager
 from functools import partial, wraps
+from types import MappingProxyType
 
 from .artifacts import ArtifactStore, _CheckEffectRequired, validate_reference
 from .errors import ResearchError, describe_error_at
@@ -95,7 +98,10 @@ _MATERIAL_NOTICE_FIELDS = ('ref', 'pending', 'expected_part', 'maximum_parts', '
 _READING_NOTICE_FIELDS = ('request_id', 'notes_cost', 'bound', 'list', 'after', 'expected_after', 'ended', 'rows',
                           'unit', 'anchor', 'requested', 'remaining', 'keep', 'target', 'items', 'minimum_items',
                           'maximum_items')
-CONTRACT_CHECKS = {
+READ_CAP_MEASUREMENT = 'route-framed-serialized-characters-v1'
+READ_CAP_NOTICE_FIELDS = ('whole_answer_characters', 'whole_answer_allowance', 'cards_characters',
+                          'cards_allowance', 'measurement')
+CONTRACT_CHECKS_V1 = MappingProxyType({key: MappingProxyType(value) for key, value in {
     'evidence.shape': {'notice_fields': _SHAPE_NOTICE_FIELDS + ('refused_indexes', 'refused_count', 'notice')},
     'evidence.fulltext': {'notice_fields': ('version_id', 'source_id', 'artifact', 'delivered_depth', 'notice')},
     'evidence.locator': {'notice_fields': _SHAPE_NOTICE_FIELDS + ('part_relative_span',)},
@@ -119,7 +125,37 @@ CONTRACT_CHECKS = {
     'verification.parts': {'notice_fields': _SHAPE_NOTICE_FIELDS},
     'native.output': {'notice_fields': _SHAPE_NOTICE_FIELDS + _TEXT_NOTICE_FIELDS + _READING_NOTICE_FIELDS},
     'openness.finding': {'notice_fields': _SHAPE_NOTICE_FIELDS + ('rule', 'forecast')},
-}
+}.items()})
+
+
+NORMALIZED_QUOTE_NOTICE_FIELDS = ('reason', 'normalized_matching_prefix_characters', 'matching_prefix_characters',
+                                  'source_start', 'source_window_start', 'source_window')
+
+
+CONTRACT_CHECKS = MappingProxyType({
+    **CONTRACT_CHECKS_V1,
+    'native.output': MappingProxyType({
+        'notice_fields': CONTRACT_CHECKS_V1['native.output']['notice_fields'] + NORMALIZED_QUOTE_NOTICE_FIELDS,
+    }),
+    'review.session_turn': MappingProxyType({
+        'notice_fields': CONTRACT_CHECKS_V1['review.session_turn']['notice_fields'] + NORMALIZED_QUOTE_NOTICE_FIELDS,
+    }),
+    'openness.finding': MappingProxyType({
+        'notice_fields': _SHAPE_NOTICE_FIELDS + ('rule', 'forecast', 'reason', 'accepted_keys', 'member'),
+    }),
+    'review.shape': MappingProxyType({
+        'notice_fields': _SHAPE_NOTICE_FIELDS + _MATERIAL_NOTICE_FIELDS + READ_CAP_NOTICE_FIELDS,
+    }),
+})
+
+
+def get_contract_checks(protocol):
+    """Return the immutable registry selected by the recorded notice protocol."""
+    if protocol == 'exactory-review-output-refusal-notice-v1':
+        return CONTRACT_CHECKS_V1
+    if protocol == 'exactory-review-output-refusal-notice-v2':
+        return CONTRACT_CHECKS
+    raise ResearchError('invalid_review_context', 'The refusal notice version is unsupported.')
 
 
 def require_contract_check(name):
@@ -523,7 +559,8 @@ def classify_observed_output(records, artifacts, attempt_id):
                 packet = json.loads(artifacts.read(assignment['packet']))
                 if find_stage(packet) is None:
                     if uses_finding_contract(assignment):
-                        validate_finding(packet, output, finding_version=find_finding_version(assignment), artifacts=artifacts)
+                        validate_finding(packet, output, finding_version=find_finding_version(assignment), artifacts=artifacts,
+                             assignment=assignment)
                     else:
                         validate_output(packet['native'], output)
                 else:
@@ -558,6 +595,19 @@ def classify_observed_output(records, artifacts, attempt_id):
         # Unavailable/malformed frozen inputs are not an output-contract finding.
         return None
     return None
+
+
+def reproduce_refusal(records, artifacts, certificate):
+    """Replay at the certificate's observation boundary, before later replacements can affect composition."""
+    from .evaluation import Evaluation
+    revision = certificate['recorded_revision'] - 1
+    if callable(getattr(records, 'read_snapshot', None)):
+        frozen = records.read_snapshot(revision)
+    else:
+        frozen = {kind: {key: row for key, row in rows.items()
+                         if row.get('recorded_revision', 0) <= revision}
+                  for kind, rows in records.items()}
+    return classify_observed_output(frozen, Evaluation.of(frozen, artifacts), certificate['attempt_id'])
 
 
 def refused_attempts(records, artifacts, completed):

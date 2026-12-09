@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from urllib.parse import urlsplit
 
 from .errors import ResearchError
@@ -1121,6 +1122,12 @@ def describe_evidence(records, artifacts):
                                    record_references=[cite_record("native_closure", row["native_closure_digest"],
                                                                   records["native_closure"][row["native_closure_digest"]])])
                               for row in find_formal_checks(records)]}
+    if openness is not None and 'refused_answers' in openness:
+        refused = [
+            {key: copy.deepcopy(item) for key, item in row.items() if key != 'output'}
+            for row in openness['refused_answers'] if row.get('grounds')]
+        if refused:
+            delivered['openness']['refused_answers'] = refused
     if value is not None and "accounts" in value:
         from .problem_accounts import collect_entries, collect_entry_evidence, describe_account_records
         entries = {entry["id"]: entry for entry in collect_entries(value["accounts"])}

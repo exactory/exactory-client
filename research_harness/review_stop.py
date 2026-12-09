@@ -33,10 +33,10 @@ class ReviewStopSignal(BaseException):
         return ResearchError(self.code, str(self), self.details).as_dict()
 
 
-def build_chain_scope(records, assignment_id):
+def build_chain_scope(records, assignment_id, artifacts=None):
     """Use the planner's head and ancestry rules, including staged controllers."""
     from .review_continuation import _find_head, _list_lineage
-    head = _find_head(records, None, assignment_id)
+    head = _find_head(records, artifacts, assignment_id)
     root = _list_lineage(records, head)[0]
     return dict(kind='chain', root_assignment_id=root['id'], slot_id=head.get('slot_id'),
                 role=head['role'], dossier_id=head.get('dossier_id'))
@@ -474,7 +474,7 @@ def describe_driver_stop(records, stop, assignment_id):
 def describe_closed_calls(records, artifacts, assignment):
     """List unfinished lifecycles and closed calls without usable output; every step closes recorded work."""
     from .review_failure_class import classify_attempt
-    scope = build_chain_scope(records, assignment['id'])
+    scope = build_chain_scope(records, assignment['id'], artifacts)
     calls = []
     for operation in ('review.invoke', 'review.output_correction'):
         kind, finished = read_call_kinds(operation)

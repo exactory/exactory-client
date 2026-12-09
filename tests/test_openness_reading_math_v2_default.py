@@ -157,6 +157,9 @@ class MathV2RequestTests(drivers.MathChain):
         self.assertEqual((stopped['state'], stopped['code']), ('stop', 'review_output_over_cap'))
         # The fixture binds no native objective, so the export of the route answer cannot be checked.
         self.assertEqual(stopped['details']['export_refusal']['code'], 'native_review_objective_unavailable')
+        self.assertEqual(stopped['details']['decision']['then'][0]['answer'], 'List what this workspace holds')
+        from research_harness.review_math_handoff import OBJECTIVE_UNAVAILABLE_ERR_MSG
+        self.assertEqual(stopped['details']['export_refusal']['message'], OBJECTIVE_UNAVAILABLE_ERR_MSG)
         self.assertEqual([[step['command'] for step in answer['steps']]
                           for answer in stopped['details']['decision']['then']], [['status']])
         self.assertTrue(all('final_page_plan' not in row.get('reading_chain', {})

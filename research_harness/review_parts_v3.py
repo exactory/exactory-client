@@ -11,6 +11,8 @@ at most ceil(initial_characters / level) plus the sum of
 ceil(addition_characters / level) over additions, using the lowest read level
 when levels change.
 """
+from __future__ import annotations
+
 from fractions import Fraction
 
 from .errors import ResearchError
@@ -739,13 +741,26 @@ def build_series_inventory(route, packet, adapter, *, records=None, artifacts=No
     return inventory
 
 
-def measure_turn_prompts(role, base_parameters, adapter, *, repair_binding=None):
+def _select_areas_prompt_contract(role, packet):
+    """Enable the areas addition only for a new chain with applicable areas."""
+    from . import review_prompt_paragraphs as paragraphs
+
+    selected = paragraphs.select_prompt_parameters(role, packet).get(paragraphs.PARAMETER, [])
+    if any(version in selected for paragraph in paragraphs.PARAGRAPHS if paragraph.name == 'areas'
+           for version, _ in paragraph.versions):
+        return dict(protocol='exactory-review-prompt-contracts-v1',
+                    paragraph_versions=[paragraphs.AREAS_PARAGRAPH_VERSION_V3])
+    return None
+
+
+def measure_turn_prompts(role, base_parameters, adapter, *, repair_binding=None, packet=None):
     """Reserve each turn's longest form and the paragraphs a later frame can select."""
     from . import review_prompt_paragraphs as paragraphs
     from .review_refusal_notice import NOTICE_PARAGRAPH_CHARACTERS
 
     # A continuation can introduce paragraph conditions after admission. The
     # ordinary areas list and the single-task capacity notice do not travel.
+    # A new areas contract reserves its final-only addition separately.
     problem = base_parameters.get('orchestration') == 'problem_creation'
     uncharged = {'areas', 'capacity-notice', 'output-refusal-whole', 'output-refusal-bounded'}
     # The longest version of each paragraph that a turn of the form can select.
@@ -755,6 +770,8 @@ def measure_turn_prompts(role, base_parameters, adapter, *, repair_binding=None)
         if role in paragraph.roles and paragraph.name not in uncharged
         and (problem or paragraph.name in paragraphs.SHARED_PARAGRAPH_NAMES))
         for form in (paragraphs.PARTS_V3_FINAL_FORM, paragraphs.PARTS_V3_TURN_FORM)}
+    if packet is not None and _select_areas_prompt_contract(role, packet):
+        paragraph_room[paragraphs.PARTS_V3_FINAL_FORM] += len(paragraphs.AREAS_PROMPT_V3)
     forms = dict(combine=(None, 'combine'), final=(None, 'page', 'closing'))
     sizes = {}
     for kind in legacy.KINDS:
@@ -797,6 +814,12 @@ def _describe_series_frames(route, role, frame_source, profile, moved=(), *, pro
 def admit_packet(records, artifacts, route, packet, adapter, *, prompt_characters=None):
     """Admit a series with the final form allocated by its pinned plan."""
     from . import review_composition as composition
+    from .review_prompt_paragraphs import CONDITIONS
+
+    prompt_contracts = _select_areas_prompt_contract(packet['role'], packet)
+    if prompt_characters is None and prompt_contracts is not None:
+        prompt_characters = measure_turn_prompts(packet['role'], dict(orchestration='problem_creation'),
+                                                adapter, packet=packet)
     profile = capacity.read_output_profile(records, route)
     inventory = build_series_inventory(route, packet, adapter, records=records, artifacts=artifacts)
     rule = composition.find_rule(packet['role'], packet)
@@ -810,6 +833,9 @@ def admit_packet(records, artifacts, route, packet, adapter, *, prompt_character
         try:
             frames = _describe_series_frames(route, packet['role'], inventory['frame_source'], profile, moved,
                                              prompt_characters=prompt_characters, target_characters=target_characters)
+            if prompt_contracts is not None:
+                frames['final'][field_classes.FRAME_DESCRIPTOR_FIELD] += capacity.measure_capacity_value(
+                    route, {CONDITIONS: ['areas']})
             plan = capacity.plan_chain_capacity(route, profile, frames=frames,
                 inventory=[dict(handle=row['handle'], kind=row['kind'], characters=row['characters'])
                            for row in inventory['units'] if row['required']],
@@ -851,6 +877,8 @@ def admit_packet(records, artifacts, route, packet, adapter, *, prompt_character
                      'size.'), 'review_parts_inventory_too_large',
                     unit=row['handle'], body=component['artifact']['sha256'],
                     body_characters=capacity.measure_capacity_value(route, content))
+    if prompt_contracts is not None:
+        plan['prompt_contracts'] = prompt_contracts
     return dict(state='accept', plan=plan, inventory=inventory, targets=targets)
 
 
@@ -1023,7 +1051,7 @@ def _describe_capacity(limits, plan):
 
 
 def _build_frame(route, inventory, plan, kind):
-    from .review_prompt_paragraphs import CAPACITY_NOTICE_KEY, CONDITIONS
+    from .review_prompt_paragraphs import AREAS_PARAGRAPH_VERSION_V3, CAPACITY_NOTICE_KEY, CONDITIONS
 
     classified = field_classes.classify_packet(route, inventory['frame_source'].get('role', 'result'),
         inventory['frame_source'], bounded_fields=plan['frame'][kind]['bounded_fields'])
@@ -1052,7 +1080,14 @@ def _build_frame(route, inventory, plan, kind):
     for name in ('source_inventory', 'source_deliveries', 'pending_source_requests', 'reviewer_excerpts',
                  CAPACITY_NOTICE_KEY, 'output_refusal'):
         frame.pop(name, None)
-    if isinstance(frame.get(CONDITIONS), list):
+    contracts = plan.get('prompt_contracts', {})
+    areas = (kind == 'final' and contracts.get('protocol') == 'exactory-review-prompt-contracts-v1'
+             and AREAS_PARAGRAPH_VERSION_V3 in contracts.get('paragraph_versions', []))
+    if areas:
+        frame[CONDITIONS] = list(frame.get(CONDITIONS, []))
+        if 'areas' not in frame[CONDITIONS]:
+            frame[CONDITIONS].append('areas')
+    elif isinstance(frame.get(CONDITIONS), list):
         frame[CONDITIONS] = [name for name in frame[CONDITIONS] if name != 'areas']
     bind_descriptors(frame, [])
     return frame
@@ -1440,7 +1475,8 @@ def prepare_packet(records, artifacts, value, route, packet, prompt, history, *,
                                                     series_body=missing_body)
         admitted = admit_packet(records, artifacts, route, logical, adapter,
             prompt_characters=measure_turn_prompts(value['role'], base_parameters, adapter,
-                repair_binding=describe_prompt_binding(logical) if adapter == 'context_repair' else None))
+                repair_binding=describe_prompt_binding(logical) if adapter == 'context_repair' else None,
+                packet=logical))
         if admitted['state'] != 'accept':
             if options.get('pinned'):
                 # A recorded v3 head keeps its protocol (no other planner follows), so its refusal keeps the
@@ -1527,7 +1563,7 @@ def prepare_packet(records, artifacts, value, route, packet, prompt, history, *,
         if continuing or error.code != 'review_route_capacity_plan_violated':
             raise
         if options.get('pinned'):
-            raise ResearchError('review_route_capacity_below_floor', BELOW_FLOOR_MESSAGE, error.details)
+            raise legacy.UnfitOrdinaryPacket('review_route_capacity_below_floor', BELOW_FLOOR_MESSAGE, error.details)
         return None
     _store_delivery_fragments(artifacts, planned, inventory)
     _store_context_entries(artifacts, planned)
@@ -1739,6 +1775,15 @@ def _verify_group_statements(packet, group, statements, inventory, used):
     return verified, unmatched, used
 
 
+def measure_read_cap_diagnostics(packet, output, route):
+    """Measure the two independent read bounds using the recorded route serializer."""
+    from .review_refusal import READ_CAP_MEASUREMENT
+    return dict(whole_answer_characters=capacity.measure_capacity_value(route, output),
+                whole_answer_allowance=packet[legacy.KEY]['capacity']['answer_bound'],
+                cards_characters=capacity.measure_capacity_value(route, output['cards']),
+                cards_allowance=CARD_CHARACTERS, measurement=READ_CAP_MEASUREMENT)
+
+
 def _validate_read(packet, output, inventory, route, plan):
     from .operations import fields
     fields(output, ('kind', 'turn', 'cards', 'unborne'), code='invalid_value_review')
@@ -1798,9 +1843,20 @@ def _validate_read(packet, output, inventory, route, plan):
         legacy._require_text(row['reason'], '/unborne/reason')
         legacy._require(len(row['reason']) <= 400, 'The reason of an unborne entry has at most 400 characters.')
         unborne.add(target)
-    legacy._require(capacity.measure_capacity_value(route, output['cards']) <= CARD_CHARACTERS and
-                    capacity.measure_capacity_value(route, output) <= packet[legacy.KEY]['capacity']['answer_bound'],
-                    READ_ANSWER_LIMIT_MESSAGE)
+    diagnostics = measure_read_cap_diagnostics(packet, output, route)
+    whole_failed = diagnostics['whole_answer_characters'] > diagnostics['whole_answer_allowance']
+    cards_failed = diagnostics['cards_characters'] > diagnostics['cards_allowance']
+    if whole_failed or cards_failed:
+        if whole_failed and cards_failed:
+            message = ('The complete read answer exceeds whole_answer_allowance and the cards array exceeds '
+                       'cards_allowance in route-framed serialized characters. Shorten both.')
+        elif whole_failed:
+            message = ('The complete read answer exceeds whole_answer_allowance in route-framed serialized '
+                       'characters. Shorten the complete answer.')
+        else:
+            message = ('The cards array exceeds cards_allowance in route-framed serialized characters. '
+                       'Shorten the cards array.')
+        legacy._require(False, message, **diagnostics)
     return dict(cards=cards, combinations=[], findings=[])
 
 
@@ -2038,12 +2094,12 @@ def list_series(records, artifacts, assignment_id):
     """Follow one frozen series including replacements, with no live-store replan."""
     current = records.get('review_assignment', {}).get(assignment_id)
     chain, seen, root = [], set(), None
-    while current is not None and current['id'] not in seen:
+    while current is not None:
+        legacy._require(current['id'] not in seen, DELIVERY_INVALID_MESSAGE, 'review_parts_delivery_invalid')
         seen.add(current['id'])
         packet = _read_value(artifacts, current['packet'])
         header = packet.get(legacy.KEY, {})
-        if header.get('protocol') != PROTOCOL:
-            break
+        legacy._require(header.get('protocol') == PROTOCOL, DELIVERY_INVALID_MESSAGE, 'review_parts_delivery_invalid')
         if root is None:
             root = header
         legacy._require(all(header[key] == root[key] for key in ('series_assignment_id', 'adapter', 'plan_digest')),
@@ -2051,9 +2107,14 @@ def list_series(records, artifacts, assignment_id):
         chain.append((current, packet))
         if current['id'] == header['series_assignment_id']:
             break
-        parent = (current.get('capacity_replacement_of') or current.get('context', {}).get('output_refusal', {}).get('assignment_id')
-                  or current.get('context', {}).get('prior_assignment_id'))
-        current = records.get('review_assignment', {}).get(parent)
+        from .review_refusal_replacement import read_replacement_link
+        parent_id = read_replacement_link(current)[1] or current.get('context', {}).get('prior_assignment_id')
+        parent = records.get('review_assignment', {}).get(parent_id)
+        legacy._require(parent is not None and parent['recorded_revision'] < current['recorded_revision'],
+                        DELIVERY_INVALID_MESSAGE, 'review_parts_delivery_invalid')
+        current = parent
+    legacy._require(chain and chain[-1][0]['id'] == root['series_assignment_id'],
+                    DELIVERY_INVALID_MESSAGE, 'review_parts_delivery_invalid')
     return list(reversed(chain))
 
 
@@ -2066,6 +2127,12 @@ def observe_series(records, artifacts, assignment_id):
     chain = list_series(records, artifacts, assignment_id)
     state = build_series_state([])
     for chain_index, (assignment, packet) in enumerate(chain):
+        from .review_refusal_replacement import read_replacement_link, validate_recovery_origin
+        if chain_index + 1 < len(chain):
+            successor = chain[chain_index + 1][0]
+            if read_replacement_link(successor) == ('output_refusal_recovery', assignment['id']):
+                validate_recovery_origin(records, artifacts, successor)
+                continue
         header = packet[legacy.KEY]
         legacy._require(digest(state) == header['state_digest'], DELIVERY_INVALID_MESSAGE, 'review_parts_delivery_invalid')
         def read_turn():
@@ -2229,10 +2296,23 @@ def verify_series(records, artifacts, final_assignment_id):
         chain = list_series(records, artifacts, final_assignment_id)
         verify_final_page_plans(records, artifacts, chain)
         selected = {row['receipt']['assignment_id'] for row in observations}
-        if any(assignment['id'] not in selected and not any(
-                (later.get('capacity_replacement_of') or later.get('context', {}).get('output_refusal', {}).get('assignment_id'))
-                == assignment['id'] for later, _ in chain)
-                for assignment, _ in chain):
+        from .review_refusal_replacement import (read_replacement_link, read_recovery_binding,
+                                                 validate_recovery_origin, validate_replacement_origin)
+        superseded = set()
+        for index, (member, packet) in enumerate(chain):
+            reason, parent_id = read_replacement_link(member)
+            if parent_id is None:
+                continue
+            if reason == 'output_refusal_recovery':
+                validate_recovery_origin(records, artifacts, member, packet)
+            elif reason == 'output_refused':
+                recovered = chain[index + 1][0] if index + 1 < len(chain) else None
+                if recovered is not None and read_recovery_binding(recovered) is not None:
+                    validate_recovery_origin(records, artifacts, recovered)
+                else:
+                    validate_replacement_origin(records, artifacts, member, packet)
+            superseded.add(parent_id)
+        if any(member['id'] not in selected | superseded for member, _ in chain):
             issues.append(dict(code='unobserved_turn'))
         if not observations or observations[-1]['packet'][legacy.KEY]['kind'] != 'final' or (
                 observations[-1]['output'].get('kind') == 'requests' or observations[-1]['output'].get('stage') == 'material'):
@@ -2570,6 +2650,8 @@ def prepare_refusal_assignment(records, artifacts, value, revision, prior, packe
         packet=_put_value(artifacts, packet), packet_digest=packet['digest'], prompt=prompt,
         prompt_hash=prompt['rendered_prompt_hash'], history=[], recorded_revision=revision)
     record.pop('capacity_replacement_of', None)
+    from . import review_protocol as protocol
+    record['slot_id'] = protocol.context_repair.slot_id(records, prior)
     record[legacy.KEY] = {key: packet[legacy.KEY][key] for key in
         ('protocol', 'adapter', 'kind', 'series_assignment_id', 'turn', 'inventory_digest')}
     record['review_parts_plan'] = legacy.describe_plan(packet)
@@ -2577,6 +2659,10 @@ def prepare_refusal_assignment(records, artifacts, value, revision, prior, packe
 
 
 def _validate_replayed_turn(records, artifacts, assignment, packet, state, earlier):
+    from .review_refusal_replacement import read_replacement_link, validate_recovery_origin
+    if read_replacement_link(assignment)[0] == 'output_refusal_recovery':
+        validate_recovery_origin(records, artifacts, assignment, packet)
+        return
     header = packet[legacy.KEY]
     plan = capacity.read_chain_capacity_plan(artifacts, assignment)
     inventory = _read_series_inventory(artifacts, header['inventory'], header['inventory_digest'])

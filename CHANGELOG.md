@@ -3,6 +3,8 @@
 Each version has a full release note in [docs/releases](docs/releases/). The
 newest version comes first.
 
+Version [0.93.3](docs/releases/0.93.3.md) adds twelve reviewed lanes covering request-measured capacity probe offers and state-preserving failed probes, named-gap basis quotations (`exactory-openness-gap-basis-v1`), whitespace-normalized excerpt matching (`exactory-review-text-normalization-v2`), single-string length corrections, `review_parts_v3` predecessor-slot refusal recovery, protocol-dispatched v4 slate packet authentication, result-review media diagnostics, issuing export retention across post recording, posted-chain closure projection, and 0.93.0 open items `D1` and `D3` to `D7`.
+
 Version [0.93.2](docs/releases/0.93.2.md) merges twelve reviewed lanes covering full-text acquisition and redirect diagnostics, import and bundle warnings, second-round search guidance, edition-bound citation selection, contiguous interval unions within a single complete reading, citation-check closure, strict unverified disposition for unaudited Codex CLI declarations, writer evidence dispatch for forming probes, and 0.93.0 open items `D2`, `D8`, and `D10`.
 
 Version [0.93.1](docs/releases/0.93.1.md) adds candidate-forming guidance for attacks on a stated open question to `skills/math-conjecturer/SKILL.md` (two-direction reductions with `exact_reduction`, statement form for objects introduced by a reduction, and checks by two counts) and adds the standalone text test `tests/test_math_conjecturer_skill_text.py`, following the PR #170 Antigravity CI fix. No runtime command or stored record changes.

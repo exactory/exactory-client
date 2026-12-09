@@ -48,7 +48,8 @@ class PostedProblemTests(delivery.ProblemDeliveryCase):
         report = cli.status_report(self.store)
         terminal = {
             "code": "problem_already_posted",
-            "explanation": "This exact statement already has a recorded post.",
+            "explanation": ("This exact statement already has a recorded post. Verify or read back public problem "
+                            + post["problem_id"] + ". Do not submit it again."),
             "post_id": post["id"], "problem_id": post["problem_id"],
         }
         self.assertEqual(report["next"], terminal)
@@ -120,7 +121,16 @@ class PostedProblemTests(delivery.ProblemDeliveryCase):
                    "assignment_id": "result-first"}
         with patch.object(problem_delivery, "assess_source_requests", return_value=[finding]):
             report = self.assert_terminal(post, {"future_post_check"})
-        self.assertEqual(report["after_post"], [finding])
+        retained = [row for row in report['after_post'] if row['code'] == 'problem_retained_review_findings']
+        self.assertEqual([row for row in report['after_post'] if row not in retained], [finding])
+        records = self.store.snapshot()['records']
+        self.assertEqual({(row['record_kind'], row['record_id']) for row in retained},
+                         {(kind, key) for kind in ('problem_report', 'value_review') for key in records.get(kind, {})})
+        for row in retained:
+            original = records[row['record_kind']][row['record_id']]
+            self.assertEqual(row['record'], original)
+            self.assertEqual(row['record_digest'], digest(original))
+            self.assertEqual(row['assessment_state'], 'retained')
 
     def test_a_later_empty_slate_does_not_replace_the_terminal_next(self):
         self.prepare_ready()
@@ -309,4 +319,4 @@ class PostedCarryRaceTests(unittest.TestCase):
         self.assertEqual(old['slot_id'], 'bar-first')
         self.assertEqual(new['slot_id'], 'bar-second')
         self.assertIsNone(problem_delivery.find_review_post(case.store.snapshot()['records'], new, case.artifacts))
-        self.assertEqual(problem_delivery.find_review_closure_root(case.store.snapshot()['records'], new)['id'], new['id'])
+        self.assertEqual(problem_delivery.find_review_closure_root(case.store.snapshot()['records'], new, case.artifacts)['id'], new['id'])

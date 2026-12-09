@@ -302,6 +302,139 @@ def bound_override_summaries(result, limit):
         result["omitted_" + key] += 1
 
 
+def _summary_size(value):
+    return len(json.dumps(value, ensure_ascii=False, indent=2).encode('utf-8'))
+
+
+def _summary_text(value, limit):
+    if value is None:
+        return None
+    low, high = 0, len(value)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(json.dumps(value[:middle], ensure_ascii=False).encode('utf-8')) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return value[:low]
+
+
+def _summary_fields(values, limits):
+    result = {key: _summary_text(value, limits[key]) for key, value in values.items()}
+    result['truncated_fields'] = sorted(key for key, value in values.items() if result[key] != value)
+    return result
+
+
+def _summarize_post(post):
+    result = _summary_fields({key: post[key] for key in ('id', 'problem_id', 'export_digest') if key in post},
+                             dict(id=128, problem_id=256, export_digest=128))
+    if 'authority' in post:
+        result['authority'] = summarize_authority(post['authority'])
+    return result
+
+
+def _summarize_review_context(report, *, limit):
+    chains = report.get('review_chains', [])
+    failures = report.get('review_context_failures', [])
+    order = dict(invalid=0, independent=1, closed=2)
+    chain_examples = []
+    for row in sorted(chains, key=lambda row: (order[row['classification']], row['assignment_id']))[:limit]:
+        example = _summary_fields({key: row.get(key) for key in
+            ('assignment_id', 'post_id', 'problem_id')}, dict(assignment_id=96, post_id=96, problem_id=128))
+        example['classification'] = row['classification']
+        chain_examples.append(example)
+    failure_examples = []
+    for row in sorted(failures, key=lambda row: (row.get('assignment_id') is None, row.get('assignment_id') or '',
+            (row.get('details') or {}).get('component', ''), row['code'], digest(row)))[:limit]:
+        details = row.get('details') or {}
+        values = {key: row.get(key) for key in ('assignment_id', 'code', 'message')}
+        values.update({key: details.get(key) for key in ('component', 'offending_assignment_id', 'binding')})
+        failure_examples.append(_summary_fields(values, dict(assignment_id=96, code=96, message=192,
+            component=64, offending_assignment_id=96, binding=96)))
+    return dict(review_chains=dict(count=len(chains),
+        by_classification={key: sum(row['classification'] == key for row in chains)
+                           for key in ('closed', 'independent', 'invalid')},
+        examples=chain_examples, omitted=len(chains) - len(chain_examples)),
+        review_context_failures=dict(count=len(failures), examples=failure_examples,
+                                     omitted=len(failures) - len(failure_examples)),
+        review_context_details=dict(command='exactory-research status', summary=False, revision=report['revision'],
+            fields=['review_chains', 'review_context_failures', 'assessment_components', 'after_post']))
+
+
+def _bound_navigation_summary(result, *, limit):
+    result = copy.deepcopy(result)
+    def oversized():
+        return _summary_size(result) > limit
+    preview_names = ('review_chains', 'review_context_failures')
+    while oversized() and any((result.get(name) or {}).get('examples') for name in preview_names):
+        for name in preview_names:
+            preview = result.get(name)
+            if oversized() and preview and preview['examples']:
+                preview['examples'].pop()
+                preview['omitted'] = preview['count'] - len(preview['examples'])
+    hint = result.get('next_hint') or {}
+    if oversized() and hint.get('next_step') is not None:
+        hint['next_step'] = None
+        hint['omitted_next_steps'] = hint.get('omitted_next_steps', 0) + 1
+    bound_override_summaries(result, limit)
+    for name, field, omitted in (('review_parts', 'examples', 'omitted'),
+                                  ('grand_challenge', 'criterion_ids', 'omitted_criterion_ids')):
+        section = result.get(name)
+        while oversized() and section and section.get(field):
+            section[field].pop()
+            section[omitted] += 1
+    drift = result.get('bundle_drift')
+    if drift:
+        for row in sorted(drift['files'], key=lambda row: (-_summary_size(row['path']), row['path'])):
+            if not oversized():
+                break
+            shown = _summary_text(row['path'], 64)
+            row['path_truncated'] = row.get('path_truncated', False) or shown != row['path']
+            row['path'] = shown
+    protected = {'schema', 'revision', 'ready', 'advisory_only', 'detail_available', 'orchestration', 'milestone',
+        'post', 'next_hint', 'post_obligations', 'obligations', 'preparation_obligations', 'counts', 'after_post',
+        'review_chains', 'review_context_failures', 'review_context_details', 'omitted_summary_fields'}
+    def reduce_strings(value, budget, path=()):
+        if isinstance(value, dict):
+            for key in list(value):
+                item = value[key]
+                if isinstance(item, str) and key != 'code':
+                    shown = _summary_text(item, budget)
+                    if shown != item:
+                        value[key] = shown
+                        if 'truncated_fields' in value:
+                            value['truncated_fields'] = sorted(set(value['truncated_fields']) | {key})
+                elif key != 'truncated_fields':
+                    reduce_strings(item, budget, path + (key,))
+        elif isinstance(value, list):
+            for item in value:
+                reduce_strings(item, budget, path)
+    if oversized():
+        for key in sorted(set(result) - protected):
+            reduce_strings(result[key], 128)
+            if isinstance(result[key], str):
+                result[key] = _summary_text(result[key], 128)
+        reduce_strings(hint, 64)
+        post = result.get('post')
+        if post:
+            for key, budget in (('id', 64), ('export_digest', 64), ('problem_id', 128)):
+                if key in post:
+                    shown = _summary_text(post[key], budget)
+                    if shown != post[key]:
+                        post[key] = shown
+                        post['truncated_fields'] = sorted(set(post['truncated_fields']) | {key})
+            if 'authority' in post:
+                reduce_strings(post['authority'], 64)
+    while oversized():
+        optional = sorted(set(result) - protected, key=lambda key: (-_summary_size(result[key]), key))
+        if not optional:
+            break
+        key = optional[0]
+        del result[key]
+        result['omitted_summary_fields'] = sorted(result.get('omitted_summary_fields', []) + [key])
+    return result
+
+
 def next_summary(report, *, counters=False):
     """Return a navigation hint, never a stage-transition authorization."""
     preparation = report.get("preparation") or {}
@@ -327,13 +460,8 @@ def next_summary(report, *, counters=False):
             result["after_post"] = len(report["after_post"])
         if "override_export_authority" in report:
             result["override_export_authority"] = summarize_authority(report["override_export_authority"])
-        if "authority" in report.get("post", {}):
-            post = report["post"]
-            result["post"] = {key: _short(post[key], 96) for key in ("id", "problem_id", "export_digest") if key in post}
-            result["post"]["truncated_fields"] = [key for key in ("id", "problem_id", "export_digest")
-                                                    if key in post and len(post[key]) > 96]
-            if "authority" in post:
-                result["post"]["authority"] = summarize_authority(post["authority"])
+        if report.get('post') is not None:
+            result['post'] = _summarize_post(report['post'])
     if report.get("advisories"):
         # Stale output views are advisory and never replace the next hint.
         result["advisories"] = [{"code": item["code"], "reason": item["reason"]} for item in report["advisories"]]
@@ -343,23 +471,10 @@ def next_summary(report, *, counters=False):
                        "objective_obligations": _obligations(report["objective_obligations"]),
                        "scope_contract_id": _short(report.get("scope_contract_id"), 64),
                        "scientific_target_digest": report["scientific_target_digest"]})
-    hint = result.get("next_hint") or {}
-    if hint.get("next_step") is not None and len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")) > 4096:
-        hint["next_step"] = None
-        hint["omitted_next_steps"] += 1
     if counters:
-        result["evaluation"] = report.get("evaluation")
-    bound_override_summaries(result, 4096)
-    hint = result.get("next_hint")
-    while hint and len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")) > 4096:
-        fields = [key for key, value in hint.items() if isinstance(value, str) and value]
-        if not fields:
-            break
-        key = max(fields, key=lambda item: len(hint[item]))
-        hint[key] = hint[key][:-16]
-        if key not in hint["truncated_fields"]:
-            hint["truncated_fields"].append(key)
-    return result
+        result['evaluation'] = report.get('evaluation')
+    result.update(_summarize_review_context(report, limit=2))
+    return _bound_navigation_summary(result, limit=4096)
 
 
 def _summarize_grand_challenge(challenge):
@@ -385,6 +500,8 @@ def _summarize_bundle_drift(drift):
 def status_summary(report):
     """Summarize obligations without embedding evidence or author notes."""
     result = next_summary(report)
+    if report.get('post') is not None:
+        result['post'] = _summarize_post(report['post'])
     preparation = report.get("preparation") or {}
     study = report.get("study") or {}
     limits = report.get("limits")
@@ -442,37 +559,8 @@ def status_summary(report):
         result["probes"] = report["probes"]
     if "provisional_searches" in report:
         result["provisional_searches"] = {"count": len(report["provisional_searches"])}
-    # Keep depth amounts and counts visible when they take room previously available to optional criterion previews.
-    challenge = result["grand_challenge"]
-    while ((limits or {}).get("depth") or "probes" in report or "provisional_searches" in report
-           or result["bundle_drift"]) and (challenge and challenge["criterion_ids"]
-           and len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")) > 16 * 1024):
-        challenge["criterion_ids"].pop()
-        challenge["omitted_criterion_ids"] += 1
-    drift = result["bundle_drift"]
-    if drift:
-        while len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")) > 16 * 1024:
-            longest = max(drift["files"], key=lambda item: len(item["path"]))
-            if len(longest["path"]) <= 32:
-                break
-            longest["path"] = longest["path"][:-16]
-            longest["path_truncated"] = True
-        hint = result.get("next_hint") or {}
-        displays = [(result, "waiting", 32), (hint, "explanation", 32)]
-        displays.extend((hint, key, 16) for key in ("version_id", "work_id", "collection_id", "unit_id"))
-        for container, key, minimum in displays:
-            while (isinstance(container.get(key), str) and len(container[key]) > minimum
-                   and len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")) > 16 * 1024):
-                container[key] = container[key][:max(minimum, len(container[key]) - 16)]
-                if container is hint and key not in hint["truncated_fields"]:
-                    hint["truncated_fields"].append(key)
-    progress = result.get('review_parts')
-    while (progress and progress['examples']
-           and len(json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8')) > 16 * 1024):
-        progress['examples'].pop()
-        progress['omitted'] += 1
-    bound_override_summaries(result, 16 * 1024)
-    return result
+    result.update(_summarize_review_context(report, limit=8))
+    return _bound_navigation_summary(result, limit=16384)
 
 
 def current_obligations(report):

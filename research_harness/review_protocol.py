@@ -6,6 +6,8 @@ receipts support a tested route. Later context events invalidate current
 independence without rewriting the original assessment.
 """
 
+from __future__ import annotations
+
 import base64
 import copy
 from datetime import datetime, timezone
@@ -1917,6 +1919,148 @@ def _evidence(artifacts, value, *, transitive=False, records=None, text_only=Non
             entry['delivery'] = transport.RESULT_BYTES_DELIVERY
         included.append(entry)
     return included
+
+
+def _required_display_links(value):
+    if isinstance(value, dict):
+        if {'version_id', 'source_id', 'artifact', 'locator'} <= value.keys():
+            if value['locator'].get('kind') == 'pdf':
+                yield value
+            return
+        for key, item in value.items():
+            if key != 'citation':
+                yield from _required_display_links(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _required_display_links(item)
+
+
+def required_result_media(records, artifacts, value, packet):
+    """Find scientific body owners and inspected displays independently of projection."""
+    if value['role'] != 'result' or packet.get('subject', {}).get('kind') != 'problem':
+        return []
+    required = []
+
+    def add(unit, reference, links=()):
+        original = artifacts.read(reference)
+        media = transport.is_binary_evidence(original, reference['media_type'])
+        if not media:
+            try:
+                original.decode('utf-8')
+            except UnicodeDecodeError:
+                media = True
+        if media:
+            required.append(dict(unit=unit, reference=reference, original=original, links=list(links)))
+
+    # Handles depend on scientific items, not on whether projected bodies are well formed.
+    for unit in review_parts.enumerate_units(dict(packet, evidence=[]), 'problem_result'):
+        for occurrence in unit['occurrences']:
+            item = packet
+            for key in occurrence['path']:
+                item = item[key]
+            item = item[occurrence.get('index', occurrence.get('key'))]
+            path = occurrence['path']
+            links = list(_required_display_links(item))
+            if path[:1] == ['problem_evidence']:
+                key = path[1]
+                references = (collect_references(item) if key == 'passages'
+                              else review_problem_parts._owned_artifacts(key, item))
+                if key == 'passages':
+                    reading = records.get('reading', {}).get(item.get('reading_id'))
+                    index = item.get('inspection_index')
+                    if reading is not None and type(index) is int and 0 <= index < len(reading['inspections']):
+                        links.extend(_required_display_links(reading['inspections'][index]))
+                if key == 'readings':
+                    reading = records.get('reading', {}).get(item['id'])
+                    if reading is not None:
+                        for inspection in reading.get('inspections', []):
+                            for link in _required_display_links(inspection):
+                                add(unit['handle'], link['artifact'], [link])
+            else:
+                references = collect_references(item)
+            for reference in references:
+                add(unit['handle'], reference, [link for link in links
+                    if link['artifact']['sha256'] == reference['sha256']])
+            if path[:1] != ['problem_evidence'] or path[1] != 'openness_searches':
+                for link in links:
+                    add(unit['handle'], link['artifact'], [link])
+    # Result outputs and other scientific frame fields can own bodies without a parts unit.
+    for key, item in packet.get('problem_evidence', {}).items():
+        if key not in review_problem_parts.SPLIT_KEYS and key not in ('citations', 'delivery'):
+            for reference in collect_references(item):
+                add('frame:' + key, reference)
+    return required
+
+
+def require_result_media(records, artifacts, value, route, packet, *, slot_id,
+                         history_assignment_id=None, history=()):
+    """Refuse unavailable required media before prospective capacity recovery."""
+    from .evaluation import Evaluation
+    entries = list(packet.get('evidence', []))
+    visual_packets = [packet]
+    obligations = required_result_media(records, artifacts, value, packet)
+    if (value['role'] == 'result' and history_assignment_id is not None
+            and packet.get('problem_evidence', {}).get('delivery') == 'delivered-in-an-earlier-turn'):
+        from .review_delivered_evidence import read_chain_delivery
+        parent = _get(records, 'review_assignment', history_assignment_id)
+        delivered = read_chain_delivery(records, artifacts, parent)
+        for earlier in delivered['packets']:
+            if (earlier.get('role') == 'result' and earlier.get('subject') == packet.get('subject')
+                    and earlier.get('problem_evidence_digest') == packet.get('problem_evidence_digest')):
+                obligations.extend(required_result_media(records, artifacts, value, earlier))
+                entries.extend(earlier.get('evidence', []))
+                if route['adapter'] == 'codex_cli_visual_v1':
+                    # Historical display credit still requires its pages in the new input.
+                    visual_packets.append(dict(earlier, evidence=packet.get('evidence', [])))
+    visual = route['adapter'] == 'codex_cli_visual_v1'
+    representations = {}
+    for required in obligations:
+        reference, original = required['reference'], required['original']
+        binding = digest(reference)
+        if binding not in representations:
+            projected = [entry for entry in entries if entry.get('artifact', {}).get('sha256') == reference['sha256']]
+            exact = [entry for entry in projected if entry.get('artifact') == reference]
+            projected = exact or projected
+            pairs = [(entry, review_parts.classify_required_body(entry, original)) for entry in projected]
+            for entry, classification in pairs:
+                if entry.get('artifact') != reference:
+                    classification.update(representation='invalid', reason='artifact_binding_mismatch')
+            pairs = pairs or [(None, review_parts.classify_required_body(None, original))]
+            representations[binding] = next((pair for pair in pairs if pair[1]['representation'] == 'invalid'),
+                next((pair for pair in pairs if pair[1]['representation'] == 'complete'), pairs[0]))
+        entry, classified = representations[binding]
+        capability = ('native_pdf_pages' if visual else 'text_only' if route['adapter'] in transport.TEXT_ONLY_ADAPTERS
+                      else 'whole_binary')
+        available = classified['representation'] == 'complete' and capability == 'whole_binary'
+        if available and transport.is_binary_evidence(original, reference['media_type']):
+            available = entry.get('encoding') == 'base64' and entry.get('delivery') != transport.RESULT_BYTES_DELIVERY
+        if visual and classified['representation'] != 'invalid' and required['links']:
+            from .review_visual_sources import has_pdf_page, validate_delivered_manifest, MARKER
+            candidates = []
+            for visible in visual_packets:
+                manifest = visible.get(MARKER)
+                if manifest is not None:
+                    validate_delivered_manifest(Evaluation.of(records, artifacts), manifest)
+                    candidates.append(visible)
+            available = all(any(has_pdf_page(Evaluation.of(records, artifacts), visible, link)
+                                for visible in candidates) for link in required['links'])
+        if available:
+            continue
+        invalid = classified['representation'] == 'invalid'
+        reason = classified['reason']
+        if not invalid and classified['representation'] == 'complete':
+            reason = 'required_media_representation_not_supported_by_route'
+        details = dict(slot_id=slot_id, unit=required['unit'], artifact_sha256=reference['sha256'],
+            representation=classified['representation'], media_type=reference['media_type'], bytes=len(original),
+            delivery_capability=capability, outcome='invalid' if invalid else 'unavailable',
+            next_action=dict(kind='prerequisite', required=('authenticated_required_media_representation' if invalid
+                or capability == 'whole_binary' else 'eligible_result_lineage_with_required_media_delivery')),
+            assignment_id=value['id'], reviewer=value['reviewer_id'], route_id=route['id'], adapter=route['adapter'],
+            encoding=entry.get('encoding') if entry is not None else None, reason=reason,
+            author_id=value['author_id'], history_assignment_id=history_assignment_id, history_digest=digest(history))
+        if invalid:
+            raise ResearchError('review_parts_delivery_invalid', 'The required media representation is invalid', details)
+        raise ResearchError('review_required_media_unavailable', 'The route cannot deliver the required media', details)
 
 
 def _reference_templates(value):
@@ -3887,6 +4031,10 @@ def probe_route(store, payload, *, expected_revision, request_id, credential=Non
         if 'capacity' in value:
             result['capacity_verified'] = witness is not None
         route = records['review_route'][result['route_id']]
+        from .review_failure_class import describe_probe_failure
+        diagnosis = describe_probe_failure(route, store_artifacts, result)
+        if diagnosis is not None:
+            result.update(outcome=diagnosis['outcome'], signal=diagnosis['signal'])
         from .review_probe_reasons import list_unverified_reasons
         result['unverified_reasons'] = ([] if _judge_route_probe(store_artifacts, route, result)[0] == 'verified_for_route'
                                         else list_unverified_reasons(store_artifacts, route, result))
@@ -3910,14 +4058,18 @@ def route_state(records, artifacts, route_id):
 
 
 def _route_state(records, artifacts, route_id):
-    """The state of a route record: the state that its latest probe gives. On a retired route record a probe without
-    an answer decides nothing, so a latest probe that gives unverified without an answer leaves the state of the
-    latest probe with an answer. A retired record takes no assignment and no run, so such a probe has no new work to
-    hold back."""
+    """Use the latest matching probe except an authenticated refusal before generation.
+
+    On a retired route, an unanswered unverified probe leaves the latest answered probe's state. A retired record
+    takes no assignment or run, so that unanswered probe has no new work to hold back.
+    """
     route = records.get('review_route', {}).get(route_id)
     status, proof = 'unverified', None
     if route:
         matching = _list_matching_route_probes(records, artifacts, route)
+        from .review_probe_reasons import is_non_generating_capacity_refusal
+        while matching and is_non_generating_capacity_refusal(artifacts, route, matching[-1]):
+            matching.pop()
         if matching:
             status, proof = _judge_route_probe(artifacts, route, matching[-1])
             if status == 'unverified' and not _has_probe_answer(artifacts, matching[-1]):
@@ -3946,7 +4098,10 @@ def _list_matching_route_probes(records, artifacts, route):
 def find_answered_route_status(records, artifacts, route_id):
     """Give the status of the latest matching probe that had an answer, or None."""
     route = records['review_route'][route_id]
+    from .review_probe_reasons import is_non_generating_capacity_refusal
     for saved in reversed(_list_matching_route_probes(records, artifacts, route)):
+        if is_non_generating_capacity_refusal(artifacts, route, saved):
+            continue
         if _has_probe_answer(artifacts, saved):
             return _judge_route_probe(artifacts, route, saved)[0]
     return None
@@ -4409,20 +4564,29 @@ def is_dead_assignment(records, assignment):
 def find_replacement(records, assignment):
     """Find a later replacement of the same parent or initial slot."""
     from .evaluation import Evaluation
-    capacity_replacement = next((other for other in Evaluation.assignment_rows(
-        records, role=assignment['role'], slot_id=assignment.get('slot_id', assignment['id']))
-        if other.get('capacity_replacement_of') == assignment['id']), None)
-    if capacity_replacement is not None:
-        return capacity_replacement
-    successor = next((other for other in Evaluation.assignment_rows(records,
-        **{'context.output_refusal.assignment_id': assignment['id']})
-        if other.get('context', {}).get('output_refusal', {}).get('assignment_id') == assignment['id']
-        and other.get('recorded_revision', 0) > assignment.get('recorded_revision', 0)), None)
-    if successor is not None:
-        return successor
+    from .review_refusal_replacement import (_execution_children, _keeps_capacity_position, read_recovery_binding,
+                                             read_replacement_link, validate_recovery_record_binding)
+    read_recovery_binding(assignment)
+    candidates = [candidate for candidate in _execution_children(records, assignment['id'])
+                  if _keeps_capacity_position(candidate, assignment)]
+    for candidate in candidates:
+        if read_replacement_link(candidate)[0] == 'output_refusal_recovery':
+            validate_recovery_record_binding(records, candidate)
+        if candidate.get('recorded_revision', 0) <= assignment.get('recorded_revision', 0):
+            raise ResearchError('invalid_review_context', 'Replacement revisions must increase.')
+    if len(candidates) > 1:
+        recovery_component = any(read_recovery_binding(row) is not None for row in candidates + [assignment])
+        if not recovery_component:
+            recovery_component = any(read_recovery_binding(row) is not None for row in
+                Evaluation.assignment_rows(records, **{'context.output_refusal.assignment_id': assignment['id']}))
+        code = 'review_refusal_recovery_conflict' if recovery_component else 'review_source_continuation_fork'
+        raise ResearchError(code, 'The position has competing operational successors.')
+    if candidates:
+        return candidates[0]
     unread = next((other for other in Evaluation.assignment_rows(records,
         **{'context.unread.assignment_id': assignment['id']})
-        if other.get('context', {}).get('unread') == dict(assignment_id=assignment['id'])
+        if _keeps_capacity_position(other, assignment)
+        and other.get('context', {}).get('unread') == dict(assignment_id=assignment['id'])
         and other.get('recorded_revision', 0) > assignment.get('recorded_revision', 0)), None)
     if unread is not None:
         return unread
@@ -4435,13 +4599,15 @@ def find_replacement(records, assignment):
         slot_identifier = assignment.get('slot_id', assignment['id'])
         return next((other for other in Evaluation.assignment_rows(records,
                      role=assignment['role'], slot_id=slot_identifier)
-                     if other['role'] == assignment['role'] and other.get('slot_id') == slot_identifier
+                     if _keeps_capacity_position(other, assignment)
+                     and other['role'] == assignment['role'] and other.get('slot_id') == slot_identifier
                      and other.get('staged_review', {}).get('kind') != 'task'
                      and other.get('context', {}).get('prior_assignment_id') is None
                      and other.get('recorded_revision', 0) > assignment.get('recorded_revision', 0)), None)
     return next((other for other in Evaluation.assignment_rows(records,
                  role=assignment['role'], **{'context.prior_assignment_id': parent})
-                 if other['id'] != assignment['id'] and other['role'] == assignment['role']
+                 if _keeps_capacity_position(other, assignment)
+                 and other['id'] != assignment['id'] and other['role'] == assignment['role']
                  and other.get('context', {}).get('prior_assignment_id') == parent
                  and other.get('context', {}).get('unread') == assignment.get('context', {}).get('unread')
                  and other.get('recorded_revision', 0) > assignment.get('recorded_revision', 0)), None)
@@ -4818,7 +4984,7 @@ RETIRED_ROUTE_ASSIGNMENT_MSG = (
     'and for a new review, name a route record that is verified, is not retired and pins the installed runtime.')
 
 
-def assignment_prompt_parameters(value, packet, *, problem, staged_repair=False, prompt_parent=None):
+def assignment_prompt_parameters(value, packet, *, problem, staged_repair=False, prompt_parent=None, capacity_plan=None):
     '''Use the same role, source and version bindings in recording and estimates.'''
     base_prompt_parameters = dict(repair='context_repair' in packet and value['role'] != 'adjudicator',
         orchestration='problem_creation' if problem else None,
@@ -4835,7 +5001,8 @@ def assignment_prompt_parameters(value, packet, *, problem, staged_repair=False,
         base_prompt_parameters['repair'] = True
     if prompt_parent is not None:
         base_prompt_parameters['common_version'] = find_common_prompt_version(prompt_parent['prompt'])
-    base_prompt_parameters.update(prompt_paragraphs.select_prompt_parameters(value['role'], packet))
+    base_prompt_parameters.update(prompt_paragraphs.select_prompt_parameters(value['role'], packet,
+                                                                            capacity_plan=capacity_plan))
     if openness_reading.find_protocol(packet) in BOUNDED_CHAIN_PROTOCOLS:
         binding = packet.get('reading_turn', packet.get('reading_final', packet.get('reading_combine')))
         base_prompt_parameters['capacity'] = binding['capacity']
@@ -4848,7 +5015,7 @@ def assignment_prompt_parameters(value, packet, *, problem, staged_repair=False,
     return base_prompt_parameters
 
 
-def _prepare_assignment(store_artifacts, expected_revision, carry_guards):
+def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, read_committed_request=None):
     # Archived builders reconstruct scientific bytes; receipts use the installed capacity policy.
     from . import openness_reading as reading_capacity
     from .evaluation import Evaluation
@@ -4970,6 +5137,10 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards):
                 return prepare_capacity_assignment(records, artifacts, value, expected_revision + 1)
             from .review_single_request import prepare_replacement as prepare_capacity_replacement
             return prepare_capacity_replacement(records, artifacts, value, expected_revision + 1)
+        if isinstance(refusal, dict) and 'recovery_protocol' in refusal:
+            from .review_refusal_replacement import prepare_origin_recovery
+            return prepare_origin_recovery(records, artifacts, value, expected_revision + 1,
+                                           read_committed_request=read_committed_request)
         if 'output_refusal' in value['context']:
             from .review_refusal_replacement import prepare_replacement as prepare_refusal_replacement
             return prepare_refusal_replacement(records, artifacts, value, expected_revision + 1, check_context=True)
@@ -5130,6 +5301,11 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards):
             logical = bind_assignment_bodies(records, artifacts, value, logical)
             for rules in NEW_SESSION_RULES:
                 if rules != review_session_v4.PROTOCOL:
+                    break
+                # A text inventory cannot deliver a required display, even when its PDF is ASCII.
+                if required_result_media(records, artifacts, value, logical):
+                    session_admission = dict(state='stop', protocol=review_session_v4.PROTOCOL,
+                                             reason='binary_required_evidence')
                     break
                 admission = review_session_v4.check_v4_admission(records, planning, route, value['role'], logical)
                 session_admission = {key: value for key, value in admission.items() if key not in ('inventory', 'bodies', 'capacity_members')}
@@ -5329,8 +5505,11 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards):
         prompt_parent = parent or focused_parent
         if prompt_parent is None and value['role'] == 'native_math' and value['context'].get('prior_assignment_id'):
             prompt_parent = _get(records, 'review_assignment', value['context']['prior_assignment_id'])
+        from .review_route_capacity import read_chain_capacity_plan
         base_prompt_parameters = assignment_prompt_parameters(value, packet, problem=problem,
-            staged_repair=staged_repair, prompt_parent=prompt_parent)
+            staged_repair=staged_repair, prompt_parent=prompt_parent,
+            capacity_plan=read_chain_capacity_plan(artifacts, value)
+                if value.get('capacity_plan') else None)
         prompt = canonical_prompt(value['role'], **base_prompt_parameters)
         history = []
         session_id = value['id']
@@ -5363,6 +5542,25 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards):
                                     history_assignment_id=history_assignment_id,
                                     recorded_revision=expected_revision + 1), artifacts)
         serving_input = packet, prompt, history
+        if route['adapter'] == 'codex_cli_visual_v1':
+            from . import review_visual_sources, review_visual_route
+            history = review_problem_history.bound_history(
+                records, artifacts, value, route, packet, prompt, history, history_assignment_id)
+            review_visual_sources.require_installed_renderer(
+                records, artifacts, dict(value, history_assignment_id=history_assignment_id))
+            review_visual_sources.prepare_packet(records, artifacts, packet, history=history)
+            if visual_transition:
+                packet[review_visual_route.MARKER] = review_visual_route.validate_transition(
+                    records, artifacts, parent, route,
+                    {'packet': packet, 'history': history, 'reviewer_id': value['reviewer_id'],
+                     'author_id': value['author_id'], 'slot_id': slot_identifier, 'subject': value['subject'], 'role': value['role']})
+            require_result_media(records, artifacts, value, route, packet, slot_id=slot_identifier,
+                                 history_assignment_id=history_assignment_id, history=history)
+            packet.pop('digest', None)
+            packet['digest'] = digest(packet)
+        else:
+            require_result_media(records, artifacts, value, route, packet, slot_id=slot_identifier,
+                                 history_assignment_id=history_assignment_id, history=history)
         if upgrade is None and not staged_repair:
             from .review_parts_slate import supports_series_entry
             slate_series = (parent or {}).get(review_parts.KEY, {}).get('adapter') == 'problem_slate'
@@ -5394,20 +5592,9 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards):
                 prompt=prompt, trial_assignment=trial_assignment, explain=trial is None or trial.get('explain', False))
         restart = None
         try:
-            history = review_problem_history.bound_history(
-                records, artifacts, value, route, packet, prompt, history, history_assignment_id)
-            if route['adapter'] == 'codex_cli_visual_v1':
-                from . import review_visual_sources, review_visual_route
-                review_visual_sources.require_installed_renderer(
-                    records, artifacts, dict(value, history_assignment_id=history_assignment_id))
-                review_visual_sources.prepare_packet(records, artifacts, packet, history=history)
-                if visual_transition:
-                    packet[review_visual_route.MARKER] = review_visual_route.validate_transition(
-                        records, artifacts, parent, route,
-                        {'packet': packet, 'history': history, 'reviewer_id': value['reviewer_id'],
-                         'author_id': value['author_id'], 'slot_id': slot_identifier, 'subject': value['subject'], 'role': value['role']})
-                packet.pop('digest', None)
-                packet['digest'] = digest(packet)
+            if route['adapter'] != 'codex_cli_visual_v1':
+                history = review_problem_history.bound_history(
+                    records, artifacts, value, route, packet, prompt, history, history_assignment_id)
             if upgrade is not None or staged_repair:
                 from .review_staged import PROTOCOL as STAGED_PROTOCOL
                 packet.pop('digest', None)
@@ -5534,19 +5721,21 @@ def preview_parts_successor(records, artifacts, payload):
     review_preflight.check_request(report, request, packet=packet, artifacts=buffered)
 
 
-def check_assignment_capacity(records, artifacts, payload):
-    """The capacity refusal that record_assignment gives `payload`, with the answers of its stop, or None when the
-    store admits it. The admission is the trial of the assignment that the discovery of the serving routes runs: it
-    prepares the assignment into a buffer of artifacts and writes nothing. Another refusal is left to the command."""
+def check_assignment_admission(records, artifacts, payload):
+    """Return the recording refusal for the exact payload, or None when normal preparation admits it.
+
+    Preparation buffers artifacts and holds source read guards without recording or invoking the assignment.
+    Serving-route candidate trials retain their internal trial boundary.
+    """
     from .review_staged_protocol import ControllerArtifacts
     revision = records.read_revision() if hasattr(records, 'read_revision') else max(
         (row['recorded_revision'] for row in records.get('review_assignment', {}).values()), default=0)
-    trial = dict(artifacts=ControllerArtifacts(artifacts), explain=True)
+    buffered = ControllerArtifacts(artifacts)
     try:
-        _prepare_assignment(artifacts, revision, None)(records, copy.deepcopy(payload), trial=trial)
+        with ExitStack() as carry_guards:
+            _prepare_assignment(buffered, revision, carry_guards)(records, copy.deepcopy(payload))
     except ResearchError as error:
-        if error.code == 'review_route_capacity_below_floor':
-            return error
+        return error
     return None
 
 
@@ -5555,7 +5744,8 @@ def record_assignment(store, payload, *, expected_revision, request_id):
         from .review_staged_protocol import plan_frontier
         return plan_frontier(store, payload, expected_revision=expected_revision, request_id=request_id)
     carry_guards = ExitStack()
-    prepare = _prepare_assignment(store.build_artifact_store(), expected_revision, carry_guards)
+    prepare = _prepare_assignment(store.build_artifact_store(), expected_revision, carry_guards,
+                                  read_committed_request=store.committed_request)
     try:
         result = _prepare_review_mutation(store, 'review.assignment', payload, prepare, expected_revision=expected_revision, request_id=request_id, scoped=True)
     finally:
@@ -5926,6 +6116,24 @@ def prepare_assignment_call(records, artifacts, assignment=None, *, payload=None
     repair_records = _read_context_records(records, assignment)
     context_repair.validate_repair_binding(repair_records, Evaluation.of(repair_records, artifacts), assignment)
     validate_replacement_origin(records, artifacts, assignment)
+    from .review_refusal_replacement import (read_replacement_link, require_correctable_refusal,
+                                             require_current_recovery_position)
+    origin, seen = assignment, set()
+    while True:
+        if origin['id'] in seen:
+            raise ResearchError('review_refusal_recovery_invalid', 'The recovery ancestry contains a cycle.')
+        seen.add(origin['id'])
+        reason, parent_id = read_replacement_link(origin)
+        if reason == 'output_refusal_recovery':
+            require_current_recovery_position(records, artifacts, origin)
+            break
+        if parent_id is None:
+            break
+        origin = _get(records, 'review_assignment', parent_id)
+    if assignment.get('context', {}).get('output_refusal') is not None:
+        notice = packet.get('output_refusal', {})
+        for entry in notice.get('refused', [])[-1:]:
+            require_correctable_refusal(records, artifacts, records['review_attempt'][entry['attempt_id']])
     parent = assignment.get('history_assignment_id')
     if parent is not None and not has_verified_history(assignment_state(records, artifacts, parent)):
         raise ResearchError('review_source_continuation_unverified', SOURCE_DISPATCH_UNVERIFIED_MSG)
@@ -6711,3 +6919,46 @@ def usage_report(records, dossier_id=None):
                                   if result is not None and 'answer_recovery' in result},
             'observed': observed, 'unknown': unknown, 'call_ids': [identifier for identifier, _ in calls],
             'scope': 'all review calls including shared route probes' if dossier_id is None else 'dossier calls excluding shared route probes'}
+
+
+def read_slate_scientific_packet(records, artifacts, assignment):
+    """Resolve immutable scientific input through its stored delivery protocol.
+
+    This authenticates the packet binding, not a recorded answer or its current
+    independence. Callers retain the observation checks appropriate to their use.
+    """
+    from .evaluation import Evaluation
+    from . import review_parts
+    evaluation = Evaluation.of(records, artifacts)
+
+    def resolve():
+        try:
+            packet = evaluation.read_json(assignment['packet'], strict=True)
+            parameters = assignment.get('prompt', {}).get('parameters', {})
+            if ('session_chain' in assignment or packet.get('source_rules') == review_session_v4.PROTOCOL
+                    or parameters.get('source_rules') == review_session_v4.PROTOCOL
+                    or any(key in packet for key in ('session_turn', 'session_final', 'session_combine'))):
+                review_session_v4.authenticate_session_binding(records, evaluation, assignment, packet)
+                return evaluation.read_json(assignment['session_chain']['logical'], strict=True)
+            if (review_parts.KEY in assignment or review_parts.KEY in packet
+                    or packet.get('review_parts_protocol') in (review_parts.PROTOCOL, 'exactory-review-parts-v3')
+                    or review_parts.KEY in parameters):
+                header = packet.get(review_parts.KEY)
+                binding = assignment.get(review_parts.KEY)
+                if (not isinstance(header, dict) or review_parts.find_kind(packet) != 'final'
+                        or not isinstance(binding, dict)
+                        or not {'protocol', 'adapter', 'kind', 'series_assignment_id', 'turn', 'inventory_digest'} <= binding.keys()
+                        or any(header.get(key) != value for key, value in binding.items())):
+                    raise ResearchError('review_parts_delivery_invalid', 'The stored slate series binding differs')
+                logical = review_parts.read_logical_packet(evaluation, header)
+                verified = review_parts.verify_series(records, evaluation, assignment['id'])
+                if not verified['complete']:
+                    raise ResearchError('review_parts_delivery_invalid', 'The stored slate series does not verify',
+                                        {'issues': verified['issues']})
+                return logical
+            return packet
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise ResearchError('review_invocation_unverified', 'The stored slate packet binding is incomplete',
+                                {'assignment_id': assignment.get('id')}) from error
+
+    return copy.deepcopy(evaluation.once(('slate_scientific_packet', digest(assignment)), resolve))

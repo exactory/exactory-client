@@ -100,7 +100,7 @@ class RefusalReplacementTests(unittest.TestCase):
             self.assertEqual(entries[1]['status'], 'refused')
             state = protocol.assignment_state(self.case.read_records(), self.case.artifacts, first['id'])
             self.assertFalse(state['ready'])
-            self.assertEqual(state['not_selected']['assignment_id'], second['id'])
+            self.assertEqual(state['not_selected']['assignment_id'], third['id'])
             for action in (lambda: self.record(first, output),
                            lambda: self.invoke(first, output, 'late'),
                            lambda: self.case.assign('bar', 'first', prior_assignment_id=first['id'])):
@@ -157,7 +157,7 @@ class RefusalReplacementTests(unittest.TestCase):
             validate_replacement_origin(current, self.case.artifacts, third)
             state = protocol.assignment_state(current, self.case.artifacts, first['id'])
             self.assertFalse(state['ready'])
-            self.assertEqual(state['not_selected']['assignment_id'], second['id'])
+            self.assertEqual(state['not_selected']['assignment_id'], third['id'])
             corrected = self.case.build_review_output('bar')
             self.invoke(third, corrected)
             current = self.case.read_records()
@@ -316,7 +316,10 @@ class RefusalReplacementTests(unittest.TestCase):
         payload['context']['output_refusal'] = {'assignment_id': first['id']}
         for marker in ('staged_review', 'reading_chain'):
             altered = copy.deepcopy(records)
-            altered['review_assignment'][first['id']][marker] = {'protocol': 'frozen-unsupported-chain'}
+            binding = {'protocol': 'frozen-unsupported-chain'}
+            if marker == 'reading_chain':
+                binding['first_assignment_id'] = first['id']
+            altered['review_assignment'][first['id']][marker] = binding
             with self.subTest(marker=marker), self.assertRaises(ResearchError) as caught:
                 prepare_replacement(altered, self.case.artifacts, payload, self.case.store.revision + 1)
             self.assertEqual(caught.exception.code, 'review_refusal_replacement_ineligible')
