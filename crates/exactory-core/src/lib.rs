@@ -5,7 +5,10 @@ pub mod config;
 pub mod credentials;
 pub mod error;
 pub mod fs_atomic;
+pub mod http_guard;
+pub mod market;
 pub mod secret;
+pub mod validation;
 
 pub const CLI_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_API_BASE_URL: &str = "https://www.exactory.ai";
