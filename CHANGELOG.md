@@ -3,6 +3,8 @@
 Each version has a full release note in [docs/releases](docs/releases/). The
 newest version comes first.
 
+Version [0.93.1](docs/releases/0.93.1.md) adds candidate-forming guidance for attacks on a stated open question to `skills/math-conjecturer/SKILL.md` (two-direction reductions with `exact_reduction`, statement form for objects introduced by a reduction, and checks by two counts) and adds the standalone text test `tests/test_math_conjecturer_skill_text.py`, following the PR #170 Antigravity CI fix. No runtime command or stored record changes.
+
 Version [0.93.0](docs/releases/0.93.0.md) selects four new forms of a review: the session rules v4, the parts protocol v3, the final of protocol v7 in pages, and the math protocol v2. A stored chain keeps its form. A plan names a step only when the store takes it, and a capacity stop prints answers that the store takes. The release adds a search after a slate that selects nothing and repairs the Codex review routes. Each stored Codex route record is stale, and you must record the route again.
 
 Version [0.92.1](docs/releases/0.92.1.md) repairs three areas that 0.92.0 left open. A Colab launcher reads the first reconciliation snapshot after `DONE` until its deadline, and a busy refusal of a reviewer call names its operation and its invocation. The render after a write builds the same files with fewer reads. Each member of a review packet has a field class, and the identity members of a packet stay in the frame. Two reviewer stubs that answer from the prompt alone drive the new forms of a review. No command selects these forms yet.

@@ -261,7 +261,8 @@ candidate:
   Footholds come from the partial results that the controller accepted, unfinished questions
   from unresolved attempts, scoped obstructions from demonstrated limitations. The step at
   which an attack on a question that a work states stopped is a candidate with a place: the
-  work states the question, and the accepted reduction ties the step to it.
+  work states the question, and the accepted reduction ties the step to it. "An attack on a
+  stated question", below, says how to work such an attack.
 - `literature`: problem lists and surveys, questions that authors state as open, the gap between
   the best bound and the best construction in an active line, and conditional theorems whose
   hypothesis is the question.
@@ -282,6 +283,56 @@ the reference and the observation and not the forming records. The harness holds
 source kinds, `thought_experiment` and `phenomenon`, for the records that already hold them
 ("Retired starts", below).
 
+An attack on a stated question. A stated question is a question that a work read in full states
+as open. When the record attacks one with a bounded math-solver objective ("Objectives beside
+the attempt"), work the attack so that its end is an exact statement:
+
+1. Where the question asks for a quantity, a bound, a count or a description, work for a
+   reduction in both directions before you work for a bound in one direction. A reduction in
+   both directions is an identity that expresses the quantity of the question through other
+   objects, or an equivalence of the question with a statement about other objects, proved in
+   both directions. For each fact used about those objects, state what it implies for the stated
+   question through the reduction, under the recorded assumptions.
+2. Study the object of the reduction on the largest domain on which the record can define it.
+   Record what the larger domain holds that the first domain does not, for example roots, poles,
+   components or cases.
+3. List the parts of the reduction. A part is known when the record or a work read in full
+   holds the fact that the reduction needs about it; give each known part its evidence. The
+   other parts are the unknown part of the reduction.
+4. Form statements about the unknown part, and record the work in a forming call whose
+   `move.kind` is `exact_reduction`. The description of the move names the stated question, the
+   reduction and the unknown part. The inputs cite the full readings used to form the statement
+   and the evidence establishing the reduction, either a full reading of its proof or an accepted
+   result of a delivered solver objective.
+5. For a reduction derived in this record, make the reduction the contract claim of a bounded
+   solver objective beside the attempt, and cite its accepted result after delivery as "Objectives
+   beside the attempt" describes. For a reduction proved in a work, cite the full reading that
+   establishes it.
+6. The candidate has the source kind `own_record`. Its `observation` names the stated question
+   and the works that study it, and the reduction as the step at which the candidate arises.
+   Its place is the work that states the question: the question is the open item, and the
+   reduction is the relation by which a named answer to the candidate decides it. Record in
+   `relations` the implication or equivalence that the reduction establishes between the
+   candidate's present text and the stated open item, with its evidence and scope. Cite that
+   entry in `relation_ids` of a `places` entry whose `role.kind` is `decides`, and cite the
+   full reading that states the open item. Name the answer that decides the item or settles an
+   open part of it. Its `reference` names the reduction and the unknown part, because the slate
+   reviewer reads the reference and the observation.
+7. The rules of this skill choose which statement about the unknown part is posed. Each part of
+   its strength is supported by evidence for the conjectured answer or is used by a consequence
+   that works ask for. A stronger form is an alternative with the role `stronger`.
+
+In our reading, Riemann's paper of 1859 illustrates this path. He begins with the count of primes,
+which Gauss and Dirichlet had studied, and extends `zeta(s)` beyond the domain in which Euler's
+product converges. He introduces `xi(t)` using `s = 1/2 + it` and additional factors, and shows
+that its zeros lie in a strip. He regards it as very probable that all zeros of `xi(t)` are real,
+and sets the proof aside after unsuccessful attempts because the next aim of the paper does not
+require it. He derives a formula for a weighted count of primes and prime powers using known terms
+and contributions from the zeros of `xi(t)`, then recovers the prime count by inversion. The
+locations of those zeros are the unknown part tied to the counting question by these formulas. A
+forming call of this kind grants what every forming call grants: no openness, no significance, no
+proof credit and no test credit.
+
 Use the shared tools in any order, and state the question, the depth and the budget of every
 tool call:
 
@@ -299,7 +350,13 @@ tool call:
 - `exactory-lab probe` explores patterns, small cases and conjectured values. A pattern may
   generate a tentative candidate. Look for a structural explanation during the research, but do
   not wait for one before a tentative formulation, and never post on the support of a pattern
-  alone.
+  alone. For a form that says that every object of a class has a property, where a count
+  without the property exists, compare the two counts in the probe in place of a random scan
+  ("A run as a test of the statement" in "Value and the rubric"). The probe stays an
+  observation or the origin of a form. A later run repeating a comparison whose outcome the probe
+  established is an observation. For a later test, choose a range whose comparison outcome was
+  unknown before the plan and apply every prior-knowledge check in "A run as a test of the
+  statement". A new range alone does not establish that the outcome was unknown.
 - Preliminary formulations, openness checks, probes and small attacks are free during
   exploration; they are how a candidate is tested before it costs a selection.
 - A bounded math-solver objective of its own proves or refutes a tentative statement, a
@@ -313,8 +370,9 @@ forming-import` brings the forming history of another record whose candidate thi
 up ("The forming history of a candidate taken up in another record", below). Use the first two
 whenever the record forms a statement itself instead
 of finding it in a source: it carries a theorem to another setting, states an expectation as an
-exact proposition, makes a question exact, isolates a hypothesis from failed proofs, or corrects
-a statement after a check. Their records show how a statement was reached. They grant no
+exact proposition, makes a question exact, isolates a hypothesis from failed proofs, forms a
+statement about the unknown part of a reduction ("An attack on a stated question", above), or
+corrects a statement after a check. Their records show how a statement was reached. They grant no
 openness, no significance, no proof credit and no test credit. The two commands check their own
 inputs only, so they are available from the opening of the record to its end.
 [Forming records](../../docs/research-cli.md#forming-records) in the CLI reference gives both
@@ -742,7 +800,8 @@ that leaves the record:
 4. `attack_stated_question` applies always. The step attacks a question that a work states with
    a bounded math-solver objective ("Objectives beside the attempt"). The step at which the
    attack stops is a candidate with a place when an accepted reduction ties it to the stated
-   question. Its source kind is `own_record`.
+   question. Its source kind is `own_record`. Work the attack as "An attack on a stated
+   question" in "Exploration" describes.
 5. `next_exploration` applies always. The step opens the next exploration on another field
    question ("The next exploration", below).
 
@@ -1080,6 +1139,32 @@ exception.
    Pose the item as the works state it or need it, in their objects and their terms. A wider
    or a stronger form is an alternative with the role `stronger`: record it, and do not pose
    it because more follows from it.
+
+   When the record's own reduction introduces an object that needs a new definition ("An attack
+   on a stated question" in "Exploration"), give that definition in the standard objects and
+   terms of the area. Look for a concise equivalent formulation that makes the unknown part
+   explicit, and choose the claim in the box by the rule on derivations and checks above:
+   - Look for the transformations under which the object is unchanged, and prove each one that
+     you use.
+   - Rewrite the object: divide out its known parts, and take the variable in which each proved
+     symmetry is a simple map. Record the rewriting in the forming call, and prove that the
+     statement about the rewritten object is equivalent to the statement about the first
+     object.
+   - Prove what you can about where the unknown part lies, and enter the result as a known part
+     of the reduction.
+   - Keep both equivalent forms in `statement`. Put the form selected by the rule on derivations
+     and checks in the claim shown in the box. Put the other form after the line `---`, together
+     with the definition of the rewritten object from the standard objects of the area.
+   - When the statement sets a bound, a threshold or an exponent, name in the grounds of its
+     form the proved fact that fixes that place, for example a symmetry.
+
+   Explain the new definition in the forming call's grounds, citing the reduction and the proved
+   symmetries where they justify it. When the accounts claim a gain and the statement uses a new
+   object, give `gain.new_object_justification` grounds independent of the consequences that the
+   statement gathers. When the record claims no gain, keep `gain` null.
+
+   In Riemann's paper, the symmetry of `xi(t)` becomes the map `t -> -t`, and the statement is
+   that every zero of `xi(t)` is real.
 2. Declare in `neighbours` every neighbouring formulation that openness and value must cover:
    strengthenings, relaxations, model versions, siblings and the next parameter. A neighbour
    you do not declare is a neighbour the openness finding does not check. The declared
@@ -2258,6 +2343,37 @@ run can be a test, and only when its plan declared the test before the execution
    `not_observed` for every failure signal of the plan. A passed test can then stand in
    `answer_evidence` with the kind `passed_test`: its `check_id` names the check, and both
    entries name the same alternative.
+
+A check by two counts. A scan that checks only some objects cannot rule out exceptions among the
+objects it leaves unchecked. Before you fix the planned checks of such a form, search for a count
+without the property: a theorem or a proved formula that gives the number of objects of the class
+in a range, and whose proof does not use the property. Use one bounded `search` and the full
+reading of what it finds, or prove the count in a bounded solver objective.
+
+- In the chosen finite range, let `N` be the total number of objects and `M` the number of
+  objects that the computation certifies have the property. Certify that the objects counted in
+  `M` are distinct, with multiplicities treated by the same convention as in `N`. Both counts use
+  the same range and boundary conventions. When `N` is exact and `M = N`, every object in the
+  range has the property. When the available theorem gives only `|N - A| <= E`, the number of
+  exceptions is at most `A + E - M`. State the numerical bound `E` and the range on which it is
+  proved. An asymptotic error term without explicit constants does not give this finite bound.
+- Put the existence of an object without the property in `failure_signals`. Assess that signal as
+  `observed` when the computation certifies such an object, or when a complete count of the
+  objects with the property proves that their number is smaller than the exact total. Assess it
+  as `not_observed` when the certified count equals the exact total. A smaller count from an
+  incomplete search leaves the signal `unresolved`. Set `passed` to `true` only when every
+  failure signal of the plan is assessed as `not_observed`.
+- For a test whose excluded outcome is equality, use an exact total `N` and a certified count
+  `M`. Follow the four steps above, including the search for the outcome and the account of prior
+  knowledge. Before the plan, record an alternative form asserting that at least one object in
+  the chosen range lacks the property, and reference that form in `test_declaration.alternative`.
+  Set `excluded_outcome` to `M = N`. Equality between `M` and an approximate total does not
+  exclude this alternative.
+- State the range, counting conventions, theorem or proof behind the total, and computation
+  behind the number found in the check's `target.description`, with the supporting references in
+  `evidence` or `evidence_ids`. When a passed test is entered in `answer_evidence`, state its
+  range and limits in that entry's `scope` as well.
+- Where no such count exists, the other guidance of this section stands.
 
 The harness refuses a check entered as a test (`problem_test_run_invalid`) in these cases: the
 plan carries no declaration that was frozen before the execution; the plan names another text
