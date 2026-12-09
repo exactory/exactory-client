@@ -39,6 +39,12 @@ _LIMITS = ("These are mechanical evidence, attribution and transition checks. Sc
            "No ordinal score establishes sufficient contribution or native mathematical proof acceptance.")
 
 
+def _scientific_evidence_arrays(output, *, with_paths=False):
+    from .problem_first_question import first_question_evidence_arrays
+    rows = evidence_arrays(output, with_paths=True) + first_question_evidence_arrays(output)
+    return rows if with_paths else [values for _, values in rows]
+
+
 def _obligations(values):
     return sorted({digest(value): value for value in values}.values(), key=lambda value: (value["code"], digest(value)))
 
@@ -126,16 +132,25 @@ def list_required_value_objection_ids(stage, dossier_payload, *, problem=False, 
     return [row['id'] for row in prior] + inherited + [row['id'] for row in delivered]
 
 
+def _validate_first_question_value_shape(value):
+    fields(value, ('status', 'consequence', 'bar_ids', 'objective_adequacy', 'method_adequacy', 'reason', 'evidence',
+                   'work_items', 'assurances', 'objection_findings', 'rubric_potential', 'first_question'),
+           code='invalid_value_review', path='/value')
+
+
 def _validate_value(records, artifacts, value, stage, dossier, historical=(), *, expected_checks=ALL_CHECKS, problem=None,
                     problem_objections=(), problem_rubric_required=True, slate_packet=None,
                     evidence_validator=validate_evidence_contract, require_two_bars=True, allow_previous_rubric=False,
                     rubric_path=None):
     rubric_required = problem is not None and stage == "result" and problem_rubric_required
     potential_required = problem is not None and stage == "slate"
-    fields(value, ("status", "consequence", "bar_ids", "objective_adequacy", "method_adequacy", "reason", "evidence",
-                   "work_items", "assurances", "objection_findings") +
-           (("rubric", "rubric_evidence") if rubric_required else ()) +
-           (("rubric_potential",) if potential_required else ()), code="invalid_value_review", path='/value')
+    if potential_required and 'first_question_contract' in (slate_packet or {}):
+        _validate_first_question_value_shape(value)
+    else:
+        fields(value, ("status", "consequence", "bar_ids", "objective_adequacy", "method_adequacy", "reason", "evidence",
+                       "work_items", "assurances", "objection_findings") +
+               (("rubric", "rubric_evidence") if rubric_required else ()) +
+               (("rubric_potential",) if potential_required else ()), code="invalid_value_review", path='/value')
     if rubric_required:
         with describe_error_at('/value/rubric'):
             problem_rubric.validate_grades(value["rubric"], allow_previous=allow_previous_rubric, path=rubric_path)
@@ -302,7 +317,11 @@ def validate_review_contract(records, artifacts, assignment, output, *, attempt=
     if is_material_output(packet, output):
         validate_material(packet, output, artifacts=artifacts, assignment=assignment)
         return
-    from . import review_session_v4
+    from . import review_session_dispatch as review_session_v4
+    if (assignment.get('prompt', {}).get('parameters', {}).get('source_rules') == 'exactory-independent-review-sources-v5'
+            and isinstance(output, dict) and output.get('stage') in ('bar', 'result') and 'session_combine' not in packet):
+        from .review_session_v5_runtime import require_final_evidence
+        require_final_evidence(records, artifacts, assignment)
     if not composed and (packet.get('session_combine') or packet.get('session_final', {}).get('page_plan_digest')):
         review_session_v4.validate_final_turn_output(records, artifacts, assignment, packet, output, expanded=True,
                                                      attempt=attempt)
@@ -421,6 +440,11 @@ def validate_review_contract(records, artifacts, assignment, output, *, attempt=
                     raise ResearchError("invalid_value_review", "Name only candidates of the slate packet",
                                         {"objection_id": objection["id"], "candidate_ids": sorted(candidate_ids),
                                          "path": path + '/candidate_ids'})
+            if ('first_question_contract' in assignment.get('prompt', {}).get('parameters', {})
+                    and objection['id'].startswith('first_question:')):
+                from .problem_first_question import RESPONSE_MESSAGE
+                raise ResearchError('invalid_value_review', RESPONSE_MESSAGE,
+                    dict(rule='reserved_first_question_namespace', path=path + '/id'))
             if objection["id"] in seen:
                 raise ResearchError("invalid_value_review", "Material objection identities must be unique", {"path": path + '/id'})
             seen.add(objection["id"])
@@ -430,6 +454,19 @@ def validate_review_contract(records, artifacts, assignment, output, *, attempt=
             # review id; this check uses the assignment id, so an identity already taken under the review id is found
             # only at recording.
             _assign_objection_identities(records, artifacts, dict(output, assignment_id=assignment["id"], id=assignment["id"]), True)
+    if packet.get('source_completion'):
+        from .review_bar_delivery_v1 import reassess_bar_objections
+        reassess_bar_objections(packet['source_completion']['material_objections'], output,
+            validate_evidence=lambda references: contract_evidence(records, artifacts, references))
+    if packet.get('interim_objections'):
+        from .review_result_objections_v1 import validate_final_findings
+        validate_final_findings(packet['interim_objections'], output)
+    if problem and stage == 'slate' and 'first_question_contract' in packet:
+        from .problem_first_question import validate_first_question_answer, delivered_source_units
+        scientific = dict(packet, _first_question_delivery=packets,
+                          _first_question_units=delivered_source_units(records, artifacts, assignment, frozen))
+        with contract_check('review.value'):
+            validate_first_question_answer(records, artifacts, scientific, output, assignment)
     repair_packet = review_context_repair.frozen_reassessment_packet(records, artifacts, assignment)
     with contract_check("review.reassessment"), describe_error_at('/reassessment'):
         review_context_repair.validate_reassessment(records, artifacts, assignment, output, reading_checks=False, packet=repair_packet,
@@ -440,7 +477,7 @@ def validate_review_contract(records, artifacts, assignment, output, *, attempt=
                     if isinstance(check, dict) and isinstance(check.get('evidence'), list)
                     ] if isinstance(support, dict) and isinstance(support.get('checks'), list) else []
     delivery = _validate_cited_evidence(records, artifacts, assignment, frozen, packets,
-        list(evidence_arrays(output, with_paths=True)), support_rows,
+        list(_scientific_evidence_arrays(output, with_paths=True)), support_rows,
         readiness_parts=readiness_parts, series=series, attempt=attempt)
     with contract_check("review.support"), describe_error_at('/support'):
         if problem and output["support"] is not None:
@@ -491,6 +528,12 @@ def _read_contract_packets(records, artifacts, assignment, frozen, *, series, pa
     if assignment.get('session_chain'):
         logical = json.loads(artifacts.read(assignment['session_chain']['logical']))
         logical['evidence'] = []
+        from .review_session_dispatch import implementation_for_assignment
+        implementation = implementation_for_assignment(assignment)
+        if implementation.PROTOCOL == 'exactory-independent-review-sources-v5':
+            _, _, session_state = implementation.read_bound_session(artifacts, assignment)
+            logical['interim_objections'] = session_state['interim_objections']
+            logical['material_objections'] = logical.get('material_objections', []) + session_state['interim_objections']
         packets = [logical] + packets
     return packets, graph
 
@@ -500,7 +543,7 @@ def _validate_cited_evidence(records, artifacts, assignment, frozen, packets, ev
     """Check the citations of an answer against the records: each cited item reached this review, and each source
     link cites a full text. evidence_rows and support_rows hold (path, evidence) for the evidence arrays of the
     scientific fields and of the support checks. Return the delivery that the check read, or None."""
-    from . import bar_sources, review_session_v4
+    from . import bar_sources, review_session_dispatch as review_session_v4
     from .review_refusal import validate_source_link_rows
     staged = assignment.get('staged_review') is not None
     visual = records['review_route'][assignment['route_id']]['adapter'] == 'codex_cli_visual_v1'
@@ -570,7 +613,31 @@ def validate_page_citations(records, artifacts, assignment, output, *, attempt):
         readiness_parts = parts_kind is not None and frozen[review_parts.KEY]['adapter'] == 'study_readiness'
         series = review_problem_parts.find_stage(frozen) is not None or parts_kind is not None
         packets, _ = _read_contract_packets(records, artifacts, assignment, frozen, series=series, parts_kind=parts_kind)
+        if assignment['role'] == 'slate':
+            from .review_protocol import read_slate_scientific_packet
+            from .problem_first_question import validate_first_question_entry, delivered_source_units
+            from . import review_session_v4
+            # A page is not a completed parts review yet, so use the existing logical binding.
+            logical = (json.loads(artifacts.read(assignment['session_chain']['logical'])) if assignment.get('session_chain') else
+                       review_parts.read_logical_packet(artifacts, frozen[review_parts.KEY]) if parts_kind is not None else frozen)
+            if 'first_question_contract' in logical:
+                for row in output['targets']:
+                    for pointer, member in row.get('fields', {}).items():
+                        prefix = '/value/first_question/'
+                        if pointer.startswith(prefix):
+                            candidate_id = pointer[len(prefix):].replace('~1', '/').replace('~0', '~')
+                            with contract_check('review.value'):
+                                validate_first_question_entry(records, artifacts, dict(logical, _first_question_delivery=packets,
+                                    _first_question_units=delivered_source_units(records, artifacts, assignment, frozen)),
+                                                              member, candidate_id)
         rows = list_page_evidence(output)
+        from .problem_first_question import first_question_evidence_arrays
+        for target in output['targets']:
+            for pointer, member in target.get('fields', {}).items():
+                if pointer.startswith('/value/first_question/'):
+                    candidate_id = pointer[len('/value/first_question/'):].replace('~1', '/').replace('~0', '~')
+                    rows.extend((pointer, path, refs) for path, refs in first_question_evidence_arrays(
+                        dict(value=dict(first_question={candidate_id: member}))))
         for pointer, path, evidence in rows:
             if pointer.startswith('/support/'):
                 continue
@@ -630,7 +697,7 @@ def record_value_review(store, payload, *, expected_revision, request_id):
         if composite is not None:
             effective_output, effective_digest = final_output, digest(final_output)
         if saved is not None and saved.get('session_chain') and assignment.get('attempt_id'):
-            from .review_session_v4 import require_final_capacity
+            from .review_session_dispatch import require_final_capacity
             require_final_capacity(records, artifacts, saved, records['review_attempt'][assignment['attempt_id']])
         if assignment.get('effective', {}).get('kind') == 'incomplete':
             raise ResearchError('assessment_incomplete', 'An incomplete assessment occupies its slot without a scientific review.')
@@ -672,7 +739,7 @@ def record_value_review(store, payload, *, expected_revision, request_id):
         review_context_repair.validate_repair_origin(records, artifacts, saved_assignment)
         # Reassessment shape and predecessor findings were checked against the frozen packet above.
         from .review_delivered_evidence import validate_review_readings
-        references = [reference for values in evidence_arrays(effective_output) for reference in values]
+        references = [reference for values in _scientific_evidence_arrays(effective_output) for reference in values]
         validate_review_readings(records, artifacts, saved_assignment,
             records['review_attempt'][assignment['attempt_id']], references, review_binding=problem is not None)
         for finding in value["value"]["work_items"]:
@@ -726,12 +793,24 @@ def record_value_review(store, payload, *, expected_revision, request_id):
                   "dossier_id": value["dossier_id"], "dossier_digest": None if dossier is None else dossier["digest"], "assignment_id": value["assignment_id"],
                   "reviewer_id": assignment["reviewer_id"], "packet_digest": assignment["packet_digest"], "prompt_hash": assignment["prompt_hash"],
                   "output_digest": effective_digest, "support": support, "independence_at_recording": assignment["context_status"]}
+        if saved_assignment.get('prompt', {}).get('parameters', {}).get('source_rules') == 'exactory-independent-review-sources-v5' and value['stage'] == 'bar':
+            from .review_session_v5_runtime import bar_ledger
+            from .problem_openness import serialize_record
+            ledger = bar_ledger(records, artifacts, saved_assignment)
+            record['bar_delivery'] = dict(protocol=ledger['protocol'], digest=digest(ledger),
+                artifact=artifacts.put(serialize_record(ledger), 'application/json'))
         if composite is not None:
             record['composite'] = dict(id=composite['id'], digest=digest(composite))
         if saved_assignment.get('staged_review') is not None and assignment.get('effective') is not None:
             record['effective_binding'] = bind_effective_result(assignment['effective'])
         if problem is not None:
             record["subject"] = saved_assignment["subject"]
+        if value['stage'] == 'slate':
+            from .problem_first_question import derive_first_question_objections, uses_first_question
+            from .review_protocol import read_slate_scientific_packet
+            scientific = read_slate_scientific_packet(records, artifacts, saved_assignment)
+            if uses_first_question(scientific):
+                record['first_question_objections'] = derive_first_question_objections(record, scientific)
         if identities:
             record["objection_identities"] = identities
         if assignment.get("output_correction_id") is not None:
@@ -1184,7 +1263,8 @@ def apply_objection_identities(identities, objections):
 
 def list_stated_objections(review):
     """Return the objections that a stored review states, under the identities recorded with the review."""
-    return apply_objection_identities(review.get('objection_identities', {}), review['payload']['objections'])
+    return (apply_objection_identities(review.get('objection_identities', {}), review['payload']['objections'])
+            + list(review.get('first_question_objections', ())))
 
 
 def _list_delivered_objection_ids(records, artifacts, assignment_id):
@@ -1240,7 +1320,7 @@ def _assign_objection_identities(records, artifacts, value, problem):
 
 def state_objection(review, objection):
     """One material version of an objection: its finding content bound to the review and revision that stated it."""
-    finding = {key: objection[key] for key in ('claim', 'reason', 'evidence', 'resolution_condition', 'candidate_ids')
+    finding = {key: objection[key] for key in ('claim', 'reason', 'evidence', 'resolution_condition', 'candidate_ids', 'first_question')
                if key in objection}
     return dict(objection, review_id=review['id'], recorded_revision=review['recorded_revision'],
                 material_version=digest({'finding': finding, 'review_id': review['id'],
@@ -1329,7 +1409,7 @@ def _fold_objection_versions(reviews, superseded, *, seeds=()):
                 continue
             version = current.get(identifier, latest.get(identifier))
             if version is None or (finding['reason'], finding['evidence']) != (version['reason'], version['evidence']):
-                kept = {key: version[key] for key in ('claim', 'resolution_condition', 'candidate_ids', 'stated_id')
+                kept = {key: version[key] for key in ('claim', 'resolution_condition', 'candidate_ids', 'stated_id', 'first_question')
                         if version is not None and key in version}
                 version = latest[identifier] = state_objection(review, dict(kept, **{key: finding[key] for key in ('id', 'reason', 'evidence')}))
                 versions.setdefault(identifier, []).append(version)

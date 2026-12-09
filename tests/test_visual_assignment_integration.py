@@ -40,7 +40,8 @@ class VisualAssignmentIntegrationTests(unittest.TestCase):
             history_digest=digest(self.case.context['history']), sources=[],
             alternate_body_sha256=[], protected_sha256=[], restored_evidence=[])
         self.packet['digest'] = digest(self.packet)
-        self.store = SimpleNamespace(root=self.case.fixture.root, build_artifact_store=lambda: self.case.artifacts)
+        self.store = SimpleNamespace(root=self.case.fixture.root, build_artifact_store=lambda: self.case.artifacts,
+            committed_request=lambda request_id: None)
         def prepare_only(store, operation, value, prepare, **options):
             return prepare(self.records, value)[1]
         for name, options in [

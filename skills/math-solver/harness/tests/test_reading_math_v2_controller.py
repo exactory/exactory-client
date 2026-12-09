@@ -801,7 +801,8 @@ class MathRequestControllerTests(ControllerMathCase, unittest.TestCase):
         refusal = self.refuse_successor(final, self.exported['native_packet'], 'hypothesis-successor')
         self.assertEqual((refusal.code, refusal.message), ('native_review_recording_blocked',
                                                            'Hypotheses grant no accepted progress'))
-        self.assertEqual(refusal.details, dict(refusal=plan['details']['refusal']))
+        actual_details = {key: value for key, value in (refusal.details or {}).items() if key != 'operation_context'}
+        self.assertEqual(actual_details, dict(refusal=plan['details']['refusal']))
         self.assertEqual(refusal.details['refusal']['code'], 'invalid_record')
         self.assertEqual(self.plan_final(final), plan)
         before = self.controller.status()['revision']

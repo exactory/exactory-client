@@ -23,6 +23,9 @@ class AssignmentAdmissionTests(capacity_fixtures.CapacityAnswers, unittest.TestC
         selected = patch.object(protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,))
         selected.start()
         self.addCleanup(selected.stop)
+        previous_problem = patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        previous_problem.start()
+        self.addCleanup(previous_problem.stop)
 
     def fixture(self, fixture_type):
         fixture = fixture_type()
@@ -47,8 +50,9 @@ class AssignmentAdmissionTests(capacity_fixtures.CapacityAnswers, unittest.TestC
         self.assertEqual(case.store.revision, before[0])
         self.assertEqual(plan.get('code'), code, plan)
         self.assertEqual(plan['state'], state, plan)
-        self.assertEqual({key: plan['details'][key] for key in caught.exception.details or {}},
-                         caught.exception.details or {})
+        actual_details = {key: value for key, value in (caught.exception.details or {}).items()
+                          if key != 'operation_context'}
+        self.assertEqual({key: plan['details'][key] for key in actual_details}, actual_details)
         return plan, caught.exception
 
     def ordinary_repair(self, reason_characters):

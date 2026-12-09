@@ -9,7 +9,7 @@ from .artifacts import ArtifactStore
 from .errors import ResearchError
 from .evidence import digest
 from .graph import obligation
-from .native_review import ATTESTATION_PREFIX, PROTOCOL, GROUND_NEXT_STEPS, load_packet, uses_finding_contract
+from .native_review import ATTESTATION_PREFIX, PROTOCOL, find_ground_next_steps, load_packet, uses_finding_contract
 from .operations import fields, immutable_record, iso_date, strings, text
 from .problem_claims import find_current_statement, find_latest, require_problem, compute_statement_digest
 from .reading import fulltext_coverage
@@ -197,10 +197,11 @@ def prepare_openness(records, artifacts, value, revision):
     text(value["assignment_id"], "Openness assignment ID")
     from .review_protocol import assignment_state
     assignment = records.get("review_assignment", {}).get(value["assignment_id"])
-    from .native_review import find_finding_version
+    from .openness_reading_v7 import find_chain_finding_version
     from .openness_reading import BOUNDED_CHAIN_PROTOCOLS, find_protocol, find_stage
     packet, supplied = None, None
-    if assignment is not None and assignment['role'] == 'native_math' and find_finding_version(assignment) == 2:
+    if (assignment is not None and assignment['role'] == 'native_math' and uses_finding_contract(assignment)
+            and find_chain_finding_version(assignment, artifacts=artifacts) in (2, 3)):
         packet = load_packet(artifacts, assignment["context"]["native_packet"], assignment["reviewer_id"])
         supplied = json.loads(artifacts.read(assignment["packet"]))
         if find_protocol(supplied) in BOUNDED_CHAIN_PROTOCOLS:
@@ -315,7 +316,9 @@ def prepare_openness(records, artifacts, value, revision):
                                 {"artifact_digests": sorted(required_artifacts - delivered)})
     record = dict(finding, id=value["assignment_id"], assignment_id=value["assignment_id"],
                   statement_id=statement["id"], review=output, recorded_revision=revision)
-    record['refused_answers'] = derive_refused_answers(records, artifacts, assignment)
+    refused_answers = derive_refused_answers(records, artifacts, assignment)
+    if finding_contract or refused_answers:
+        record['refused_answers'] = refused_answers
     if composite is not None:
         record['composite'] = dict(id=composite['id'], digest=digest(composite))
     if stage in ("final", "closing"):
@@ -414,7 +417,9 @@ def assess_openness(records, artifacts):
         if cause is not None:
             return [obligation("problem_openness_stale", "Reassess changed or unavailable observed openness evidence.",
                                cause=cause, **affected)]
-    grounds = [dict(ground, next=GROUND_NEXT_STEPS[ground["kind"]]) for ground in finding.get("grounds", [])]
+    from .openness_reading_v7 import find_chain_finding_version
+    next_steps = find_ground_next_steps(find_chain_finding_version(assignment, artifacts=artifacts))
+    grounds = [dict(ground, next=next_steps[ground["kind"]]) for ground in finding.get("grounds", [])]
     minimum = finding.get("minimum")
     if minimum is None:
         assignment = records.get("review_assignment", {}).get(finding.get("assignment_id"))

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from research_harness import cli, problem_accounts, problem_claims, problem_evidence, problem_forming, strategy
 from research_harness.evidence import digest
 from test_research_problem_claims import ProblemCase
-from test_research_problem_candidates import build_candidate
+from test_research_problem_candidates import build_candidate, prospective_candidate
 from test_research_problem_forming import build_forming, build_outcome
 
 
@@ -24,7 +24,7 @@ class FormingImportTests(unittest.TestCase):
         self.source = self.fixture()
         self.destination = self.fixture()
         self.call = self.source.mutate(problem_forming.record_forming, build_forming())["result"]
-        candidate = build_candidate()
+        candidate = prospective_candidate(self.source, build_candidate())
         candidate["source"]["evidence"] = [self.reference("forming_call", self.call)]
         self.source.mutate(cli.OPERATIONS["problem-candidate"], candidate)
         self.source.mutate(problem_forming.record_form_outcome, build_outcome())

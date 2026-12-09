@@ -306,6 +306,9 @@
         "research_harness/search_pages.py:_number#2": [
           "limit"
         ],
+        "research_harness/search_pages.py:_number#3": [
+          "limit"
+        ],
         "research_harness/search_pages.py:native_page#1": [
           "form"
         ],
@@ -414,6 +417,9 @@
         "research_harness/openness_reading_v7.py:verify_packet_finding_index#1": [
           "content"
         ],
+        "research_harness/openness_successor.py:describe_math_decision#1": [
+          "entry"
+        ],
         "research_harness/problem_openness.py:assess_openness#1": [
           "record"
         ],
@@ -497,6 +503,9 @@
         ],
         "research_harness/review_refusal_replacement.py:require_selected_output#1": [
           "record"
+        ],
+        "research_harness/review_size_correction.py:require_position_available#1": [
+          "record"
         ]
       },
       "review_bar_continuity": {
@@ -540,8 +549,21 @@
         "research_harness/review_parts_study.py:validate_study_references#1": [
           "form"
         ],
+        "research_harness/review_protocol.py:_deliver_slate_imports#1": [
+          "content",
+          "record"
+        ],
+        "research_harness/review_protocol.py:_deliver_slate_imports#2": [
+          "record"
+        ],
         "research_harness/review_protocol.py:_validate_adjudication_citations#1": [
           "form"
+        ],
+        "research_harness/review_protocol.py:add_slate_delivery#1": [
+          "record"
+        ],
+        "research_harness/review_protocol.py:add_slate_delivery#2": [
+          "record"
         ]
       },
       "review_not_independent": {
@@ -560,12 +582,6 @@
         "research_harness/review_context_repair.py:prepare_repair#1": [
           "form"
         ],
-        "research_harness/review_protocol.py:add_focused_adjudication#1": [
-          "form"
-        ],
-        "research_harness/review_protocol.py:add_focused_adjudication#2": [
-          "form"
-        ],
         "research_harness/review_protocol.py:_prepare_assignment.prepare#1": [
           "form"
         ],
@@ -573,6 +589,15 @@
           "form"
         ],
         "research_harness/review_protocol.py:_prepare_assignment.prepare#3": [
+          "form"
+        ],
+        "research_harness/review_protocol.py:add_first_question_adjudication#1": [
+          "record"
+        ],
+        "research_harness/review_protocol.py:add_focused_adjudication#1": [
+          "form"
+        ],
+        "research_harness/review_protocol.py:add_focused_adjudication#2": [
           "form"
         ],
         "skills/math-solver/harness/search_controller/admission.py:record_review#1": [
@@ -827,6 +852,9 @@
           "record"
         ],
         "research_harness/problem_citation_metadata.py:_resolve_span#2": [
+          "record"
+        ],
+        "research_harness/problem_citation_metadata.py:validate_publication_correspondence#1": [
           "record"
         ],
         "research_harness/source_links.py:captured_source#1": [

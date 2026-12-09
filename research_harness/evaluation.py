@@ -11,18 +11,33 @@ historical children also charge their indexes, repriced when an index is built. 
 or the temporary memory needed to build one request or parse one JSON value.
 """
 
+from __future__ import annotations
+
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import marshal
 import sys
 import weakref
 import zlib
+from typing import NamedTuple
 
 from .artifacts import ArtifactStore, validate_reference
 from .errors import ResearchError
 from .evidence import digest
 from .source_links import validate_link
+
+
+# These hold active collectors only, never reusable results. Tokens are reset
+# in finally blocks, including calls through independently constructed views.
+_DERIVATION_READS = ContextVar('evaluation_derivation_reads', default=())
+_AUTHENTICATING = ContextVar('evaluation_authenticating', default=False)
+
+
+class _RetainedValue(NamedTuple):
+    value: object
+    dependencies: tuple
 
 
 def _weigh_value(value):
@@ -127,11 +142,16 @@ class Evaluation:
         self._request_bytes = [0] if arena is None else arena._request_bytes
         self._views = weakref.WeakSet() if arena is None else arena._views
         self._views.add(self)
+        self._operation_views = weakref.WeakSet() if inherited is None else inherited._operation_views
+        self._operation_views.add(self)
         self._byte_namespace = object() if _owner is None else _owner._byte_namespace
         self._namespace = object()
         self._revision_cache_key = None
         self._structural = {}
         self._active_states = set()
+        # Active dependency collectors follow the operation across budget views.
+        # They retain no results and are released even when a derivation fails.
+        self._derivation_reads = [] if inherited is None else inherited._derivation_reads
         self._runtime_scope = [None] if inherited is None else inherited._runtime_scope
         self._planning_entries = None if inherited is None else inherited._planning_entries
         self._planning_accounting = ({'overlays': weakref.WeakSet(), 'peak_bytes': 0, 'entries': None}
@@ -217,6 +237,7 @@ class Evaluation:
         return self.find_root().once(('revision', self._namespace, key), compute)
 
     def _retain_once(self, key, compute, *, refresh=False, request=False):
+        self._join_derivation_operation()
         scope = self._runtime_scope[0]
         if scope is not None and self.retention_budget_bytes:
             scope['arenas'][id(self._optional)] = (self._optional, self._retained_bytes)
@@ -224,21 +245,47 @@ class Evaluation:
         entries = self._requests if request else self._optional
         if key in entries:
             value, weight = entries.pop(key)
+            if (isinstance(value, _RetainedValue) and not value.dependencies
+                    and not isinstance(value.value, bytes) and _AUTHENTICATING.get()):
+                # An opaque completed-node marker cannot stand in for the
+                # native validation when no dependencies were captured for it.
+                refresh = True
             if not refresh:
                 entries[key] = value, weight
+                if isinstance(value, _RetainedValue):
+                    for descriptor in value.dependencies:
+                        self._track_derivation_descriptor(descriptor)
+                    return value.value
                 return value
             self._retained_bytes[0] -= weight
             if request:
                 self._request_bytes[0] -= weight
+            planned = self._planning_accounting['entries']
+            if planned is not None:
+                planned.discard((request, key))
         if compute is None:
             return None
-        value = compute()
+        try:
+            with self._capture_derivation_reads() as reads:
+                value = compute()
+        except BaseException:
+            # A failed derivation must not leave reusable intermediate values
+            # in this arena or any independent arena that joined its reads.
+            self._clear_retained()
+            raise
+        if not reads and not isinstance(value, (bytes, Evaluation)):
+            # Some validation markers are stored after their checks return.
+            # An enclosing derivation supplies their conservative dependencies.
+            for _, enclosing in _DERIVATION_READS.get():
+                reads.update(enclosing)
         budget = self.retention_budget_bytes
         if budget == 0:
             return value
         # OrderedDict linkage and the stored (value, weight) pair are charged
         # in addition to recursively sized keys and values.
-        weight = _weigh_value((key, value)) + sys.getsizeof((None, 0)) + (512 if request else 256)
+        retained = (value if isinstance(value, Evaluation) or isinstance(value, bytes) and not reads else
+                    _RetainedValue(value, tuple(reads)))
+        weight = _weigh_value((key, retained)) + sys.getsizeof((None, 0)) + (512 if request else 256)
         capacity = budget // 2 if request else budget - self._request_bytes[0]
         if weight <= capacity and not (request and value is None):
             # The open plan forgets an evicted entry, so its list stays within the arena.
@@ -253,7 +300,7 @@ class Evaluation:
                 evicted, (_, removed) = self._optional.popitem(last=False)
                 planned.discard((False, evicted))
                 self._retained_bytes[0] -= removed
-            entries[key] = value, weight
+            entries[key] = retained, weight
             if self._planning_entries is not None:
                 self._planning_entries.add((request, key))
             self._retained_bytes[0] += weight
@@ -275,7 +322,7 @@ class Evaluation:
                 'optional_entries': len(self._optional) + len(self._requests),
                 'request_bytes': self._request_bytes[0],
                 'request_entries': len(self._requests),
-                'structural_bytes': _weigh_value([(view._structural, view._active_states) for view in views] +
+                'structural_bytes': _weigh_value([(view._structural, view._active_states, view._derivation_reads) for view in views] +
                     [root._historical_cache._verified_current if root._historical_cache is not None else {}]),
                 'snapshot_bytes': _weigh_value([view.records for view in views]),
                 'history_index_bytes': _weigh_value(vars(root.records._history)) if hasattr(root.records, '_history') else 0}
@@ -283,6 +330,7 @@ class Evaluation:
     def read(self, reference):
         self.counters['reads'] += 1
         validate_reference(reference)
+        self._track_derivation_read(reference)
         key = tuple(reference[name] for name in ('sha256', 'size', 'path', 'media_type'))
         for decoder in ('json', 'strict_json'):
             parsed = self.reuse_value((decoder, self._byte_namespace, key),
@@ -303,6 +351,7 @@ class Evaluation:
     def read_json(self, reference, *, strict=False):
         """Reuse a verified parse, retaining descriptor checks and caller isolation."""
         validate_reference(reference)
+        self._track_derivation_read(reference)
         identity = tuple(reference[name] for name in ('sha256', 'size', 'path', 'media_type'))
         key = ('strict_json' if strict else 'json', self._byte_namespace, identity)
 
@@ -354,6 +403,122 @@ class Evaluation:
             encoded = self._retain_once(('memo', namespace, ('encoded_value', key)),
                                         None if compute is None else encode)
         return None if encoded is None else marshal.loads(zlib.decompress(encoded))
+
+    def _forget_value(self, key, *, protected=False):
+        key = (('encoded_value', self._namespace, key) if protected else
+               ('memo', self._namespace, ('encoded_value', key)))
+        entries = self._requests if protected else self._optional
+        removed = entries.pop(key, None)
+        if removed is not None:
+            self._retained_bytes[0] -= removed[1]
+            if protected:
+                self._request_bytes[0] -= removed[1]
+        planned = self._planning_accounting['entries']
+        if planned is not None:
+            planned.discard((protected, key))
+
+    def _track_derivation_read(self, reference):
+        if _DERIVATION_READS.get():
+            descriptor = tuple(reference[name] for name in ('sha256', 'size', 'path', 'media_type'))
+            self._track_derivation_descriptor(descriptor)
+
+    def _track_derivation_descriptor(self, descriptor):
+        self._join_derivation_operation()
+        for _, reads in _DERIVATION_READS.get():
+            reads.setdefault(descriptor, None)
+
+    def _join_derivation_operation(self):
+        """Own nested independent arenas without sharing their retained values."""
+        for owner, _ in _DERIVATION_READS.get():
+            group = owner._operation_views
+            if self._operation_views is group:
+                continue
+            arriving = list(self._operation_views)
+            if owner._runtime_scope[0] is not None:
+                # This arena's first participation in a new explicit scope
+                # cannot import results retained before that operation began.
+                for view in arriving:
+                    view._clear_retained_view()
+            for view in arriving:
+                group.add(view)
+                view._operation_views = group
+
+    @contextmanager
+    def _capture_derivation_reads(self):
+        reads = {}
+        token = _DERIVATION_READS.set(_DERIVATION_READS.get() + ((self, reads),))
+        self._derivation_reads.append(reads)
+        try:
+            yield reads
+        finally:
+            self._derivation_reads.pop()
+            _DERIVATION_READS.reset(token)
+
+    def _clear_retained(self):
+        """End optional reuse in every retention arena owned by this operation."""
+        for view in list(self._operation_views):
+            view._clear_retained_view()
+
+    def _clear_retained_view(self):
+        self._optional.clear()
+        self._requests.clear()
+        self._retained_bytes[0] = self._request_bytes[0] = 0
+        self._structural.clear()
+        if self._historical_cache is not None:
+            self._historical_cache._verified_current.clear()
+        if self._planning_entries is not None:
+            self._planning_entries.clear()
+        planned = self._planning_accounting['entries']
+        if planned is not None:
+            planned.clear()
+
+    def authenticated_value(self, key, compute, *, protected=True):
+        """Reuse an authenticated derivation within this exact operation view.
+
+        The caller's key must bind every non-record input, including runtime,
+        protocol, policy, assignment/attempt/parent and mutable selection state.
+        The namespace owns one immutable records view and historical cutoff.
+        Scoped predicates from the native computation belong to that same open
+        preparation; they never transfer to another view or become commit proof.
+        All artifact dependencies, including nested and warm parsed reads, are
+        replayed before a hit. Eviction therefore forces byte authentication.
+        A failed replay recomputes the native checks to keep refusal precedence.
+        """
+        from .storage import _ScopedRecords
+        if isinstance(self.records, _ScopedRecords):
+            self.records._scope.check_open()
+        key = ('authenticated', key)
+        def calculate():
+            token = _AUTHENTICATING.set(True)
+            try:
+                with self._capture_derivation_reads() as reads:
+                    return compute(), tuple(reads)
+            finally:
+                _AUTHENTICATING.reset(token)
+
+        try:
+            retained = self.reuse_value(key, protected=protected)
+            result, dependencies = calculate() if retained is None else retained
+            try:
+                # A first result can itself come from warm intermediate entries.
+                # Authenticate them before publishing a reusable derivation.
+                for descriptor in dependencies:
+                    self.read(dict(zip(('sha256', 'size', 'path', 'media_type'), descriptor)))
+            except ResearchError:
+                # Native checks preserve refusal precedence. Neither their
+                # fallback result nor any intermediates may remain reusable.
+                self._clear_retained()
+                try:
+                    result, _ = calculate()
+                    return marshal.loads(marshal.dumps(result, 4))
+                finally:
+                    self._clear_retained()
+            if retained is None:
+                result, _ = self.reuse_value(key, lambda: (result, dependencies), protected=protected)
+            return result
+        except BaseException:
+            self._clear_retained()
+            raise
 
     def index_records(self, kind, field, *, order=None, where=None):
         """Group immutable rows once by a field or key function, with an optional scoped read."""

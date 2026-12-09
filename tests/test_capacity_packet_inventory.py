@@ -36,6 +36,35 @@ def make_growing():
 
 
 class PacketInventoryTests(unittest.TestCase):
+    def test_wire_quantity_shape_retains_fixed_protocol_context(self):
+        registry = make_registry()
+        registry['roles']['result']['wire_variants'] = {'current': dict(
+            marker='contract', equals='current-v1', schema=dict(members=dict(
+                protocol={'class': 'fixed', 'sample': 'result-v1'},
+                role={'class': 'fixed'}, contract={'class': 'fixed'}, known={'class': 'fixed'})))}
+        shape = dict(role='result', protocol='wire:current', path=('known',), value='x')
+        packet = build_quantity_shape_packet(shape, registry)
+        self.assertEqual(packet, dict(role='result', protocol='result-v1', contract='current-v1', known='x'))
+
+    def test_finite_global_dispatch_wrappers_are_callable_symbols(self):
+        source = ('def dispatch(name):\n'
+                  '    def call(*args, **kwargs):\n'
+                  '        return args\n'
+                  '    return call\n'
+                  'for name in ("read", "write"):\n'
+                  '    globals()[name] = dispatch(name)\n')
+        symbols = inventory._collect_symbols(ast.parse(source), 'builder')
+        self.assertTrue({'builder.read', 'builder.write'} <= symbols)
+        self.assertNotIn('builder.other', symbols)
+        for changed in (source.replace('("read", "write")', 'names'),
+                        source.replace('return call', 'return 1'),
+                        source.replace('    return call', '    if name == "read":\n        return None\n    return call'),
+                        'globals = dict\n' + source,
+                        source.replace('globals()[name]', 'local[name]')):
+            with self.subTest(source=changed):
+                self.assertFalse({'builder.read', 'builder.write'} &
+                                 inventory._collect_symbols(ast.parse(changed), 'builder'))
+
     def test_character_quantity_route_uses_only_its_own_keyed_capacity(self):
         from ci.capacity_packet_inventory import _read_quantity_scale
         from test_review_route_capacity import build_route
@@ -437,6 +466,44 @@ class QuantityFactoryTests(unittest.TestCase):
 
 
 class ProductionPacketInventoryTests(unittest.TestCase):
+    def test_current_first_question_packets_have_closed_scientific_members(self):
+        from test_problem_first_question import FirstQuestionSelection
+        from research_harness.review_route_capacity import describe_route_capacity
+        case = FirstQuestionSelection()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        reviews = case.pair(case.documentary(), case.documentary())
+        adjudicator = case.adjudicator(reviews, 'first_question:r-slate-a:c', record=False)
+        records = case.records()
+        limit = describe_route_capacity(records['review_route']['route'], records=records)['input_text_characters']['value']
+        registry = read_packet_registry()
+        for identifier in ('bar-a', 'slate-a', 'slate-b', adjudicator['id']):
+            packet = json.loads(case.artifacts.read(records['review_assignment'][identifier]['packet']))
+            with self.subTest(assignment=identifier):
+                self.assertEqual(validate_packet(packet['role'], packet, registry, request_limit_characters=limit), [])
+                if identifier == adjudicator['id']:
+                    size = len(json.dumps(packet['first_question_scope']['ground_ids'], sort_keys=True, ensure_ascii=False))
+                    self.assertIn(inventory.OPAQUE_VALUE_INVALID.format(
+                        path='adjudicator.first_question_scope.ground_ids'), validate_packet(
+                            packet['role'], packet, registry, request_limit_characters=size - 1))
+                packet['undeclared_scientific_member'] = True
+                self.assertTrue(validate_packet(packet['role'], packet, registry, request_limit_characters=limit))
+
+    def test_redirect_source_records_are_closed_assessment_evidence(self):
+        from research_harness.evidence import prepare_sources
+        attempt = dict(url='https://source.test/paper', captured_at='2026-12-08T00:00:00Z',
+            status=None, complete=False, error='unsafe_url', headers={}, response=None,
+            body_retention='omitted_unsafe_redirect', declared_content_length=12,
+            redirect=dict(number=1, **{'from': 'https://source.test/paper'},
+                          target_host='publisher.test', refused_parameters=['token']))
+        source = prepare_sources(None, [attempt], 'fixture', 'capture')[0]
+        packet = dict(protocol='exactory-problem-review-v2', role='result', problem_evidence=dict(
+            assessment_evidence=[dict(kind='record', record_kind='source', id=source['id'], record=source)]))
+        registry = read_packet_registry()
+        self.assertEqual(validate_packet('result', packet, registry), [])
+        source['redirect']['undeclared_redirect_member'] = True
+        self.assertTrue(validate_packet('result', packet, registry))
+
     def setUp(self):
         from research_harness import bar_sources, review_protocol
         released = patch.object(review_protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,))
@@ -554,10 +621,10 @@ class ProductionPacketInventoryTests(unittest.TestCase):
         certificate['ast_sha256'] = compute_ast_digest(tree)
         certificate['functions']['build_packet'] = compute_ast_digest(next(
             node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'build_packet'))
-        role_schema = registry['roles']['bar']['protocols']['exactory-problem-review-v2']
+        selector = dict(protocol='exactory-problem-review-v2', problem_contract=review_protocol.PROBLEM_PROTOCOL_V6)
+        role_schema = inventory._select_schema('bar', selector, registry)
         if '$ref' in role_schema:
-            role_schema = copy.deepcopy(registry['definitions'][role_schema['$ref']])
-            registry['roles']['bar']['protocols']['exactory-problem-review-v2'] = role_schema
+            role_schema = registry['definitions'][role_schema['$ref']]
         declaration = dict(grows=True, quantity='notes', bound={'entries': 10000}, entry='Q5',
                            fixture='reviewed-new-member', sample='x', items={'class':'fixed','bound':{'characters':1}}, **{'class': 'fixed'})
         role_schema['members']['capacity_guard_member'] = declaration
@@ -565,7 +632,7 @@ class ProductionPacketInventoryTests(unittest.TestCase):
         self.assertEqual(inspect_packet_sources(sources, registry), [])
         for field in ('bound', 'entry', 'fixture'):
             incomplete = copy.deepcopy(registry)
-            incomplete['roles']['bar']['protocols']['exactory-problem-review-v2']['members']['capacity_guard_member'].pop(field)
+            inventory._select_schema('bar', selector, incomplete)['members']['capacity_guard_member'].pop(field)
             self.assertTrue(inspect_packet_sources(sources, incomplete))
         # Execute the reviewed production builder copy with the generated variant.
         case = ContinuationTests()
@@ -629,7 +696,8 @@ class ProductionPacketInventoryTests(unittest.TestCase):
             ('test_research_context_repair_integration', 'ContextRepairIntegrationTests', 'test_completed_slate_can_repair_actual_contamination_in_its_inherited_bar_context'),
             ('test_d2_outcomes', 'OutcomeTests', 'test_native_math_handoff_accepts_a_new_attested_packet'),
             ('test_review_parts_native', 'NativeOpennessRoutingTests', 'test_oversized_openness_minimum_keeps_the_reading_chain'))
-        with patch.object(ArtifactStore, 'put', validate_put):
+        from research_harness import review_protocol
+        with patch.object(ArtifactStore, 'put', validate_put), patch.object(review_protocol, 'NEW_PROBLEM_CONTRACTS', ()):
             for module, class_name, method in methods:
                 case = getattr(importlib.import_module(module), class_name)(method)
                 with self.subTest(fixture=class_name + '.' + method):
@@ -665,7 +733,7 @@ class ProductionPacketInventoryTests(unittest.TestCase):
         for member in find_members(registry).values():
             kind = next(iter(member['bound']))
             bounds[kind] = bounds.get(kind, 0) + 1
-        self.assertEqual(bounds, dict(field_class=6683, request_admission=1428, chain_stop=21,
+        self.assertEqual(bounds, dict(field_class=9464, request_admission=1428, chain_stop=21,
                                       serialized_characters=35))
         # A copy of the registry with one more open member fails, and so does a packet checked against it.
         changed = copy.deepcopy(registry)
@@ -676,7 +744,7 @@ class ProductionPacketInventoryTests(unittest.TestCase):
         self.assertTrue(validate_packet('bar', dict(protocol='exactory-problem-review-v2'), changed))
 
     def test_k5_every_bounded_member_executes_its_field_class_or_its_admission_stop(self):
-        """Each of the 8,132 bounded members is classified by the frame builder one character above its size.
+        """Each of the 10,913 bounded members is classified by the frame builder one character above its size.
 
         Assertion K5 executes every declared member, so the count is that of the registry, and the size is the
         smallest at which the frame moves the member. Measured in the must-pass run: 8.7 s on 3.12, 11.5 s on 3.9."""

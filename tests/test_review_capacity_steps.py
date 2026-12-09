@@ -863,3 +863,30 @@ class CapacityNewEntryTests(CapacityAnswers, unittest.TestCase):
         self.assertEqual([step['id'] for step in answer['steps']], [7, 6])
         saved = self.execute_repair(answer['steps'], 'handoff-route', reviewer='second-reviewer')
         self.assertEqual((saved['role'], saved['route_id'], saved['context']), ('standalone', 'handoff-route', payload['context']))
+
+
+class ResultRestartExplanationTests(unittest.TestCase):
+    def test_capacity_explanation_uses_established_greater_equal_lower_and_unknown_values(self):
+        from research_harness.review_plan_steps import describe_restart_capacity_explanation
+        above = ("The refused request needs 101 input tokens. This route's admitted input ceiling is 100; "
+                 'the model context window is 1000. A larger probe cannot make this request fit that admitted ceiling. '
+                 'The listed result-session assignment divides the evidence into bounded turns.')
+        eligible = ("The refused request needs {tokens} input tokens. This route's documented admitted input ceiling is 100; "
+                    'the model context window is 1000. Follow the listed eligible recovery actions.')
+        unknown = ('The retained capacity evidence does not establish every value needed for a numeric comparison. '
+                   'See the structured capacity fields and the listed eligible recovery actions.')
+        for tokens, expected in [(101, above), (100, eligible.format(tokens=100)), (99, eligible.format(tokens=99))]:
+            with self.subTest(tokens=tokens):
+                evidence = dict(tokens_upper=tokens, documented_input_limit=100, model_window=1000)
+                before = copy.deepcopy(evidence)
+                self.assertEqual(describe_restart_capacity_explanation(evidence), expected)
+                self.assertEqual(evidence, before)
+        for field in ('tokens_upper', 'documented_input_limit', 'model_window'):
+            for omit in (True, False):
+                evidence = dict(tokens_upper=101, documented_input_limit=100, model_window=1000)
+                if omit:
+                    del evidence[field]
+                else:
+                    evidence[field] = None
+                with self.subTest(field=field, omit=omit):
+                    self.assertEqual(describe_restart_capacity_explanation(evidence), unknown)

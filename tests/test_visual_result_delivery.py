@@ -33,6 +33,9 @@ class VisualResultDeliveryTests(unittest.TestCase):
             if role == 'result' and options.get('orchestration') == 'problem_creation' and 'version' not in options:
                 options['version'] = 2
             return original(role, **options)
+        previous_problem = patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        previous_problem.start()
+        self.addCleanup(previous_problem.stop)
         previous_contract = patch.object(protocol, 'canonical_prompt', side_effect=old_prompt)
         previous_contract.start()
         self.addCleanup(previous_contract.stop)
@@ -81,15 +84,19 @@ class VisualResultDeliveryTests(unittest.TestCase):
                 self.assertEqual(self.artifacts.put(data, passage['excerpt']['media_type']), passage['excerpt'])
             passages.append(passage)
         case.expected['passages'] = passages
-        first = self.native.assign('complete-first', source_delivery=complete.MODE)
-        self.native.invoke(first['id'], self.native.output([self.native.second_request]))
-        prior = self.native.assign('legacy-complete-result', prior=first['id'])
-        output = case.build_review_output('result')
-        output['value']['assurances'][-1]['status'] = 'not_assessed'
-        self.native.invoke(prior['id'], output)
-        case.mutate(decisions.record_value_review,
-            dict(output, id='review-legacy', dossier_id=None, assignment_id=prior['id']))
+        # These text-only parents were admitted before required-media admission.
+        # The prospective guard applies to the new visual assignment below.
+        with patch.object(protocol, 'require_result_media'):
+            first = self.native.assign('complete-first', source_delivery=complete.MODE)
+            self.native.invoke(first['id'], self.native.output([self.native.second_request]))
+            prior = self.native.assign('legacy-complete-result', prior=first['id'])
+            output = case.build_review_output('result')
+            output['value']['assurances'][-1]['status'] = 'not_assessed'
+            self.native.invoke(prior['id'], output)
+            case.mutate(decisions.record_value_review,
+                dict(output, id='review-legacy', dossier_id=None, assignment_id=prior['id']))
         previous_contract.stop()
+        previous_problem.stop()
         previous_capacity.stop()
         case.mutate(protocol.record_route, {'id': 'visual-route', 'adapter': visual.ADAPTER,
             'model': 'fixture-model', 'endpoint': 'codex://local',

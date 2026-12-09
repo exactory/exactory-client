@@ -178,8 +178,8 @@ def uses_normalized_quotes(assignment):
     prompt = (assignment or {}).get('prompt', {})
     if NORMALIZED_QUOTES_CONTRACT not in prompt.get('parameters', {}).get(PARAMETER, []):
         return False
-    from . import review_session_v4 as session
-    if prompt.get('parameters', {}).get('source_rules') == session.PROTOCOL:
+    from . import review_session_dispatch as session
+    if prompt.get('parameters', {}).get('source_rules') in session.PROTOCOLS:
         return session.matches_turn_prompt(assignment)
     if prompt.get('parameters', {}).get('reading_stage') is not None:
         from .openness_reading_v7 import matches_turn_prompt
@@ -195,9 +195,10 @@ def _has_refused_grounds(role, packet):
     return 'refused_answers' in (packet.get('problem_evidence', {}).get('openness') or {})
 
 
-def select_chain_prompt_contracts():
+def select_chain_prompt_contracts(*, finding_version=2):
     """Freeze prospective additions once, at admission, rather than at replay."""
-    return dict(protocol=PROMPT_CONTRACTS_PROTOCOL, paragraph_versions=sorted(set(NEW_PROMPT_CONTRACTS)))
+    versions = NEW_PROMPT_CONTRACTS + ((FIRST_QUESTION_PROTOCOL,) if finding_version == 3 else ())
+    return dict(protocol=PROMPT_CONTRACTS_PROTOCOL, paragraph_versions=sorted(set(versions)))
 
 
 def apply_chain_prompt_contracts(packet, plan):
@@ -220,8 +221,9 @@ def validate_chain_prompt_contracts(assignment, plan, packet):
     if 'prompt' not in assignment:
         return
     planned = apply_chain_prompt_contracts(packet, plan)
-    expected = set(getattr(planned, 'prompt_contract_versions', ())) & set(NEW_PROMPT_CONTRACTS)
-    actual = set(assignment['prompt']['parameters'].get(PARAMETER, [])) & set(NEW_PROMPT_CONTRACTS)
+    chain_versions = set(NEW_PROMPT_CONTRACTS) | {FIRST_QUESTION_PROTOCOL}
+    expected = set(getattr(planned, 'prompt_contract_versions', ())) & chain_versions
+    actual = set(assignment['prompt']['parameters'].get(PARAMETER, [])) & chain_versions
     if actual != expected:
         raise ResearchError('invalid_review_context', 'The prompt additions differ from the saved chain contract.')
 
@@ -301,7 +303,7 @@ LIST_ROWS_PROMPT = (
     '{"id":"page-1","kind":"list_page","list":"allowances","after":null} for the first page of allowances. The list '
     'of a block, where the instructions above offer one, is not in lists.')
 # The paragraphs that a packet without a problem subject can select, such as a turn of a v7 reading chain.
-SHARED_PARAGRAPH_NAMES = ('delivery-notice', 'output-refusal-whole', 'output-refusal-bounded', 'unread-final',
+SHARED_PARAGRAPH_NAMES = ('first-question', 'delivery-notice', 'output-refusal-whole', 'output-refusal-bounded', 'unread-final',
                           'finding-units', 'reading-notes-cost', 'reading-list-rows', 'openness-gap-basis',
                           'openness-gap-basis-notice', 'session-closing-notes', 'math-v2-handle-roles', 'normalized-quotes')
 
@@ -782,6 +784,521 @@ def _has_capacity_notice(role, packet):
     return packet.get(CAPACITY_NOTICE_KEY, {}).get('protocol') == CAPACITY_NOTICE_PROTOCOL
 
 
+
+# Immutable scientific paragraphs selected only by the recorded first-question contract.
+FIRST_QUESTION_PROTOCOL = "exactory-problem-first-question-v1"
+SLATE_PLACES_PROTOCOL_V3 = 'exactory-problem-slate-places-v3'
+SLATE_PLACES_PROTOCOL_V4 = 'exactory-problem-slate-places-v4'
+SLATE_DELIVERY_PROTOCOL_V2 = 'exactory-problem-slate-delivery-v2'
+CHANGES_IF_RESOLVED_PROTOCOL_V2 = 'exactory-problem-changes-if-resolved-v2'
+FIRST_QUESTION_PROMPT_V1 = (
+    '\n'
+    '\n'
+    '### First-question contract\n'
+    '\n'
+    'This is exactory-problem-first-question-v1, with decided cases version 1.\n'
+    '\n'
+    'Make three separate judgments in this order:\n'
+    '\n'
+    '1. Does the field already have the question?\n'
+    '2. Does a named answer change an open item through an adequate tie?\n'
+    '3. Does the evidence justify beginning work under the significance, accessibility and other\n'
+    '   requirements?\n'
+    '\n'
+    'A tie, a high potential grade or an attractive consequence cannot override the first judgment.\n'
+    'Passing the first judgment alone authorizes neither selection nor posting.\n'
+    '\n'
+    'A question is stated when a work states it as open, including when the candidate is an\n'
+    "instance within the stated question's scope. A question remains stated when no later work has\n"
+    'pursued it. A documentary refusal names the compared statement, quotes the delivered passage\n'
+    'and explains the relation, including its property, count, hypotheses, domains and parameters.\n'
+    '\n'
+    'A question is pursued when works already treat the same assertion as a series or a form. A\n'
+    'series requires the same assertion across parameter values, with the relevant hypotheses and\n'
+    'domains identified. Its universal statement is pursued when the works already treat that\n'
+    'series. One isolated value does not establish a series. A separately printed general question\n'
+    'can nevertheless establish that the field already has the general statement.\n'
+    '\n'
+    'A form preserves the asserted property and the number or distribution of objects asserted to\n'
+    'have it. It changes the domain within the same kind of objects. Name the source domain, the\n'
+    'candidate domain and the preserved quantifiers. Changing the property, count or quantifier\n'
+    'structure is not automatically a form. Exact rank differs from a lower bound on rank.\n'
+    'Algebraic rank differs from analytic rank. Infinitude differs from asymptotic density. A\n'
+    'statement about every positive-density set differs in quantifier structure from a statement\n'
+    'about every finite colouring. Integers and polynomials are different kinds of objects, as are\n'
+    'Euclidean spaces and finite-field spaces. A class defined by the desired conclusion does not\n'
+    'turn a changed property into an ordinary domain restriction.\n'
+    '\n'
+    'A method stopping at a value does not alone show that the work states the next value as an\n'
+    'open question. Conversely, a candidate already stated or pursued gains no exemption by also\n'
+    'being a stopping point of a method. A recalled statement without delivered documentary\n'
+    'evidence is a lead. It cannot support stated or pursued.\n'
+    '\n'
+    'For an unwritten question, a routine judgment explains a mathematical relation or operation.\n'
+    'A label, analogy, matching words or citation to a related work is insufficient. Under\n'
+    'routine_basis = named_statement, name the starting statement, the operation and why it needs\n'
+    'no new idea. An explicit conjectured answer to an existing determination remains that\n'
+    'question when a specialist obtains the answer by a known method; name the method and\n'
+    'computation. Effective forms, converses of theorems of the works and uniformity questions\n'
+    'retain this reasoned routine default. Reversal of an elementary implication is not\n'
+    'automatically a converse of a theorem. A printed unresolved hypothesis of a conditional\n'
+    'theorem is stated. A conditional theorem does not establish that every proposed unconditional\n'
+    'conclusion has already been posed.\n'
+    '\n'
+    'Under routine_basis = both_blind_bars, identify one matching item in each of the two bars.\n'
+    'Both slate reviewers must judge both items to be questions attributed to the field and\n'
+    'explain why the candidate is the same question or an instance within their scope. Compare\n'
+    'property, count, hypotheses, domains and parameters. A gap, suggestion or unclear item cannot\n'
+    'support this basis. Do not invent a starting statement in a work for this route.\n'
+    '\n'
+    'Eligibility as a blind bar depends on authenticated assignment and delivered-context\n'
+    'evidence, including inherited context and refresh history. A role name or revision order\n'
+    'alone establishes no eligibility. A bar whose blindness is ineligible or unestablished cannot\n'
+    'support the both-blind-bars basis. An ineligible basis supplies no refusal by itself.\n'
+    'Documentary evidence and an independently supported named-statement routine judgment remain\n'
+    'available. One reviewer does not obtain a decisive routine refusal merely by quoting both\n'
+    'bars. Different quotation slices must refer to the same authenticated items before agreement\n'
+    'is credited.\n'
+    '\n'
+    'A supported documentary refusal can suffice. An unwritten routine refusal requires the paired\n'
+    'judgment or the scoped adjudication procedure. The harness authenticates evidence identity,\n'
+    'delivery and quotation membership. These checks do not establish mathematical entailment.\n'
+    '\n'
+    'After a refutation, the purpose test and the three necessary replacement conditions remain\n'
+    'in force. Passing that test gives no exemption from the first judgment. A theorem of a\n'
+    'refuting work is compared like any other theorem. Tables of lower bounds alone establish\n'
+    'neither an exact upper-limit question nor an exact-rank series. Questions about causes,\n'
+    'counterexample structure or the extent of failure must be compared with what works actually\n'
+    'state and pursue, and remain subject to routine judgment. A class defined by the demonstrated\n'
+    'absence of a known mechanism can express a question about its cause; establish what mechanism\n'
+    'is absent. Restricting a refuted assertion to restore it remains excluded.\n'
+    '\n'
+    'A first-question candidate needs an open item and a tie explaining what a named answer would\n'
+    'change there. Ties can include an established reduction, a precise missing step of an\n'
+    'argument, a question about the cause or structure of a refutation, or an explanation of a\n'
+    'pattern reported in a work. A computation of the record alone does not establish an open\n'
+    'item. Analogy alone supplies no tie.\n'
+    '\n'
+    'Credit a consequence to the weakest named alternative that supplies it. Implying a result\n'
+    'already available in the works supplies no significance credit. An equivalent or stronger\n'
+    'formulation must bring justified objects, cases or an approach that the existing question\n'
+    'does not already supply. An immediate restatement remains the existing question. Do not widen\n'
+    'or strengthen a statement merely to obtain additional consequences.\n'
+    '\n'
+    'An expected tie is permitted at selection when the candidate names the relation and the\n'
+    'evidence supporting that expectation. The final value case must establish the relation for\n'
+    'the present statement when it relies on it. An exact_reduction formation move still requires\n'
+    'evidence establishing its claimed reduction: a full reading of its proof, or an accepted\n'
+    'result of a delivered solver objective. Permission to record an expected tie does not waive\n'
+    'that formation requirement. New objects introduced by a reduction give no exemption from the\n'
+    'first judgment.\n'
+    '\n'
+    'A candidate with no recorded tie is not thereby a first question. Its first-question status\n'
+    'is decided separately, and its significance remains at level 1 on both grounds without a\n'
+    'qualifying tie. Level 2 requires a first question, an established tie for the present text, a\n'
+    'change attributable to that statement and an answer to the strongest objection to beginning\n'
+    'work. Level 3 retains that foundation and needs stronger evidence, such as an established\n'
+    'reduction in both directions, a work identifying the needed step or obstruction, or\n'
+    'independent works reaching it. No one such fact automatically satisfies the whole rubric.\n'
+    'Evidence for the conjectured answer alone raises no significance level.\n'
+    '\n'
+    'Accessibility is separate. The posting thresholds remain significance at least 2 for E-F,\n'
+    'and at least 3 for E-A or E-N, together with all admission, priority, attempt and calibration\n'
+    'requirements. Record the attempted entry and its limits separately.\n'
+    '\n'
+    '### Decided cases\n'
+    '\n'
+    'Compare a candidate with a numbered case below and explain the relevant similarity or\n'
+    'difference. A case number alone is insufficient. Cases concern the evidence and judgment date\n'
+    "stated. They do not override a candidate's actual source evidence. Proposal 20 is not an\n"
+    'adopted case.\n'
+    '\n'
+    'Case 1. Exact rank 5 over Q.\n'
+    '\n'
+    "Zywina's general exact-rank question supplies stated; the same infinitude assertion at ranks\n"
+    "0 to 4 supplies pursued. The candidate's tie to a stopping step does not alter these\n"
+    'relations. Preserve the field, rank notion and family restrictions. This classification does\n'
+    'not require an analytic-to-algebraic-rank identification or the use of a result over Q(i) as\n'
+    "a result over Q. No historical slate review ran in the rank-five record; this is the design's\n"
+    'classification of its recorded evidence.\n'
+    '\n'
+    'Case 2. Restrictions of the rank-five assertion.\n'
+    '\n'
+    'A restriction preserving exact rank, infinitude and the relevant hypotheses can be a form.\n'
+    'Name both domains, for example the original curves and a specified twist or torsion class.\n'
+    'A demonstrated absence-of-mechanism question requires its separate analysis. Restriction\n'
+    'alone gives no exemption, and implying the refused rank-five assertion supplies no admission.\n'
+    '\n'
+    'Case 3. Analytic rank.\n'
+    '\n'
+    'A delivered work stating the analytic-rank question supplies documentary evidence. Without\n'
+    'that evidence, an algebraic-rank counterpart supplies no automatic equivalence or documentary\n'
+    'refusal. Apply the paired routine judgment, preserving the rank notion and hypotheses.\n'
+    '\n'
+    'Case 4. Printed question and missing step.\n'
+    '\n'
+    'A question printed as open is stated. An unwritten stopping step is only a first-question\n'
+    'candidate: it must pass the documentary and routine comparisons and establish its tie.\n'
+    'Making a printed question exact, or copying its unresolved hypothesis, does not itself make\n'
+    'a first question.\n'
+    '\n'
+    'Case 5. Questions after a rank-bound refutation.\n'
+    '\n'
+    'Preserve the exact rank notion, torsion restrictions and quantifiers of the source. A\n'
+    'printed rank-seven question supports only the assertion its passage actually states. An\n'
+    'exact-rank question and an at-least-rank question are not interchangeable. A lower-bound table\n'
+    'alone does not establish an upper-limit question or a series of the same assertion. For a\n'
+    'question about which torsion groups exceed a bound, identify a printed general question or\n'
+    'an actual series. Compare family and cause questions with the nearby high-generic-rank\n'
+    'discussion before deciding. No routine exemption follows from the refutation or from the\n'
+    'absence of a printed question.\n'
+    '\n'
+    "Case 6. Riemann's root-location question, 1859.\n"
+    '\n'
+    'In the 1859 paper, Riemann proposes that the roots of his transformed function are real,\n'
+    'corresponding to the critical-line assertion for the nontrivial zeta zeros. The question\n'
+    'concerns objects arising in his analytic treatment of the distribution of primes. The tie\n'
+    'is his derivation expressing prime-counting information through those zeros.\n'
+    '\n'
+    'Treat this as a first-question illustration, supported by the historical account of the new\n'
+    'connection, rather than as a proof that no earlier work could have asked about the zeros.\n'
+    'At the date of the paper, distinguish its derivation and sketched zero count from later\n'
+    'rigorous results. The paper alone does not certify a proved equivalence in both directions\n'
+    'or a level-3 value case under the present harness.\n'
+    '\n'
+    'Later work can substantiate the tie retrospectively. It cannot be imported into the evidence\n'
+    'available in 1859, and the question would already be stated if assessed at that later date.\n'
+    '\n'
+    "Source basis: R10 S6a, the Wilkins translation, especially pages 4 and 8 to 9; S6b, Bombieri's\n"
+    'account; S6c and S6d for later developments. R10 is the historical source audit used to prepare\n'
+    'these cases. Its access statements describe that audit, not new full readings by this reviewer.\n'
+    '\n'
+    'The later proof chronology attributed to Hadamard, von Mangoldt and von Koch is reported\n'
+    'through secondary accounts. For those original papers: no full-text source opened. The\n'
+    "computations in the Nachlass, as reported through the history of Siegel's work, are not\n"
+    'computations printed in the 1859 paper. For the relevant original Nachlass publication:\n'
+    'no full-text source opened.\n'
+    '\n'
+    'Do not retain the inference that the roots could not have been discussed earlier because the\n'
+    'continuation was new. The sources support a historical judgment, not that logical\n'
+    'impossibility. Do not use "level 3 by 1901" as an automatic verdict. A later equivalence\n'
+    'supports one component of a value case; it does not establish every rubric requirement or\n'
+    'preserve first-question status at the later date. An identity for a counting function and an\n'
+    'equivalence between two propositions are distinct claims. Name which relation is established.\n'
+    '\n'
+    'Case 7. The abc conjecture, attributed to Oesterle and Masser in 1985.\n'
+    '\n'
+    'The integer abc conjecture is compared with the earlier polynomial theorem associated with\n'
+    'Stothers and Mason. Integers and polynomials are different kinds of objects. This comparison\n'
+    'does not make the integer conjecture a counterpart-notion substitution on the same objects or\n'
+    'a next parameter value.\n'
+    '\n'
+    'Retain it as a first-question illustration, with historical qualification. The epsilon form\n'
+    "can illustrate the skill's replacement criteria, but the exact sequence in which a failed\n"
+    'integer form led to the conjecture is not established by the primary texts available in R10.\n'
+    '\n'
+    'A tie must concern an item still open at the judgment date and must use the precise\n'
+    'implication established by the source or the record. Already proved Roth and Faltings\n'
+    'theorems supply no open-item credit. Do not equate an ordinary abc consequence for\n'
+    'sufficiently large exponents with the full Fermat statement or with a consequence of a\n'
+    'stronger explicit quantitative abc bound.\n'
+    '\n'
+    'Source basis: R10 S7c, Baek and Lee, for the reported attribution, polynomial predecessors\n'
+    'and discussion of consequences. S7a and S7b supply bibliographic metadata.\n'
+    '\n'
+    "Stothers's original theorem, Mason's original works, Masser's 1985 text and Oesterle's\n"
+    "original exposition: no full-text source opened. Stewart and Tijdeman's article and the\n"
+    'claimed historical sequence of the epsilon-zero failure: no full-text source opened.\n'
+    "Szpiro's historical role and any precise equivalence used as a tie: no full-text source\n"
+    'opened. The original derivations supporting the proposed Fermat, effective Roth or effective\n'
+    'Mordell ties: no full-text source opened. Those ties must not be certified from the list of\n'
+    'consequences alone.\n'
+    '\n'
+    'The design lesson is the distinction between kinds of objects. It does not depend on\n'
+    'inventing an exact chronology of conjecture formation.\n'
+    '\n'
+    "Case 8. Tait's edge-colouring formulation, attributed to 1880.\n"
+    '\n'
+    'The formulation that every 2-connected cubic planar graph has a proper edge colouring with\n'
+    'three colours is reported as equivalent to the four-colour problem. At the historical\n'
+    'judgment date, the four-colour problem is the open item and the proved equivalence is the\n'
+    'proposed tie.\n'
+    '\n'
+    'Under the equivalent-formulation rule, a new formulation can qualify as a first question when\n'
+    'the translation requires mathematical work and supplies objects and cases on which work can\n'
+    'begin. Whether the translation was routine is judged by the knowledge available at its date,\n'
+    'not by its present textbook familiarity.\n'
+    '\n'
+    'Retain this as a qualified illustration. The source record does not establish what two\n'
+    'contemporary specialists would have judged routine. Nonplanar cubic graphs and snarks are\n'
+    'related developments, not instances of the planar statement.\n'
+    '\n'
+    'Source basis: R10 S8b, Inoue and coauthors, page 2; S8a supplies the bibliographic record for\n'
+    "Tait's paper. Tait's original 1880 paper, its exact proof and its relation to the Hamiltonicity\n"
+    'argument: no full-text source opened. The asserted historical judgment that the equivalence\n'
+    'was not immediate to specialists: no full-text source opened; retain it as a design judgment\n'
+    'with the stated condition. Later developments do not supply evidence available in 1880.\n'
+    '\n'
+    "Case 9. Goldfeld's quadratic-twist conjecture, attributed to 1979.\n"
+    '\n'
+    'Use the modern analytic-rank density formulation quoted in R10 S9b. Fix an elliptic curve\n'
+    'E/Q. For each r in {0, 1}, the proportion of squarefree integers d with 0 < |d| < X and\n'
+    'r_an(E^d/Q) = r, among all squarefree integers with 0 < |d| < X, tends to 1/2 as X tends to\n'
+    'infinity. This states the ordering used in the modern formulation; it does not certify\n'
+    "Goldfeld's original wording.\n"
+    '\n'
+    'This is a distribution law. It is not a form of a theorem asserting merely the existence\n'
+    'of infinitely many rank-zero twists, even when both concern the same twist family.\n'
+    '\n'
+    'Retain it as an illustration that changing the count can introduce a new question. Its\n'
+    'historical classification as a first question remains provisional because the original\n'
+    'conjecture and the relevant earlier literature were not opened in R10. Do not assert that\n'
+    'no earlier work pursued such a law.\n'
+    '\n'
+    "Source basis: R10 S9b, Kriz, Conjecture 10.16; S9a supplies metadata for Goldfeld's original\n"
+    'article. S9c is later work and does not establish the pre-1979 state.\n'
+    '\n'
+    'R10 records only abstract/introduction retrieval for S9c. Full-text opening is not\n'
+    'established by that entry, and no full reading is claimed. S9c supplies no evidence about\n'
+    'the pre-1979 state. This does not assert that a full text was never opened.\n'
+    '\n'
+    "Goldfeld's original wording and its treatment of analytic rank, algebraic rank and averages:\n"
+    'no full-text source opened. The claimed pre-1979 rank-zero twist results, including the\n'
+    'recollection about Genocchi: no full-text source opened. The absence of a prior proportion\n'
+    'question: no full-text source opened. Do not add a historical analytic-to-algebraic\n'
+    'implication without its assumptions and source.\n'
+    '\n'
+    'The classification correction survives these source limits: infinitude and density are\n'
+    'different counts. The historical priority claim does not become verified merely because\n'
+    'that distinction is clear.\n'
+    '\n'
+    'Case 10. The positive-density progression question attributed to Erdos and Turan.\n'
+    '\n'
+    'Compare two distinct statements: every finite colouring of the integers contains arbitrarily\n'
+    'long monochromatic arithmetic progressions; and every set of positive upper density contains\n'
+    'arbitrarily long arithmetic progressions. The second quantifies over each qualifying set.\n'
+    'It is not obtained merely by enlarging the object class while preserving the first\n'
+    "statement's quantifier structure.\n"
+    '\n'
+    'Retain the positive-density question, attributed to Erdos and Turan in 1936, as a\n'
+    'first-question illustration with qualified historical sourcing. It must not be refused\n'
+    "automatically as a form of van der Waerden's colouring theorem.\n"
+    '\n'
+    'This case establishes no completed value case. The colouring theorem was already proved\n'
+    'and cannot itself supply the required open-item tie. A precise then-open item and an\n'
+    'established relation must be supplied before assigning a significance level.\n'
+    '\n'
+    'Source basis: R10 S10a for the 1936 bibliographic record; S10b, Green and Tao, for the density\n'
+    "theorem's formulation; S10c for the reported earlier colouring theorem. Erdos and Turan's\n"
+    "1936 article and its exact formulation: no full-text source opened. Van der Waerden's 1927\n"
+    'article: no full-text source opened. A dated tie to a particular quantitative problem or a\n'
+    'prime-progression problem: no full-text source opened.\n'
+    '\n'
+    'Do not merge the positive-density question with the stronger divergent-reciprocal-sum\n'
+    'question. Do not use the primes as an automatic consequence of the positive-density\n'
+    'statement. R10 proposes possible ties but does not establish them.\n'
+    '\n'
+    'Case 11. Finite-field Kakeya, attributed to Wolff in 1999.\n'
+    '\n'
+    'In the formulation reported by R10 S11a, the finite-field Kakeya question asks whether, for\n'
+    'each fixed dimension n, there is a constant C_n > 0, independent of the finite field and the\n'
+    'set, such that every set K in F_q^n containing an affine line in every direction satisfies\n'
+    '|K| >= C_n q^n. This is the proposed bound, distinguished from the lower bound with exponent\n'
+    '(n + 2)/2 also reported there. The question concerns a different kind of object from the\n'
+    'Euclidean Kakeya question and is not automatically a next dimension or parameter case of it.\n'
+    '\n'
+    'The sources reviewed in R10 describe the finite-field problem as a model for the Euclidean\n'
+    'problem. They do not establish a reduction that supplies the tie required by this design.\n'
+    'Under the tie requirement, the example therefore remains at level 1 on the evidence\n'
+    'recorded here and is deferred.\n'
+    '\n'
+    "This is an explicit limitation of the design's admission policy. Later success of the model\n"
+    'problem does not provide a tie available at its original date.\n'
+    '\n'
+    'Source basis: R10 S11a, Dvir, for the attributed question and later solution; S11b,\n'
+    "Mockenhaupt and Tao, for the model relationship. Wolff's original 1999 text: no full-text\n"
+    'source opened. The universal historical claim that no implication to Euclidean Kakeya\n'
+    'existed: no full-text source opened. The reviewed evidence establishes no such implication;\n'
+    'it does not establish its universal historical absence.\n'
+    '\n'
+    "Dvir's later proof is evidence about the later outcome, not evidence that the original\n"
+    'proposal met the present tie requirement.\n'
+    '\n'
+    'Case 12. The general exact-rank question.\n'
+    '\n'
+    "Separate the owner's hypothetical example from claims about an actual historical day.\n"
+    '\n'
+    'In the hypothetical state, assume that the relevant works establish infinitude at one exact\n'
+    'rank, give lower bounds at other ranks, and neither state nor pursue the general exact-rank\n'
+    'question. One exact value is not a series, and an exact rank is a different property from a\n'
+    'lower bound. The general question is a first-question candidate under this example. It still\n'
+    'needs a tie and the first judgment, including the corrected both-bars rule.\n'
+    '\n'
+    'One stated value does not establish a series, and generalizing that value is not by itself\n'
+    'sufficient reason for a routine refusal. The general statement is a first-question candidate\n'
+    'needing its tie. It still undergoes the first judgment, including comparison with any printed\n'
+    'general question, the corrected both-bars rule and any independently supported routine\n'
+    'judgment.\n'
+    '\n'
+    'An actual historical application must identify the field and quantifiers. A result over Q\n'
+    'is not the same assertion as a result uniformly available over every number field. Knowing\n'
+    'only one exact rank uniformly does not establish that the general question had not already\n'
+    'been asked.\n'
+    '\n'
+    "At the date of the rank-five record, Zywina's printed general question and theorem for ranks\n"
+    '0 to 4 over every number field establish that the rank-five candidate over Q is stated and\n'
+    "pursued. The universal statement of that existing exact-rank series is pursued too. Savoie's\n"
+    "ranks 4 and 6 over Q(i) retain their field and family restrictions; Naccarato's analytic-rank\n"
+    'question retains its rank notion and hypotheses.\n'
+    '\n'
+    'Source basis: R10 S12c, Zywina, for the printed question, Theorem 1.1 and the account of earlier\n'
+    'results; S12e, Savoie; S12f, Naccarato.\n'
+    '\n'
+    'Mazur and Rubin, Satge, Bhargava and Skinner, and the original earlier results behind the\n'
+    'proposed historical window: no full-text source opened. Their role here is reported through\n'
+    'S12c. A claim that a particular interval had "only" rank 0 uniformly available does not\n'
+    'establish an exhaustive historical state. It is unnecessary for the hypothetical example.\n'
+    '\n'
+    'S12a and S12b are described individually as abstract/API retrievals, and S12d as metadata.\n'
+    'Despite the subsection heading saying that all were opened as full PDFs, these entries must\n'
+    'be treated as no full-text source opened. The unverified later claim about ranks 5, 6 and 7\n'
+    'is excluded from this case. It supplies no evidence.\n'
+    '\n'
+    'Case 13. Effective forms, converses and uniformity.\n'
+    '\n'
+    'These retain the reasoned routine default, subject to the definitions and contest procedure.\n'
+    'A converse means a converse of a theorem of the works. Conditional results require precise\n'
+    'comparison; only the printed unresolved hypothesis is automatically covered by case 14.\n'
+    '\n'
+    'Case 14. Printed unresolved hypothesis.\n'
+    '\n'
+    'The Basilica dimension statement is the unresolved hypothesis printed in the cited\n'
+    'conditional results. It is stated and refused as a candidate, while remaining an open item\n'
+    'for a different first question. This does not identify every unconditional conclusion with\n'
+    'a conditional theorem.\n'
+    '\n'
+    'Case 15. Same inequality on a wider class.\n'
+    '\n'
+    'The triangle-free example preserves the property and universal assertion of the bipartite\n'
+    'inequality while widening its graph class. It is refused as a form. Later correspondence\n'
+    'and solver outcomes are not needed for that classification.\n'
+    '\n'
+    'Case 16. Restoring a refuted assertion.\n'
+    '\n'
+    "The girth-six Sidorenko proposal's recorded purpose is to restore the refuted inequality by\n"
+    'excluding a counterexample feature. The refutation-purpose rule excludes it. The\n'
+    'absence-of-mechanism reading does not override that purpose test.\n'
+    '\n'
+    'Case 17. Counterexample structure.\n'
+    '\n'
+    "The Z/4 liftability marks of pentagon cocycles retain R8's proposed admission with a tie to\n"
+    'part of the 2-torsion question. A broad bar item about the 2-torsion law does not alone\n'
+    'establish that it includes this statistic. Actual source scope and routine status remain\n'
+    'replay questions. This is a design reading, not a measured reviewer result.\n'
+    '\n'
+    'Case 18. One stated parameter value generalized.\n'
+    '\n'
+    'Apply the same rule as in case 12: one stated value does not establish a series, and\n'
+    'generalizing that value is not by itself a sufficient reason for a routine refusal. Treat\n'
+    'the general power-sum statement as a first-question candidate needing its tie. It still\n'
+    'undergoes the first judgment, including comparison with any printed general question, the\n'
+    'corrected both-bars rule, and any independently supported routine judgment. Its relation\n'
+    'to the degree-three conjecture and the support or use of its additional content must be\n'
+    'established. Generalization merely to obtain more consequences remains excluded.\n'
+    '\n'
+    'Cases 12 and 18 remove an automatic series refusal; they do not confer admission\n'
+    'independently of current evidence and reviews.\n'
+    '\n'
+    'Case 19. Reversing an elementary implication.\n'
+    '\n'
+    "The regular-polygon local-to-global proposal is not automatically case 13's converse of a\n"
+    "theorem. Retain the other-property reading and the tie attributed to the record's reduction.\n"
+    'R8 records no bars or slate, so the stored record is not an executable slate replay fixture.\n'
+    '\n'
+    '### Limits of these cases\n'
+    '\n'
+    'An adjudication binds its record and complete scope. It becomes shared precedent only\n'
+    'through an explicit reviewed case change in a later release.\n'
+    '\n'
+    'Two reviewer identities on two routes may use the same model. Their outputs are not thereby\n'
+    "statistically independent evidence. Withholding the author's dedicated nearest comparison\n"
+    'still exposes candidate wording, references, observations, potential and the proposed tie.\n'
+    "These are retained limitations. T104's second-reader classification and model-diversity\n"
+    'measurement remain outstanding. Deterministic contract tests establish neither reviewer\n'
+    'reliability nor historical priority.'
+)
+SLATE_PLACES_PROMPT_V3 = (
+    '\n'
+    '\n'
+    'The open item and tie of each candidate (exactory-problem-slate-places-v3).\n'
+    '\n'
+    'Apply the first-question judgment before potential. For every candidate, identify the open item, the full readings that establish it, the proposed tie and what a named answer would change. A printed question is an open item for a different candidate; its being printed is not permission to select it.\n'
+    '\n'
+    'A candidate without a qualifying recorded tie receives level 1 on both significance grounds. State what evidence could establish the tie. Only the relation may remain explicitly expected at selection; the open item must be supported by full readings. Preserve the formation evidence required by an exact_reduction move.\n'
+    '\n'
+    'An implication of an already available result, a continuation without a qualifying tie or an analogy alone supplies no significance credit. Credit consequences to the weakest named alternative that supplies them. An equivalent or stronger formulation must supply justified objects, cases or an approach beyond the existing question.\n'
+    '\n'
+    "Give the candidate's potential grades and explain these judgments in value.reason. If the author's grade depends on an unsupported tie, name the candidate in a material objection. Keep this objection separate from a first-question refusal. Passing the first judgment does not establish the tie.\n"
+    '\n'
+    "In a composed session answer, the candidate's owning page records these judgments with its potential and first-question findings. The closing turn preserves them. Use only the response members owned by the current turn."
+)
+SLATE_PLACES_PROMPT_V4 = (
+    '\n'
+    '\n'
+    'The open item and tie of each candidate (exactory-problem-slate-places-v4).\n'
+    '\n'
+    'Apply the first-question judgment before potential. For every candidate, identify the open item, the full readings that establish it, the proposed tie and what a named answer would change. A printed question is an open item for a different candidate; its being printed is not permission to select it.\n'
+    '\n'
+    'A candidate without a qualifying recorded tie receives level 1 on both significance grounds. State what evidence could establish the tie. Only the relation may remain explicitly expected at selection; the open item must be supported by full readings. Preserve the formation evidence required by an exact_reduction move.\n'
+    '\n'
+    'An implication of an already available result, a continuation without a qualifying tie or an analogy alone supplies no significance credit. Credit consequences to the weakest named alternative that supplies them. An equivalent or stronger formulation must supply justified objects, cases or an approach beyond the existing question.\n'
+    '\n'
+    "A whole final gives the grades and explanation in value.rubric_potential and value.reason, with any material objection naming the candidate. In a final in pages, the owning page gives the candidate's potential and complete first-question entry and states its open-item and tie judgments in that target's explanation. The closing turn constructs value.reason and the ordinary objections from those retained judgments. It cannot overwrite the candidate's first-question entry or omit a refusal.\n"
+    '\n'
+    'Keep a tie shortfall separate from a first-question refusal. Passing the first judgment does not establish the tie. Use only the response members owned by the current turn.'
+)
+SLATE_DELIVERY_PROMPT_V2 = (
+    '\n'
+    '\n'
+    'What this packet delivers (exactory-problem-slate-delivery-v2).\n'
+    '\n'
+    "Use only content authenticated and delivered in this review chain under its source rules. A reference to a bar session does not deliver that session's sources. Your bar is identified in own_bars and both exact bars are identified in bars. bar_blindness records the harness's eligibility assessment and immutable context evidence; do not replace it with an inference from a role name or date.\n"
+    '\n'
+    "slate_delivery.cited_works identifies the versions and candidate ownership of works cited by source.evidence, nearest comparisons, open items and ties. A full-text requirement takes precedence over an abstract-only citation of the same version. Read the delivered material before making a source-dependent judgment. Follow the current form's manifest, unit and source-link rules; a listed identity or an undelivered descriptor is not source content.\n"
+    '\n'
+    "The dedicated author nearest comparison is withheld, although its supporting works are delivered. Candidate wording, references, observations, potential and open_item remain visible. Do not describe this as independence from the author's framing.\n"
+    '\n'
+    'For a source you need but have not received, use the current source-request or bounded-reading procedure when available. State any remaining limitation and make no documentary judgment that depends on undelivered text. Do not request content already available in the authenticated chain.\n'
+    '\n'
+    'Historical reviews and carried objections retain their origin and material versions. Address every applicable objection, with complete ground findings for a typed first-question objection. An unavailable or contradictory binding is a delivery failure, not an empty objection set. Follow the response shape and field ownership of this turn.'
+)
+CHANGES_IF_RESOLVED_PROMPT_V2 = (
+    '\n'
+    '\n'
+    'The open item, tie and change under each answer (exactory-problem-changes-if-resolved-v2).\n'
+    '\n'
+    'Apply the shared first-question contract before the significance reading. A3 cannot be waived by a high B1 or B2 grade. A place whose factual role is stated can establish a documentary refusal. The role is retained as a fact, not converted into permission to pose the same question.\n'
+    '\n'
+    'The existing accounts hold the evidence. places names the open or missing item and its full-reading evidence. relations records actual implications, equivalences and other represented relations, linked through places.relation_ids. An expected relation supplies no established premise of the final value case. A comparison that is not a relation may appear in a place with empty relation_ids, an applicable alternative or cited motivation. Do not demand a fabricated implication. earlier_statement means an earlier statement of the same content.\n'
+    '\n'
+    'For level 2, require a first question, a tie established for the present statement, a change attributable to that statement and an answer to the strongest objection to beginning work. B1 also requires an active line. B2 may concern an inactive line, with a reasoned account of why the change matters. A computation of the record alone does not establish an open item. Analogy, mere continuation and an implication of an already available result supply no significance credit. Credit a consequence to the weakest named alternative that supplies it.\n'
+    '\n'
+    'Level 3 retains level 2 and requires stronger evidence, such as a reduction established in both directions, a work identifying the needed step or obstruction, or independent works reaching it. No one such fact satisfies the entire rubric automatically. Evidence for the conjectured answer alone raises no level. Judge attempted entry and accessibility separately. Keep the existing numerical thresholds.\n'
+    '\n'
+    'Judge motivation, changes_if_resolved and current_state against their cited entries. The motivation identifies the sourced past line, material comparisons and reason for choosing this formulation. A dated explanation of why the question became askable needs evidence; otherwise state the search limit. Silence in the literature is not an explanation of why nobody asked.\n'
+    '\n'
+    "For each answer, changes_if_resolved states what it decides or supplies, which open item changes, and what next mathematical question or step follows. A source-supported next step cites its place. An argued next step identifies its established premises and is labelled as the record's argument. Say when no change can be named. Do not predict what people will do or infer importance from an absence of attempts.\n"
+    '\n'
+    'The current state reports the prior work on the statement and what the attempt proved, left unresolved or demonstrated. Every relation is checked against the present statement and the scope of its evidence.\n'
+    '\n'
+    'In rubric_evidence.B1 identify the open item, tie, attributable change and active line. In rubric_evidence.B2 explain the change under each answer and its significance. In rubric_evidence.calibration assess the wording and evidence limits. problem_value fails when a public claim exceeds its cited support or presents an expected relation as established.\n'
+    '\n'
+    'State missing material comparisons, unsupported source scope, a supposedly open item already settled, and omitted or overstated changes as material objections. Result reviewers must receive the comparisons through the accounts and delivered evidence; recording them only in a candidate or slate is insufficient.\n'
+    '\n'
+    "A result turn retains its response shape. An adjudicator applies this reading only when it is part of the adjudicated item's recorded normative contract. It decides that item and retains its own response shape. Historical grades retain their historical definitions."
+)
+
+
 @dataclass(frozen=True)
 class PromptParagraph:
     name: str
@@ -961,7 +1478,8 @@ PARAGRAPHS = (
     PromptParagraph('account-probes', ('result', 'adjudicator'), _has_account_probes,
                     (('exactory-problem-account-probes-v1', ACCOUNT_PROBES_PROMPT),)),
     PromptParagraph('changes-if-resolved', ('result', 'adjudicator'), _has_changes_if_resolved,
-                    (('exactory-problem-changes-if-resolved-v1', CHANGES_IF_RESOLVED_PROMPT),)),
+                    (('exactory-problem-changes-if-resolved-v1', CHANGES_IF_RESOLVED_PROMPT),
+                     (CHANGES_IF_RESOLVED_PROTOCOL_V2, CHANGES_IF_RESOLVED_PROMPT_V2))),
     PromptParagraph('slate-forming', ('slate',), _has_forming_candidates,
         (('exactory-problem-slate-forming-v1',
           '\n\nCandidates formed in the record (exactory-problem-slate-forming-v1). '
@@ -1017,9 +1535,12 @@ PARAGRAPHS = (
          ('exactory-problem-slate-forming-v3', SLATE_FORMING_PROMPT_V3))),
     PromptParagraph('slate-places', ('slate',), _has_place_review,
                     ((SLATE_PLACES_PROTOCOL, SLATE_PLACES_PROMPT),
-                     ('exactory-problem-slate-places-v2', SLATE_PLACES_PROMPT_V2))),
+                     ('exactory-problem-slate-places-v2', SLATE_PLACES_PROMPT_V2),
+                     (SLATE_PLACES_PROTOCOL_V3, SLATE_PLACES_PROMPT_V3),
+                     (SLATE_PLACES_PROTOCOL_V4, SLATE_PLACES_PROMPT_V4))),
     PromptParagraph('slate-delivery', ('slate',), _has_slate_delivery,
-                    ((SLATE_DELIVERY_PROTOCOL, SLATE_DELIVERY_PROMPT),)),
+                    ((SLATE_DELIVERY_PROTOCOL, SLATE_DELIVERY_PROMPT),
+                     (SLATE_DELIVERY_PROTOCOL_V2, SLATE_DELIVERY_PROMPT_V2))),
     PromptParagraph('replacement', ('result', 'adjudicator'), _has_replacement,
         (('exactory-problem-replacement-v1',
           '\n\nA statement posed in place of a refuted one (exactory-problem-replacement-v1). '
@@ -1143,6 +1664,10 @@ PARAGRAPHS = (
 # Preserve the released registry view for consumers that inventory its frozen bytes. Runtime selection and replay
 # use the complete registry below; capacity planners adopting these additions must use the same complete view.
 SUPPLEMENTAL_PARAGRAPHS = (
+    PromptParagraph('first-question', ('bar', 'slate', 'result', 'adjudicator', 'native_math'),
+                    lambda role, packet: packet.get('first_question_contract') ==
+                        {'protocol': FIRST_QUESTION_PROTOCOL, 'cases_version': 1},
+                    ((FIRST_QUESTION_PROTOCOL, FIRST_QUESTION_PROMPT_V1),)),
     PromptParagraph('normalized-quotes', ('native_math', 'bar', 'slate', 'result'), _has_normalized_quotes,
                     ((NORMALIZED_QUOTES_CONTRACT, NORMALIZED_QUOTES_PROMPT),)),
     PromptParagraph('openness-gap-basis', ('native_math',), _has_gap_basis,
@@ -1169,6 +1694,28 @@ def list_prompt_paragraphs():
         result.append(paragraph)
     if not inserted:
         result.extend(SUPPLEMENTAL_PARAGRAPHS)
+    result.extend(_session_v5_registry())
+    return tuple(result)
+
+
+def _session_v5_registry():
+    from .review_session_v5_texts import PARAGRAPHS, select_texts
+    def condition(identifier):
+        def applies(role, packet):
+            if packet.get('source_rules') != 'exactory-independent-review-sources-v5':
+                return False
+            from .review_session_v5 import find_session_form
+            kind = find_session_form(packet)
+            if kind is None:
+                return False
+            return identifier in select_texts(role, kind, refresh='problem_refresh' in packet,
+                source_completion='source_completion' in packet)
+        return applies
+    result = []
+    for identifier, body in PARAGRAPHS.items():
+        roles = (('bar', 'result') if identifier == 'exactory-session-passage-completion-v5' else
+                 ('bar',) if identifier.startswith('exactory-bar-') else ('result',))
+        result.append(PromptParagraph('session-v5:' + identifier, roles, condition(identifier), ((identifier, body),)))
     return tuple(result)
 
 
@@ -1176,6 +1723,7 @@ def list_prompt_paragraphs():
 # turn of a session under the rules v4, a final, page or closing turn of a series of the parts protocol v3, another
 # turn of such a series, and every other prompt.
 SESSION_V4_FORM = 'session_v4'
+SESSION_V5_FORM = 'session_v5'
 PARTS_V3_FINAL_FORM = 'parts_v3_final'
 PARTS_V3_TURN_FORM = 'parts_v3_turn'
 BASE_FORM = 'base'
@@ -1185,6 +1733,8 @@ VERSION_FORMS = {
     'exactory-problem-slate-forming-v3': (SESSION_V4_FORM,),
     SLATE_PLACES_PROTOCOL: (BASE_FORM, SESSION_V4_FORM),
     'exactory-problem-slate-places-v2': (PARTS_V3_FINAL_FORM,),
+    SLATE_PLACES_PROTOCOL_V3: (BASE_FORM, SESSION_V4_FORM),
+    SLATE_PLACES_PROTOCOL_V4: (PARTS_V3_FINAL_FORM,),
     'exactory-problem-areas-v2': (SESSION_V4_FORM,),
     AREAS_PARAGRAPH_VERSION_V3: (PARTS_V3_FINAL_FORM,),
     'exactory-problem-refresh-chain-v1': (BASE_FORM,)}
@@ -1195,6 +1745,8 @@ def find_turn_form(packet, session_rules=None):
     the logical packet of a chain of the rules v4 names the rules v3."""
     from .review_parts_v3 import PROTOCOL as PARTS_V3_PROTOCOL
     from .review_session_v4 import PROTOCOL as SESSION_V4_RULES
+    if session_rules == 'exactory-independent-review-sources-v5':
+        return SESSION_V5_FORM
     if session_rules == SESSION_V4_RULES:
         return SESSION_V4_FORM
     header = packet.get('review_parts', {})
@@ -1206,7 +1758,10 @@ def find_turn_form(packet, session_rules=None):
 
 
 def serves_form(version, form):
-    return form in VERSION_FORMS.get(version, (form,))
+    if version in {key for row in _session_v5_registry() for key, _ in row.versions}:
+        return form == SESSION_V5_FORM
+    selected_form = SESSION_V4_FORM if form == SESSION_V5_FORM else form
+    return selected_form in VERSION_FORMS.get(version, (selected_form,))
 
 
 def has_only_shared_paragraphs(versions):
@@ -1224,6 +1779,10 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
                              turn_kind=None):
     """Select the paragraphs called for by this delivered packet, including compact task contexts, in the versions
     that serve the form of its turn (find_turn_form, with session_rules)."""
+    if 'first_question_contract' in packet:
+        from .problem_first_question import is_first_question_contract
+        if not is_first_question_contract(packet['first_question_contract']):
+            raise ResearchError('invalid_review_context', 'Unknown first-question paragraph contract.')
     contracts = (capacity_plan or {}).get('prompt_contracts', {})
     enabled = contracts.get('paragraph_versions', []) if contracts.get('protocol') == PROMPT_CONTRACTS_PROTOCOL else []
     if capacity_plan is None and prior_prompt is not None:
@@ -1239,8 +1798,11 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
             and not _has_unread_final(role, packet) and not _has_finding_units(role, packet)
             and not _has_notes_cost(role, packet) and not _has_list_rows(role, packet)
             and not _has_gap_basis(role, packet) and not _has_normalized_quotes(role, packet)
+            and not packet.get('first_question_contract') and FIRST_QUESTION_PROTOCOL not in merged_contracts
             and not _has_session_closing_notes(role, packet) and not _has_math_v2_handle_roles(role, packet)):
         return {}
+    first_question = (packet.get('first_question_contract') == {'protocol': FIRST_QUESTION_PROTOCOL, 'cases_version': 1}
+                      or (role == 'native_math' and FIRST_QUESTION_PROTOCOL in merged_contracts))
     conditions = (packet.get(CONDITIONS) if 'value' not in packet.get('problem_evidence', {}) else None)
     from .bar_sources import PROTOCOL_V3
     indexed_closing = 'closing' in packet.get('reading_final', {}) and 'finding_index' in packet
@@ -1255,12 +1817,19 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
             applies = True
         elif conditions is not None and paragraph.name not in (
                 'delivery-notice', 'capacity-notice', 'output-refusal-whole', 'output-refusal-bounded',
-                'openness-gap-basis-notice', 'session-closing-notes', 'math-v2-handle-roles', 'normalized-quotes'):
+                'openness-gap-basis-notice', 'session-closing-notes', 'math-v2-handle-roles', 'normalized-quotes', 'first-question'):
             applies = paragraph.name in conditions
         else:
             applies = paragraph.condition(role, packet)
         if paragraph.name == 'openness-gap-basis' and prior_prompt is not None and 'reading_final' in packet:
             applies = GAP_BASIS_VERSION in previous
+        if paragraph.name == 'first-question' and role == 'native_math':
+            applies = first_question
+        if first_question and paragraph.name in ('first-question', 'slate-places', 'slate-delivery', 'changes-if-resolved'):
+            applies = (paragraph.name != 'slate-delivery' or SLATE_DELIVERY_KEY in packet)
+            if paragraph.name == 'changes-if-resolved':
+                applies = role == 'result' or (role == 'adjudicator' and
+                    packet.get('rubric_definition', {}).get('item') in ('A2', 'A3', 'significance', 'calibration'))
         if not applies:
             continue
         if paragraph.name in ('openness-gap-basis', 'openness-refused-grounds', 'normalized-quotes') and prior_prompt is not None:
@@ -1283,12 +1852,15 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
             # the first version.
             versions.append(paragraph.versions[-1 if _has_notes_cost(role, packet) else 0][0])
             continue
-        served = [version for version, _ in paragraph.versions if serves_form(version, form)]
+        scientific_versions = (FIRST_QUESTION_PROTOCOL, SLATE_PLACES_PROTOCOL_V3, SLATE_PLACES_PROTOCOL_V4,
+                               SLATE_DELIVERY_PROTOCOL_V2, CHANGES_IF_RESOLVED_PROTOCOL_V2)
+        served = [version for version, _ in paragraph.versions if serves_form(version, form)
+                  and ((version in scientific_versions) == first_question
+                       if paragraph.name in ('first-question', 'slate-places', 'slate-delivery', 'changes-if-resolved') else True)]
         if paragraph.name in ('session-closing-notes', 'math-v2-handle-roles'):
             versions.extend(version for version in served if version in enabled)
             continue
         if not served:
-            continue
             continue
         earlier = paragraph.name == 'slate-forming' and packet.get('source_rules') != PROTOCOL_V3
         versions.append(next((version for version in served if version in previous), served[0 if earlier else -1]))
@@ -1306,6 +1878,9 @@ def select_prompt_parameters(role, packet, *, prior_prompt=None, session_rules=N
 
 def preserve_prompt_conditions(role, source, packet):
     """Keep the applicability facts when a staged task or continuation elides the delivered value."""
+    for key in ('problem_contract', 'first_question_contract'):
+        if key in source:
+            packet[key] = dict(source[key]) if isinstance(source[key], dict) else source[key]
     selected = select_prompt_parameters(role, source).get(PARAMETER, [])
     names = [paragraph.name for paragraph in list_prompt_paragraphs()[1:]
              if any(version in selected for version, _ in paragraph.versions)]
@@ -1357,7 +1932,8 @@ def _render_selected_paragraphs(selected, capacity):
             raise ResearchError('invalid_review_context', INVALID_CAPACITY_NOTICE)
     elif capacity is not None:
         raise ResearchError('invalid_review_context', INVALID_CAPACITY_NOTICE)
-    return ''.join(text.format(**capacity) if version in capacity_versions else text
+    return ''.join(text.format(**capacity) if version in capacity_versions else
+                   '\n\n' + text if version in {key for row in _session_v5_registry() for key, _ in row.versions} else text
                    for version, text in selected)
 
 

@@ -539,7 +539,7 @@ def classify_observed_output(records, artifacts, attempt_id):
             validate_review_contract(records, artifacts, assignment, output, attempt=attempt, expanded=bool(paged_session))
             if 'closing' in packet.get('session_final', {}) and output.get('stage') not in ('request', 'material'):
                 from .review_composite import build_composite
-                from .review_session_v4 import list_composite_turns, validate_composite_output
+                from .review_session_dispatch import list_composite_turns, validate_composite_output
                 observed = _build_observation_view(records, assignment['id'], attempt_id)
                 composite, artifact = build_composite(observed, artifacts, assignment)
                 envelope = list_composite_turns(observed, artifacts, assignment)['packet']

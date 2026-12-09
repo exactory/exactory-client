@@ -29,6 +29,9 @@ class ReviewRequestParityTests(unittest.TestCase):
         released = patch.object(review_protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,))
         released.start()
         self.addCleanup(released.stop)
+        contracts = patch.object(review_protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        contracts.start()
+        self.addCleanup(contracts.stop)
         super().setUp()
 
     @classmethod

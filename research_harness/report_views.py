@@ -442,6 +442,12 @@ def next_summary(report, *, counters=False):
             "preparation_ready": preparation.get("ready"), "advisory_only": True, "detail_available": True,
             "next_hint": _hint(report.get("next")),
             "details": "exactory-research obligations --code CODE [--limit N] [--cursor CURSOR]"}
+    sessions = report.get('review', {}).get('result_sessions', {})
+    if sessions:
+        result['result_sessions'] = {key: dict(phase=row['phase'], message=row['message'],
+            count=len(row['interim_objections']), ids=[finding['id'] for finding in row['interim_objections']],
+            reasons=[_short(finding['reason'], 160) for finding in row['interim_objections']],
+            pointer='review.result_sessions.' + key + '.interim_objections') for key, row in sessions.items()}
     result.update(summarize_overrides(report))
     if "external_deposit" in report:
         deposit = report["external_deposit"]

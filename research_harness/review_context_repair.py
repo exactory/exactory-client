@@ -536,7 +536,7 @@ def prepare_repair(records, artifacts, assignment_payload):
     from .review_protocol import assignment_state, route_state
 
     context = assignment_payload['context']
-    fields(context, (), ('context_repair', 'prior_assignment_id', 'source_links', 'source_delivery', 'session_refresh'),
+    fields(context, (), ('context_repair', 'prior_assignment_id', 'source_links', 'source_delivery', 'session_refresh', 'result_session_restart'),
            code='invalid_review_context')
     if 'context_repair' not in context:
         return None
@@ -680,7 +680,7 @@ def collect_scientific_history(records, artifacts, chain, roles, *, exhausted_po
         parts_binding = packet.get(review_parts.KEY, {})
         observed = scientific_output or {}
         if ancestor.get('session_chain'):
-            from .review_session_v4 import find_session_form
+            from .review_session_dispatch import find_session_form
             form = find_session_form(packet)
         else:
             form = parts_binding.get('final_form')

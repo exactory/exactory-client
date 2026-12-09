@@ -27,6 +27,9 @@ BARS = ['review-bar-first', 'review-bar-second']
 class SlateScientificPacketTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        previous_problem = patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        previous_problem.start()
+        cls.addClassCleanup(previous_problem.stop)
         case = cls.case = slate_fixtures.ProblemSlateTests()
         case.setUp()
         cls.addClassCleanup(case.doCleanups)
@@ -38,7 +41,8 @@ class SlateScientificPacketTests(unittest.TestCase):
             dict(kind='record', record_kind='forming_call', id='forming-1', digest=digest(forming))])
         case.record_candidate(LEADING, source=source)
         case.record_candidate(CORRECTION, source=source, statement='Is the first correction identifiable?')
-        with patch.object(protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,)):
+        with patch.object(protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,)), \
+                patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ()):
             for reviewer in ('first', 'second'):
                 assignment = case.assign('bar', reviewer, **case.deliver_supporting(reviewer))
                 output = case.build_review_output('bar')
@@ -371,7 +375,8 @@ class ResolverDispatchTests(unittest.TestCase):
     def test_authenticated_ordinary_slate_retains_selection_and_collection(self):
         case = slate_fixtures.ProblemSlateTests()
         self.addCleanup(case.doCleanups)
-        with patch.object(protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,)):
+        with patch.object(protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,)), \
+                patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ()):
             case.setUp()
             case.record_candidate()
             case.observe_bars()
@@ -385,9 +390,10 @@ class ResolverDispatchTests(unittest.TestCase):
         from research_harness import review_composite
         fixture = page_fixtures.SessionPagesTests()
         self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
-        current = fixture.start('slate')
-        final, _, composite = fixture.finish_pages(current)
+        with patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ()):
+            fixture.setUp()
+            current = fixture.start('slate')
+            final, _, composite = fixture.finish_pages(current)
         records, artifacts = fixture.case.read_records(), fixture.case.artifacts
         review = records['value_review']['review-pages']
         self.assertEqual(review['composite'], dict(id=composite['id'], digest=digest(composite)))

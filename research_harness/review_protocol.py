@@ -21,6 +21,7 @@ import time
 import uuid
 from collections import ChainMap
 from collections.abc import Mapping
+from types import MappingProxyType
 from contextlib import ExitStack
 
 from .artifacts import ArtifactStore, describe_artifact, validate_reference
@@ -33,7 +34,10 @@ from .finishing import SCOPED_FINISH_ATTEMPT_COUNT, SCOPED_FINISH_WAIT_SECONDS, 
 from . import review_transport as transport
 from .review_answer_recovery import derive_output, extract_answer_text, recover_answer
 from . import bar_sources
-from . import review_session_v4
+from . import review_session_v4, review_session_dispatch
+from .problem_first_question import (FIRST_QUESTION_PROTOCOL, FIRST_QUESTION_CASES_VERSION,
+    FIRST_QUESTION_CONTRACT_KEY, FIRST_QUESTION_SCOPE_KEY, PROBLEM_PROTOCOL_V6, PROBLEM_RESULT_PROTOCOL_V6,
+    PROBLEM_ADJUDICATOR_PROTOCOL_V3, FINDING_VERSION_V3, is_first_question_contract)
 
 from . import openness_reading
 from .openness_reading import BOUNDED_CHAIN_PROTOCOLS
@@ -1087,7 +1091,8 @@ from . import review_prompt_paragraphs as prompt_paragraphs
 from .review_refusal import record_refusal_on_error
 from .storage import _canonical, read_filtered_records, select_record_groups
 
-NEW_SESSION_RULES = (review_session_v4.PROTOCOL, bar_sources.PROTOCOL_V3)
+NEW_SESSION_RULES = (review_session_dispatch.v5.PROTOCOL, review_session_v4.PROTOCOL, bar_sources.PROTOCOL_V3)
+NEW_PROBLEM_CONTRACTS = (PROBLEM_PROTOCOL_V6,)
 
 ROLES = ('bar', 'slate', 'result', 'adjudicator', 'manuscript', 'standalone', 'verification', 'native_math')
 PAPER_ROLES = ('manuscript', 'standalone')
@@ -1688,6 +1693,161 @@ _PROBLEM_ADJUDICATOR_PROMPT = (
     + _EVIDENCE_GRAMMAR + 'evidence is a nonempty array of such references.')
 
 
+def _freeze_scientific_value(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze_scientific_value(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_scientific_value(item) for item in value)
+    return value
+
+
+def _scientific_json(value):
+    def plain(item):
+        if isinstance(item, Mapping):
+            return {key: plain(child) for key, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [plain(child) for child in item]
+        return item
+    return json.dumps(plain(value), separators=(',', ':'))
+
+
+FIRST_QUESTION_ANCHOR_READINGS_V1 = _freeze_scientific_value({
+    "A2": (
+        "Openness: a current supported-open finding covers the exact statement, with dated "
+        "coverage, the known status of every declared neighbour and full readings of every "
+        "decisive source. A settled neighbour with a different property or count is a recorded "
+        "status and does not alone establish that the field has the candidate's question."
+    ),
+    "A3": (
+        "Contribution: repeat the first-question judgment on the delivered evidence. Identify "
+        "the compared statements, documentary passages, any routine operation, the candidate's "
+        "own contribution and tie, and the treatment of inherited objections and adjudications. "
+        "A tie or a high significance grade cannot waive a supported refusal. An equivalent or "
+        "stronger formulation requires an established relation and justified objects, cases "
+        "or an approach that the existing question does not already supply. An immediate "
+        "restatement remains the existing question."
+    ),
+    "significance": (
+        "Grade B1 and B2 separately on the existing scale from 0 to 3; the higher counts and "
+        "the grounds never add. Level 0 has no specific account. Level 1 asserts an account "
+        "without the required evidence or answer to the strongest objection. Level 2 requires "
+        "a first question, a tie established for the present statement, a change attributable "
+        "to that statement and an answer to the strongest objection to beginning work. B1 "
+        "requires an active line; B2 can concern an inactive line with an argued account of "
+        "why the change matters. Level 3 retains level 2 and requires stronger evidence, such "
+        "as an established reduction in both directions, a work identifying the needed step "
+        "or obstruction, or independent works reaching it. No one such fact satisfies the "
+        "whole rubric automatically. Credit consequences to the weakest named alternative "
+        "that supplies them. Already available results and analogy alone supply no tie "
+        "credit. Evidence for the conjectured answer alone raises no level. Accessibility "
+        "is separate: E-F requires significance at least 2, E-A and E-N at least 3, with "
+        "the other posting requirements unchanged."
+    ),
+})
+_PROBLEM_BAR_PROMPT_V6 = (
+    "A problem bar is given before any statement, title, candidate or author claim is shown. Fix the field's standard without assessing a withheld candidate. The packet names the area and field question and holds a source inventory with any delivered material. An inventory is not source content. Request the material needed before relying on it.\n"
+    '\n'
+    "State, in order: the active lines and works showing their activity; the nearest questions and conjectures and what each resolution would change; the kind of mathematical advance that matters here; the field's interpretation of significance and comparative-priority levels 2 and 3; the reasons a proposed question could fail those standards; and the refuted conjectures with questions about the world their refutations reveal.\n"
+    '\n'
+    "For every nearby item, distinguish a question attributed to the field, a gap or suggestion you identify, and unclear standing. Name a supporting work where known. Preserve the property's meaning, count, hypotheses, domain and parameter scope. A citation to a related work does not establish the entire scope of your item.\n"
+    '\n'
+    'Apply the delivered first-question definitions and cases when describing these distinctions. A gap or suggestion is not a question attributed to the field merely because it would be useful. Do not invent a candidate or assess one withheld from this packet.\n'
+    '\n'
+    'Use the significance and priority readings that follow. Accessibility remains separate from significance. A question without footholds can satisfy the posting threshold only with significance at least 3 and the other requirements.\n'
+    '\n'
+    'After a refutation, exclude a question whose purpose is to restore the refuted assertion on a restricted class or under added hypotheses. Consider the cause, counterexample structure, extent of failure, affected results and replacement statements under the existing purpose test and necessary conditions. Passing that test gives no exemption from the first judgment.'
+) + " " + FIRST_QUESTION_ANCHOR_READINGS_V1["significance"] + " " + _ANCHOR["priority"]["definition"]
+_PROBLEM_BAR_PROMPT_V6_COMMON5 = _PROBLEM_BAR_PROMPT_V6.replace('The packet names the area and field question and holds a source inventory with any delivered material. An inventory is not source content. Request the material needed before relying on it.', 'The packet names the area and field question. Sources reach you under the delivery instructions of this turn; no source inventory is promised. Request the material needed before relying on it.')
+_PROBLEM_SLATE_PROMPT_V6 = (
+    'Assess every current candidate against the two delivered bars. The packet identifies the scientific round and first-question scope. First compare the candidate with nearby statements and apply exactory-problem-first-question-v1. Then assess its open item, tie and potential. A tie, author potential or attractive consequence cannot waive a first-question refusal.\n'
+    '\n'
+    "Construct your own nearest comparisons from delivered evidence. The dedicated author comparison is withheld, but the candidate's statement, reference, observation, potential and open_item remain visible. This does not establish independence from the author's framing.\n"
+    '\n'
+    "For each candidate, give significance on B1 and B2 and comparative priority at integer levels 0 to 3. Grade what the proposed work could establish if its explicitly expected relations hold; identify those expectations. The open item itself requires full-reading evidence. Give level 1 where the required tie is unsupported and explain what evidence could raise it. Never sum the grounds, average candidates or copy author grades without judgment. Readiness is the author's verdict.\n"
+    '\n'
+    'Return a complete first-question entry for every candidate, including one you would defer on potential. Identify every supported ground and compare a delivered decided case. Distinguish a documentary refusal from a routine judgment. A remembered statement without a delivered passage is a lead, not documentary evidence.\n'
+    '\n'
+    'Address every applicable carried first-question objection version and all its grounds. A new held=false finding is not a resolution of an inherited objection. Keep the detailed ground findings consistent with ordinary objection_findings.\n'
+    '\n'
+    'Leave the five assurances of a realized problem unassessed. This review authorizes no posting and establishes no final openness or significance. Retain the existing refutation-purpose rule and report an excluded purpose as a material objection naming the candidate.'
+)
+_PROBLEM_RESULT_PROMPT_V6 = _PROBLEM_PROMPTS['result']
+for _item in ('A2', 'A3', 'significance'):
+    _PROBLEM_RESULT_PROMPT_V6 = _PROBLEM_RESULT_PROMPT_V6.replace(_ANCHOR[_item]['definition'], FIRST_QUESTION_ANCHOR_READINGS_V1[_item])
+del _item
+_PROBLEM_RESULT_PROMPT_V6 = _PROBLEM_RESULT_PROMPT_V6.replace('a neighbour correctly found settled is a recorded status, not a failure.', 'a neighbour correctly found settled is a recorded status. If its property or count differs, that settledness alone establishes no first-question refusal.') + (
+    '\n'
+    'Apply exactory-problem-first-question-v1 and its delivered cases. A3 repeats the first judgment before significance. Keep documentary refusals, routine disagreements and adjudication findings distinguishable in the evidence. A tie or high B1 or B2 grade cannot waive A3.\n'
+    '\n'
+    'Material comparisons must be supported by the accounts and delivered evidence. Do not assume that this packet contains the candidate, author nearest comparison or complete slate-review text. Request missing evidence under the current source rules where possible, and state what remains unassessed.\n'
+    '\n'
+    'Judge the present statement and each applicable inherited objection. An adjudication resolves only its recorded subject, version and scope. Historical grades retain their recorded normative definition. Report your own grades and evidence under the unchanged result response shape.'
+)
+_PROBLEM_PROMPTS_V6 = MappingProxyType(dict(bar=_PROBLEM_BAR_PROMPT_V6, slate=_PROBLEM_SLATE_PROMPT_V6, result=_PROBLEM_RESULT_PROMPT_V6))
+_PROBLEM_PROMPTS_V6_COMMON5 = MappingProxyType(dict(_PROBLEM_PROMPTS_V6, bar=_PROBLEM_BAR_PROMPT_V6_COMMON5))
+_PROBLEM_SLATE_SCHEMA_V6_BUILD = copy.deepcopy(_PROBLEM_SLATE_SCHEMA)
+_PROBLEM_SLATE_SCHEMA_V6_BUILD["value"]["first_question"] = {'<candidate id>': {'nearest': [{'id': '<comparison id>', 'statement': '<compared statement>', 'excerpt': None, 'bar': None, 'relation': {'kind': 'same_question|instance|series_value|series_universal|form|other', 'property': '<comparison>', 'count': '<comparison>', 'hypotheses': '<comparison>', 'source_domain': '<source domain>', 'candidate_domain': '<candidate domain>', 'parameter_scope': '<scope, including an explicit absence of a parameter>', 'explanation': '<reason>'}}], 'held': False, 'grounds': [], 'carried_findings': [], 'decided_case': 1, 'reason': '<reasoned comparison with the decided case>'}}
+_PROBLEM_SLATE_SCHEMA_V6 = _freeze_scientific_value(_PROBLEM_SLATE_SCHEMA_V6_BUILD)
+del _PROBLEM_SLATE_SCHEMA_V6_BUILD
+_PROBLEM_SLATE_EXAMPLE_V6_BUILD = json.loads(_PROBLEM_SLATE_EXAMPLE)
+_PROBLEM_SLATE_EXAMPLE_V6_BUILD["value"]["first_question"] = {'<candidate id>': {'nearest': [{'id': 'comparison-1', 'statement': '<nearby statement identified in the delivered evidence>', 'excerpt': None, 'bar': None, 'relation': {'kind': 'other', 'property': '<explain the properties of both statements>', 'count': '<explain their counts and quantifiers>', 'hypotheses': '<compare their hypotheses>', 'source_domain': '<source domain>', 'candidate_domain': '<candidate domain>', 'parameter_scope': '<compare their parameter scope>', 'explanation': '<explain the difference and the limits of this lead>'}}], 'held': False, 'grounds': [], 'carried_findings': [], 'decided_case': 12, 'reason': '<explain the applicable similarity and difference; one value does not itself establish a series, and no refusal is supported on the supplied evidence>'}}
+_PROBLEM_SLATE_EXAMPLE_V6 = json.dumps(_PROBLEM_SLATE_EXAMPLE_V6_BUILD, separators=(",", ":"))
+del _PROBLEM_SLATE_EXAMPLE_V6_BUILD
+_PROBLEM_SLATE_RESPONSE_V6 = "Return the exact JSON response shape: " + _scientific_json(_PROBLEM_SLATE_SCHEMA_V6) + ". " + (
+    'Support is null. Give both exact bar review IDs in bar_ids, empty work_items, both adequacies not_assessed, and exactly the assurances problem_statement, problem_openness, problem_value, problem_citations and stop, each not_assessed with reason and evidence. This role assesses potential and first-question standing, not a realized problem.\n'
+    '\n'
+    "value.rubric_potential and value.first_question each have exactly the packet's candidate IDs. Potential entries retain significance B1 and B2 and priority as integers from 0 to 3.\n"
+    '\n'
+    'Every first_question entry has a nonempty nearest list, held, grounds, carried_findings, decided_case and reason. Comparison and ground IDs are unique within that candidate. Every relation supplies kind, property, count, hypotheses, source_domain, candidate_domain, parameter_scope and explanation. Use an explicit statement when there is no parameter.\n'
+    '\n'
+    'A source excerpt copies its authenticated source link and delivered quotation. Use the supplied unit handle when the form provides one; otherwise use null and the delivered source locator. A unit handle does not replace source identity. A bar passage copies review_id, review_digest and a passage of that exact answer and classifies it as field_question, gap_or_suggestion or unclear. Retain the quotation as submitted. The harness checks its match under the approved whitespace normalization, not its mathematical implication.\n'
+    '\n'
+    'A comparison with both excerpt and bar null is a lead. stated and pursued grounds require delivered source excerpts that support the asserted relation; their routine_basis and step are null. routine with named_statement requires the starting statement, operation and reason no new idea is needed. routine with both_blind_bars requires the two matching eligible field-question items and your explicit scope judgment; its step is null. Do not manufacture a starting theorem for that basis.\n'
+    '\n'
+    'held=false requires grounds to be empty. held=true requires at least one supported ground. nearest_ids names the comparisons supporting each ground. decided_case is an integer from 1 to 19, and reason explains the similarity or difference. Proposal 20 is unavailable.\n'
+    '\n'
+    'carried_findings covers exactly the applicable first-question objection versions delivered for this candidate. Every supporting ground appears once with resolved, continuing or contested, a reason and delivered evidence. The ordinary objection_findings entry must agree with the detailed findings. A partial resolution does not resolve the objection.\n'
+    '\n'
+    'Ordinary material objections retain candidate_ids and the existing evidence grammar. Do not use the reserved first_question: namespace for an authored ordinary objection; the harness derives those objections from supported first-question findings. Every prior material objection requires its ordinary objection_findings entry.\n'
+    '\n'
+    'An example shows response shape only. Its placeholder grades, case, held value and empty lists are not findings. Replace them with the actual judgment and complete delivered bindings.'
+) + _REVIEW_GRAMMAR + " Response-shape example: " + _PROBLEM_SLATE_EXAMPLE_V6 + "."
+_PROBLEM_SLATE_RESPONSE_V6_COMMON5 = "Return the exact JSON response shape: " + _scientific_json(_PROBLEM_SLATE_SCHEMA_V6) + ". " + (
+    'Support is null. Give both exact bar review IDs in bar_ids, empty work_items, both adequacies not_assessed, and exactly the assurances problem_statement, problem_openness, problem_value, problem_citations and stop, each not_assessed with reason and evidence. This role assesses potential and first-question standing, not a realized problem.\n'
+    '\n'
+    "value.rubric_potential and value.first_question each have exactly the packet's candidate IDs. Potential entries retain significance B1 and B2 and priority as integers from 0 to 3.\n"
+    '\n'
+    'Every first_question entry has a nonempty nearest list, held, grounds, carried_findings, decided_case and reason. Comparison and ground IDs are unique within that candidate. Every relation supplies kind, property, count, hypotheses, source_domain, candidate_domain, parameter_scope and explanation. Use an explicit statement when there is no parameter.\n'
+    '\n'
+    'A source excerpt copies its authenticated source link and delivered quotation. Use the supplied unit handle when the form provides one; otherwise use null and the delivered source locator. A unit handle does not replace source identity. A bar passage copies review_id, review_digest and a passage of that exact answer and classifies it as field_question, gap_or_suggestion or unclear. Retain the quotation as submitted. The harness checks its match under the approved whitespace normalization, not its mathematical implication.\n'
+    '\n'
+    'A comparison with both excerpt and bar null is a lead. stated and pursued grounds require delivered source excerpts that support the asserted relation; their routine_basis and step are null. routine with named_statement requires the starting statement, operation and reason no new idea is needed. routine with both_blind_bars requires the two matching eligible field-question items and your explicit scope judgment; its step is null. Do not manufacture a starting theorem for that basis.\n'
+    '\n'
+    'held=false requires grounds to be empty. held=true requires at least one supported ground. nearest_ids names the comparisons supporting each ground. decided_case is an integer from 1 to 19, and reason explains the similarity or difference. Proposal 20 is unavailable.\n'
+    '\n'
+    'carried_findings covers exactly the applicable first-question objection versions delivered for this candidate. Every supporting ground appears once with resolved, continuing or contested, a reason and delivered evidence. The ordinary objection_findings entry must agree with the detailed findings. A partial resolution does not resolve the objection.\n'
+    '\n'
+    'Ordinary material objections retain candidate_ids and the existing evidence grammar. Do not use the reserved first_question: namespace for an authored ordinary objection; the harness derives those objections from supported first-question findings. Every prior material objection requires its ordinary objection_findings entry.\n'
+    '\n'
+    'An example shows response shape only. Its placeholder grades, case, held value and empty lists are not findings. Replace them with the actual judgment and complete delivered bindings.'
+) + _REVIEW_GRAMMAR_V5 + " Response-shape example: " + _PROBLEM_SLATE_EXAMPLE_V6 + "."
+_PROBLEM_ADJUDICATOR_SCHEMA_V3 = _freeze_scientific_value({'objection_id': '<exact scoped objection id>', 'disposition': 'upheld|not_upheld|unresolved', 'reason': '<overall reason>', 'evidence': ['<delivered evidence-reference object>'], 'correction_admissible': None, 'ground_decisions': [{'ground_id': '<exact ground id>', 'disposition': 'upheld|not_upheld|unresolved', 'reason': '<reason for this ground>', 'evidence': ['<delivered evidence-reference object>']}]})
+_PROBLEM_ADJUDICATOR_PROMPT_V3 = (
+    "Decide only the named first-question objection version and every ground supporting it. The candidate may have no formulated statement or value record. This is a decision about whether the refusal's documentary relation or routine judgment holds, not whether the candidate is valuable enough to waive it.\n"
+    '\n'
+    'Use the delivered candidate, both exact bars and their blindness evidence, the exact slate pair and authenticated composed outputs where applicable, the complete objection, applicable carried state and origin evidence, and delivered works and passages. Apply exactory-problem-first-question-v1 and its cases.\n'
+    '\n'
+    'The complete scope binds the candidate and candidate set, scientific round, review pair and observations, bars and slots, imported and carried state, objection version and ground IDs, and contract versions. Decide this scope only. A source template or a reference inside an earlier finding does not deliver its content. Respect the delivered source locators and current evidence grammar.\n'
+    '\n'
+    'Assess every ground exactly once, including grounds the session did not contest. A missing ground is an invalid answer. A ground you cannot decide is unresolved. Rejecting one ground does not reject the others.\n'
+    '\n'
+    'Use not_upheld overall only when every ground is not_upheld. Use upheld only when no ground is unresolved and at least one is upheld. Otherwise use unresolved. not_binding is unavailable for this scope. A favorable consequence, high grade or stated dependence cannot waive the refusal.\n'
+    '\n'
+    "Keep original evidence and any current supplied evidence distinguishable. correction_admissible remains null unless the existing correction procedure is invoked; it cannot waive the first-question rule. Your disposition clears or upholds only the identified objection version, and does not decide another review's refusal or another candidate."
+)
+_PROBLEM_ADJUDICATOR_RESPONSE_V3 = "Return exactly one JSON object of this shape: " + _scientific_json(_PROBLEM_ADJUDICATOR_SCHEMA_V3) + " " + "Every ground ID of the scoped objection appears exactly once in ground_decisions. Use only upheld, not_upheld or unresolved at both levels, with the aggregation rule above. correction_admissible is null unless a correction is actually requested under the existing procedure, when it is a boolean. There are no limitations or source_requests members. Overall evidence and every ground's evidence are nonempty arrays of authenticated delivered references."
+
+
 def _get(records, kind, identifier):
     result = find_record(records, kind, identifier)
     if result is None:
@@ -1707,7 +1867,8 @@ def _prepare_review_mutation(store, operation, payload, prepare, *, scoped=False
     """Give each authenticated preparation fresh evaluation and runtime ownership."""
     from .review_state_evaluation import runtime_scope
     # Diagnostic stores retain the authenticated, non-writing preparation interface.
-    scoped = scoped and callable(getattr(store, '_read_scoped_preparation', None))
+    scoped = scoped and (callable(getattr(store, '_read_scoped_preparation', None))
+                         or bool(getattr(store, '_current_state_preview', False)))
     def prepare_scoped(records, value):
         if scoped and operation in ('review.output_correction_start', 'review.output_correction'):
             assignment = find_record(records, 'review_assignment', value.get('assignment_id'))
@@ -1737,6 +1898,15 @@ def _prepare_review_mutation(store, operation, payload, prepare, *, scoped=False
         def validate_commit(transaction, result, revision):
             if previous_validation is not None:
                 previous_validation(transaction, result, revision)
+            transitions = [record for kind, _, record in commit_changes if kind == 'review_assignment'
+                and record.get('session_chain', {}).get('transition')
+                and record['session_chain']['first_assignment_id'] == record['id']]
+            if transitions:
+                from .storage import _read_snapshot
+                from .review_session_v5_runtime import recheck_transition
+                current = _read_snapshot(transaction._connection)['records']
+                for assignment in transitions:
+                    recheck_transition(current, store.build_artifact_store(), assignment)
             if any(kind in ('review_assignment', 'review_adjudication', 'value_review',
                             'problem_objection_carry', 'problem_carried_evidence') for kind, _, _ in commit_changes):
                 carries = transaction.records('problem_objection_carry')
@@ -2013,6 +2183,12 @@ def require_result_media(records, artifacts, value, route, packet, *, slot_id,
                     # Historical display credit still requires its pages in the new input.
                     visual_packets.append(dict(earlier, evidence=packet.get('evidence', [])))
     visual = route['adapter'] == 'codex_cli_visual_v1'
+    for index, entry in enumerate(entries):
+        reason = ('invalid_representation' if not isinstance(entry, dict) else
+                  'invalid_artifact_binding' if not isinstance(entry.get('artifact'), dict) else None)
+        if reason is not None:
+            raise ResearchError('review_parts_delivery_invalid', 'The required media representation is invalid',
+                dict(path='/evidence/%d' % index, representation='invalid', reason=reason, slot_id=slot_id))
     representations = {}
     for required in obligations:
         reference, original = required['reference'], required['original']
@@ -2158,7 +2334,8 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
                      adjudicator_prompt=None, excerpts=False, reading_stage=None, excerpt_rules=None,
                      reading_protocol=None, common_version=None, finding_version=1, evidence_parts=None, part_suffix=None,
                      staged_task=None, composed=False, claim_range=False, review_parts=None,
-                     problem_objection_carry=None, problem_paragraphs=None, capacity=None, source_rules=None):
+                     problem_objection_carry=None, problem_paragraphs=None, capacity=None, source_rules=None,
+                     problem_contract=None, first_question_contract=None):
     """The canonical prompt of a role. A previous version (version 1) keeps the context-repair suffix it was recorded
     with; a later version uses the current suffix; repair_prompt names a suffix explicitly. excerpts adds the excerpt
     rules of a bar, slate or result session to the current template under its unchanged id; an earlier version only
@@ -2168,9 +2345,20 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
     reading or final turn of a native openness reading chain, and reading_protocol the
     protocol of its prompts, by default the current one. common_version names the common text that opens the prompt,
     by default the current one; it is independent of version, which names the scientific contract."""
+    from .native_review import _require_finding_version
+    _require_finding_version(finding_version)
+    if problem_contract is not None:
+        expected = PROBLEM_ADJUDICATOR_PROTOCOL_V3 if role == 'adjudicator' else PROBLEM_PROTOCOL_V6
+        if (problem_contract != expected or orchestration != 'problem_creation'
+                or role not in ('bar', 'slate', 'result', 'adjudicator')
+                or not is_first_question_contract(first_question_contract)):
+            raise ResearchError('invalid_review_context', 'Unknown or contradictory first-question scientific contract.')
+    elif first_question_contract is not None and (role not in ('native_math', 'adjudicator') or not is_first_question_contract(first_question_contract)):
+        raise ResearchError('invalid_review_context', 'Unknown first-question scientific contract.')
     if reading_protocol in BOUNDED_CHAIN_PROTOCOLS and capacity is not None:
         result = canonical_prompt(role, reading_stage=reading_stage, reading_protocol=reading_protocol,
-                                  common_version=common_version, finding_version=finding_version, problem_paragraphs=problem_paragraphs)
+                                  common_version=common_version, finding_version=finding_version, problem_paragraphs=problem_paragraphs,
+                                  problem_contract=problem_contract, first_question_contract=first_question_contract)
         result['parameters']['capacity'] = copy.deepcopy(capacity)
         return result
     if problem_objection_carry is not None or problem_paragraphs is not None or capacity is not None:
@@ -2182,7 +2370,8 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
             reading_stage=reading_stage, excerpt_rules=excerpt_rules, reading_protocol=reading_protocol,
             common_version=common_version, finding_version=finding_version, evidence_parts=evidence_parts, part_suffix=part_suffix,
             staged_task=staged_task, composed=composed, claim_range=claim_range, review_parts=review_parts,
-            source_rules=source_rules)
+            source_rules=source_rules, problem_contract=problem_contract,
+            first_question_contract=first_question_contract)
         return prompt_paragraphs.append_prompt_paragraphs(base, role, problem_objection_carry, problem_paragraphs, capacity)
     if source_rules is not None:
         if source_rules != bar_sources.PROTOCOL_V3 or role not in bar_sources.ROLES:
@@ -2191,28 +2380,39 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
             repair_prompt=repair_prompt, adjudicator_prompt=adjudicator_prompt, excerpts=excerpts,
             reading_stage=reading_stage, excerpt_rules=excerpt_rules, reading_protocol=reading_protocol,
             common_version=common_version, finding_version=finding_version, evidence_parts=evidence_parts, part_suffix=part_suffix,
-            staged_task=staged_task, composed=composed, claim_range=claim_range, review_parts=review_parts)
+            staged_task=staged_task, composed=composed, claim_range=claim_range, review_parts=review_parts, problem_contract=problem_contract,
+            first_question_contract=first_question_contract)
         rendered = base['text'].replace(bar_sources.PROMPT, bar_sources.SESSION_PROMPT)
         return dict(base, template_id=base['template_id'] + bar_sources.SESSION_TEMPLATE_SUFFIX,
                     template_hash=digest(rendered),
                     rendered_prompt_hash=digest(rendered), text=rendered,
                     parameters=dict(base['parameters'], source_rules=source_rules))
     if finding_version != 1:
-        if type(finding_version) is not int or finding_version != 2:
-            raise ResearchError('invalid_review_context', 'Use finding version 1 or 2.')
+        if type(finding_version) is not int or finding_version not in (2, 3):
+            raise ResearchError('invalid_review_context', 'Use finding version 1, 2 or 3.')
         base = canonical_prompt(role, legacy=legacy, repair=repair, version=version, orchestration=orchestration,
             repair_prompt=repair_prompt, adjudicator_prompt=adjudicator_prompt, excerpts=excerpts,
             reading_stage=reading_stage, excerpt_rules=excerpt_rules, reading_protocol=reading_protocol,
             common_version=common_version, evidence_parts=evidence_parts, part_suffix=part_suffix,
             staged_task=staged_task, composed=composed, claim_range=claim_range, review_parts=review_parts,
             problem_objection_carry=problem_objection_carry, problem_paragraphs=problem_paragraphs,
-            capacity=capacity, source_rules=source_rules)
+            capacity=capacity, source_rules=source_rules, problem_contract=problem_contract,
+            first_question_contract=first_question_contract)
         from .native_review import find_finding_v2_text, uses_finding_contract
+        from . import native_review
         if uses_finding_contract(dict(prompt=base)):
+            if finding_version == 3:
+                return native_review.bind_finding_v3_prompt(
+                    base, reading_stage if reading_stage in ('page', 'closing') else 'base')
             rendered = base['text'] + find_finding_v2_text(reading_stage)
             return dict(base, text=rendered, template_hash=digest(rendered), rendered_prompt_hash=digest(rendered),
-                        parameters=dict(base['parameters'], finding_version=2))
+                        parameters=dict(base['parameters'], finding_version=finding_version))
         return base
+    if role == 'native_math' and first_question_contract is not None:
+        base = canonical_prompt(role, legacy=legacy, repair=repair, version=version, orchestration=orchestration,
+            reading_stage=reading_stage, reading_protocol=reading_protocol, common_version=common_version,
+            staged_task=staged_task, composed=composed, claim_range=claim_range, review_parts=review_parts)
+        return dict(base, parameters=dict(base['parameters'], first_question_contract=first_question_contract))
     if version is None:
         version = 7 if role == 'verification' else 6
     if review_parts is not None:
@@ -2233,6 +2433,9 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
                             else COMMON_VERSION if common_version is None else common_version),
             evidence_parts=evidence_parts, part_suffix=part_suffix,
             staged_task=staged_task, composed=composed, claim_range=claim_range)
+        if problem_contract is not None or first_question_contract is not None:
+            base_parameters.update({key: value for key, value in (('problem_contract', problem_contract),
+                                   ('first_question_contract', first_question_contract)) if value is not None})
         base = canonical_prompt(role, **base_parameters)
         answer = kind == 'final' and bool(review_parts.get('answer'))
         binding = dict(adapter=adapter, kind=kind, protocol=parts_protocol, answer=answer)
@@ -2251,7 +2454,8 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
         sections = [base['text'], texts.PARTS_CAPACITY_COMMON if entry is not None else texts.PARTS_COMMON,
                     texts.PROMPTS[kind]]
         if kind == 'final' and parts_protocol != 'exactory-review-parts-v3':
-            final_prompt = get_adapter(adapter).get('final_prompt')
+            final_prompt = (texts.FINAL_FIRST_QUESTION_ADJUDICATOR if problem_contract == PROBLEM_ADJUDICATOR_PROTOCOL_V3
+                            else get_adapter(adapter).get('final_prompt'))
             if final_prompt is None:
                 # An adapter that admits the parts protocol v3 alone has no final text of the parts protocol v2.
                 raise ResearchError('invalid_review_context', 'Unknown parts turn kind')
@@ -2262,7 +2466,8 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
             sections = [base['text'], texts.PARTS_V3_COMMON]
             form = review_parts.get('final_form')
             if kind == 'final':
-                final_prompt = get_adapter(adapter)['final_prompt_v3']
+                final_prompt = (texts.FINAL_FIRST_QUESTION_ADJUDICATOR if problem_contract == PROBLEM_ADJUDICATOR_PROTOCOL_V3
+                                else get_adapter(adapter)['final_prompt_v3'])
                 sections.append(final_prompt(role, base_parameters, binding.get('repair_binding'))
                                 if callable(final_prompt) else final_prompt)
                 # Rule S3 of the study forms: the final, page and closing turns of a study series state the forms,
@@ -2277,6 +2482,14 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
             turn_texts = dict(page=texts.PARTS_V3_PAGE, closing=texts.PARTS_V3_CLOSING,
                               combine=texts.PARTS_V3_CONDENSE)
             sections.append(turn_texts.get(form, texts.PARTS_V3_PROMPTS[kind]))
+        if first_question_contract is not None and kind == 'final':
+            if role == 'slate':
+                sections.append(texts.FIRST_QUESTION_SLATE_CLOSING if review_parts.get('final_form') == 'closing'
+                                else texts.FIRST_QUESTION_SLATE_PAGE)
+            elif role == 'result':
+                sections.append(texts.FIRST_QUESTION_RESULT_COMPOSITION)
+            elif role == 'adjudicator':
+                sections.append(texts.FIRST_QUESTION_ADJUDICATOR_COMPOSITION)
         rendered = '\n\n'.join(sections)
         variant = 'final-answer' if answer else kind
         if parts_protocol == 'exactory-review-parts-v3' and 'final_form' in review_parts:
@@ -2323,10 +2536,17 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
     if orchestration == 'problem_creation' and role == 'adjudicator':
         if repair:
             raise ResearchError('invalid_review_context', 'Context reassessment uses a current strategic review phase')
+        if problem_contract == PROBLEM_ADJUDICATOR_PROTOCOL_V3:
+            grammar = _EVIDENCE_GRAMMAR
+            return _build_prompt(problem_contract + '/adjudicator', common + _PROBLEM_ADJUDICATOR_PROMPT_V3
+                + _PROBLEM_ADJUDICATOR_RESPONSE_V3 + grammar,
+                dict(role=role, orchestration=orchestration, problem_contract=problem_contract,
+                     first_question_contract=first_question_contract), common_version)
         prompt = common + (_PROBLEM_ADJUDICATOR_PROMPT_V1 if version == 1
                            else adjudicator_prompt or _PROBLEM_ADJUDICATOR_PROMPT)
         return _build_prompt((_PROBLEM_PROTOCOL_V1 if version == 1 else _PROBLEM_PROTOCOL) + '/adjudicator', prompt,
-                             {'role': role, 'orchestration': orchestration}, common_version)
+                             dict(role=role, orchestration=orchestration, **(
+                                 dict(first_question_contract=first_question_contract) if first_question_contract is not None else {})), common_version)
     if orchestration == 'problem_creation' and role in _PROBLEM_PROMPTS:
         prompts = (_PROBLEM_PROMPTS_V1 if version == 1 else
                    _PROBLEM_PROMPTS_BEFORE_A7 if version in (2, 3, 4) else _PROBLEM_PROMPTS)
@@ -2343,12 +2563,21 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
                         else _PROBLEM_RESULT_RESPONSE_V3)
         if common_version >= TURN_COMMON_VERSION:
             response = _PROBLEM_RESPONSES_V5[role]
+        if problem_contract == PROBLEM_PROTOCOL_V6:
+            prompts = _PROBLEM_PROMPTS_V6_COMMON5 if common_version >= TURN_COMMON_VERSION else _PROBLEM_PROMPTS_V6
+            if role in ('bar', 'result'):
+                from .review_session_v5_texts import response_text
+                response = response_text(role)
+            if role == 'slate':
+                response = _PROBLEM_SLATE_RESPONSE_V6_COMMON5 if common_version >= TURN_COMMON_VERSION else _PROBLEM_SLATE_RESPONSE_V6
         prompt = common + prompts[role] + response.replace('ROLE', role)
         if common_version < TURN_COMMON_VERSION:
             prompt += bar_sources.PROMPT
         if current_result:
             prompt += _PROBLEM_RESULT_STATUS_GUIDANCE
         parameters = {'role': role, 'orchestration': orchestration}
+        if problem_contract is not None:
+            parameters.update(problem_contract=problem_contract, first_question_contract=first_question_contract)
         suffix = ''
         if repair:
             prompt += repair_suffix
@@ -2373,6 +2602,8 @@ def canonical_prompt(role, *, legacy=False, repair=False, version=None, orchestr
                      _PROBLEM_RESULT_PROTOCOL_V4 if version == 4 else PROBLEM_RESULT_PROTOCOL)
                     if current_result else _PROBLEM_PROTOCOL_V1 if version == 1 else
                     _PROBLEM_PROTOCOL if version in (2, 3, 4) else PROBLEM_PROTOCOL)
+        if problem_contract is not None:
+            template = problem_contract
         return _build_prompt(template + '/' + role + suffix, prompt, parameters, common_version)
     if role == 'native_math':
         if version == 7:
@@ -2603,9 +2834,11 @@ def describe_calibration(payload):
 def add_problem_candidates(records, packet):
     """Give a slate reviewer every current candidate and bind the review to that exact candidate set."""
     from .problem_candidates import compute_candidate_set_digest, describe_candidates, find_current_candidates
-    packet.update(candidates=describe_candidates(records), candidate_set_digest=compute_candidate_set_digest(records))
+    packet.update(candidates=describe_candidates(records, problem_contract=packet.get('problem_contract'),
+        first_question_contract=packet.get(FIRST_QUESTION_CONTRACT_KEY)), candidate_set_digest=compute_candidate_set_digest(records))
     # The condition of the slate places paragraph reads this member. A recorded slate packet does not hold it.
-    packet[prompt_paragraphs.PLACE_REVIEW_KEY] = {'protocol': prompt_paragraphs.SLATE_PLACES_PROTOCOL}
+    packet[prompt_paragraphs.PLACE_REVIEW_KEY] = {'protocol': (prompt_paragraphs.SLATE_PLACES_PROTOCOL_V3
+        if FIRST_QUESTION_CONTRACT_KEY in packet else prompt_paragraphs.SLATE_PLACES_PROTOCOL)}
     current = find_current_candidates(records)
     for candidate in packet['candidates']:
         forming = [item for item in current[candidate['id']]['source']['evidence']
@@ -2620,10 +2853,27 @@ def add_slate_delivery(records, artifacts, packet):
     delivery of the source rules for one work, built whole and text-only against the inventory of the packet; its
     text becomes an evidence body of the packet. Without a cited work the packet does not get the member."""
     from .problem_candidates import find_current_candidates
+    if FIRST_QUESTION_CONTRACT_KEY in packet:
+        _deliver_slate_imports(records, artifacts, packet)
     cited = {}
     for identifier, candidate in find_current_candidates(records).items():
-        for item in candidate['source']['evidence']:
-            if item.get('kind') == 'record' and item.get('record_kind') == 'reading' and 'origin' not in item:
+        references = list(candidate['source']['evidence'])
+        if FIRST_QUESTION_CONTRACT_KEY in packet:
+            references.extend(ref for near in candidate.get('nearest', []) for ref in near['evidence'])
+            if candidate.get('open_item') is not None:
+                references.extend(candidate['open_item']['evidence'])
+                references.extend(candidate['open_item']['tie']['evidence'])
+        for item in references:
+            if 'origin' in item and FIRST_QUESTION_CONTRACT_KEY in packet:
+                from .problem_forming_import import open_imported_record
+                with open_imported_record(records, artifacts, item) as (foreign, arena, reading):
+                    if item.get('record_kind') != 'reading':
+                        continue  # Its authenticated record projection is delivered below with the imports.
+                    if reading['version_id'] not in records.get('work', {}):
+                        raise ResearchError('review_evidence_undelivered',
+                            'The cited origin has no supported source body in this delivery.', dict(origin=item['origin'], path='candidate/' + identifier))
+                    version, abstract = reading['version_id'], reading['depth'] == 'abstract'
+            elif item.get('kind') == 'record' and item.get('record_kind') == 'reading' and 'origin' not in item:
                 reading = records['reading'][item['id']]
                 version, abstract = reading['version_id'], reading['depth'] == 'abstract'
             elif item.get('kind') == 'source':
@@ -2642,8 +2892,60 @@ def add_slate_delivery(records, artifacts, packet):
               'delivery': _deliver_cited_text(records, artifacts, {'id': 'cited-work:' + version, 'kind': 'source',
                                               'version_id': version, 'depth': work['depth']}, rows)}
              for version, work in sorted(cited.items())]
-    packet[prompt_paragraphs.SLATE_DELIVERY_KEY] = {'protocol': prompt_paragraphs.SLATE_DELIVERY_PROTOCOL,
+    if FIRST_QUESTION_CONTRACT_KEY in packet:
+        for work in works:
+            if (work['delivery'].get('status') != 'delivered'
+                    or work['depth'] == 'fulltext' and work['delivery'].get('source_scope_pending')):
+                raise ResearchError('review_evidence_undelivered', 'The required cited source body is unavailable.',
+                                    dict(version_id=work['version_id'], candidate_ids=work['candidate_ids']))
+    packet[prompt_paragraphs.SLATE_DELIVERY_KEY] = {'protocol': (prompt_paragraphs.SLATE_DELIVERY_PROTOCOL_V2
+        if FIRST_QUESTION_CONTRACT_KEY in packet else prompt_paragraphs.SLATE_DELIVERY_PROTOCOL),
                                                     'cited_works': works}
+
+
+def _deliver_slate_imports(records, artifacts, packet, **options):
+    """Project required record bodies from every candidate evidence list."""
+    from .problem_forming_import import deliver_slate_imports, HISTORY_KINDS, open_imported_record
+    deliver_slate_imports(records, artifacts, packet, **options)
+    if packet.get('role') != 'slate' or FIRST_QUESTION_CONTRACT_KEY not in packet:
+        return
+    supported = set(HISTORY_KINDS) | {'native_attempt', 'problem_attempt', 'reading', 'value_review'}
+    native = {(row['cite']['record_kind'], row['cite']['id']): row for row in packet.get('forming_records', [])}
+    for projected in packet.get('candidates', []):
+        identifier = projected['id']
+        candidate = records.get('problem_candidate', {}).get(identifier)
+        if candidate is None or digest(candidate) != projected['digest']:
+            raise ResearchError('review_evidence_undelivered', 'The candidate record differs from its frozen delivery.',
+                                dict(candidate_id=identifier))
+        references = list(candidate['source']['evidence'])
+        references.extend(ref for near in candidate.get('nearest', []) for ref in near['evidence'])
+        if candidate.get('open_item') is not None:
+            references.extend(candidate['open_item']['evidence'])
+            references.extend(candidate['open_item']['tie']['evidence'])
+        for reference in references:
+            if reference.get('kind') != 'record':
+                continue
+            kind, key = reference['record_kind'], reference['id']
+            if 'origin' in reference:
+                with open_imported_record(records, artifacts, reference):
+                    found = any(row_kind == kind and row_id == key and pinned == reference['digest']
+                        and projection.get('origin') == reference['origin']
+                        for row_kind, row_id, pinned, projection, _ in _list_packet_records(packet))
+            elif kind == 'reading':
+                reading = records.get(kind, {}).get(key)
+                found = reading is not None and digest(reading) == reference.get('digest')
+            elif kind in supported:
+                record = records.get(kind, {}).get(key)
+                found = record is not None and digest(record) == reference.get('digest')
+                if found:
+                    native[(kind, key)] = dict(record=_reference_templates(record), cite=copy.deepcopy(reference))
+            else:
+                found = False
+            if not found:
+                raise ResearchError('review_evidence_undelivered', 'The required candidate record body has no authenticated delivery.',
+                                    dict(candidate_id=identifier, record_kind=kind, id=key))
+    if native:
+        packet['forming_records'] = [row for _, row in sorted(native.items())]
 
 
 def _deliver_cited_text(records, artifacts, request, rows):
@@ -2996,9 +3298,73 @@ def build_rubric_objection(records, artifacts, saved, context, packet, sources):
                 anchor = problem_rubric.ANCHORS.get(item)
                 if anchor is None:
                     raise ResearchError('review_packet_incomplete', 'The rubric item has no recorded definition', {'item': item})
-                packet['rubric_definition'] = {'item': item, 'definition': anchor['definition'], 'threshold': anchor['threshold']}
+                definition = anchor['definition']
+                originating = records['review_assignment'][review['assignment_id']]['prompt']['parameters']
+                if originating.get('problem_contract') == PROBLEM_RESULT_PROTOCOL_V6:
+                    packet[FIRST_QUESTION_CONTRACT_KEY] = dict(protocol=FIRST_QUESTION_PROTOCOL, cases_version=1)
+                    definition = FIRST_QUESTION_ANCHOR_READINGS_V1.get(item, definition)
+                packet['rubric_definition'] = {'item': item, 'definition': definition, 'threshold': anchor['threshold']}
                 prompt_paragraphs.append_rubric_definition(packet)
     return objections
+
+
+def add_first_question_adjudication(records, artifacts, packet, reviewer_id, context):
+    """Deliver the complete candidate-scoped dispute before statement selection."""
+    from . import problem_first_question as first
+    fields(context, ('scope_kind', 'objection_id', 'review_ids', 'candidate_id', 'contest'),
+           ('prior_assignment_id', 'correction'), code='invalid_review_context')
+    fields(context['contest'], ('ground_ids', 'reason'), code='invalid_review_context')
+    from .operations import strings
+    strings(context['contest']['ground_ids'], 'Contested ground IDs', nonempty=True)
+    text(context['contest']['reason'], 'Reason for contesting the first-question refusal')
+    scope = first.build_first_question_scope(records, artifacts, context['candidate_id'], context['review_ids'])
+    reviews = [records['value_review'][identifier] for identifier in context['review_ids']]
+    objections = first.prior_first_question_objections(records, artifacts, context['candidate_id'], exclude_round=scope['round_id'])
+    objections.extend(row for review in reviews for row in first.collect_first_question_objections(records, artifacts, review)
+                      if context['candidate_id'] in row['candidate_ids'])
+    objection = next((row for row in objections if row['id'] == context['objection_id']), None)
+    if objection is None:
+        raise ResearchError('review_objection_missing', 'Name an applicable authenticated first-question objection.')
+    ground_ids = {row['id'] for row in objection['first_question']['grounds']}
+    if not set(context['contest']['ground_ids']) <= ground_ids:
+        raise ResearchError('invalid_review_context', 'Contest only grounds of the scoped first-question objection.')
+    participants = {normalized_text(row['reviewer_id']) for row in records.get('value_review', {}).values()
+                    if row.get('subject', {}).get('kind') == 'problem' and row['payload']['stage'] in ('bar', 'slate', 'result')}
+    if normalized_text(reviewer_id) in participants:
+        raise ResearchError('review_not_independent', 'An initial problem assessor cannot adjudicate its dispute.')
+    candidate = records['problem_candidate'][context['candidate_id']]
+    bars = [records['value_review'][row['id']] for row in scope['bar_refs']]
+    packet.update(scope_kind='first_question', first_question_scope=first.objection_scope(scope, objection),
+        candidate=copy.deepcopy(candidate), candidates=[dict(candidate, digest=digest(candidate))],
+        candidate_set_digest=scope['candidate_set_digest'], bar_ids=[row['id'] for row in bars],
+        bars=[deliver_review(records, _payload(row)) for row in bars],
+        bar_blindness=first.derive_bar_blindness(records, artifacts, bars),
+        assessments=[deliver_historical_review(records, artifacts, row) for row in reviews],
+        objection=copy.deepcopy(objection), material_objections=copy.deepcopy(objections),
+        assignment_policy=POLICY, correction=context.get('correction'),
+        source_inventory=bar_sources.inventory(records, artifacts), original_evidence=[], supplied_source_mappings=[])
+    # Deliver the same source bodies and origin evidence that supported the pair.
+    supplied, mappings = supplied_evidence.supplied_context(records, artifacts, [row['assignment_id'] for row in reviews])
+    packet.update(original_evidence=list(supplied.values()), supplied_source_mappings=mappings)
+    correction = context.get('correction')
+    if correction is not None:
+        fields(correction, ('kind', 'claim', 'reason', 'evidence', 'prior_adjudication_id', 'new_error_explanation'))
+        if correction['kind'] not in ('misreading', 'omission'):
+            raise ResearchError('invalid_review_correction', 'Corrections concern a supplied claim or required omission')
+        text(correction['claim'], 'Correction claim')
+        text(correction['reason'], 'Correction reason')
+        supplied_evidence.validate_correction(records, artifacts, correction['evidence'], supplied, mappings)
+        prior_id = correction['prior_adjudication_id']
+        if prior_id is not None:
+            prior = _get(records, 'review_adjudication', prior_id)
+            if (prior.get('scope_kind') != 'first_question' or prior['objection_id'] != context['objection_id']
+                    or prior.get('subject') != packet['subject']):
+                raise ResearchError('invalid_review_correction', 'Correct the identified first-question disposition only.')
+            text(correction['new_error_explanation'], 'Why the new error was not resolved previously')
+        elif correction['new_error_explanation'] is not None:
+            raise ResearchError('invalid_review_correction', 'A follow-up correction identifies its prior adjudication')
+    packet.update(describe_version_evidence(records, artifacts, objection))
+    add_slate_delivery(records, artifacts, packet)
 
 
 def add_focused_adjudication(records, artifacts, packet, dossier_id, reviewer_id, context, *, problem=False):
@@ -3242,7 +3608,10 @@ def _find_session_bodies(records, artifacts, prior, *, evaluate_states=True):
 def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_forming=False, **context):
     """Build the role allowlist; caller-authored prompts and narrative substitutes are rejected."""
     canonical_prompt(role)
-    fields(context, (), ('artifact_refs', 'bundle', 'objection_id', 'review_ids', 'correction', 'prior_assignment_id', 'source_links', 'context_repair', 'verification_task_id', 'native_packet', 'source_delivery', 'reading_replacement', 'unread', 'session_refresh', 'native_review_predecessor'))
+    fields(context, (), ('artifact_refs', 'bundle', 'objection_id', 'review_ids', 'correction', 'prior_assignment_id', 'source_links', 'context_repair', 'verification_task_id', 'native_packet', 'source_delivery', 'reading_replacement', 'unread', 'session_refresh', 'native_review_predecessor', 'result_session_restart', 'first_question_round', 'scope_kind', 'candidate_id', 'contest'))
+    context = dict(context)
+    context.pop('result_session_restart', None)
+    context.pop('first_question_round', None)
     if 'source_delivery' in context:
         from .review_source_complete import MODE
         if context['source_delivery'] != MODE or role != 'result' or 'prior_assignment_id' not in context:
@@ -3254,6 +3623,19 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
         if (role not in _PROBLEM_PROMPTS and role != 'adjudicator') or dossier_id is not None:
             raise ResearchError('invalid_review_context', 'A problem review uses bar, slate or result and its explicit problem subject')
         packet.update(protocol=_PROBLEM_PROTOCOL, subject=build_problem_subject(records, role))
+        from .problem_first_question import contract
+        inherited = None
+        previous_id = context.get('prior_assignment_id') or context.get('context_repair', {}).get('assignment_id')
+        if previous_id is not None and 'session_refresh' not in context:
+            previous_assignment = records['review_assignment'][previous_id]
+            inherited = previous_assignment['prompt'].get('parameters', {})
+        fresh = inherited is None and role in ('bar', 'slate', 'result')
+        if (fresh and PROBLEM_PROTOCOL_V6 in NEW_PROBLEM_CONTRACTS
+                or inherited is not None and inherited.get('problem_contract') == PROBLEM_PROTOCOL_V6):
+            packet.update(problem_contract=PROBLEM_PROTOCOL_V6, first_question_contract=contract())
+        if role == 'adjudicator' and context.get('scope_kind') == 'first_question':
+            packet.update(problem_contract=PROBLEM_ADJUDICATOR_PROTOCOL_V3, first_question_contract=contract(),
+                          subject=build_problem_subject(records, 'slate'))
         if records.get('problem_area'):
             packet['problem_areas'] = list(records['problem_area'].values())
     projected = False
@@ -3273,6 +3655,9 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
             if parts_v3:
                 previous = dict(review_parts.read_logical_packet(artifacts, previous[review_parts.KEY]),
                                 review_parts=previous[review_parts.KEY])
+            for key in ('problem_contract', FIRST_QUESTION_CONTRACT_KEY, FIRST_QUESTION_SCOPE_KEY, 'bar_blindness'):
+                if key in previous:
+                    packet[key] = copy.deepcopy(previous[key])
             if 'source_rules' not in previous:
                 packet.pop('source_rules', None)
             if not parts_v3:
@@ -3292,6 +3677,11 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
                 historical = context_repair.collect_problem_review_history(records, prior)
                 refreshed = any(review['assignment_id'] == prior['id'] for review in historical)
                 packet['historical_reviews'] = [deliver_review(records, _payload(review)) for review in historical]
+                if refreshed:
+                    if PROBLEM_PROTOCOL_V6 in NEW_PROBLEM_CONTRACTS:
+                        packet.update(problem_contract=PROBLEM_PROTOCOL_V6, first_question_contract=contract())
+                    packet.pop(FIRST_QUESTION_SCOPE_KEY, None)
+                    packet.pop('bar_blindness', None)
             if problem and role == 'result':
                 bars = add_problem_bars(records, artifacts, packet, reviewer_id, slot=context_repair.slot_id(records, prior))
                 require_calibrated_bars(records, artifacts, bars)
@@ -3329,7 +3719,10 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
                         problem_review_currency=packet['problem_review_currency'])
             elif problem and role == 'slate' and refreshed:
                 add_problem_bars(records, artifacts, packet, reviewer_id, slot=context_repair.slot_id(records, prior))
+                from .problem_first_question import derive_bar_blindness
+                packet['bar_blindness'] = derive_bar_blindness(records, artifacts, packet['bars'])
                 add_problem_candidates(records, packet)
+                add_slate_delivery(records, artifacts, packet)
                 packet['material_objections'] = collect_historical_bar_objections(records, artifacts)
                 packet['problem_refresh'] = {'assignment_id': prior['id'],
                     'previous_candidate_set_digest': previous['candidate_set_digest'],
@@ -3345,9 +3738,10 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
                 if prompt_paragraphs.SLATE_DELIVERY_KEY in previous:
                     # The cited texts stay in the replayed first turn of the chain; a later turn lists the works only.
                     delivered = previous[prompt_paragraphs.SLATE_DELIVERY_KEY]
-                    packet[prompt_paragraphs.SLATE_DELIVERY_KEY] = dict(delivered, cited_works=[
+                    packet[prompt_paragraphs.SLATE_DELIVERY_KEY] = (copy.deepcopy(delivered)
+                        if parts_v3 and FIRST_QUESTION_CONTRACT_KEY in previous else dict(delivered, cited_works=[
                         {key: value for key, value in work.items() if key != 'delivery'}
-                        for work in delivered['cited_works']])
+                        for work in delivered['cited_works']]))
                 packet['material_objections'] = collect_historical_bar_objections(records, artifacts)
             elif problem and role == 'bar' and refreshed:
                 packet['problem_refresh'] = {'assignment_id': prior['id'],
@@ -3382,14 +3776,13 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
                 from .review_source_complete import prepare
                 prepare(records, artifacts, prior, state, packet)
             if problem:
-                from .problem_forming_import import deliver_slate_imports
                 descriptors = native = None
                 if previous.get(review_parts.KEY, {}).get('adapter') == 'problem_slate' and not refreshed:
                     imported = previous.get('problem_forming_imports', [])
                     descriptors = (not any(collect_references(imported)) and bool(
                         bar_sources.collect_record_artifacts({'problem_forming_imports': imported})))
                     native = 'forming_records' in previous
-                deliver_slate_imports(records, artifacts, packet, descriptors=descriptors, native=native)
+                _deliver_slate_imports(records, artifacts, packet, descriptors=descriptors, native=native)
                 from .problem_objection_carry import deliver_imports
                 deliver_imports(records, artifacts, packet)
             if packet.get('source_rules') == bar_sources.PROTOCOL_V3:
@@ -3397,7 +3790,9 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
             packet['evidence'] = _evidence(artifacts, packet, records=records, defer_forming=defer_forming)
             packet['digest'] = digest(packet)
             return packet
-    if problem and role == 'adjudicator':
+    if problem and role == 'adjudicator' and context.get('scope_kind') == 'first_question':
+        add_first_question_adjudication(records, artifacts, packet, reviewer_id, context)
+    elif problem and role == 'adjudicator':
         add_problem_evidence(records, artifacts, packet)
         add_focused_adjudication(records, artifacts, packet, dossier_id, reviewer_id, context, problem=True)
         packet['protocol'] = _PROBLEM_PROTOCOL
@@ -3418,6 +3813,9 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
                 for review in context_repair.historical_reviews(records, None, role)
                 if review.get('subject') == packet['subject']]
             if role == 'slate':
+                if FIRST_QUESTION_CONTRACT_KEY in packet:
+                    from .problem_first_question import derive_bar_blindness
+                    packet['bar_blindness'] = derive_bar_blindness(records, artifacts, packet['bars'])
                 add_problem_candidates(records, packet)
                 add_slate_delivery(records, artifacts, packet)
                 packet['material_objections'] = collect_historical_bar_objections(records, artifacts)
@@ -3577,14 +3975,13 @@ def build_packet(records, artifacts, dossier_id, role, reviewer_id, *, defer_for
     if role in ('slate', 'result') and not problem:
         add_direction_evidence(records, artifacts, packet, dossier_id)
     if problem:
-        from .problem_forming_import import deliver_slate_imports
-        deliver_slate_imports(records, artifacts, packet)
+        _deliver_slate_imports(records, artifacts, packet)
         from .problem_objection_carry import deliver_imports
         deliver_imports(records, artifacts, packet)
     if packet.get('source_rules') == bar_sources.PROTOCOL_V3:
         packet['source_artifacts'] = bar_sources.collect_record_artifacts(packet)
     packet['evidence'] = _evidence(artifacts, packet, transitive=projected, records=records, defer_forming=defer_forming)
-    if problem and role == 'adjudicator':
+    if problem and role == 'adjudicator' and packet.get('scope_kind') != 'first_question':
         review_adjudicator_sources.validate(artifacts, packet)
     packet['digest'] = digest(packet)
     return packet
@@ -4242,7 +4639,7 @@ def is_version_2_problem_result(assignment):
 
 def has_problem_result_rubric(assignment):
     """Whether the problem result template requires rubric grades; authentication is checked separately."""
-    if assignment.get('prompt', {}).get('parameters', {}).get('source_rules') == review_session_v4.PROTOCOL:
+    if assignment.get('prompt', {}).get('parameters', {}).get('source_rules') in review_session_dispatch.PROTOCOLS:
         return True
     prompt = prompt_paragraphs.strip_prompt_paragraphs(assignment['prompt'], assignment['role'])
     if (prompt is not None and prompt.get('parameters', {}).get('source_rules') == bar_sources.PROTOCOL_V3
@@ -4254,7 +4651,7 @@ def has_problem_result_rubric(assignment):
                  or prompt['template_id'] in tuple(
                      protocol + '/result' + suffix
                      for protocol in (_PROBLEM_PROTOCOL, _PROBLEM_RESULT_PROTOCOL_V3,
-                                      _PROBLEM_RESULT_PROTOCOL_V4, PROBLEM_RESULT_PROTOCOL)
+                                      _PROBLEM_RESULT_PROTOCOL_V4, PROBLEM_RESULT_PROTOCOL, PROBLEM_RESULT_PROTOCOL_V6)
                      for suffix in ('', '/context-repair'))))
 
 
@@ -4282,8 +4679,13 @@ def _matches_current_problem_adjudicator_prompt(prompt):
             return False
         prompt = base
     common_version = find_common_prompt_version(prompt)
-    return common_version is not None and prompt == canonical_prompt('adjudicator', orchestration='problem_creation',
-                                                                     common_version=common_version)
+    selectors = {key: prompt.get('parameters', {})[key] for key in ('problem_contract', FIRST_QUESTION_CONTRACT_KEY)
+                 if key in prompt.get('parameters', {})}
+    try:
+        return common_version is not None and prompt == canonical_prompt('adjudicator', orchestration='problem_creation',
+                                                                         common_version=common_version, **selectors)
+    except ResearchError:
+        return False
 
 
 def _strip_source_rules(envelope):
@@ -4313,8 +4715,8 @@ def _prompt_matches(assignment, packet=None):
                 and header.get('repair_binding') != envelope.get('parameters', {}).get(
                     review_parts.KEY, {}).get('repair_binding')):
             return False
-    if envelope.get('parameters', {}).get('source_rules') == review_session_v4.PROTOCOL:
-        return review_session_v4.matches_turn_prompt(assignment, packet)
+    if envelope.get('parameters', {}).get('source_rules') in review_session_dispatch.PROTOCOLS:
+        return review_session_dispatch.matches_turn_prompt(assignment, packet)
     source_rules = envelope.get('parameters', {}).get('source_rules')
     if source_rules is not None and packet is not None and packet.get('source_rules') != source_rules:
         return False
@@ -4363,6 +4765,29 @@ def _prompt_matches(assignment, packet=None):
             return assignment['prompt'] == canonical_prompt(
                 assignment['role'], **base_parameters, review_parts=parts_parameters)
         except ResearchError:
+            return False
+    if 'problem_contract' in parameters or 'first_question_contract' in parameters:
+        options = dict(parameters)
+        options.pop('role', None)
+        if 'context_repair' in options:
+            if options.pop('context_repair') is not True or assignment.get('reassessment_required') is not True:
+                return False
+            options['repair'] = True
+        if 'context_repair_exhaustion' in options:
+            if options.pop('context_repair_exhaustion') != context_repair.EXHAUSTION_PROTOCOL or not options.get('repair'):
+                return False
+            options['repair_prompt'] = context_repair.EXHAUSTION_PROMPT_V1
+        if 'reviewer_excerpts' in options:
+            options['excerpts'] = True
+            options['excerpt_rules'] = options.pop('reviewer_excerpts')
+        if 'evidence_parts' in options:
+            prefix = review_problem_parts.PROTOCOL + '/'
+            if not isinstance(options['evidence_parts'], str) or not options['evidence_parts'].startswith(prefix):
+                return False
+            options['evidence_parts'] = options['evidence_parts'][len(prefix):]
+        try:
+            return assignment['prompt'] == canonical_prompt(assignment['role'], **options)
+        except (ResearchError, TypeError):
             return False
     if 'staged_review' in parameters:
         from .review_staged_protocol import matches_prompt
@@ -4504,8 +4929,7 @@ def _repair_packet(records, artifacts, value, repair, *, defer_forming=False):
     elif value['role'] in ('slate', 'result') and not problem:
         add_direction_evidence(records, artifacts, packet, value['dossier_id'])
     if problem:
-        from .problem_forming_import import deliver_slate_imports
-        deliver_slate_imports(records, artifacts, packet)
+        _deliver_slate_imports(records, artifacts, packet)
         from .problem_objection_carry import deliver_imports
         deliver_imports(records, artifacts, packet)
     if value['role'] == 'adjudicator' and 'rubric_definition' in packet:
@@ -4629,7 +5053,10 @@ def _source_parent(records, artifacts, identifier, dossier_id, reviewer_id, role
         raise ResearchError('review_source_continuation_unverified', 'Source requests require an observed uncontaminated parent response')
     previous = source_delivery_packet(records, artifacts, prior)
     if prior.get('session_chain'):
-        if (state['output'].get('stage') not in ('request', 'material')
+        objection_turn = (prior['prompt'].get('parameters', {}).get('source_rules') == review_session_dispatch.v5.PROTOCOL
+                          and previous.get('session_turn', {}).get('phase') == 'objection'
+                          and state['output'].get('stage') == 'objections')
+        if (state['output'].get('stage') not in ('request', 'material') and not objection_turn
                 and not prior['session_chain'].get('final_page_plan')):
             raise ResearchError('review_resampling_forbidden', 'A final phase assessment cannot be continued or sampled again')
         return prior, state
@@ -4685,6 +5112,15 @@ def _is_problem_refresh(records, artifacts, prior, previous):
     elif prior.get('session_chain'):
         # A turn of a session under the rules v4 carries the scientific packet in the logical packet of its chain.
         previous = _read_json(artifacts, prior['session_chain']['logical'])
+    if (PROBLEM_PROTOCOL_V6 in NEW_PROBLEM_CONTRACTS
+            and prior.get('subject', {}).get('kind') == 'problem'
+            and FIRST_QUESTION_CONTRACT_KEY not in previous):
+        return True
+    if prior['role'] == 'slate' and FIRST_QUESTION_SCOPE_KEY in previous:
+        from .problem_first_question import _scope_inputs
+        bound = previous[FIRST_QUESTION_SCOPE_KEY]
+        if bound != _scope_inputs(records, artifacts, previous, bound['round_id']):
+            return True
     if any(review['assignment_id'] == prior['id'] and _is_evidence_refresh_needed(records, artifacts, review)
            for review in records.get('value_review', {}).values()):
         return True
@@ -4721,6 +5157,10 @@ def _find_problem_refresh_parent(records, artifacts, value):
                  if saved['role'] == value['role'] and context_repair.is_same_subject(saved, value)
                  and normalized_text(saved['reviewer_id']) == normalized_text(value['reviewer_id'])),
                 key=lambda saved: saved['recorded_revision'], default=None)
+    if prior is not None and value['role'] == 'result' and prior.get('prompt', {}).get('parameters', {}).get('source_rules') == review_session_dispatch.v5.PROTOCOL:
+        earlier = _read_json(artifacts, prior['session_chain']['logical'])
+        if earlier.get('problem_review_currency') != compute_problem_review_currency(records, artifacts):
+            return {'session_refresh': dict(protocol='result-review-refresh-v1', assignment_id=prior['id'])}
     if prior is None or not any(review['assignment_id'] == prior['id'] for review in records.get('value_review', {}).values()):
         return None
     if is_session_refresh(records, artifacts, prior):
@@ -4756,12 +5196,19 @@ def is_session_refresh(records, artifacts, prior):
 def _read_session_refresh(records, artifacts, binding, dossier_id, reviewer_id, role):
     """Rule F4: the assignment that holds the recorded review which a new chain refreshes, named by the member
     session_refresh of its context. It is the same phase, reviewer and dossier, and its refresh check holds."""
-    fields(binding, ('assignment_id',), code='invalid_review_context')
+    fields(binding, ('assignment_id',), ('protocol', 'needs'), code='invalid_review_context')
     text(binding['assignment_id'], 'Refreshed assignment ID', code='invalid_review_context')
     prior = _get(records, 'review_assignment', binding['assignment_id'])
     if (prior['role'] != role or prior['dossier_id'] != dossier_id
             or normalized_text(prior['reviewer_id']) != normalized_text(reviewer_id)):
         raise ResearchError('review_source_continuation_mismatch', 'Continue the exact same phase, reviewer and dossier')
+    if 'protocol' in binding:
+        expected = 'result-review-refresh-v1' if role == 'result' else 'bar-source-completion-v1' if role == 'bar' else None
+        if binding['protocol'] != expected or not prior.get('session_chain'):
+            raise ResearchError('invalid_review_context', 'Use the recorded refresh protocol for this role.')
+        return prior
+    if prior.get('prompt', {}).get('parameters', {}).get('source_rules') == review_session_dispatch.v5.PROTOCOL:
+        raise ResearchError('invalid_review_context', 'A v5 refresh requires its explicit transition protocol.')
     if not is_session_refresh(records, artifacts, prior):
         raise ResearchError('review_resampling_forbidden', 'A final phase assessment cannot be continued or sampled again')
     return prior
@@ -4830,7 +5277,8 @@ def _initial_size_failure(records, artifacts, prior, value):
             prior.get('context', {}).get(key) != value.get('context', {}).get(key)
             for key in ('review_ids', 'objection_id', 'correction'))):
         return False
-    if ((prior.get('context') and not focused) or prior.get('staged_review') or prior['route_id'] != value['route_id']
+    ordinary_context = {key: member for key, member in prior.get('context', {}).items() if key != 'first_question_round'}
+    if ((ordinary_context and not focused) or prior.get('staged_review') or prior['route_id'] != value['route_id']
             or any(normalized_text(prior[key]) != normalized_text(value[key]) for key in ('reviewer_id', 'author_id'))):
         return False
     attempts = list(read_filtered_records(records, 'review_attempt', assignment_id=prior['id']).values())
@@ -4873,6 +5321,10 @@ def has_exhausted_position(records, artifacts, assignment):
 
 
 def _initial_slot(records, artifacts, value):
+    if 'result_session_restart' in value.get('context', {}):
+        from .review_result_legacy_restart_v1 import validate_legacy_result_restart
+        predecessor = validate_legacy_result_restart(records, artifacts, value)
+        return context_repair.slot_id(records, predecessor)
     slot_records = _read_slot_records(records, value)
     slots = {}
     for prior in slot_records.get('review_assignment', {}).values():
@@ -4993,6 +5445,9 @@ def assignment_prompt_parameters(value, packet, *, problem, staged_repair=False,
         excerpts=value['role'] in bar_sources.ROLES and review_excerpts.KEY in packet,
         reading_stage=openness_reading.find_stage(packet),
         reading_protocol=openness_reading.find_protocol(packet))
+    for key in ('problem_contract', FIRST_QUESTION_CONTRACT_KEY):
+        if key in packet:
+            base_prompt_parameters[key] = copy.deepcopy(packet[key])
     if packet.get('context_repair', {}).get('exhaustion') is not None:
         base_prompt_parameters['repair_prompt'] = context_repair.EXHAUSTION_PROMPT_V1
     if packet.get('source_rules') == bar_sources.PROTOCOL_V3:
@@ -5010,8 +5465,11 @@ def assignment_prompt_parameters(value, packet, *, problem, staged_repair=False,
             and openness_reading.is_openness_packet(packet['native'])
             and packet['native']['scientific_context']['openness_minimum']['schema_version'] == 2):
         base_prompt_parameters['version'] = 7
-    if value['role'] == 'native_math' and 'finding_index' in packet:
-        base_prompt_parameters['finding_version'] = 2
+    if value['role'] == 'native_math':
+        from .native_review import find_packet_finding_version
+        selected = find_packet_finding_version(packet)
+        if selected != 1 or 'finding_version' in packet:
+            base_prompt_parameters['finding_version'] = selected
     return base_prompt_parameters
 
 
@@ -5067,9 +5525,18 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
         for key in ASSIGNMENT_CONTEXT_ID_KEYS:
             if isinstance(value['context'].get(key), (list, dict)):
                 raise ResearchError('invalid_review_context', ASSIGNMENT_CONTEXT_ID_MSG, {'member': key})
+        if 'first_question_round' in value['context']:
+            text(value['context']['first_question_round'], 'First-question round root', code='invalid_review_context')
+            if value['role'] != 'slate':
+                raise ResearchError('invalid_review_context', 'Only slate assignments join a first-question round.')
         from .strategy import find_orchestration
         problem = find_orchestration(records) == 'problem_creation'
         defer_forming = problem and value['role'] == 'slate'
+        if problem and value['role'] == 'adjudicator' and value['context'].get('prior_assignment_id'):
+            prior = _get(records, 'review_assignment', value['context']['prior_assignment_id'])
+            if review_parts.KEY in prior and prior['context'].get('scope_kind') == 'first_question':
+                inherited = {key: prior['context'][key] for key in ('scope_kind', 'candidate_id', 'contest')}
+                value = dict(value, context=dict(inherited, **value['context']))
         if problem:
             authors = {normalized_text(author) for author in records['workspace']['problem']['authors']}
             if normalized_text(value['reviewer_id']) in authors:
@@ -5082,7 +5549,8 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
                                     'Set author_id to one of the names in details.authors.',
                                     {'authors': records['workspace']['problem']['authors']})
             if value['role'] in bar_sources.ROLES + ('adjudicator',):
-                value = dict(value, subject=build_problem_subject(records, value['role']))
+                value = dict(value, subject=build_problem_subject(records,
+                    'slate' if value['context'].get('scope_kind') == 'first_question' else value['role']))
             from .problem_delivery import require_unposted_review
             if 'controller_assignment_id' not in value['context']:
                 require_unposted_review(records, value, artifacts, check_unbound=False)
@@ -5130,7 +5598,7 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
         if 'capacity_replacement' in value['context']:
             previous = _get(records, 'review_assignment', value['context']['capacity_replacement'])
             if previous.get('session_chain'):
-                return review_session_v4.prepare_capacity_assignment(records, artifacts, value, expected_revision + 1, previous)
+                return review_session_dispatch.prepare_capacity_assignment(records, artifacts, value, expected_revision + 1, previous)
             protocols, recorded = review_parts.select_series_protocols(records, artifacts, value, head=previous)
             if recorded and protocols[0] == 'exactory-review-parts-v3':
                 from .review_parts_v3 import prepare_capacity_assignment
@@ -5158,14 +5626,17 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
         if problem and value['role'] == 'adjudicator' and value['context'].get('prior_assignment_id'):
             prior = _get(records, 'review_assignment', value['context']['prior_assignment_id'])
             if review_parts.KEY in prior:
-                inherited = {key: prior['context'][key] for key in ('review_ids', 'objection_id', 'correction')
+                inherited = {key: prior['context'][key] for key in ('review_ids', 'objection_id', 'correction',
+                             'scope_kind', 'candidate_id', 'contest')
                              if key in prior['context']}
                 value = dict(value, context=dict(inherited, **value['context']))
         refresh_context = _find_problem_refresh_parent(records, artifacts, value) if problem and upgrade is None else None
         if refresh_context is not None:
             value = dict(value, context=refresh_context)
         repair_records = _read_context_records(records, value)
-        repair = (context_repair.prepare_repair(repair_records, Evaluation.of(repair_records, artifacts), value)
+        repair_value = (dict(value, context={key: member for key, member in value['context'].items()
+                         if key != 'first_question_round'}) if 'first_question_round' in value['context'] else value)
+        repair = (context_repair.prepare_repair(repair_records, Evaluation.of(repair_records, artifacts), repair_value)
                   if value['role'] in bar_sources.ROLES or
                   value['role'] == 'adjudicator' and 'context_repair' in value['context'] else None)
         parent = None
@@ -5197,6 +5668,12 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
         repair_adjudicator = (value['role'] == 'adjudicator'
             and records.get('review_assignment', {}).get(
                 value['context'].get('prior_assignment_id'), {}).get(review_parts.KEY, {}).get('adapter') == 'context_repair')
+        if value['role'] == 'result' and set(value['context']) == {'prior_assignment_id'}:
+            candidate = records.get('review_assignment', {}).get(value['context']['prior_assignment_id'])
+            if candidate is not None and candidate.get('session_chain') and candidate.get('prompt', {}).get('parameters', {}).get('source_rules') == review_session_dispatch.v5.PROTOCOL:
+                earlier = _read_json(artifacts, candidate['session_chain']['logical'])
+                if earlier.get('problem_review_currency') != compute_problem_review_currency(records, artifacts):
+                    value = dict(value, context=dict(session_refresh=dict(protocol='result-review-refresh-v1', assignment_id=candidate['id'])))
         if (value['role'] in bar_sources.ROLES or repair_adjudicator) and 'prior_assignment_id' in value['context']:
             parent, _ = _source_parent(records, artifacts, value['context']['prior_assignment_id'], value['dossier_id'], value['reviewer_id'], value['role'])
             if parent['route_id'] != value['route_id']:
@@ -5279,12 +5756,16 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
                 from .problem_delivery import require_unposted_review
                 require_unposted_review(records, dict(value, slot_id=slot_identifier, recorded_revision=expected_revision + 1),
                                         artifacts)
+        if 'result_session_restart' in value.get('context', {}):
+            from .review_result_legacy_restart_v1 import validate_legacy_result_restart
+            validate_legacy_result_restart(records, artifacts, value)
         if parent is not None and parent.get('session_chain'):
             require_open_session_root()
-            return review_session_v4.prepare_session_assignment(records, artifacts, value, route,
+            return review_session_dispatch.prepare_session_assignment(records, artifacts, value, route,
                 expected_revision + 1, parent=parent, slot=slot_identifier)
         if (parent is None and upgrade is None and value['role'] in bar_sources.ROLES
-                and review_session_v4.PROTOCOL in NEW_SESSION_RULES):
+                and any(rules in NEW_SESSION_RULES for rules in review_session_dispatch.PROTOCOLS)
+                and route['adapter'] != 'codex_cli_visual_v1'):
             planning = artifacts
             value = review_session_v4.bind_child_identity(value, refreshed)
             if repair is None:
@@ -5298,21 +5779,42 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
                 logical = _repair_packet(records, artifacts, value, repair, defer_forming=defer_forming)
                 logical.pop('output_refusal', None)
                 logical = prepare_history(records, planning, logical, history=repair['scientific_history'])
+            from .problem_first_question import bind_first_question_round
+            logical = bind_first_question_round(records, artifacts, value, logical)
+            if FIRST_QUESTION_SCOPE_KEY in logical:
+                value = dict(value, context=dict(value['context'], first_question_round=logical[FIRST_QUESTION_SCOPE_KEY]['round_id']))
+                if parent is None and refreshed is None and repair is None:
+                    slot_identifier = reviewer_slot(records, value['reviewer_id'], 'slate') or slot_identifier
             logical = bind_assignment_bodies(records, artifacts, value, logical)
-            for rules in NEW_SESSION_RULES:
-                if rules != review_session_v4.PROTOCOL:
+            if value.get('context', {}).get('session_refresh', {}).get('protocol') == 'bar-source-completion-v1':
+                from .review_session_v5_runtime import completion_logical
+                logical = completion_logical(records, artifacts, dict(value, slot_id=slot_identifier), logical, expected_revision + 1)
+            rules_to_try = NEW_SESSION_RULES
+            if review_session_dispatch.v5.PROTOCOL in rules_to_try:
+                rules_to_try = review_session_dispatch.new_session_rules(value['role'], value.get('subject', {}))
+            for rules in rules_to_try:
+                if rules not in review_session_dispatch.PROTOCOLS:
                     break
+                implementation = review_session_dispatch.v5 if rules == review_session_dispatch.v5.PROTOCOL else review_session_v4
+                if (implementation is review_session_dispatch.v5 and problem and value['role'] == 'result'
+                        and repair is None and refreshed is None and 'result_session_restart' not in value['context']):
+                    own_bar = _get(records, 'review_assignment', logical['own_bars'][-1]['assignment_id'])
+                    slot_identifier = context_repair.slot_id(records, own_bar)
                 # A text inventory cannot deliver a required display, even when its PDF is ASCII.
                 if required_result_media(records, artifacts, value, logical):
-                    session_admission = dict(state='stop', protocol=review_session_v4.PROTOCOL,
-                                             reason='binary_required_evidence')
+                    session_admission = dict(state='stop', protocol=rules, reason='binary_required_evidence')
                     break
-                admission = review_session_v4.check_v4_admission(records, planning, route, value['role'], logical)
+                admission = (implementation.check_v5_admission if rules == review_session_dispatch.v5.PROTOCOL
+                             else implementation.check_v4_admission)(records, planning, route, value['role'], logical)
                 session_admission = {key: value for key, value in admission.items() if key not in ('inventory', 'bodies', 'capacity_members')}
                 if admission['state'] == 'record':
                     require_open_session_root()
-                    return review_session_v4.prepare_session_assignment(records, artifacts, value, route,
+                    return implementation.prepare_session_assignment(records, artifacts, value, route,
                         expected_revision + 1, logical=logical, admission=admission, slot=slot_identifier)
+        if 'result_session_restart' in value.get('context', {}):
+            require_result_media(records, artifacts, value, route, logical, slot_id=slot_identifier)
+            raise ResearchError('review_route_capacity_below_floor', 'The legacy restart requires successful v5 admission.',
+                                dict(session_admission=session_admission))
         diagnostics = {}
         reading_logical = None
         reading_receipt = {}
@@ -5330,6 +5832,10 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
                 packet = (_repair_packet(records, artifacts, value, repair, defer_forming=defer_forming) if repair is not None else
                           build_packet(records, artifacts, value['dossier_id'], value['role'], value['reviewer_id'],
                                        defer_forming=defer_forming and not single_chain, **value['context']))
+            from .problem_first_question import bind_first_question_round
+            packet = bind_first_question_round(records, artifacts, value, packet)
+            if value['role'] == 'slate' and FIRST_QUESTION_SCOPE_KEY in packet:
+                value = dict(value, context=dict(value['context'], first_question_round=packet[FIRST_QUESTION_SCOPE_KEY]['round_id']))
             packet = bind_assignment_bodies(records, artifacts, value, packet, parent=parent)
             if visual_repair:
                 from .review_visual_context_repair import prepare as prepare_visual_repair
@@ -5440,7 +5946,16 @@ def _prepare_assignment(store_artifacts, expected_revision, carry_guards, *, rea
                 if problem and previous['id'] != latest['id']:
                     continue
                 previous_state = assignment_state(records, artifacts, previous['id'])
-                if problem and not correction and previous_state['ready']:
+                if (packet.get('scope_kind') == 'first_question' and not correction and previous_state['ready']):
+                    previous_packet = _read_json(artifacts, previous['packet'])
+                    if review_parts.find_kind(previous_packet) is not None:
+                        previous_packet = review_parts.read_logical_packet(artifacts, previous_packet[review_parts.KEY])
+                    if previous_packet.get(FIRST_QUESTION_SCOPE_KEY) != packet[FIRST_QUESTION_SCOPE_KEY]:
+                        _require_focused_identity(previous, value)
+                        focused_parent = previous
+                        packet['focused_refresh'] = dict(assignment_id=previous['id'], reason='first_question_scope_changed')
+                        continue
+                if problem and packet.get('scope_kind') != 'first_question' and not correction and previous_state['ready']:
                     from .research_decisions import find_undelivered_adjudication_keys
                     previous_packet = _read_json(artifacts, previous['packet'])
                     if review_parts.find_kind(previous_packet) is not None:
@@ -5739,6 +6254,41 @@ def check_assignment_admission(records, artifacts, payload):
     return None
 
 
+def record_result_assignment_current_state(store, payload, *, request_id):
+    """Prepare exactly one result-assignment mutation with owned scoped inputs."""
+    from .operations import run_current_state
+    from .overrides import check_current_state_authority, current_state_authority, verify_retained_instructions
+
+    def admit(value, version):
+        for selector, reason in (("controller_assignment_id", "controller_frontier"),
+                                 ("scheduler", "scheduler_second_mutation"), ("role", "unsupported_role")):
+            if (selector in value if selector != "role" else value.get("role") != "result"):
+                raise ResearchError("current_state_unsupported_operation",
+                    "Inspect current state and use review-assignment with --expected-revision for this variant",
+                    dict(command="review-assignment", selector=selector, reason=reason))
+
+    def bind(value, version):
+        check_current_state_authority(store.root)
+
+    def attempt(snapshot, value, event, bound, resources, target):
+        artifacts = store.build_artifact_store()
+        prepare_assignment = _prepare_assignment(artifacts, snapshot.revision, resources)
+
+        def prepare(records, selected):
+            verify_retained_instructions(records, artifacts)
+            changes, result = prepare_assignment(records, selected)
+            assignment = next(record for kind, key, record in changes
+                              if kind == 'review_assignment' and key == selected['id'])
+            target({key: member for key, member in assignment.items() if key != 'recorded_revision'})
+            return changes, result
+        return _prepare_review_mutation(store, 'review.assignment', value, prepare, scoped=True,
+            expected_revision=snapshot.revision, request_id=request_id, _snapshot=snapshot, _event_payload=event)
+
+    with current_state_authority():
+        return run_current_state(store, 'review.assignment', 'review-assignment', payload,
+            request_id=request_id, admit=admit, bind=bind, attempt=attempt)
+
+
 def record_assignment(store, payload, *, expected_revision, request_id):
     if isinstance(payload, dict) and 'controller_assignment_id' in payload:
         from .review_staged_protocol import plan_frontier
@@ -5767,7 +6317,7 @@ def record_attempt(store, payload, *, expected_revision, request_id):
         text(value['id'], 'Attempt ID')
         assignment = _get(records, 'review_assignment', value['assignment_id'])
         from .openness_reading import require_reserved_identifier
-        require_reserved_identifier(value['id'], assignment['prompt']['template_id'].rsplit('/', 1)[0])
+        require_reserved_identifier(value['id'], assignment['prompt']['template_id'].split('/', 1)[0])
         from .review_task_execution import has_call_terminated, identify_call
         if value['id'] in records.get('review_invocation', {}):
             lifecycle_id = identify_call('review.invoke', value['id'])
@@ -6033,7 +6583,7 @@ def prepare_assignment_call(records, artifacts, assignment=None, *, payload=None
         fields(payload, *INVOKE_PAYLOAD_FIELDS)
         assignment = _get(records, 'review_assignment', payload['assignment_id'])
         from .openness_reading import require_reserved_identifier
-        require_reserved_identifier(text(payload['id'], 'Invocation ID'), assignment['prompt']['template_id'].rsplit('/', 1)[0])
+        require_reserved_identifier(text(payload['id'], 'Invocation ID'), assignment['prompt']['template_id'].split('/', 1)[0])
     from .problem_delivery import require_unposted_review
     require_unposted_review(records, assignment, artifacts)
     require_verified_assignment(records, artifacts, assignment, include_next=dispatch)
@@ -6109,7 +6659,7 @@ def prepare_assignment_call(records, artifacts, assignment=None, *, payload=None
     from .review_source_complete import validate
     validate(records, artifacts, assignment, packet)
     if assignment.get('session_chain'):
-        review_session_v4.authenticate_session_binding(records, artifacts, assignment, packet)
+        review_session_dispatch.authenticate_session_binding(records, artifacts, assignment, packet)
     validate_assignment_inventories(records, artifacts, assignment['id'])
     from .review_refusal_replacement import validate_replacement_origin
 
@@ -6217,7 +6767,7 @@ def invoke_assignment(store, payload, *, expected_revision, request_id, credenti
                 # Keep the exact observation; its scientific refusal is recorded below.
         if observation.get('status') == 'completed' and assignment.get('session_chain', {}).get('final_page_plan'):
             try:
-                changes.extend(review_session_v4.prepare_closing_composite(records, artifacts, assignment, result,
+                changes.extend(review_session_dispatch.prepare_closing_composite(records, artifacts, assignment, result,
                     _read_json(artifacts, result['output'])))
             except ResearchError as error:
                 if getattr(error, 'contract_check', None) is None:
@@ -6259,7 +6809,7 @@ def authenticate_provenance(records, artifacts, assignment, attempt):
         from .review_source_complete import validate
         validate(records, artifacts, assignment, packet)
         if assignment.get('session_chain'):
-            review_session_v4.authenticate_session_binding(records, artifacts, assignment, packet)
+            review_session_dispatch.authenticate_session_binding(records, artifacts, assignment, packet)
         if review_parts.KEY in assignment:
             if (review_parts.find_kind(packet) is None or read_history(artifacts, assignment) != []
                     or any(assignment[review_parts.KEY].get(key) != packet[review_parts.KEY].get(key)
@@ -6480,7 +7030,7 @@ def _assignment_state(records, artifacts, assignment_id):
             state.update(raw_output=state['output'], raw_output_digest=state['output_digest'])
             if assignment.get('session_chain'):
                 try:
-                    review_session_v4.require_final_capacity(records, artifacts, assignment, attempt)
+                    review_session_dispatch.require_final_capacity(records, artifacts, assignment, attempt)
                 except ResearchError as error:
                     state['obligations'].append(obligation(error.code, error.message))
             # Retain the existing availability diagnostic separately from the boolean authentication.
@@ -6530,7 +7080,7 @@ def _assignment_state(records, artifacts, assignment_id):
                 packet = source_delivery_packet(records, artifacts, assignment)
                 source_output = review_parts.project_source_output(state['output'], assignment['role'])
                 if assignment.get('session_chain'):
-                    kind = review_session_v4.find_session_kind(packet)
+                    kind = review_session_dispatch.find_session_kind(packet)
                     state['source_requests'] = source_output.get('requests', [])
                     state['pending_source_requests'] = ([dict(kind='session_turn')] if kind == 'request'
                         or source_output.get('stage') in ('request', 'material')
@@ -6538,7 +7088,7 @@ def _assignment_state(records, artifacts, assignment_id):
                     state['source_request_status'] = 'pending' if state['pending_source_requests'] else 'settled'
                 else:
                     state['source_requests'] = bar_sources.requests(source_output, passages=review_excerpts.KEY in packet,
-                                                                     source_rules=packet.get('source_rules'))
+                        source_rules=packet.get('source_rules'), allow_null_value=bar_sources.allows_null_request_value(packet))
                     state['pending_source_requests'] = bar_sources.pending(packet, source_output)
                     state['source_request_status'] = ('pending' if state['pending_source_requests']
                         or source_output.get('settled_requests') else 'settled')
@@ -6553,7 +7103,7 @@ def _assignment_state(records, artifacts, assignment_id):
         if not has_verified_history(parent_state):
             inherited_status = 'contaminated' if parent_state['context_status'] == 'contaminated' else 'unverified'
     if history_parent is not None and assignment.get('session_chain'):
-        inherited_status = review_session_v4.describe_history_status(records, assignment)
+        inherited_status = review_session_dispatch.describe_history_status(records, assignment)
     if inherited_status is not None:
         if not refresh_contaminated:
             state['context_status'] = inherited_status
@@ -6653,8 +7203,13 @@ def _validate_staged_adjudication_scope(records, artifacts, assignment, packet):
 
 def collect_adjudication_evidence(output):
     """Project citations from the disposition and every reassessed historical finding."""
-    return output['evidence'] + [reference for finding in output.get('reassessment', {}).get('findings', [])
+    return output['evidence'] + [reference for row in output.get('ground_decisions', []) for reference in row['evidence']] + [reference for finding in output.get('reassessment', {}).get('findings', [])
                                  for reference in finding['evidence']]
+
+
+def _validate_first_question_adjudication_shape(output):
+    fields(output, ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible', 'ground_decisions'),
+           ('reassessment',))
 
 
 def validate_adjudication_contract(records, artifacts, assignment, packet, output, *, attempt=None):
@@ -6686,7 +7241,13 @@ def validate_adjudication_contract(records, artifacts, assignment, packet, outpu
     else:
         packets = supplied_evidence.lineage_packets(records, artifacts, [assignment['id']])
     with contract_check('adjudication.shape'):
-        fields(output, ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible'), ('reassessment',))
+        if packet.get('scope_kind') == 'first_question':
+            _validate_first_question_adjudication_shape(output)
+            from .problem_first_question import validate_first_question_adjudication
+            validate_first_question_adjudication(packet[FIRST_QUESTION_SCOPE_KEY],
+                {key: member for key, member in output.items() if key != 'reassessment'})
+        else:
+            fields(output, ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible'), ('reassessment',))
         if packet['objection']['id'] != output['objection_id']:
             raise ResearchError('review_adjudication_mismatch', 'Disposition must concern the assigned objection')
         allowed = ('upheld', 'not_upheld', 'unresolved')
@@ -6697,12 +7258,15 @@ def validate_adjudication_contract(records, artifacts, assignment, packet, outpu
             raise ResearchError('invalid_review_adjudication', 'Use a focused objection disposition, not a third vote')
         if output['correction_admissible'] is not None and type(output['correction_admissible']) is not bool:
             raise ResearchError('invalid_review_adjudication', 'Correction admissibility must be null or a boolean finding')
-        if staged is not None and packet.get('correction') is None and output['correction_admissible'] is not None:
+        if (staged is not None or packet.get('scope_kind') == 'first_question') and packet.get('correction') is None and output['correction_admissible'] is not None:
             raise ResearchError('invalid_review_adjudication', 'Correction admissibility is null when no correction is assigned')
         text(output['reason'], 'Adjudication reason')
         if packet.get('subject', {}).get('kind') == 'problem':
             with describe_error_at('/evidence'):
                 validate_evidence_contract(records, artifacts, output['evidence'], packets=packets)
+            for index, ground in enumerate(output.get('ground_decisions', [])):
+                with describe_error_at('/ground_decisions/' + str(index) + '/evidence'):
+                    validate_evidence_contract(records, artifacts, ground['evidence'], packets=packets)
         else:
             # Generic focused findings retain their existing recursive artifact-evidence contract.
             # Artifact availability is still checked by _evidence when recording.
@@ -6716,7 +7280,8 @@ def validate_adjudication_contract(records, artifacts, assignment, packet, outpu
                 validate_evidence_contract(r, a, values, packets=packets, **kwargs))
     if packet.get('subject', {}).get('kind') == 'problem':
         from .review_refusal import evidence_arrays
-        _validate_adjudication_citations(records, artifacts, assignment, evidence_arrays(output, with_paths=True),
+        _validate_adjudication_citations(records, artifacts, assignment, evidence_arrays(output, with_paths=True) +
+            [('/ground_decisions/' + str(index) + '/evidence', row['evidence']) for index, row in enumerate(output.get('ground_decisions', []))],
                                          packets, attempt=attempt)
 
 
@@ -6756,7 +7321,7 @@ def record_adjudication(store, payload, *, expected_revision, request_id):
     artifacts = store.build_artifact_store()
     def prepare(records, value):
         fields(value, ('id', 'assignment_id', 'objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible'),
-               ('reassessment',))
+               ('reassessment', 'ground_decisions'))
         saved = _get(records, 'review_assignment', value['assignment_id'])
         from .review_refusal_replacement import require_selected_output
         require_selected_output(records, saved)
@@ -6795,7 +7360,11 @@ def record_adjudication(store, payload, *, expected_revision, request_id):
         if assignment.get('staged_review') is not None:
             record['effective_binding'] = bind_effective_result(state['effective'])
         if packet.get('subject', {}).get('kind') == 'problem':
-            record.update(subject=packet['subject'], problem_evidence_digest=packet['problem_evidence_digest'])
+            record['subject'] = packet['subject']
+            if packet.get('scope_kind') == 'first_question':
+                record.update(scope_kind='first_question', first_question_scope=packet[FIRST_QUESTION_SCOPE_KEY])
+            else:
+                record['problem_evidence_digest'] = packet['problem_evidence_digest']
         changes = [immutable_record(records, 'review_adjudication', value['id'], record)]
         if assignment.get('staged_review') is not None:
             from .review_staged import transition_outcome
@@ -6825,8 +7394,19 @@ def adjudication_state(records, artifacts, adjudication_id):
     response = {k: saved[k] for k in ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible')}
     if 'reassessment' in saved:
         response['reassessment'] = saved['reassessment']
+    if 'ground_decisions' in saved:
+        response['ground_decisions'] = saved['ground_decisions']
     obligations = list(state['obligations'])
     assignment = records.get('review_assignment', {}).get(saved['assignment_id'], {})
+    if saved.get('scope_kind') == 'first_question':
+        frozen = _read_json(artifacts, assignment['packet'])
+        if review_parts.KEY in frozen:
+            frozen = review_parts.read_logical_packet(artifacts, frozen[review_parts.KEY])
+        if (saved.get(FIRST_QUESTION_SCOPE_KEY) != frozen.get(FIRST_QUESTION_SCOPE_KEY)
+                or saved.get('subject') != frozen.get('subject')):
+            raise ResearchError('research_review_binding_stale', 'The first-question adjudication scope differs from its authenticated packet.',
+                                dict(adjudication_id=saved['id']))
+        validate_adjudication_contract(records, artifacts, assignment, frozen, response)
     from .research_decisions import bind_effective_result, read_effective_result
     output, _ = read_effective_result(state)
     if saved.get('composite') is not None:
@@ -6921,11 +7501,13 @@ def usage_report(records, dossier_id=None):
             'scope': 'all review calls including shared route probes' if dossier_id is None else 'dossier calls excluding shared route probes'}
 
 
-def read_slate_scientific_packet(records, artifacts, assignment):
+def read_slate_scientific_packet(records, artifacts, assignment, *, round_root=False):
     """Resolve immutable scientific input through its stored delivery protocol.
 
     This authenticates the packet binding, not a recorded answer or its current
     independence. Callers retain the observation checks appropriate to their use.
+    A round root may authenticate its original parts input before the series
+    finishes. It keeps the same scientific round identity as later final turns.
     """
     from .evaluation import Evaluation
     from . import review_parts
@@ -6945,12 +7527,22 @@ def read_slate_scientific_packet(records, artifacts, assignment):
                     or review_parts.KEY in parameters):
                 header = packet.get(review_parts.KEY)
                 binding = assignment.get(review_parts.KEY)
-                if (not isinstance(header, dict) or review_parts.find_kind(packet) != 'final'
+                if (not isinstance(header, dict)
                         or not isinstance(binding, dict)
                         or not {'protocol', 'adapter', 'kind', 'series_assignment_id', 'turn', 'inventory_digest'} <= binding.keys()
                         or any(header.get(key) != value for key, value in binding.items())):
                     raise ResearchError('review_parts_delivery_invalid', 'The stored slate series binding differs')
                 logical = review_parts.read_logical_packet(evaluation, header)
+                if round_root and header.get('protocol') == 'exactory-review-parts-v3':
+                    from . import review_parts_v3
+                    if header['series_assignment_id'] != assignment['id']:
+                        raise ResearchError('review_parts_delivery_invalid', 'Name the original scientific round root')
+                    chain = review_parts_v3.list_series(records, evaluation, assignment['id'])
+                    review_parts_v3._validate_replayed_turn(records, evaluation, assignment, packet,
+                                                           review_parts_v3.build_series_state([]), chain[:-1])
+                    return logical
+                if review_parts.find_kind(packet) != 'final':
+                    raise ResearchError('review_parts_delivery_invalid', 'The stored slate series is not final')
                 verified = review_parts.verify_series(records, evaluation, assignment['id'])
                 if not verified['complete']:
                     raise ResearchError('review_parts_delivery_invalid', 'The stored slate series does not verify',
@@ -6961,4 +7553,4 @@ def read_slate_scientific_packet(records, artifacts, assignment):
             raise ResearchError('review_invocation_unverified', 'The stored slate packet binding is incomplete',
                                 {'assignment_id': assignment.get('id')}) from error
 
-    return copy.deepcopy(evaluation.once(('slate_scientific_packet', digest(assignment)), resolve))
+    return copy.deepcopy(evaluation.once(('slate_scientific_packet', digest(assignment), round_root), resolve))

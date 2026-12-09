@@ -21,6 +21,9 @@ class SlateRefreshCase(SlateDeliveryCase):
         released = patch.object(review_protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,))
         released.start()
         self.addCleanup(released.stop)
+        previous_problem = patch.object(review_protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        previous_problem.start()
+        self.addCleanup(previous_problem.stop)
         super().setUp()
 
     def record_first_slate(self, claims=()):
@@ -318,7 +321,8 @@ class SlateRefreshPlanTests(SlateRefreshCase):
                             if step['command'] == 'review-assignment'), route_id='local')
         with self.assertRaises(ResearchError) as caught:
             self.mutate(protocol.record_assignment, refresh)
-        stop = caught.exception.details
+        stop = {key: value for key, value in (caught.exception.details or {}).items()
+                if key != 'operation_context'}
         self.assertEqual(caught.exception.code, plan['code'])
         self.assertEqual({key: plan['details'][key] for key in stop}, stop)
         self.assertEqual(stop['then'], then)

@@ -1,6 +1,7 @@
 """Refused scientific grounds remain descriptive evidence beside accepted findings."""
 
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -92,13 +93,17 @@ class RefusedAnswersTests(unittest.TestCase):
         self.check_closing_refusal(True)
 
     def check_closing_refusal(self, legacy):
-        from research_harness import native_review
+        from research_harness import native_review, openness_reading_v7 as v7
         from research_harness.review_continuation import plan_next
         case = fixture_case('unsearched-term', 'page')
         self.addCleanup(case.doCleanups)
         native = case.export()
         from research_harness import review_prompt_paragraphs as paragraphs
-        with patch.object(paragraphs, 'NEW_PROMPT_CONTRACTS', () if legacy else (paragraphs.GAP_BASIS_VERSION,)):
+        admit = v7.check_v7_admission
+        contracts = () if legacy else (paragraphs.GAP_BASIS_VERSION,)
+        with patch.object(paragraphs, 'NEW_PROMPT_CONTRACTS', contracts), \
+                patch.object(v7, 'check_v7_admission',
+                             side_effect=lambda *args, **kwargs: admit(*args, **dict(finding_version=2, **kwargs))):
             current, packet = case.finish_reading(native)
         for number in range(10):
             if 'closing' in packet['reading_final']:
@@ -130,3 +135,78 @@ class RefusedAnswersTests(unittest.TestCase):
         record = case.mutate(case.load_problem_module().record_openness, dict(assignment_id='closing-accepted'))['result']
         self.assertEqual(record['refused_answers'][0]['grounds'], [ground])
         self.assertEqual(record['refused_answers'][0]['outcome'], 'unresolved')
+
+    def test_v3_closing_refusal_preserves_its_own_grounds(self):
+        from research_harness import native_review
+        from research_harness.openness_final_pages import build_validation_envelope
+        from research_harness.review_continuation import plan_next
+        case = fixture_case('unsearched-term', 'page')
+        self.addCleanup(case.doCleanups)
+        native = case.export()
+        current, packet = case.finish_reading(native)
+        for number in range(10):
+            if 'closing' in packet['reading_final']:
+                break
+            answer = dict(targets=[dict(formulation=target, coverage='Reviewed.', sentence='Reviewed.', grounds=[])
+                                   for target in packet['reading_final']['page']['targets']])
+            self.assertNotIn('output_refusal', case.invoke(current, answer))
+            following = 'page-v3-following-%d' % number
+            case.assign(following, native, prior=current)
+            current, packet = following, case.read_packet(following)
+        self.assertIn('closing', packet['reading_final'])
+        assignment = case.store.snapshot()['records']['review_assignment'][current]
+        envelope = build_validation_envelope(case.artifacts, assignment, packet)
+        self.assertNotIn('entries', envelope['reading_final'])
+        state = json.loads(case.artifacts.read(assignment['reading_chain']['state']))
+        seeded = dict(envelope, reading_final=dict(envelope['reading_final'], entries=state['entries']))
+        ground = build_ground(bind_fixture_basis(case, seeded))
+        ground['basis'][0]['purpose'] = 'Not a quotation key.'
+        closing = dict({key: 'Reviewed.' for key in native_review.RESULT_FINDINGS},
+                       outcome='unresolved', reason='A named gap remains.', grounds=[ground])
+        self.assertIn('output_refusal', case.invoke(current, closing))
+        action = plan_next(case.store.snapshot()['records'], case.artifacts, current)
+        case.mutate(review_protocol.record_assignment, dict(action['payload'], id='closing-v3-accepted'))
+        notice = case.read_packet('closing-v3-accepted')['output_refusal']
+        self.assertEqual(notice['guidance']['quotation_path'], '/grounds/0/basis/0')
+        self.assertIn('example_unavailable', notice['guidance'])
+        closing.update(outcome='supported_open', grounds=[])
+        self.assertNotIn('output_refusal', case.invoke('closing-v3-accepted', closing))
+        record = case.mutate(case.load_problem_module().record_openness, dict(assignment_id='closing-v3-accepted'))['result']
+        self.assertEqual(record['refused_answers'][0]['grounds'], [ground])
+        self.assertEqual(record['refused_answers'][0]['outcome'], 'unresolved')
+
+    def test_uses_finding_contract_handles_prompt_paragraph_suffixes(self):
+        from research_harness import native_review, review_prompt_paragraphs as paragraphs
+        from research_harness.evidence import digest
+        for stage in ('final', 'closing', 'page'):
+            base_text = 'Base finding prompt text for ' + stage + '.'
+            base = dict(template_id='exactory-openness-reading-v7/' + stage, template_hash=digest(base_text),
+                        rendered_prompt_hash=digest(base_text), parameters=dict(reading_stage=stage), text=base_text)
+            suffixed = paragraphs.append_prompt_paragraphs(base, 'native_math',
+                                                           versions=['exactory-problem-first-question-v1'])
+            self.assertTrue(suffixed['template_id'].endswith('/first-question-v1'))
+            self.assertTrue(native_review.uses_finding_contract(dict(role='native_math', prompt=suffixed)))
+            with_legacy_cap = copy.deepcopy(suffixed)
+            with_legacy_cap['parameters']['capacity'] = 12345
+            self.assertTrue(native_review.uses_finding_contract(dict(role='native_math', prompt=with_legacy_cap)))
+            tampered_text = dict(suffixed, text=suffixed['text'] + ' extra')
+            self.assertFalse(native_review.uses_finding_contract(dict(role='native_math', prompt=tampered_text)))
+            unknown_suffix = dict(suffixed, template_id=base['template_id'] + '/unknown-suffix-v1')
+            self.assertFalse(native_review.uses_finding_contract(dict(role='native_math', prompt=unknown_suffix)))
+
+    def test_reserved_identifier_enforced_with_prompt_paragraph_suffix(self):
+        from research_harness import openness_reading
+        from research_harness.errors import ResearchError
+        case, current, _ = self.make_case()
+        records = case.store.snapshot()['records']
+        template_id = records['review_assignment'][current]['prompt']['template_id']
+        self.assertGreaterEqual(template_id.count('/'), 2)
+        overlong = 'x' * (openness_reading.RESERVED_IDENTIFIER_CHARACTERS + 1)
+        with self.assertRaises(ResearchError) as attempt_err:
+            case.mutate(review_protocol.record_attempt, dict(
+                id=overlong, assignment_id=current, status='failed', output=None, reason='test', usage=None))
+        self.assertEqual(attempt_err.exception.code, 'invalid_input')
+        with self.assertRaises(ResearchError) as invoke_err:
+            review_protocol.prepare_assignment_call(
+                records, case.artifacts, payload=dict(id=overlong, assignment_id=current))
+        self.assertEqual(invoke_err.exception.code, 'invalid_input')

@@ -1980,6 +1980,36 @@ def find_failed_replacement(records, artifacts, value, adapter, series_key, slot
     return replacement
 
 
+def describe_scientific_frame(route, role, packet, kinds, *, unit_fields=()):
+    """Propagate exact scientific bindings through the existing frame mechanism.
+
+    The released classifier still validates every historical field. New contract
+    bindings use its explicit irreducible-binding declarations. Their complete
+    measured bytes remain in every frame and its capacity floor.
+    """
+    from . import review_field_classes as classes, review_route_capacity as capacity
+    from .problem_first_question import contract
+    if 'first_question_contract' not in packet:
+        return classes.describe_role_frame(route, role, packet, kinds, unit_fields=unit_fields)
+    if packet['first_question_contract'] != contract():
+        raise ResearchError('invalid_review_context', 'Unknown first-question frame contract.')
+    scientific = ('problem_contract', 'first_question_contract', 'first_question_scope', 'bar_blindness',
+                  'scope_kind', 'candidate')
+    if role == 'adjudicator' and packet.get('scope_kind') == 'first_question':
+        scientific += ('candidate_set_digest', 'candidates', 'bar_ids', 'bars', 'source_inventory',
+                       'material_objections', 'slate_delivery')
+    base = {key: value for key, value in packet.items() if key not in scientific}
+    frames = classes.describe_role_frame(route, role, base, kinds, unit_fields=unit_fields)
+    for frame in frames.values():
+        for name in scientific:
+            if name in packet:
+                # None means exact, irreducible binding, never an elidable body.
+                frame[classes.FRAME_BINDING_PATH_PREFIX + name] = capacity.measure_capacity_value(route, {name: packet[name]})
+                encoded = json.dumps([None, []], separators=(',', ':'))
+                frame[classes.FRAME_BINDING_MEMBERS_PREFIX + name + ':' + encoded] = 0
+    return frames
+
+
 def build_turn_prompt(role, base_parameters, header):
     from .review_protocol import canonical_prompt
     if header.get('protocol') == 'exactory-review-parts-v3':

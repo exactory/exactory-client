@@ -541,6 +541,7 @@ def prepare_unread_assignment(records, artifacts, value, route, logical):
         raise ResearchError('invalid_review_context', UNREAD_FINAL_MESSAGE)
     frozen = json.loads(artifacts.read(prior['packet']))
     plan, inventory, before = read_bound_state(artifacts, prior, frozen)
+    logical = dict(logical, finding_version=find_chain_finding_version(prior, plan))
     state = _bind_unread_state(records, artifacts, value, inventory, before)
     limits = capacity.derive_turn_task_limits(records, artifacts, prior, kind='final')
     final_page_plan = None
@@ -865,13 +866,53 @@ def measure_evidence_units_frame(route, inventory, native):
         route, dict(count=len(rows), omitted=len(rows), rows=rows)))
 
 
-def measure_turn_frames(route, native, *, fixed_bounds=None, finding_index=None, inventory=None, prompt_contracts=None):
+
+def find_chain_finding_version(assignment, plan=None, *, artifacts=None):
+    """Resolve the scientific contract from a prompt or its authenticated plan.
+
+    Reading-only historical prompts have identical bytes for v1 and v2. Their
+    authenticated plans distinguish them: only v2 froze a finding index. This
+    historical reconstruction is not inference from an index in a turn packet.
+    Callers must read plans through read_chain_capacity_plan or read_bound_state.
+    """
+    from .native_review import find_finding_version, uses_finding_contract
+    if plan is None and artifacts is not None and (assignment or {}).get('capacity_plan'):
+        plan = capacity.read_chain_capacity_plan(artifacts, assignment)
+    recorded = (assignment or {}).get('prompt', {}).get('parameters', {})
+    scientific = uses_finding_contract(assignment or {})
+    planned = (plan or {}).get('finding_version')
+    if 'finding_version' in (plan or {}):
+        selected = find_finding_version(dict(prompt=dict(parameters=dict(finding_version=planned))))
+        if ('finding_version' in recorded or scientific) and find_finding_version(assignment) != selected:
+            raise ResearchError('invalid_review_context', 'The chain and prompt finding versions differ.')
+        return selected
+    if 'finding_version' not in recorded:
+        if plan is not None:
+            selected = 2 if 'finding_index' in plan else 1
+            if scientific and find_finding_version(assignment) != selected:
+                raise ResearchError('invalid_review_context', 'The historical chain and prompt finding versions differ.')
+            return selected
+        if recorded.get('reading_stage') in ('reading', 'combine'):
+            raise ResearchError('invalid_review_context',
+                'A reading-only historical prompt needs its authenticated capacity plan to resolve the finding version.')
+    return find_finding_version(assignment)
+
+
+def _canonical_finding_prompt(*, finding_version, **options):
+    """Use the shared scientific dispatch for both admission and replay."""
+    from .review_protocol import canonical_prompt
+    return canonical_prompt('native_math', finding_version=finding_version, **options)
+
+
+def measure_turn_frames(route, native, *, fixed_bounds=None, finding_index=None, inventory=None, prompt_contracts=None,
+                        finding_version=1):
     """Measure each fixed field independently; growing bodies are inventory units.
 
     A finding index needs fixed_bounds['finding_index'] and the inventory whose bodies its references name.
     """
     from .review_prompt_paragraphs import LIST_ROWS_PROMPT, NOTES_COST_PROMPT
-    from .review_protocol import canonical_prompt
+    from .native_review import find_ground_rules
+    find_ground_rules(finding_version)
     labels = list_target_labels(native)
     fixed_bounds = fixed_bounds or dict(statement=100000, formulations=TARGET_LABELS_CHARACTERS, native_frame=100000,
         decisive_work_ids=DECISIVE_WORK_IDS_CHARACTERS)
@@ -929,9 +970,8 @@ def measure_turn_frames(route, native, *, fixed_bounds=None, finding_index=None,
                 fields['finding_units'] = FINDING_UNITS_CHARACTERS
         # Bound envelope keys, capacity/allowance scalars, handles and counters;
         # evidence rows and plan.now are charged as material with their text.
-        fields.update(turn_member_fields, envelope=3000, instructions=len(canonical_prompt(
-            'native_math', reading_stage=kind, reading_protocol=description['id'],
-            finding_version=2 if finding_index is not None else 1)['text']))
+        fields.update(turn_member_fields, envelope=3000, instructions=len(_canonical_finding_prompt(
+            reading_stage=kind, reading_protocol=description['id'], finding_version=finding_version)['text']))
         if kind == 'final' and finding_index is not None and prompt_contracts is not None:
             from .review_prompt_paragraphs import GAP_BASIS_PROMPT, GAP_BASIS_VERSION
             if GAP_BASIS_VERSION in prompt_contracts['paragraph_versions']:
@@ -941,11 +981,16 @@ def measure_turn_frames(route, native, *, fixed_bounds=None, finding_index=None,
             if NORMALIZED_QUOTES_CONTRACT in prompt_contracts['paragraph_versions']:
                 fields['instructions'] += (capacity.measure_capacity_value(route, NORMALIZED_QUOTES_PROMPT)
                                            - capacity.measure_capacity_value(route, ''))
+        if prompt_contracts is not None:
+            from .review_prompt_paragraphs import FIRST_QUESTION_PROTOCOL, FIRST_QUESTION_PROMPT_V1
+            if FIRST_QUESTION_PROTOCOL in prompt_contracts['paragraph_versions']:
+                fields['instructions'] += (capacity.measure_capacity_value(route, FIRST_QUESTION_PROMPT_V1)
+                                           - capacity.measure_capacity_value(route, ''))
         result[kind] = fields
     return result
 
 
-def check_v7_admission(records, artifacts, route, native, *, finding_version=2):
+def check_v7_admission(records, artifacts, route, native, *, finding_version=3):
     """Compute precisely the first assignment's plan without publishing anything."""
     return _check_v7_admission(records, artifacts, route, native, include_largest=True,
                                finding_version=finding_version)
@@ -1013,19 +1058,21 @@ def _find_largest_one_request_targets(records, artifacts, route, native, *, find
 
 def _check_v7_admission(records, artifacts, route, native, *, include_largest, finding_version=2):
     from .review_prompt_paragraphs import select_chain_prompt_contracts
-    prompt_contracts = select_chain_prompt_contracts()
     description = describe_protocol(native=native)
     chain_protocol = description['id']
     final_forms = description['list_final_forms']()
+    from .native_review import find_ground_rules
+    find_ground_rules(finding_version)
     if description['final_rule'] != 'finding':
         finding_version = 1
+    prompt_contracts = select_chain_prompt_contracts(finding_version=finding_version)
     if route['adapter'] == 'codex_cli_visual_v1':
         stop = describe_visual_text_stop(records, route)
         return dict(state='stop', protocol=chain_protocol, reason='text_route_required',
                     code=VISUAL_TEXT_ROUTE_CODE, details=stop['details'])
     overlay = _PlanningArtifacts(artifacts)
     from .review_search_delivery import build_finding_index, build_last_finding_form
-    finding_index = build_finding_index(records, artifacts, native) if finding_version == 2 else None
+    finding_index = build_finding_index(records, artifacts, native) if finding_version in (2, 3) else None
     if has_binary_native_evidence(records, artifacts, native):
         return dict(state='stop', protocol=chain_protocol, reason='binary_required_evidence',
                     largest_one_request_targets=0)
@@ -1060,7 +1107,7 @@ def _check_v7_admission(records, artifacts, route, native, *, include_largest, f
                                        paragraph_versions=sorted(set(versions)))
                                   if versions else None)
             frames = measure_turn_frames(route, native, fixed_bounds=fixed_bounds, finding_index=finding_index,
-                                         inventory=inventory, prompt_contracts=admitted_contracts)
+                                         inventory=inventory, prompt_contracts=admitted_contracts, finding_version=finding_version)
             if chain_protocol == reading.MATH_PROTOCOL_V2:
                 for fields in frames.values():
                     fields['instructions'] += capacity.measure_capacity_value(
@@ -1072,6 +1119,8 @@ def _check_v7_admission(records, artifacts, route, native, *, include_largest, f
                 final_pages='pages' in final_forms)
             members = capacity.prepare_assignment_capacity(records, overlay, route, declaration)
             plan = capacity.read_chain_capacity_plan(overlay, members)
+            if finding_version in (2, 3):
+                plan['finding_version'] = finding_version
             if admitted_contracts is not None:
                 plan['prompt_contracts'] = copy.deepcopy(admitted_contracts)
             if finding_index is not None or admitted_contracts is not None:
@@ -1803,9 +1852,16 @@ def build_turn_packet(artifacts, route, logical, chain, number, inventory, state
     A final holds the finding index exactly when the plan of its chain froze one (G8.8), in the form that the stated
     size of the chain admits.
     """
+    selected = finding_version
+    if selected is None:
+        selected = logical['finding_version'] if 'finding_version' in logical else find_chain_finding_version({}, plan)
+    from .native_review import find_ground_rules
+    find_ground_rules(selected)
     native = logical['native']
-    finding_index = None if finding_version == 1 else plan.get('finding_index')
+    finding_index = plan.get('finding_index') if selected in (2, 3) else None
     binding = _describe_binding(native, chain, number, inventory, state, plan)
+    if selected == 3:
+        binding['finding_version'] = selected
     packet = {key: logical[key] for key in ('protocol', 'role', 'reviewer_id', 'dossier_id')}
     bounds = dict(output_tokens=plan['limits']['output_tokens']['value'], answer_bound=limits['answer_bound'],
                   material_allowance=limits['material_allowance'])
@@ -2157,7 +2213,6 @@ def _validate_turn_output(packet, output, *, artifacts=None, assignment=None, ex
         return validate_material(packet, output, artifacts=artifacts, assignment=assignment)
     if output.get('stage') != 'reading' and 'page_plan_digest' in binding:
         from . import review_composition
-        from .native_review import find_finding_version
         from .openness_final_pages import build_validation_envelope
         expanded_output = output
         if not expanded:
@@ -2165,12 +2220,20 @@ def _validate_turn_output(packet, output, *, artifacts=None, assignment=None, ex
             expanded_output = expand_handles(packet, output, artifacts=artifacts, assignment=assignment, raw=True)
         envelope = build_validation_envelope(artifacts, assignment, packet)
         rule = review_composition.find_rule('native_math', envelope)
-        if 'closing' in binding:
+        version = find_chain_finding_version(assignment, artifacts=artifacts)
+        if version == 3:
+            from .openness_final_pages import validate_finding_page, validate_finding_closing
+            if 'closing' in binding:
+                validate_finding_closing(envelope, expanded_output, artifacts=artifacts, assignment=assignment)
+            else:
+                validate_finding_page(envelope, binding['page']['targets'], expanded_output,
+                                      artifacts=artifacts, assignment=assignment)
+        elif 'closing' in binding:
             review_composition.validate_closing_output(rule, envelope, binding['closing']['rows'], expanded_output,
-                finding_version=find_finding_version(assignment), assignment=assignment)
+                finding_version=version, assignment=assignment)
         else:
             review_composition.validate_page_output(rule, envelope, binding['page']['targets'], expanded_output,
-                finding_version=find_finding_version(assignment), assignment=assignment)
+                finding_version=version, assignment=assignment)
         return
     if output.get('stage') != 'reading' and 'reading_final' in packet:
         # The answer is checked against the complete native packet and the complete finding index of the plan (G8.7).
@@ -2843,6 +2906,7 @@ def prepare_next_assignment(records, artifacts, value, route, logical, *, prove_
     if handoff is not None:
         raise ResearchError(reading.PROJECTION_STOP, RATIO_EXPORT_MESSAGE, handoff['details'])
     plan, inventory, before = read_bound_state(artifacts, prior, frozen)
+    logical = dict(logical, finding_version=find_chain_finding_version(prior, plan))
     if replacement:
         state = before
         kind = 'reading' if 'reading_turn' in frozen else 'final'
@@ -2930,7 +2994,8 @@ def prepare_refusal_assignment(records, artifacts, value, revision, prior, froze
     from .native_review import load_packet
     logical = dict(protocol=protocol.PROTOCOL, role=prior['role'], reviewer_id=prior['reviewer_id'],
                    dossier_id=prior['dossier_id'], native=load_packet(
-                       artifacts, prior['context']['native_packet'], prior['reviewer_id']))
+                       artifacts, prior['context']['native_packet'], prior['reviewer_id']),
+                   finding_version=find_chain_finding_version(prior, plan))
     parameters = paragraphs.read_paragraph_parameters(prior['prompt'])
     versions = [version for version in parameters.get(paragraphs.PARAMETER, [])
                 if version not in paragraphs.ALL_REFUSAL_PARAGRAPH_VERSIONS]
@@ -2952,9 +3017,9 @@ def prepare_refusal_assignment(records, artifacts, value, revision, prior, froze
             if error.code != 'review_route_capacity_plan_violated' or error.details.get('kind') != 'final':
                 raise
             raise ResearchError('review_input_too_large', notices.NOTICE_DELIVERY_MSG, error.details)
-        base = protocol.canonical_prompt(prior['role'], reading_stage=stage, reading_protocol=reading.find_protocol(frozen),
+        base = _canonical_finding_prompt(reading_stage=stage, reading_protocol=reading.find_protocol(frozen),
             common_version=protocol.find_common_prompt_version(prior['prompt']),
-            finding_version=2 if 'finding_index' in packet else 1)
+            finding_version=find_chain_finding_version(prior, plan))
         prompt = paragraphs.append_prompt_paragraphs(base, prior['role'],
             parameters.get(paragraphs.CARRY_PARAMETER), versions + ([paragraphs.GAP_NOTICE_VERSION] if 'quotation_path' in notice.get('guidance', {}) else [])
             + [paragraphs.refusal_paragraph_version(notice)])
@@ -2993,9 +3058,10 @@ def _build_notice_capacity_prompt(prior, packet, *, capacity_plan=None):
     from . import review_protocol as protocol, review_prompt_paragraphs as paragraphs
     from .openness_final_pages import read_binding
     role, previous = prior['role'], prior['prompt']
-    return protocol.canonical_prompt(role, reading_stage=reading.find_stage(packet),
+    return _canonical_finding_prompt(reading_stage=reading.find_stage(packet),
         reading_protocol=reading.find_protocol(packet), capacity=read_binding(packet)['capacity'],
-        common_version=protocol.find_common_prompt_version(previous), finding_version=2 if 'finding_index' in packet else 1,
+        common_version=protocol.find_common_prompt_version(previous),
+        finding_version=find_chain_finding_version(prior, capacity_plan),
         **paragraphs.select_prompt_parameters(role, packet, prior_prompt=previous, capacity_plan=capacity_plan))
 
 
@@ -3398,12 +3464,12 @@ def describe_turn_forecast(records, artifacts, assignment, *, request=None):
 
 def describe_admission_stop(records, artifacts, assignment, route, packet, selection):
     from .review_plan_steps import describe_step
-    from .review_protocol import canonical_prompt
     export = describe_step(records, artifacts, assignment, 4)
     step = export['then'][0]
     export['then'] = [dict(step, check=True), step]
     route_step = describe_step(records, artifacts, assignment, 7)
-    prompt = canonical_prompt('native_math', version=7, finding_version=2)['text']
+    plan = capacity.read_chain_capacity_plan(artifacts, assignment)
+    prompt = _canonical_finding_prompt(version=7, finding_version=find_chain_finding_version(assignment, plan))['text']
     serving = capacity.find_serving_routes(records, 'native_math', packet, artifacts=artifacts,
                                            assignment=assignment, prompt=prompt)
     refusal = selection['admissions'][0]
@@ -3475,9 +3541,9 @@ def plan_turn_recovery(records, artifacts, assignment, outcome):
     if 'output_refusal' in packet:
         prompt = _build_notice_capacity_prompt(assignment, packet, capacity_plan=plan)
     else:
-        prompt = review_protocol.canonical_prompt('native_math', reading_stage=reading.find_stage(packet),
+        prompt = _canonical_finding_prompt(reading_stage=reading.find_stage(packet),
             reading_protocol=reading.find_protocol(packet), capacity=read_binding(packet)['capacity'],
-            finding_version=2 if 'finding_index' in packet else 1,
+            finding_version=find_chain_finding_version(assignment, plan),
             **paragraphs.select_prompt_parameters('native_math', packet, capacity_plan=plan))
     candidate = dict(value, prompt=prompt, packet=overlay.put(serialize_record(packet), 'application/json'),
                      reading_chain=chain, capacity_plan=assignment['capacity_plan'], capacity_plan_kind=kind)
@@ -3639,9 +3705,9 @@ def _verify_turn_binding(records, artifacts, first, assignment, packet, native, 
                                         frozen['reading_final']['capacity']['answer_bound'] // 2)
     logical = dict(protocol=protocol.PROTOCOL, role=first['role'], reviewer_id=first['reviewer_id'],
                    dossier_id=first['dossier_id'], native=native)
-    from .native_review import find_finding_version
-    finding_version = find_finding_version(assignment)
-    if finding_version == 2:
+    finding_version = find_chain_finding_version(assignment, plan)
+    logical['finding_version'] = finding_version
+    if finding_version in (2, 3) and kind == 'final' and stage != 'combine':
         verify_packet_finding_index(records, artifacts, native, plan, inventory, route, packet)
     if 'page_plan_digest' in binding:
         from .openness_final_pages import verify_final_turn_binding
@@ -3696,7 +3762,7 @@ def _verify_required_coverage(artifacts, inventory, state, plan, selection, *,
     searches = _collect_completed_searches(artifacts, inventory, state, [])
     expected = {row['search_digest'] for row in inventory['search_delivery']['searches']}
     if 'unread' in state:
-        from .native_review import accepts_unread_ground, find_finding_version
+        from .native_review import accepts_unread_ground
         records = _read_unread_history(records, state['unread'])
         origin = records['review_assignment'][state['unread']['assignment_id']]
         before = json.loads(artifacts.read(origin['reading_chain']['state']))
@@ -3708,7 +3774,7 @@ def _verify_required_coverage(artifacts, inventory, state, plan, selection, *,
         _require_verification(rebuilt == stored and digest(rebuilt) == unread.get('digest')
             and reference == unread.get('artifact') == state['unread']['artifact']
             and finding.get('outcome') == 'unresolved'
-            and any(accepts_unread_ground(ground, find_finding_version(assignment)) and reference in ground.get('refs', [])
+            and any(accepts_unread_ground(ground, find_chain_finding_version(assignment, plan)) and reference in ground.get('refs', [])
                     for ground in finding.get('grounds', [])), COVERAGE_VERIFICATION_MESSAGE)
         recorded = records.get('problem_openness', {}).get(assignment['id']) if assignment is not None else None
         if recorded is not None:
@@ -3940,7 +4006,7 @@ def matches_turn_prompt(assignment, packet=None, *, capacity_plan=None):
                 or not paragraphs.matches_packet_paragraphs(envelope, assignment['role'],
                     dict(packet, subject=dict(kind='problem')), capacity_plan=capacity_plan)):
             return False
-    return kind in ('reading', 'final', 'page', 'closing', 'combine') and base == protocol.canonical_prompt('native_math',
+    return kind in ('reading', 'final', 'page', 'closing', 'combine') and base == _canonical_finding_prompt(
         reading_stage=kind, reading_protocol=reading.find_protocol(packet) if packet is not None else base['template_id'].rsplit('/', 1)[0],
         common_version=protocol.find_common_prompt_version(envelope),
         finding_version=base['parameters'].get('finding_version', 1))
@@ -4031,8 +4097,8 @@ def _render_math_context(route, native, inventory):
 
 
 def _validate_problem_final(packet, output, *, artifacts=None, assignment=None):
-    from .native_review import validate_finding, find_finding_version
-    validate_finding(packet, output, finding_version=find_finding_version(assignment), artifacts=artifacts,
+    from .native_review import validate_finding
+    validate_finding(packet, output, finding_version=find_chain_finding_version(assignment, artifacts=artifacts), artifacts=artifacts,
                              assignment=assignment)
 
 

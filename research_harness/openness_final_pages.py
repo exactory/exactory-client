@@ -299,6 +299,133 @@ def read_final_position(artifacts, reference, number, *, include_currency=False)
     return selected['number']
 
 
+
+def _finding_answer(packet, grounds, coverage, *, closing=None):
+    from .native_review import RESULT_FINDINGS
+    native = packet['native']
+    findings = {key: 'Page shape assessment.' if closing is None else closing[key] for key in RESULT_FINDINGS}
+    findings['openness'] = dict(outcome='unresolved' if closing is None else closing['outcome'],
+        reason='Page shape assessment.' if closing is None else closing['reason'], coverage=coverage, grounds=grounds)
+    return dict(schema_version=3, findings=findings,
+                **{key: native[key] for key in ('subject_digest', 'claim_digest', 'reviewer')})
+
+
+def validate_finding_page(packet, targets, output, *, artifacts, assignment):
+    """Validate the v3 page form with source artifacts at the scientific boundary.
+
+    Historical forms keep review_composition's released validator. The shared
+    composition lane can dispatch its v3 page boundary here without duplicating
+    the documentary or named-gap validators.
+    """
+    from .native_review import _require_finding, validate_finding
+    from .review_refusal import contract_check
+    from .operations import fields
+    forecast = packet['native']['scientific_context']['audit_forecast']
+    def require(condition, rule, path):
+        _require_finding(condition, rule, path, forecast)
+    with contract_check('openness.finding'):
+        fields(output, ('targets',), code='review_composition_conflict')
+        require(isinstance(output['targets'], list), 'page_targets', '/targets')
+        rows = output['targets']
+        require([row.get('formulation') if isinstance(row, dict) else None for row in rows] == list(targets)
+                and len(set(targets)) == len(targets), 'page_targets', '/targets')
+        minimum = packet['native']['scientific_context']['openness_minimum']
+        labels = dict(zip(('t%d' % n for n in range(1, 2 + len(minimum['neighbours']))),
+                          [minimum['statement']] + minimum['neighbours']))
+        for index, row in enumerate(rows):
+            path = '/targets/' + str(index)
+            fields(row, ('formulation', 'coverage', 'grounds', 'sentence'), code='review_composition_conflict')
+            require(isinstance(row['sentence'], str) and bool(row['sentence'].strip()), 'nonempty_text', path + '/sentence')
+            with contract_check('review.shape'):
+                composition._check_answer_size(len(row['sentence']), composition.SENTENCE_CHARACTERS,
+                                               path + '/sentence', 'text_characters')
+            require(isinstance(row['grounds'], list) and len(row['grounds']) <= composition.GROUND_ITEMS,
+                    'grounds_list', path + '/grounds')
+            composition._check_finding_ground_sizes(row['grounds'], path + '/grounds')
+            composition._check_serialized_size(row['coverage'], composition.COVERAGE_CHARACTERS,
+                path + '/coverage', 'coverage', code='openness_finding_invalid')
+            for number, ground in enumerate(row['grounds']):
+                if isinstance(ground, dict) and ground.get('kind') == 'reviewer_gap':
+                    require(ground.get('formulation') == labels.get(row['formulation']), 'gap_formulation',
+                            path + '/grounds/' + str(number) + '/formulation')
+            measured = composition._strip_ground_formulations(row)
+            with contract_check('review.shape'):
+                composition._check_serialized_size({key: value for key, value in measured.items()
+                    if key not in ('formulation', 'sentence')}, composition.PAGE_FIELDS_CHARACTERS, path, 'page_fields')
+                composition._check_serialized_size(measured, composition.PAGE_ROW_CHARACTERS, path, 'page_row')
+        neutral = copy.deepcopy(packet)
+        neutral['native']['scientific_context']['audit_forecast']['outcomes'] = dict(
+            supported_open='blocked', already_solved='blocked')
+        neutral['reading_final']['page'] = dict(targets=list(targets))
+        neutral['reading_final'].pop('unread', None)
+        places = [(index, number) for index, row in enumerate(rows) for number in range(len(row['grounds']))]
+        try:
+            validate_finding(neutral, _finding_answer(neutral, [g for row in rows for g in row['grounds']],
+                [row['coverage'] for row in rows]), finding_version=3, artifacts=artifacts, assignment=assignment)
+        except ResearchError as error:
+            details = dict(error.details) if isinstance(error.details, dict) else {}
+            path = details.get('path', '') if isinstance(details.get('path'), str) else ''
+            parts = path.split('/')
+            if parts[1:4] == ['findings', 'openness', 'grounds'] and len(parts) > 4 and parts[4].isdigit():
+                index = int(parts[4])
+                if index < len(places):
+                    row, ground = places[index]
+                    details['path'] = '/targets/%d/grounds/%d' % (row, ground) + '/'.join([''] + parts[5:])
+                    error.details = details
+            raise
+
+
+def validate_finding_closing(packet, output, *, artifacts, assignment):
+    """A closing turn cannot reverse an authenticated page's documentary refusal."""
+    from .native_review import RESULT_FINDINGS, _require_finding, validate_finding
+    from .operations import fields
+    from .review_refusal import contract_check
+    forecast = packet['native']['scientific_context']['audit_forecast']
+    with contract_check('review.shape'):
+        composition._check_serialized_size(output, composition.CLOSING_FIELDS_CHARACTERS, '', 'closing_total')
+    with contract_check('openness.finding'):
+        fields(output, RESULT_FINDINGS + ('outcome', 'reason', 'grounds'), ('coverage_format',),
+               code='review_composition_conflict')
+        if 'coverage_format' in output:
+            _require_finding(output['coverage_format'] == 'text', 'coverage_format', '/coverage_format', forecast)
+        rows = packet['reading_final']['closing']['rows']
+        documentary = any(isinstance(row, list) and len(row) > 1 and isinstance(row[1], list)
+                          and 'field_has_question' in row[1] for row in rows)
+        state_ref = (assignment or {}).get('reading_chain', {}).get('state')
+        if not documentary and artifacts is not None and state_ref:
+            state = json.loads(artifacts.read(state_ref))
+            documentary = any(isinstance(ground, dict) and ground.get('kind') == 'field_has_question'
+                              for page in list_page_outputs(state)
+                              for target in page['output']['targets']
+                              for ground in target['grounds'])
+        _require_finding(not documentary or output['outcome'] == 'unresolved', 'field_has_question', '/outcome', forecast)
+        neutral = copy.deepcopy(packet)
+        neutral['reading_final']['page'] = dict(targets=['t1'])
+        neutral['reading_final'].pop('unread', None)
+        neutral['native']['scientific_context']['audit_forecast']['outcomes'] = dict(
+            supported_open='blocked' if output['outcome'] == 'unresolved' else 'possible',
+            already_solved='blocked' if output['outcome'] == 'unresolved' else 'possible')
+        try:
+            validate_finding(neutral, _finding_answer(neutral, output['grounds'], ['Checked.'], closing=output),
+                             finding_version=3, artifacts=artifacts, assignment=assignment)
+        except ResearchError as error:
+            details = dict(error.details) if isinstance(error.details, dict) else {}
+            path = details.get('path', '') if isinstance(details.get('path'), str) else ''
+            if path.startswith('/findings/openness/'):
+                details['path'] = path[len('/findings/openness'):]
+                error.details = details
+            raise
+
+
+def require_retained_page_grounds(packet, output, page_outputs):
+    """Retain complete authenticated page grounds, including their source evidence."""
+    from .native_review import _require_finding
+    expected = [ground for page in page_outputs for row in page['output']['targets'] for ground in row['grounds']]
+    actual = output.get('findings', {}).get('openness', {}).get('grounds')
+    _require_finding(isinstance(actual, list) and digest(actual[:len(expected)]) == digest(expected), 'retained_page_grounds',
+        '/findings/openness/grounds', packet['native']['scientific_context']['audit_forecast'])
+
+
 def build_validation_envelope(artifacts, assignment, packet, targets=None):
     """Keep the complete native science context and explicitly select the v7 finding contract.
 
@@ -318,8 +445,9 @@ def build_validation_envelope(artifacts, assignment, packet, targets=None):
             index = select_finding_index(index, [labels[handle] for handle in page['targets']])
         envelope['finding_index'] = index
         state = json.loads(artifacts.read(assignment['reading_chain']['state']))
-        binding['entries'] = [copy.deepcopy(row) for row in state['entries']
-                              if row['status'] in ('verified', 'delivered')]
+        if v7.find_chain_finding_version(assignment, artifacts=artifacts) != 3 or targets is not None or 'closing' not in binding:
+            binding['entries'] = [copy.deepcopy(row) for row in state['entries']
+                                  if row['status'] in ('verified', 'delivered')]
     envelope['reading_final'] = binding
     return envelope
 
@@ -342,6 +470,9 @@ def build_final_packet(records, artifacts, route, logical, chain, number, invent
         artifact=artifacts.put(serialize_record(plan), 'application/json')), reading_chain=dict(
         inventory=artifacts.put(serialize_record(inventory), 'application/json'),
         state=artifacts.put(serialize_record(state), 'application/json')))
+    finding_version = logical['finding_version'] if 'finding_version' in logical else v7.find_chain_finding_version({}, plan)
+    if finding_version == 3:
+        rule_packet['reading_final']['finding_version'] = 3
     rule_packet['handle_table'] = v7.build_handle_packet(full, artifacts, handle_assignment)['handle_table']
     rule = composition.find_rule('native_math', rule_packet)
     rows = composition.build_decision_rows(rule, rule_packet, list_page_outputs(state),
@@ -443,6 +574,8 @@ def build_final_packet(records, artifacts, route, logical, chain, number, invent
                         break
                     material = candidate
                 binding['fill'] = material['fill']
+        if finding_version == 3:
+            binding['finding_version'] = 3
         full['reading_final'] = binding
         full['evidence'] = []
         packet = full
@@ -536,13 +669,18 @@ def read_composite_currency(records, artifacts, assignment):
 
 
 def validate_composite_output(records, artifacts, assignment, packet, output):
-    from .openness_reading_v7 import describe_protocol
+    from .openness_reading_v7 import describe_protocol, find_chain_finding_version
     from .review_refusal import refuse_unreadable_answer
     try:
         with refuse_unreadable_answer():
+            if find_chain_finding_version(assignment, artifacts=artifacts) == 3:
+                state = json.loads(artifacts.read(assignment['reading_chain']['state']))
+                require_retained_page_grounds(packet, output, list_page_outputs(state))
             describe_protocol(packet=packet)['validate_final'](packet, output, artifacts=artifacts, assignment=assignment)
     except ResearchError as error:
-        error.details['composed_finding'] = True
+        details = dict(error.details) if isinstance(error.details, dict) else {}
+        details['composed_finding'] = True
+        error.details = details
         raise
 
 
@@ -605,7 +743,7 @@ def describe_composed_refusal(records, artifacts, attempt, check, path):
 
 def verify_final_page_plans(records, artifacts, assignment, native, inventory, plan, route):
     """Replay each immutable plan with the state and observations that preceded it."""
-    from . import openness_reading as reading
+    from . import openness_reading as reading, openness_reading_v7 as reading_v7
     chain = sorted((member for member in records['review_assignment'].values()
         if member.get('reading_chain', {}).get('first_assignment_id') == assignment['reading_chain']['first_assignment_id']
         and member['recorded_revision'] <= assignment['recorded_revision']), key=lambda row: row['recorded_revision'])
@@ -636,7 +774,8 @@ def verify_final_page_plans(records, artifacts, assignment, native, inventory, p
         limits = capacity.derive_turn_task_limits(historical, artifacts, prior, kind='final')
         room = measure_page_room(historical, artifacts, prior, plan, limits)
         logical = dict(protocol=json.loads(artifacts.read(member['packet']))['protocol'], role=member['role'],
-            dossier_id=member['dossier_id'], reviewer_id=member['reviewer_id'], native=native)
+            dossier_id=member['dossier_id'], reviewer_id=member['reviewer_id'], native=native,
+            finding_version=reading_v7.find_chain_finding_version(member, plan))
         inputs, _, _ = build_final_inputs(artifacts, route, logical, chain[0]['id'], member['reading_chain']['turn'],
                                           inventory, state, plan, limits, room)
         if 'cause' in value:

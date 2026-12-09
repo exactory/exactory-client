@@ -525,7 +525,7 @@ def read_paged_position(artifacts, assignment):
     """Read the final position of a stored session or parts turn from its frozen page plan."""
     from .evaluation import Evaluation
     from .openness_final_pages import read_final_position
-    from .review_session_v4 import read_session_binding
+    from .review_session_dispatch import read_session_binding
 
     reference = assignment.get('session_chain', {}).get('final_page_plan')
     if reference is not None:
@@ -790,7 +790,7 @@ def has_smaller_task(artifacts, previous, assignment):
             return after['answer_bound'] < before['answer_bound']
         return after['material_allowance'] < before['material_allowance']
     if assignment.get('session_chain'):
-        from .review_session_v4 import read_session_binding
+        from .review_session_dispatch import read_session_binding
         before, after = read_session_binding(old), read_session_binding(new)
         if 'page' in after and len(after['page']['targets']) < len(before.get('page', {}).get('targets', [])):
             return True

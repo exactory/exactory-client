@@ -634,7 +634,7 @@ def build_series_inventory(route, packet, adapter, *, records=None, artifacts=No
     base_frame = legacy.build_frame(packet, units)
     base_frame.pop(CAPACITY_NOTICE_KEY, None)
     base_frame.pop('output_refusal', None)
-    bounded_fields = bounded_fields or field_classes.describe_role_frame(route, packet['role'], base_frame, ['read'])['read']
+    bounded_fields = bounded_fields or legacy.describe_scientific_frame(route, packet['role'], base_frame, ['read'])['read']
     classified = field_classes.classify_packet(route, packet['role'], base_frame, bounded_fields=bounded_fields)
     paths = {'f-' + digest(list(row['path'])): row['path'] for row in classified['fields']}
     identities = {unit['digest'] for unit in units}
@@ -786,7 +786,7 @@ def measure_turn_prompts(role, base_parameters, adapter, *, repair_binding=None,
 
 def _describe_series_frames(route, role, frame_source, profile, moved=(), *, prompt_characters=None,
                             target_characters=0):
-    frames = field_classes.describe_role_frame(route, role, frame_source, legacy.KINDS, unit_fields=moved)
+    frames = legacy.describe_scientific_frame(route, role, frame_source, legacy.KINDS, unit_fields=moved)
     selected = capacity.select_task_limits(route, profile, 'read')
     group_bound = min(CARD_CHARACTERS, selected['answer_bound']) // capacity.CARD_ENTRY_CHARACTERS
     identity = {name: frame_source[name] for name in
@@ -851,7 +851,7 @@ def admit_packet(records, artifacts, route, packet, adapter, *, prompt_character
         if not additions:
             break
         moved.update(additions)
-        bounded = field_classes.describe_role_frame(route, packet['role'], inventory['frame_source'],
+        bounded = legacy.describe_scientific_frame(route, packet['role'], inventory['frame_source'],
                                                     ['read'], unit_fields=moved)['read']
         inventory = build_series_inventory(route, packet, adapter, records=records, artifacts=artifacts,
                                            bounded_fields=bounded)
@@ -1445,6 +1445,8 @@ def prepare_packet(records, artifacts, value, route, packet, prompt, history, *,
         base_parameters = dict(orchestration=parameters.get('orchestration'),
             repair=bool(parameters.get('context_repair')), excerpts='reviewer_excerpts' in parameters,
             common_version=find_common_prompt_version(prompt))
+        base_parameters.update({key: parameters[key] for key in ('problem_contract', 'first_question_contract')
+                                if key in parameters})
     notice = options.get('refusal_notice')
     if notice is None:
         notice = packet.get('output_refusal')

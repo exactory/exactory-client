@@ -183,8 +183,8 @@ class Stage3EvidenceTests(unittest.TestCase):
     @record_reachable_errors('plan_next')
     def test_g1_r39_filled_final_replaces_at_same_level_and_records(self):
         identifiers = [
-            'test_openness_reading_v7_refusal.FullGrantFinalRefusalTests.test_t1_short_refused_full_final_replaces_with_whole_notice_and_records',
-            'test_openness_reading_v7_refusal.FullGrantFinalRefusalTests.test_t1_large_refused_full_final_replaces_with_bounded_notice_and_records',
+            'test_openness_reading_v7_refusal_grants.FullGrantFinalRefusalTests.test_t1_short_refused_full_final_replaces_with_whole_notice_and_records',
+            'test_openness_reading_v7_refusal_grants.FullGrantFinalRefusalTests.test_t1_large_refused_full_final_replaces_with_bounded_notice_and_records',
         ]
         self.assertEqual(require_evidence_tests(identifiers), {})
 
@@ -206,7 +206,7 @@ class Stage3EvidenceTests(unittest.TestCase):
             ('reading-chain-ended-by-provider-refusal',
              {'test_d2_outcomes', 'test_openness_carried', 'test_openness_unread_final', 'test_continuity_guard_stage3'}),
             ('new-reading-chain-reads-unchanged-units',
-             {'test_openness_carried', 'test_openness_carried_integration', 'test_continuity_selection'}),
+             {'test_openness_carried', 'test_openness_carried_selection', 'test_continuity_selection'}),
         ):
             with self.subTest(incident=name):
                 row = entries[name]

@@ -328,7 +328,7 @@ def prepare_replacement(records, artifacts, value, revision, *, check_context=Fa
     require_correctable_refusal(records, artifacts, completed[-1])
     position_binding = notices.PAGED_POSITION_BINDING if identify_paged_chain(prior) is not None else None
     if prior.get('session_chain'):
-        from .review_session_v4 import prepare_refusal_assignment
+        from .review_session_dispatch import prepare_refusal_assignment
         return prepare_refusal_assignment(records, artifacts, value, revision, prior, packet, refused_ids, diagnoses,
                                           position_binding=position_binding)
     protocols, recorded = review_parts.select_series_protocols(records, artifacts, value, head=prior)
@@ -510,8 +510,11 @@ def validate_replacement_origin(records, artifacts, assignment, packet=None):
         from . import review_prompt_paragraphs as paragraphs
         require(assignment.get('slot_id', protocol.context_repair.slot_id(records, assignment))
                 == protocol.context_repair.slot_id(records, prior))
-        require((paragraphs.GAP_BASIS_VERSION in assignment['prompt']['parameters'].get(paragraphs.PARAMETER, []))
-                == (paragraphs.GAP_BASIS_VERSION in prior['prompt']['parameters'].get(paragraphs.PARAMETER, [])))
+        if 'reading_combine' not in packet:
+            require((paragraphs.GAP_BASIS_VERSION in assignment['prompt']['parameters'].get(paragraphs.PARAMETER, []))
+                    == (paragraphs.GAP_BASIS_VERSION in prior['prompt']['parameters'].get(paragraphs.PARAMETER, [])))
+        else:
+            require(paragraphs.GAP_BASIS_VERSION not in assignment['prompt']['parameters'].get(paragraphs.PARAMETER, []))
         if ('guidance' in notice or (certificates[-1].get('check') == 'openness.finding'
                 and certificates[-1].get('details', {}).get('rule') == 'gap_basis')):
             require(notice.get('guidance') == notices.build_gap_guidance(records, artifacts, certificates[-1]))

@@ -235,7 +235,7 @@ def _build_assignment_payload(records, assignment, *, replace=False):
     maximum = (openness_reading.RESERVED_IDENTIFIER_CHARACTERS if assignment['prompt']['template_id'].startswith(
         tuple(protocol + '/' for protocol in (openness_reading.PROTOCOL_V6,) + openness_reading.BOUNDED_CHAIN_PROTOCOLS)) else None)
     if assignment.get('session_chain'):
-        from .review_session_v4 import ASSIGNMENT_ID_CHARACTERS
+        from .review_session_dispatch import ASSIGNMENT_ID_CHARACTERS
         maximum = ASSIGNMENT_ID_CHARACTERS
     payload.update(id=_find_unused_id(records, lineage[0]['id'] + '-t' + str(len(lineage) + 1), maximum=maximum),
                    context=context)
@@ -800,6 +800,8 @@ def _plan_session_refresh(records, artifacts, assignment):
                                  renewal=dict(admitted=True, **found), message=REFRESH_ROUTE_MSG))
     payload = _build_assignment_payload(records, assignment)
     payload['context'] = {'session_refresh': {'assignment_id': assignment['id']}}
+    if assignment.get('prompt', {}).get('parameters', {}).get('source_rules') == 'exactory-independent-review-sources-v5' and assignment['role'] == 'result':
+        payload['context']['session_refresh']['protocol'] = 'result-review-refresh-v1'
     if found['route_id'] is None:
         return dict(plan_retired_route(assignment), payload=payload)
     payload['route_id'] = found['route_id']
@@ -934,7 +936,7 @@ def _plan_head(records, artifacts, assignment):
             result = copy.deepcopy(plan_after_failure(records, artifacts, assignment['id'], check_recovered_call=False))
         except ResearchError as error:
             # The replacement of a failed v4 turn is built under the same pinned plan as its successor.
-            from .review_session_v4 import PINNED_CAPACITY_CODES
+            from .review_session_dispatch import PINNED_CAPACITY_CODES
             if not assignment.get('session_chain') or error.code not in PINNED_CAPACITY_CODES:
                 raise
             return _plan_session_capacity_stop(records, assignment, error)
@@ -1068,7 +1070,7 @@ def _plan_head(records, artifacts, assignment):
             return outdated
         payload = _build_assignment_payload(records, assignment)
         if assignment.get('session_chain'):
-            from .review_session_v4 import PINNED_CAPACITY_CODES, require_writable_session_continuation
+            from .review_session_dispatch import PINNED_CAPACITY_CODES, require_writable_session_continuation
             try:
                 require_writable_session_continuation(records, artifacts, assignment, payload)
             except ResearchError as error:

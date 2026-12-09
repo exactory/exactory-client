@@ -786,7 +786,7 @@ class LegacyUnreadTests(UnreadFinalSupport):
 
 class UnreadCompatibilityTests(unittest.TestCase):
     def test_no_unread_v7_final_and_prompt_keep_the_frozen_bytes(self):
-        from test_openness_reading_v7_refusal import NoticeRoomTests
+        from test_openness_reading_v7_refusal_grants import NoticeRoomTests
         fixture = NoticeRoomTests()
         fixture.test_t7_no_notice_packets_change_only_plan_digest_and_keep_prompt_hashes()
         self.assertEqual(reading.NEW_PROBLEM_CHAIN_PROTOCOLS, (reading.PROTOCOL_V7, reading.PROTOCOL_V6))
@@ -949,7 +949,7 @@ class UnreadFrameTests(unittest.TestCase):
 
     def check_unread_wire_case(self, fixture, logical, identifier, inventory, state, plan, limits):
         from research_harness import review_route_capacity as capacity, review_prompt_paragraphs as paragraphs
-        from test_openness_reading_v7_refusal import NoticeRoomTests
+        from test_openness_reading_v7_refusal_grants import NoticeRoomTests
         state = dict(state, unread=self.build_unread_value(fixture.artifacts))
         page_request = dict(id='unread-page', kind='list_page', list='unread', after=None)
         bound = plan['task']['final']['request_bound']['text_characters']
@@ -991,7 +991,7 @@ class UnreadFrameTests(unittest.TestCase):
             self.assertLessEqual(capacity.measure_request(fixture.route, request)['text_characters'], bound)
 
     def test_u_t3_every_admitted_count_and_label_set_keeps_unread_and_notice_within_the_bound(self):
-        from test_openness_reading_v7_refusal import NoticeRoomTests
+        from test_openness_reading_v7_refusal_grants import NoticeRoomTests
         NoticeRoomTests().run_final_wire_matrix(unread=True)
 
     def test_u_t4_largest_unread_core_with_key_and_paragraph_fits_the_frame(self):

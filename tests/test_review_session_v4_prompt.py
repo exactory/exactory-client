@@ -111,27 +111,29 @@ class SessionRolePromptTests(unittest.TestCase):
         assignment = records['review_assignment'][current['id']]
         packet = self.read_packet(assignment)
         logical = protocol._read_json(artifacts, assignment['session_chain']['logical'])
+        plan = capacity.read_chain_capacity_plan(artifacts, assignment)
         self.assertIn(paragraphs.PLACE_REVIEW_KEY, logical)
-        self.assertIn(paragraphs.SLATE_PLACES_PROTOCOL, assignment['prompt']['parameters'][paragraphs.PARAMETER])
-        self.assertIn(protocol._PROBLEM_PROMPTS['slate'], assignment['prompt']['text'])
-        self.assertTrue(session.matches_turn_prompt(assignment, packet, logical))
+        self.assertIn(paragraphs.SLATE_PLACES_PROTOCOL_V3, assignment['prompt']['parameters'][paragraphs.PARAMETER])
+        self.assertIn(protocol._PROBLEM_PROMPTS_V6['slate'], assignment['prompt']['text'])
+        self.assertTrue(session.matches_turn_prompt(assignment, packet, logical, capacity_plan=plan))
         self.assertTrue(session.authenticate_session_binding(records, artifacts, assignment, packet))
-        selected = paragraphs.select_prompt_parameters('slate', logical)
+        selected = paragraphs.select_prompt_parameters('slate', logical, session_rules=session.PROTOCOL, capacity_plan=plan)
         forming = next(paragraph for paragraph in paragraphs.PARAGRAPHS if paragraph.name == 'slate-forming')
-        for versions in ([version for version in selected[paragraphs.PARAMETER] if version != paragraphs.SLATE_PLACES_PROTOCOL],
+        for versions in ([version for version in selected[paragraphs.PARAMETER] if version != paragraphs.SLATE_PLACES_PROTOCOL_V3],
                          [forming.versions[0][0]] + selected[paragraphs.PARAMETER]):
             # A self-consistent prompt with another paragraph choice rebuilds from its own record, and the
             # authentication of the turn refuses it against the logical packet of the chain.
             forged = dict(assignment, prompt=session.build_turn_prompt('slate', 'request',
                 assignment['prompt']['parameters']['capacity'], orchestration='problem_creation',
-                paragraphs=dict(selected, **{paragraphs.PARAMETER: versions})))
+                paragraphs=dict(selected, **{paragraphs.PARAMETER: versions}),
+                problem_contract=logical['problem_contract'], first_question_contract=logical['first_question_contract']))
             self.assertTrue(session.matches_turn_prompt(forged, packet))
-            self.assertFalse(session.matches_turn_prompt(forged, packet, logical))
+            self.assertFalse(session.matches_turn_prompt(forged, packet, logical, capacity_plan=plan))
             with self.assertRaises(ResearchError) as caught:
                 session._authenticate_session_binding(records, artifacts, forged, packet)
             self.assertEqual(caught.exception.code, 'review_invocation_unverified')
         altered = copy.deepcopy(assignment)
-        altered['prompt']['text'] = altered['prompt']['text'].replace(protocol._PROBLEM_PROMPTS['slate'], '')
+        altered['prompt']['text'] = altered['prompt']['text'].replace(protocol._PROBLEM_PROMPTS_V6['slate'], '')
         self.assertFalse(session.matches_turn_prompt(altered, packet))
 
     def test_v3_largest_base_keeps_request_and_final_within_their_bounds_at_effort_max(self):
@@ -143,8 +145,10 @@ class SessionRolePromptTests(unittest.TestCase):
         self.add_sources([200000])
         records, artifacts = self.case.read_records(), self.case.artifacts
         logical = protocol.build_packet(records, artifacts, None, 'result', 'first')
-        every = {paragraphs.PARAMETER: [paragraph.versions[-1][0] for paragraph in paragraphs.PARAGRAPHS[1:]
-                                        if 'result' in paragraph.roles and paragraph.name not in paragraphs.SHARED_PARAGRAPH_NAMES
+        every = {paragraphs.PARAMETER: [paragraph.versions[-1][0] for paragraph in paragraphs.PARAGRAPHS[1:] + tuple(
+                                        row for row in paragraphs.list_prompt_paragraphs() if row.name == 'first-question')
+                                        if 'result' in paragraph.roles and (paragraph.name not in paragraphs.SHARED_PARAGRAPH_NAMES
+                                            or paragraph.name == 'first-question')
                                         and paragraph.name != 'capacity-notice'],
                  paragraphs.CARRY_PARAMETER: dict(protocol=paragraphs.CARRY_PROTOCOL, import_set_digest='0' * 64)}
         route = build_route('claude_cli_v1', 'claude-opus-5-5', 'max', 128000)
@@ -152,6 +156,12 @@ class SessionRolePromptTests(unittest.TestCase):
             base = session.measure_base_prompt('result', logical)
             admission = session.check_v4_admission(records, artifacts, route, 'result', logical)
         self.assertGreater(base, 45000)
+        self.assertEqual(admission['state'], 'stop')
+        self.assertEqual(admission['reason'], 'below_floor')
+        # The actual v6 selection fits; the artificial combination of every paragraph exceeds this route.
+        every = paragraphs.select_prompt_parameters('result', logical, session_rules=session.PROTOCOL)
+        base = session.measure_base_prompt('result', logical)
+        admission = session.check_v4_admission(records, artifacts, route, 'result', logical)
         self.assertEqual(admission['state'], 'record', admission.get('details'))
         plan = admission['capacity_plan']
         for content in admission['bodies'].values():
@@ -171,14 +181,16 @@ class SessionRolePromptTests(unittest.TestCase):
             if kind == 'request':
                 self.assertTrue(packet['evidence'])
             prompt = session.build_turn_prompt('result', kind, session.read_session_binding(packet)['capacity'],
-                                               orchestration='problem_creation', paragraphs=every)
+                                               orchestration='problem_creation', paragraphs=every,
+                                               problem_contract=logical['problem_contract'], first_question_contract=logical['first_question_contract'])
             request = transport.request_body(route, prompt['text'], packet, [], order=())
             self.assertLessEqual(capacity.measure_request(route, request)['text_characters'],
                                  limits['request_bound']['text_characters'], kind)
         # The page, closing and combine turns differ from the final by fixed turn texts inside the envelope, which also
         # holds the binding, the delivery descriptors and the bounded source rows.
         for kind in KINDS:
-            text = session.build_turn_prompt('result', kind, {}, orchestration='problem_creation', paragraphs=every)['text']
+            text = session.build_turn_prompt('result', kind, {}, orchestration='problem_creation', paragraphs=every,
+                                               problem_contract=logical['problem_contract'], first_question_contract=logical['first_question_contract'])['text']
             self.assertLessEqual(len(text) - base, session.FRAME_ENVELOPE_CHARACTERS // 2, kind)
 
     def test_v3_route_admitted_without_the_base_is_below_the_floor_with_it(self):

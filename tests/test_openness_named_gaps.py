@@ -266,7 +266,8 @@ class NamedGapRecordingTests(unittest.TestCase):
 
     def assert_real_index(self, case, packet, assignment):
         self.assertTrue(native_review.uses_finding_contract(assignment))
-        self.assertEqual(assignment['prompt']['parameters']['finding_version'], 2)
+        expected_version = 3 if case.request_form in ('v7', 'page') else 2
+        self.assertEqual(assignment['prompt']['parameters']['finding_version'], expected_version)
         if openness_reading.find_stage(packet) in ('page', 'closing'):
             self.assertTrue(openness_reading_v7.matches_turn_prompt(assignment, packet))
         index = packet['finding_index']

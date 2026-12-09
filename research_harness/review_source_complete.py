@@ -158,7 +158,8 @@ def requests_for_lineage(records, artifacts, prior, output, *, graph=None):
                 requests[row['id']] = row
     from .review_excerpts import KEY
     packet = _json(artifacts, prior['packet'])
-    for row in bar_sources.requests(output, passages=KEY in packet, source_rules=packet.get('source_rules')):
+    for row in bar_sources.requests(output, passages=KEY in packet, source_rules=packet.get('source_rules'),
+                                    allow_null_value=bar_sources.allows_null_request_value(packet)):
         if row.get('kind') == 'source' and row.get('depth') == 'fulltext':
             _require(row['id'] not in requests or requests[row['id']] == row, 'Source request identifiers cannot change meaning')
             requests[row['id']] = row

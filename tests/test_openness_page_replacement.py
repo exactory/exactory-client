@@ -264,7 +264,8 @@ class PageReplacementTests(FinalPagesSupport):
         self.assertEqual(reading.find_stage(packet), 'combine')
         self.assertEqual(packet['output_refusal'], notice)
         self.assertEqual(assignment['prompt']['parameters'][paragraphs.PARAMETER],
-                         [paragraphs.REFUSAL_PARAGRAPH_VERSIONS['whole']])
+                         ['exactory-problem-first-question-v1', paragraphs.NORMALIZED_QUOTES_CONTRACT,
+                          paragraphs.REFUSAL_PARAGRAPH_VERSIONS_V2['whole']])
         self.assertEqual(protocol.find_common_prompt_version(assignment['prompt']), 3)
         self.assertTrue(protocol._prompt_matches(assignment, packet))
         self.assertEqual(assignment['prompt'], proposed)

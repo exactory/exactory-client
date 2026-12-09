@@ -47,6 +47,7 @@ def build_packet(role='result', *, accounts=False, replacement=False, forming=Fa
 def render_packet(packet, **options):
     return protocol.canonical_prompt(packet['role'], orchestration='problem_creation',
         source_rules=packet.get('source_rules'),
+        **{key: packet[key] for key in ('problem_contract', 'first_question_contract') if key in packet},
         **paragraphs.select_prompt_parameters(packet['role'], packet), **options)
 
 
@@ -56,7 +57,7 @@ def select_texts(prompt, *, include_capacity=True):
     if 'problem_objection_carry' in parameters:
         versions = ['exactory-problem-objection-carry-v1'] + versions
     return [text.format(**parameters['capacity']) if paragraph.name == 'capacity-notice' else text
-            for paragraph in paragraphs.PARAGRAPHS if include_capacity or paragraph.name != 'capacity-notice'
+            for paragraph in paragraphs.list_prompt_paragraphs() if include_capacity or paragraph.name != 'capacity-notice'
             for version, text in paragraph.versions if version in versions]
 
 
@@ -259,6 +260,23 @@ class OptionalParagraphTests(unittest.TestCase):
             'exactory-openness-gap-basis-notice-v1': '8127407bdff89557c9f1247f781c6c1286b5271cc7a7c2f4578658a864dbc8d5',
             'exactory-review-output-refusal-whole-v2': 'cb490f39cf8c1de00ec11fb39279cf133332d84c2d09a9e12c16e4c13dec95f0',
             'exactory-review-output-refusal-bounded-v2': 'e52a56ac986c67a48a9f4038435690be200c9b7657a1e8f4029976c70f6c793a',
+        })
+        expected.update({
+            'exactory-result-search-delivery-v1': '3558fd8e77c00fb365cd8dd54120cf5c006f15b79908568139fd750302c371bd',
+            'exactory-result-request-phases-v1': 'e030f7bf2cc71a51cba3c2c31a822ba9f317b41e087c2d4a514eaec80bfbc197',
+            'exactory-result-objection-turn-v1': 'fa55c108b3ab0d4fb174d384025413456f5b1d5fe9def64bda825f1e76f888e7',
+            'exactory-result-interim-findings-v1': '483484681de79f5b5bb022fd0622f2179e90f8b1f408ffa10d1a89209b7876fd',
+            'exactory-result-refresh-carry-v1': '180823cbde2866070fab43dd9c18f062ad25bb734d2f856261fd3706b1e21750',
+            'exactory-session-passage-completion-v5': 'e4c742ec9b6200f7cf93c3b063d6eef2647f80844267f56ccb032585ea3bd1bc',
+            'exactory-bar-source-need-v1': '0d7c680915fd74775c3a1c3290aeff6605d18ac3180bc84541c5b5dec04b8d5d',
+            'exactory-bar-delivery-limits-v1': '3d6039814cb5812132d517f159c35b0844e42b23395142104f551a77a00a959d',
+            'exactory-bar-source-completion-v1': '8eea1e54ae4dd93f51e6bde678609fb71009638d98e8073a5c248d392029e4da',
+            'exactory-result-bar-delivery-limits-v1': '100de72a6892726d95995341ff4c66e78f87f14e552e4c5ad957294f15a85eec',
+            'exactory-problem-changes-if-resolved-v2': '9600097883f705da8ec64a039b999b2c98e57f08eb3d825f1b7fc0aaeded0f97',
+            'exactory-problem-slate-places-v3': '1bd0037cfbef5c2137e43003bec275d681faa698857a3e96a7997a69956052b4',
+            'exactory-problem-slate-places-v4': '0ee70a8bc3dd85dbbc59adaed1ac1228def79b556341ef0a3e09b2afb176cb77',
+            'exactory-problem-slate-delivery-v2': 'ddc06c743e36fa4165f97cf904a29ca49e9dbfee7ce95bc8cadfa3d499c45c78',
+            'exactory-problem-first-question-v1': 'b5b3d4636c6282347f4a40a05a673cd00aba73fa32ffc0d1deea2d2df8c61100',
         })
         actual = {version: hashlib.sha256(text.encode()).hexdigest()
                   for paragraph in paragraphs.list_prompt_paragraphs()[1:] for version, text in paragraph.versions}
@@ -625,7 +643,7 @@ class ParagraphPathTests(ResultPartsCase):
         assignment = self.assign('parts-with-accounts')
         # The scientific paragraphs persist; capacity belongs to the current turn.
         expected = select_texts(render_packet(self.packet(assignment)), include_capacity=False)
-        self.assertEqual(len(expected), 2)
+        self.assertEqual(len(expected), 4)
         turns = 0
         while self.packet(assignment).get('review_parts', {}).get('kind',
                 self.packet(assignment).get('problem_evidence_parts', {}).get('stage')) != 'final':
@@ -641,7 +659,8 @@ class ParagraphPathTests(ResultPartsCase):
     def test_stage_b_bar_has_no_areas_paragraph(self):
         packet = protocol.build_packet(self.case.read_records(), self.case.artifacts, None, 'bar', 'third')
         self.assertNotIn('problem_area', self.case.read_records())
-        self.assertEqual(paragraphs.select_prompt_parameters('bar', packet), {})
+        self.assertEqual(paragraphs.select_prompt_parameters('bar', packet),
+                         {paragraphs.PARAMETER: [paragraphs.FIRST_QUESTION_PROTOCOL]})
 
     def test_adjudication_assignment_delivers_the_same_registered_text_with_its_anchor(self):
         from codex_route_fixtures import invoke_codex
@@ -665,8 +684,16 @@ class ParagraphPathTests(ResultPartsCase):
             self.assertTrue(protocol._prompt_matches(assignment, packet=packet))
             self.assertTrue(protocol._matches_current_problem_adjudicator_prompt(assignment['prompt']))
             texts = select_texts(assignment['prompt'])
-            self.assertEqual(len(texts), 1)
-            self.assertTrue(packet['rubric_definition']['definition'].endswith(texts[0]))
+            name = 'replacement' if item == 'A7' else 'accounts'
+            anchor_text = next(text for paragraph in paragraphs.PARAGRAPHS if paragraph.name == name
+                               for _, text in paragraph.versions)
+            expected = [anchor_text]
+            if item in ('A3', 'calibration', 'significance'):
+                expected.append(paragraphs.CHANGES_IF_RESOLVED_PROMPT_V2)
+            expected.append(paragraphs.FIRST_QUESTION_PROMPT_V1)
+            self.assertEqual(texts, expected)
+            self.assertTrue(packet['rubric_definition']['definition'].endswith(''.join(expected)))
+
 
 
 class CurrentParagraphPathTests(ParagraphPathTests):
@@ -740,7 +767,7 @@ class StagedParagraphPathTests(ResultPartsCase):
         records = self.case.read_records()
         epoch = records['review_epoch'][controller['staged_review']['epoch_id']]
         expected = select_texts(render_packet(epoch['manifest']['frame']))
-        self.assertEqual(len(expected), 2)
+        self.assertEqual(len(expected), 4)
         self.assertEqual(select_texts(controller['prompt']), expected)
         task_id = controller['staged_review']['task_ids'][0]
         child = self.case.assign('result', 'first', identifier='child-with-accounts',

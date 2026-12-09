@@ -10,11 +10,11 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3_pages.PagedSeriesTests.test_a5_q7_two_hundred_material_objections_record_a_composite",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_a14_page_at_output_limit_splits_then_records",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_currency_source_request_keeps_page_one_and_optional_source_unrequested",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_currency_late_required_unit_reads_then_repeats_completed_page",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_verify_refuses_changed_plan_foreign_target_and_changed_output"
+        "test_review_parts_v3_pages_incident.PagedSeriesTests.test_a5_q7_two_hundred_material_objections_record_a_composite",
+        "test_review_parts_v3_pages_journeys_2.PagedSeriesTests.test_a14_page_at_output_limit_splits_then_records",
+        "test_review_parts_v3_pages_journeys_3.PagedSeriesTests.test_currency_source_request_keeps_page_one_and_optional_source_unrequested",
+        "test_review_parts_v3_pages_journeys_4.PagedSeriesTests.test_currency_late_required_unit_reads_then_repeats_completed_page",
+        "test_review_parts_v3_pages_journeys_4.PagedSeriesTests.test_verify_refuses_changed_plan_foreign_target_and_changed_output"
       ]
     },
     {
@@ -26,10 +26,10 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_openness_final_pages.IncidentFinalPagesTests.test_t4_fifty_seven_carried_turns_reach_a_recorded_paged_finding",
-        "test_openness_final_pages.FinalPagesCommandTests.test_a5_q7_nine_targets_record_one_authenticated_composite",
-        "test_openness_final_pages.CondensingCommandTests.test_stored_request_plan_condenses_at_measured_ratio_and_ignores_new_priors",
-        "test_openness_final_pages.FinalPagesCommandTests.test_verify_refuses_changed_plan_target_output_missing_page_and_currency",
+        "test_openness_final_pages_incident.IncidentFinalPagesTests.test_t4_fifty_seven_carried_turns_reach_a_recorded_paged_finding",
+        "test_openness_final_pages_commands.FinalPagesCommandTests.test_a5_q7_nine_targets_record_one_authenticated_composite",
+        "test_openness_final_pages_commands.CondensingCommandTests.test_stored_request_plan_condenses_at_measured_ratio_and_ignores_new_priors",
+        "test_openness_final_pages_commands.FinalPagesCommandTests.test_verify_refuses_changed_plan_target_output_missing_page_and_currency",
         "test_property_drivers_b_v7.PendingV7Allowance.test_v7_pages_allowances",
         "test_property_drivers_b_v7.V7ClosingTests.test_refused_recording_after_a_closing_answer_gives_an_export_handoff",
         "test_property_drivers_b_v7.V7UnreadRecoveryTests.test_prompt_only_unread_finding_records_after_refused_page_and_two_combinations",
@@ -298,7 +298,7 @@
         "test_native_writers.ReportAndHookNativeWritersTests.test_authorship_hooks_harden_true_legacy_records_without_changing_bytes",
         "test_native_writers.ReportAndHookNativeWritersTests.test_autopilot_hooks_count_pause_resume_and_reset_readonly_legacy_counters",
         "test_hook_runtime_lifetime.HookRuntimeLifetimeTests.test_bundled_authorship_and_autopilot_hooks_publish_readonly",
-        "test_draft.TestDeposit.test_the_readonly_record_the_hook_writes_is_the_record_deposit_reads"
+        "test_draft_managed_2.TestDeposit.test_the_readonly_record_the_hook_writes_is_the_record_deposit_reads"
       ]
     },
     {
@@ -954,8 +954,8 @@
       "expected": "Publication currency follows the correct pinned bundle through revision; valid revised manuscripts reach their own review and deposit instead of research_bundle_stale.",
       "test_kind": "same_path",
       "tests": [
-        "test_draft.TestDeposit.test_an_abstract_with_crlf_line_endings_describes_the_record_as_the_pinned_bytes_do",
-        "test_draft.TestDeposit.test_a_tarball_keeps_its_archive_suffix_in_the_supplementary_name"
+        "test_draft_managed_1.TestDeposit.test_an_abstract_with_crlf_line_endings_describes_the_record_as_the_pinned_bytes_do",
+        "test_draft_managed_1.TestDeposit.test_a_tarball_keeps_its_archive_suffix_in_the_supplementary_name"
       ]
     },
     {
@@ -5360,7 +5360,7 @@
       "tests": [
         "test_d2_outcomes.OutcomeTests.test_over_cap_without_smaller_task_has_one_identical_retry",
         "test_d2_outcomes.OutcomeTests.test_recovery_results_have_one_shape_and_keep_the_route",
-        "test_review_session_v4_turns.SessionTurnsTests.test_opus_max_138371_replaces_request_on_same_route_then_records_bar",
+        "test_review_session_v4_turns_journeys_3.SessionTurnsTests.test_opus_max_138371_replaces_request_on_same_route_then_records_bar",
         "test_continuity_guard_forms.FormSizeRowTests.test_k8_session_v4_request_final_and_pages"
       ]
     },
@@ -5928,7 +5928,7 @@
         "test_openness_reading_v7_state.LegacyV5ProjectionTests.test_v5_checked_spans_project_with_original_request_bytes_unchanged",
         "test_openness_reading_v7_state.StoredV5ProjectionTests.test_real_shape_v5_stopped_chain_uses_its_pending_capture_binding",
         "test_openness_reading_v7_state.V6ProjectionTests.test_real_shape_v6_observation_projects_checked_excerpts_and_passages",
-        "test_openness_carried_integration.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery",
+        "test_openness_carried_selection.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery",
         "test_openness_reading_v7_turns.V7CommandTests.test_a13_real_commands_reach_one_request_final_with_expanded_handles",
         "test_openness_reading_v7_verification.V5VerificationTests.test_guard4_a4_mixed_chain_records_finding_and_keeps_old_digests"
       ]
@@ -6743,7 +6743,7 @@
         "test_openness_carried_integration.AffectedNotesIntegrationTests.test_r71_three_notes_two_required_optional_index_and_passage",
         "test_openness_carried_integration.ManyNotesIntegrationTests.test_q12_four_hundred_on_request_origins_have_bounded_index_and_complete_pages",
         "test_openness_carried_integration.FallbackCarriedIntegrationTests.test_a4_floor_final_with_one_extra_target_uses_v6_and_names_would_carry",
-        "test_openness_carried_integration.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery"
+        "test_openness_carried_selection.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery"
       ]
     },
     {
@@ -6771,12 +6771,12 @@
       "test_kind": "real_shape",
       "tests": [
         "test_openness_reading_v7_refusal.V7RefusalTests.test_a7_refused_old_contract_final_replaces_authenticates_and_records",
-        "test_openness_reading_v7_refusal.FullGrantFinalRefusalTests.test_t1_short_refused_full_final_replaces_with_whole_notice_and_records",
-        "test_openness_reading_v7_refusal.FullGrantFinalRefusalTests.test_t1_large_refused_full_final_replaces_with_bounded_notice_and_records",
-        "test_openness_reading_v7_refusal.NoticeRoomTests.test_t2_every_admitted_count_at_floor_and_highest_level_has_reserved_wire_room",
-        "test_openness_reading_v7_refusal.NoticeRoomTests.test_t2_review_regression_17_mixed_targets_at_level_240000_has_reserved_wire_room",
-        "test_openness_reading_v7_refusal.NoticeRoomTests.test_t2_long_reviewer_identity_fits_the_frame_inline_and_after_native_frame_moves",
-        "test_openness_reading_v7_refusal.FullGrantFinalRefusalTests.test_t3_refused_full_final_exports_after_a_denser_ratio_lowers_its_level",
+        "test_openness_reading_v7_refusal_grants.FullGrantFinalRefusalTests.test_t1_short_refused_full_final_replaces_with_whole_notice_and_records",
+        "test_openness_reading_v7_refusal_grants.FullGrantFinalRefusalTests.test_t1_large_refused_full_final_replaces_with_bounded_notice_and_records",
+        "test_openness_reading_v7_refusal_grants.NoticeRoomTests.test_t2_every_admitted_count_at_floor_and_highest_level_has_reserved_wire_room",
+        "test_openness_reading_v7_refusal_grants.NoticeRoomTests.test_t2_review_regression_17_mixed_targets_at_level_240000_has_reserved_wire_room",
+        "test_openness_reading_v7_refusal_grants.NoticeRoomTests.test_t2_long_reviewer_identity_fits_the_frame_inline_and_after_native_frame_moves",
+        "test_openness_reading_v7_refusal_grants.FullGrantFinalRefusalTests.test_t3_refused_full_final_exports_after_a_denser_ratio_lowers_its_level",
         "test_openness_reading_v7_refusal.V7RefusalTests.test_a7_refused_final_capacity_replacement_keeps_notice_in_the_reserve",
         "test_review_refusal_notice.WireNoticeTests.test_t5_bounded_notices_obey_route_wire_bounds_for_escaped_outputs",
         "test_review_refusal_notice.WireNoticeTests.test_t5_bounded_notice_refuses_fixed_metadata_over_the_total_wire_bound",
@@ -6785,15 +6785,15 @@
         "test_review_refusal_notice.WireNoticeTests.test_t5_no_plan_keeps_base_acceptance_and_errors_without_changing_records",
         "test_review_refusal_notice.WireNoticeTests.test_t5_selection_applies_the_total_limit_only_with_a_capacity_plan",
         "test_review_refusal_notice.WireNoticeTests.test_t6_registered_refusal_paragraphs_and_member_key_fit_the_stated_bound",
-        "test_openness_reading_v7_refusal.NoticeRoomTests.test_t7_no_notice_packets_change_only_plan_digest_and_keep_prompt_hashes",
+        "test_openness_reading_v7_refusal_grants.NoticeRoomTests.test_t7_no_notice_packets_change_only_plan_digest_and_keep_prompt_hashes",
         "test_openness_reading_v7_refusal.V7RefusalTests.test_a7_refused_reading_uses_notice_room_and_leaves_rest_for_later_turns",
         "test_openness_reading_v7_refusal.V7RefusalTests.test_a7_third_replacement_refused_and_export_carries_verified_readings",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_v5_input_limit_exports_to_v7_carries_and_records",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_nine_targets_v7_refuses_v6_exports_reads_again_and_records",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_no_successor_stops_with_two_answers_and_an_executable_route",
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_v5_input_limit_exports_to_v7_carries_and_records",
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_nine_targets_v7_refuses_v6_exports_reads_again_and_records",
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_no_successor_stops_with_two_answers_and_an_executable_route",
         "test_openness_reading_v7_refusal.V7RefusalTests.test_k7_repeated_dense_ratios_end_after_two_successor_chains",
         "test_openness_reading_v7_refusal.V7RefusalTests.test_a7_series_executes_refusal_replacement_and_records_without_losing_forecast",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_reading_output_cap_decision_names_admitted_export"
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_reading_output_cap_decision_names_admitted_export"
       ]
     },
     {
@@ -6827,7 +6827,7 @@
         "test_continuity_selection.V5SelectionTests.test_g8_a4_changed_neighbour_and_changed_entry_source_record_and_verify",
         "test_continuity_selection.V6SelectionTests.test_g8_a4_changed_neighbour_and_changed_entry_source_record_and_verify",
         "test_continuity_selection.StoredCaptureJourneyTests.test_g8_c8_chosen_and_stopped_capture_new_export_records_and_verifies",
-        "test_openness_carried_integration.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery"
+        "test_openness_carried_selection.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery"
       ]
     },
     {
@@ -6928,8 +6928,8 @@
         "test_openness_page_replacement.PageFloorTests.test_capacity_rows_cover_request_page_closing_and_combine",
         "test_openness_page_replacement.PageFloorTests.test_one_target_one_block_above_pinned_floor_gets_condensing_then_page",
         "test_openness_page_replacement.PageFloorTests.test_closing_cannot_split_two_rows_into_unanswerable_blocks",
-        "test_review_session_v4_pages.SessionPagesTests.test_refused_page_replaced_at_same_level_with_notice_then_records",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_a6_refused_closing_is_replaced_with_notice_then_records",
+        "test_review_session_v4_pages_journeys_3.SessionPagesTests.test_refused_page_replaced_at_same_level_with_notice_then_records",
+        "test_review_parts_v3_pages_journeys_2.PagedSeriesTests.test_a6_refused_closing_is_replaced_with_notice_then_records",
         "test_review_refusal_notice.WireNoticeTests.test_large_finding_forecast_preserves_the_rule_and_truncates_each_value",
         "test_review_refusal_notice.WireNoticeTests.test_tight_details_room_fits_a_literal_rule_and_forecast_preview"
       ],
@@ -7128,7 +7128,7 @@
       "fixed_in": "0.91.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_openness_carried_integration.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery",
+        "test_openness_carried_selection.Incident57IntegrationTests.test_q12_incident_57_v5_turns_carry_without_fulltext_redelivery",
         "test_openness_reading_v7_turns.V7CommandTests.test_a13_real_commands_reach_one_request_final_with_expanded_handles",
         "test_openness_reading_v7_verification.V5VerificationTests.test_guard4_a4_mixed_chain_records_finding_and_keeps_old_digests",
         "test_openness_reading_v7_verification.V5VerificationTests.test_guard4_changed_observation_selection_projection_and_source_are_refused",
@@ -7145,7 +7145,7 @@
       "fixed_in": "0.91.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_route_capacity_properties.ReadingCapacityCommandTests.test_v7_output_cap_at_every_level_reaches_the_floor_before_decision",
+        "test_route_capacity_properties_commands.ReadingCapacityCommandTests.test_v7_output_cap_at_every_level_reaches_the_floor_before_decision",
         "test_capacity_guard_fixes.CapacityGuardFixTests.test_output_caps_execute_all_lower_levels_on_the_same_route"
       ]
     },
@@ -7158,7 +7158,7 @@
       "fixed_in": "0.91.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_route_capacity_properties.ReadingCapacityCommandTests.test_every_adapter_and_profile_class_executes_a_finding_or_declared_stop",
+        "test_route_capacity_properties_commands.ReadingCapacityCommandTests.test_every_adapter_and_profile_class_executes_a_finding_or_declared_stop",
         "test_route_capacity_properties.ReadingCapacityPropertyTests.test_v7_every_adapter_and_profile_class_delivers_scaled_bodies",
         "test_capacity_guard_fixes.CapacityGuardFixTests.test_text_v7_exception_never_removes_visual_page_requirements",
         "test_capacity_guard_fixes.CapacityGuardFixTests.test_visual_v7_admission_declares_a_text_route_before_inventory_or_request",
@@ -7175,7 +7175,7 @@
       "fixed_in": "0.91.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_route_capacity_properties.ReadingCapacityCommandTests.test_ruling39_a_refused_full_final_keeps_its_level_material_and_records"
+        "test_route_capacity_properties_commands.ReadingCapacityCommandTests.test_ruling39_a_refused_full_final_keeps_its_level_material_and_records"
       ]
     },
     {
@@ -7187,7 +7187,7 @@
       "fixed_in": "0.91.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_route_capacity_properties.ReadingCapacityCommandTests.test_v7_new_search_and_twenty_percent_denser_measurement_export_then_record",
+        "test_route_capacity_properties_commands.ReadingCapacityCommandTests.test_v7_new_search_and_twenty_percent_denser_measurement_export_then_record",
         "test_capacity_guard_fixes.CapacityGuardFixTests.test_new_search_hands_off_before_the_first_v7_request"
       ]
     },
@@ -7531,7 +7531,7 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3.RecordedSeriesTests.test_real_shape_7500000_cited_search_characters_have_bounded_frames"
+        "test_review_parts_v3_recorded_2.RecordedSeriesTests.test_real_shape_7500000_cited_search_characters_have_bounded_frames"
       ]
     },
     {
@@ -7543,8 +7543,8 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_session_v4_turns.SessionTurnsTests.test_n3_six_large_texts_deliver_bounded_parts_and_assessment_once",
-        "test_review_session_v4_turns.SessionTurnsTests.test_forty_source_turns_are_bounded_and_turn_three_handle_records_bar"
+        "test_review_session_v4_turns_journeys_1.SessionTurnsTests.test_n3_six_large_texts_deliver_bounded_parts_and_assessment_once",
+        "test_review_session_v4_turns_journeys_1.SessionTurnsTests.test_forty_source_turns_are_bounded_and_turn_three_handle_records_bar"
       ]
     },
     {
@@ -7556,9 +7556,9 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_session_v4_turns.SessionTurnsTests.test_request_rows_at_480000_control_c1_with_qualifying_reading_rows",
-        "test_review_session_v4_turns.SessionTurnsTests.test_capacity_at_every_request_level_lowers_then_retries_floor_and_stops",
-        "test_review_session_v4_turns.SessionTurnsTests.test_pending_argument_capacity_reduces_answer_bound_and_keeps_final_material"
+        "test_review_session_v4_turns_journeys_3.SessionTurnsTests.test_request_rows_at_480000_control_c1_with_qualifying_reading_rows",
+        "test_review_session_v4_turns_journeys_1.SessionTurnsTests.test_capacity_at_every_request_level_lowers_then_retries_floor_and_stops",
+        "test_review_session_v4_turns_journeys_2.SessionTurnsTests.test_pending_argument_capacity_reduces_answer_bound_and_keeps_final_material"
       ]
     },
     {
@@ -7586,9 +7586,9 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_session_v4_pages.SessionPagesTests.test_incident_opus_max_five_sources_records_bar_and_reports_final_turns",
-        "test_review_session_v4_pages.SessionPagesTests.test_a12_page_at_output_limit_splits_and_records",
-        "test_review_session_v4_pages.SessionPagesTests.test_a5_a14_result_200_objections_reach_recorded_review"
+        "test_review_session_v4_pages_journeys_3.SessionPagesTests.test_incident_opus_max_five_sources_records_bar_and_reports_final_turns",
+        "test_review_session_v4_pages_journeys_1.SessionPagesTests.test_a12_page_at_output_limit_splits_and_records",
+        "test_review_session_v4_pages_journeys_1.SessionPagesTests.test_a5_a14_result_200_objections_reach_recorded_review"
       ]
     },
     {
@@ -7600,7 +7600,7 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_slate.SlateSeriesTests.test_A1_incident_28600000_character_slate_reaches_value_review",
+        "test_review_parts_slate_incident.SlateSeriesTests.test_A1_incident_28600000_character_slate_reaches_value_review",
         "test_review_parts_slate.SlateSeriesTests.test_A1_imported_record_cite_verifies_in_recorded_slate_final",
         "test_review_parts_slate.SlateSeriesTests.test_ordinary_assignment_keeps_packet_prompt_and_request_bytes",
         "test_review_parts_slate.SlateSeriesTests.test_recorded_v2_and_v3_slate_sessions_keep_their_bytes",
@@ -7661,8 +7661,8 @@
         "test_openness_carried.V6PartialSearchTests.test_turn_with_an_earlier_part_of_a_search_is_carried_with_its_entries",
         "test_openness_carried.V6PartialSearchTests.test_last_ready_turn_without_a_credit_gives_the_starting_notes",
         "test_openness_carried.V6CarriedSelectionTests.test_entry_of_a_turn_whose_delivered_units_changed_is_carried",
-        "test_openness_carried_integration.Record12ShapeTests.test_stopped_chain_carries_all_57_turns_and_every_output",
-        "test_openness_carried_integration.Record12ShapeTests.test_v7_chain_reaches_a_verified_finding_with_the_carried_outputs"
+        "test_openness_carried_record12.Record12ShapeTests.test_stopped_chain_carries_all_57_turns_and_every_output",
+        "test_openness_carried_record12.Record12ShapeTests.test_v7_chain_reaches_a_verified_finding_with_the_carried_outputs"
       ]
     },
     {
@@ -7674,12 +7674,12 @@
       "fixed_in": "0.91.4",
       "test_kind": "real_shape",
       "tests": [
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_v5_head_whose_search_names_a_reading_exports_to_v7_and_records",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_v5_head_with_a_family_reading_exports_to_v7_and_records",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_named_reading_with_nine_targets_exports_to_v6_and_records",
-        "test_openness_reading_v7_refusal.SuccessorProjectionTests.test_projected_packet_carries_every_record_that_its_minimum_binds",
-        "test_openness_reading_v7_refusal.SuccessorProjectionTests.test_projection_equals_the_export_of_the_same_declarations",
-        "test_openness_reading_v7_refusal.Record12ShapeTests.test_stopped_head_is_handed_to_an_export_whose_chain_carries_it"
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_v5_head_whose_search_names_a_reading_exports_to_v7_and_records",
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_v5_head_with_a_family_reading_exports_to_v7_and_records",
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_named_reading_with_nine_targets_exports_to_v6_and_records",
+        "test_openness_reading_v7_refusal_successors.SuccessorProjectionTests.test_projected_packet_carries_every_record_that_its_minimum_binds",
+        "test_openness_reading_v7_refusal_successors.SuccessorProjectionTests.test_projection_equals_the_export_of_the_same_declarations",
+        "test_openness_reading_v7_record12.Record12ShapeTests.test_stopped_head_is_handed_to_an_export_whose_chain_carries_it"
       ]
     },
     {
@@ -8314,7 +8314,7 @@
       "test_kind": "real_shape",
       "tests": [
         "test_ci_shards.CIShardTests.test_the_tests_of_a_shard_group_run_in_one_shard_and_the_others_keep_their_rank",
-        "test_openness_reading_v7_refusal.Record12ShapeTests.test_stopped_head_is_handed_to_an_export_whose_chain_carries_it"
+        "test_openness_reading_v7_record12.Record12ShapeTests.test_stopped_head_is_handed_to_an_export_whose_chain_carries_it"
       ]
     },
     {
@@ -8339,7 +8339,7 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_openness_carried_integration.Record12ShapeTests.test_v7_chain_reaches_a_verified_finding_with_the_carried_outputs"
+        "test_openness_carried_record12.Record12ShapeTests.test_v7_chain_reaches_a_verified_finding_with_the_carried_outputs"
       ]
     },
     {
@@ -8429,9 +8429,9 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_session_v4_turns.SessionTurnsTests.test_opus_max_138371_replaces_request_on_same_route_then_records_bar",
-        "test_review_session_v4_turns.SessionTurnsTests.test_capacity_at_every_request_level_lowers_then_retries_floor_and_stops",
-        "test_review_session_v4_pages.SessionPagesTests.test_incident_opus_max_five_sources_records_bar_and_reports_final_turns"
+        "test_review_session_v4_turns_journeys_3.SessionTurnsTests.test_opus_max_138371_replaces_request_on_same_route_then_records_bar",
+        "test_review_session_v4_turns_journeys_1.SessionTurnsTests.test_capacity_at_every_request_level_lowers_then_retries_floor_and_stops",
+        "test_review_session_v4_pages_journeys_3.SessionPagesTests.test_incident_opus_max_five_sources_records_bar_and_reports_final_turns"
       ]
     },
     {
@@ -8443,8 +8443,8 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_session_v4_turns.SessionTurnsTests.test_forty_source_turns_are_bounded_and_turn_three_handle_records_bar",
-        "test_review_session_v4_pages.SessionPagesTests.test_page_cites_text_delivered_on_turn_three_and_composite_audit_credits_it"
+        "test_review_session_v4_turns_journeys_1.SessionTurnsTests.test_forty_source_turns_are_bounded_and_turn_three_handle_records_bar",
+        "test_review_session_v4_pages_journeys_2.SessionPagesTests.test_page_cites_text_delivered_on_turn_three_and_composite_audit_credits_it"
       ]
     },
     {
@@ -8456,8 +8456,8 @@
       "fixed_in": "0.92.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3.RecordedSeriesTests.test_Q17_repeated_occurrences_record_a_review_and_missing_turn_fails",
-        "test_review_parts_v3.BuilderScaleTests.test_Q17_reference_shapes_keep_one_body_and_rebuild_every_occurrence"
+        "test_review_parts_v3_recorded_1.RecordedSeriesTests.test_Q17_repeated_occurrences_record_a_review_and_missing_turn_fails",
+        "test_review_parts_v3_scale.BuilderScaleTests.test_Q17_reference_shapes_keep_one_body_and_rebuild_every_occurrence"
       ]
     },
     {
@@ -8664,7 +8664,7 @@
         "test_review_field_classes.FieldClassTests.test_stored_binding_wrapper_keeps_its_nested_field_projection",
         "test_review_field_classes.FieldClassTests.test_reference_digests_stay_in_the_frame_without_binding_declarations",
         "test_study_series_second_turn.StudySeriesSecondTurnTests.test_parts_frames_retain_repair_continuation_and_verification_identities",
-        "test_review_session_v4_pages.SessionPagesTests.test_single_request_v4_packet_prompt_and_plan_bytes_match_base",
+        "test_review_session_v4_pages_journeys_3.SessionPagesTests.test_single_request_v4_packet_prompt_and_plan_bytes_match_base",
         "test_review_session_v4_record.SessionPlanTests.test_repair_frame_reserves_predecessor_and_separates_event_history",
         "test_review_session_v4_record.SessionPlanTests.test_admission_charges_both_identity_copies_in_a_loaded_second_request"
       ]
@@ -9009,10 +9009,10 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_continuity_guard_forms.FormFindingTests.test_f3_stop_on_a_closing_page_of_a_series_moves_to_a_repair_that_the_store_accepts",
-        "test_continuity_guard_forms.FormFindingTests.test_recorded_parts_closing_is_delivered_with_its_pages_in_the_repair",
-        "test_continuity_guard_forms.FormRequiredStopTests.test_k7_parts_v3_page_and_closing_floors_execute_every_answer",
-        "test_continuity_guard_forms.ThirdRoundTests.test_request_form_parts_material_is_intermediate_and_terminal_answer_needs_recording"
+        "test_continuity_guard_forms_findings_1.FormFindingTests.test_f3_stop_on_a_closing_page_of_a_series_moves_to_a_repair_that_the_store_accepts",
+        "test_continuity_guard_forms_findings_2.FormFindingTests.test_recorded_parts_closing_is_delivered_with_its_pages_in_the_repair",
+        "test_continuity_guard_forms_outcomes.FormRequiredStopTests.test_k7_parts_v3_page_and_closing_floors_execute_every_answer",
+        "test_continuity_guard_forms_rounds.ThirdRoundTests.test_request_form_parts_material_is_intermediate_and_terminal_answer_needs_recording"
       ]
     },
     {
@@ -9024,7 +9024,7 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_continuity_guard_forms.FormFindingTests.test_f2_compacted_series_read_counts_as_input_over_limit",
+        "test_continuity_guard_forms_findings_1.FormFindingTests.test_f2_compacted_series_read_counts_as_input_over_limit",
         "test_continuity_guard_forms.FormSizeRowTests.test_k8_parts_v3_read_and_pages"
       ]
     },
@@ -9037,7 +9037,7 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3_pages.PagedSeriesTests.test_q7_five_thousand_targets_start_the_series_of_the_next_protocol",
+        "test_review_parts_v3_pages_journeys_2.PagedSeriesTests.test_q7_five_thousand_targets_start_the_series_of_the_next_protocol",
         "test_review_parts_v3_turn.AdmissionTests.test_result_target_table_larger_than_a_frame_is_refused_on_every_route"
       ]
     },
@@ -9182,13 +9182,13 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_continuity_guard_forms.FormFindingTests.test_f4_runtime_handoff_ends_once_the_probe_verifies_the_route",
-        "test_continuity_guard_forms.FormFindingTests.test_runtime_removed_after_probe_keeps_the_install_handoff",
-        "test_continuity_guard_forms.FormFindingTests.test_probe_does_not_make_an_invalid_source_continuation_runnable",
-        "test_continuity_guard_forms.FormOutcomeRowTests.test_g1_runtime_outcomes_execute_their_handoff_steps",
-        "test_continuity_guard_forms.ThirdRoundTests.test_recovered_visual_repair_refuses_the_changed_renderer_before_any_call",
-        "test_continuity_guard_forms.ThirdRoundTests.test_dispatch_and_recovered_planner_walk_the_same_preparation",
-        "test_continuity_guard_forms.FifthRoundTests.test_runtime_scope_drift_refuses_public_plan_and_exact_dispatch"
+        "test_continuity_guard_forms_findings_1.FormFindingTests.test_f4_runtime_handoff_ends_once_the_probe_verifies_the_route",
+        "test_continuity_guard_forms_findings_2.FormFindingTests.test_runtime_removed_after_probe_keeps_the_install_handoff",
+        "test_continuity_guard_forms_findings_2.FormFindingTests.test_probe_does_not_make_an_invalid_source_continuation_runnable",
+        "test_continuity_guard_forms_outcomes.FormOutcomeRowTests.test_g1_runtime_outcomes_execute_their_handoff_steps",
+        "test_continuity_guard_forms_rounds.ThirdRoundTests.test_recovered_visual_repair_refuses_the_changed_renderer_before_any_call",
+        "test_continuity_guard_forms_rounds.ThirdRoundTests.test_dispatch_and_recovered_planner_walk_the_same_preparation",
+        "test_continuity_guard_forms_later_rounds.FifthRoundTests.test_runtime_scope_drift_refuses_public_plan_and_exact_dispatch"
       ]
     },
     {
@@ -9200,12 +9200,12 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_continuity_guard_forms.FormFindingTests.test_f5_page_of_a_split_of_a_session_v4_is_a_new_position",
-        "test_continuity_guard_forms.FormFindingTests.test_split_child_admits_its_first_refusal_replacement",
-        "test_continuity_guard_forms.FormFindingTests.test_resumed_closing_keeps_its_failure_across_condensation",
-        "test_continuity_guard_forms.FormCountingTests.test_g4_page_split_starts_new_positions_without_spending_a_refusal_replacement",
-        "test_continuity_guard_forms.ThirdRoundTests.test_page_of_changed_parts_inventory_admits_its_first_refusal_replacement",
-        "test_continuity_guard_forms.ThirdRoundTests.test_paged_membership_scans_assignment_rows_once_per_evaluation"
+        "test_continuity_guard_forms_findings_1.FormFindingTests.test_f5_page_of_a_split_of_a_session_v4_is_a_new_position",
+        "test_continuity_guard_forms_findings_2.FormFindingTests.test_split_child_admits_its_first_refusal_replacement",
+        "test_continuity_guard_forms_findings_2.FormFindingTests.test_resumed_closing_keeps_its_failure_across_condensation",
+        "test_continuity_guard_forms_findings.FormCountingTests.test_g4_page_split_starts_new_positions_without_spending_a_refusal_replacement",
+        "test_continuity_guard_forms_rounds.ThirdRoundTests.test_page_of_changed_parts_inventory_admits_its_first_refusal_replacement",
+        "test_continuity_guard_forms_rounds.ThirdRoundTests.test_paged_membership_scans_assignment_rows_once_per_evaluation"
       ]
     },
     {
@@ -9329,9 +9329,9 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_continuity_guard_forms.FormFindingTests.test_f6_below_floor_stop_offers_no_smaller_statement_when_none_fits",
-        "test_continuity_guard_forms.FormRequiredStopTests.test_k7_route_below_the_minimum_of_a_final_stops_before_any_call_with_pages_installed",
-        "test_openness_reading_v7_refusal.LegacySuccessorTests.test_k7_no_successor_stops_with_two_answers_and_an_executable_route"
+        "test_continuity_guard_forms_findings_1.FormFindingTests.test_f6_below_floor_stop_offers_no_smaller_statement_when_none_fits",
+        "test_continuity_guard_forms_outcomes.FormRequiredStopTests.test_k7_route_below_the_minimum_of_a_final_stops_before_any_call_with_pages_installed",
+        "test_openness_reading_v7_refusal_successors.LegacySuccessorTests.test_k7_no_successor_stops_with_two_answers_and_an_executable_route"
       ]
     },
     {
@@ -9402,7 +9402,7 @@
         "test_openness_reading_v7_members.PagedMembersTests.test_closing_keeps_both_members_and_the_same_notes_refusal_bound",
         "test_openness_reading_v7_members.MathMembersTests.test_math_v2_reading_uses_the_same_members_and_paragraphs",
         "test_openness_finding_compatibility.StoredFindingCompatibilityTests.test_final_packet_rebuilds_with_the_saved_bytes_for_both_releases",
-        "test_openness_final_pages.FinalPagesCommandTests.test_a5_q7_nine_targets_record_one_authenticated_composite",
+        "test_openness_final_pages_commands.FinalPagesCommandTests.test_a5_q7_nine_targets_record_one_authenticated_composite",
         "test_openness_page_replacement.PageReplacementTests.test_capacity_split_of_refused_closing_runs_combine_with_the_frozen_notice",
         "test_openness_page_replacement.ClosingDeliveryTests.test_closing_delivers_a_requested_passage_within_its_material_and_request_bounds",
         "test_openness_page_replacement.PageReplacementTests.test_refused_closing_freezes_a_bounded_notice_that_its_combine_holds",
@@ -9435,8 +9435,8 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_openness_carried_integration.StoredSelectionIntegrationTests.test_postdated_origin_refuses_check_assignment_and_successor",
-        "test_openness_carried_integration.StoredSelectionIntegrationTests.test_verification_refuses_a_postdated_origin_of_a_stored_selection",
+        "test_openness_carried_selection.StoredSelectionIntegrationTests.test_postdated_origin_refuses_check_assignment_and_successor",
+        "test_openness_carried_selection.StoredSelectionIntegrationTests.test_verification_refuses_a_postdated_origin_of_a_stored_selection",
         "test_openness_carried.CarriedRefusalTests.test_null_and_string_origin_stamps_give_the_history_refusal"
       ]
     },
@@ -9490,11 +9490,11 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3_pages.PagedSeriesTests.test_checked_contradiction_reaches_page_after_condensing_then_records",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_answer_abandons_pending_original_and_next_page_records",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_empty_request_continues_pending_original_twice",
+        "test_review_parts_v3_pages_condensing.PagedSeriesTests.test_checked_contradiction_reaches_page_after_condensing_then_records",
+        "test_review_parts_v3_pages_journeys_3.PagedSeriesTests.test_answer_abandons_pending_original_and_next_page_records",
+        "test_review_parts_v3_pages_journeys_3.PagedSeriesTests.test_empty_request_continues_pending_original_twice",
         "test_review_parts_v3_pages.FinalPlanningTests.test_first_page_after_currency_change_binds_requested_record_before_fold",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_currency_source_request_keeps_page_one_and_optional_source_unrequested",
+        "test_review_parts_v3_pages_journeys_3.PagedSeriesTests.test_currency_source_request_keeps_page_one_and_optional_source_unrequested",
         "test_review_parts_v3_pages.FinalPlanningTests.test_explicit_range_of_a_stored_block_is_citable_by_its_printed_handle",
         "test_review_parts_v3_pages.FinalPlanningTests.test_request_by_the_printed_handle_is_admitted_on_its_first_delivery"
       ]
@@ -9508,12 +9508,12 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3.RecordedSeriesTests.test_result_final_names_bindings_places_sources_and_arguments",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_closing_lists_binding_pointers_and_original_page_citations",
+        "test_review_parts_v3_recorded_3.RecordedSeriesTests.test_result_final_names_bindings_places_sources_and_arguments",
+        "test_review_parts_v3_pages_journeys_3.PagedSeriesTests.test_closing_lists_binding_pointers_and_original_page_citations",
         "test_review_parts_v3_pages.FinalPlanningTests.test_reference_tables_are_prefixes_within_the_final_material_bound",
         "test_review_parts_v3_pages.FinalPlanningTests.test_places_include_large_and_nested_lists_of_duplicate_units",
         "test_review_parts_v3_pages.FinalPlanningTests.test_escaped_slate_page_prices_the_pointer_map_before_delivery",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_page_handle_and_colliding_objection_keep_both_decisions",
+        "test_review_parts_v3_pages_journeys_4.PagedSeriesTests.test_page_handle_and_colliding_objection_keep_both_decisions",
         "test_review_parts_v3_pages.FinalPlanningTests.test_decision_row_skips_oversized_citation_before_later_short_citation"
       ]
     },
@@ -9526,8 +9526,8 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3_pages.PagedSeriesTests.test_late_unit_replans_split_final_as_one_role_answer",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_ordinary_final_plans_store_accepted_request_and_material_steps"
+        "test_review_parts_v3_pages_journeys_5.PagedSeriesTests.test_late_unit_replans_split_final_as_one_role_answer",
+        "test_review_parts_v3_pages_journeys_5.PagedSeriesTests.test_ordinary_final_plans_store_accepted_request_and_material_steps"
       ]
     },
     {
@@ -9540,7 +9540,7 @@
       "test_kind": "real_shape",
       "tests": [
         "test_research_record_check.RecordCheckFollowupTests.test_composite_mismatch_identifies_acceptance_link",
-        "test_review_parts_v3_pages.AdapterPageTests.test_native_command_pages_record_an_acceptance_with_composite_binding"
+        "test_review_parts_v3_pages_adapters.AdapterPageTests.test_native_command_pages_record_an_acceptance_with_composite_binding"
       ]
     },
     {
@@ -9688,7 +9688,7 @@
         "test_slate_series_start_regressions.RepairStartRegressionTests.test_reviewed_cap_retry_repair_reaches_v2_only_through_the_coverage_check",
         "test_repair_after_v3_refusal.ResultRepairAfterV3RefusalTests.test_a_refusal_of_the_v2_planner_after_v3_is_the_capacity_stop_with_answers",
         "test_review_capacity_steps.CapacityRepairStepsTests.test_repair_refused_by_the_selected_parts_v3_keeps_the_answers_of_its_capacity_stop",
-        "test_continuity_guard_forms.FormRequiredStopTests.test_k7_parts_v3_page_and_closing_floors_execute_every_answer"
+        "test_continuity_guard_forms_outcomes.FormRequiredStopTests.test_k7_parts_v3_page_and_closing_floors_execute_every_answer"
       ]
     },
     {
@@ -9846,9 +9846,9 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3_pages.PagedSeriesTests.test_forty_targets_reach_a_recorded_review",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_checked_contradiction_reaches_page_after_condensing_then_records",
-        "test_review_parts_v3_pages.AdapterPageTests.test_adjudicator_pages_record_the_disposition"
+        "test_review_parts_v3_pages_journeys_1.PagedSeriesTests.test_forty_targets_reach_a_recorded_review",
+        "test_review_parts_v3_pages_condensing.PagedSeriesTests.test_checked_contradiction_reaches_page_after_condensing_then_records",
+        "test_review_parts_v3_pages_adapters.AdapterPageTests.test_adjudicator_pages_record_the_disposition"
       ]
     },
     {
@@ -10074,8 +10074,8 @@
       "test_kind": "real_shape",
       "tests": [
         "test_review_session_v4_page_checks.SessionPageRefusalTests.test_page_citing_a_delivered_abstract_by_a_source_link_is_refused_at_the_page",
-        "test_review_parts_v3_pages.PagedSeriesTests.test_page_citing_an_unrequested_unit_is_refused_at_the_page",
-        "test_openness_final_pages.UnreadPagesTests.test_page_citing_the_unread_set_is_refused_at_the_page"
+        "test_review_parts_v3_pages_journeys_8.PagedSeriesTests.test_page_citing_an_unrequested_unit_is_refused_at_the_page",
+        "test_openness_final_pages_commands.UnreadPagesTests.test_page_citing_the_unread_set_is_refused_at_the_page"
       ]
     },
     {
@@ -10112,9 +10112,9 @@
       "fixed_in": "0.93.0",
       "test_kind": "real_shape",
       "tests": [
-        "test_review_parts_v3_pages.AdapterPageTests.test_verification_page_citing_an_undelivered_source_is_refused_at_the_page",
-        "test_review_parts_v3_pages.AdapterPageTests.test_adjudicator_page_citing_an_undelivered_record_is_refused_at_the_page",
-        "test_review_parts_v3_pages.AdapterPageTests.test_adjudicator_page_citing_a_record_without_its_digest_is_refused_at_the_page"
+        "test_review_parts_v3_pages_adapters.AdapterPageTests.test_verification_page_citing_an_undelivered_source_is_refused_at_the_page",
+        "test_review_parts_v3_pages_adapters.AdapterPageTests.test_adjudicator_page_citing_an_undelivered_record_is_refused_at_the_page",
+        "test_review_parts_v3_pages_adapters.AdapterPageTests.test_adjudicator_page_citing_a_record_without_its_digest_is_refused_at_the_page"
       ]
     },
     {

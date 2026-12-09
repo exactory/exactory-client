@@ -5,6 +5,8 @@ review-adjudication and problem-openness. They write only the disposable clone.
 review-run is never executed, including capture recovery and reconciliation.
 """
 
+from __future__ import annotations
+
 import argparse
 from contextlib import contextmanager
 import ctypes
@@ -36,7 +38,9 @@ from . import review_preflight, review_protocol as protocol, review_transport as
 from .review_continuation import list_chain_heads, plan_next, validate_context_bindings
 from .review_failure_class import classify_attempt
 from .review_series import EXECUTABLE_COMMANDS
-from .storage import Store, _RecordHistory, _RecordedSnapshot, _validate
+from .storage import (Store, BoundedStore, BoundedArtifacts, _RecordHistory, _RecordedSnapshot, _validate,
+                      _bounded_resource, _BOUNDED_SPOOL_DIRECTORY, _bounded_memory_check,
+                      _BoundedResourceIncomplete, _BOUNDED_VALUE_BYTES)
 from .stop_classes import (EXPECTED_STOP_CODES as EXPECTED_STOP_CODES, STOP_REGISTRY,
                            classify_stop, describe_terminal)
 
@@ -67,7 +71,7 @@ def raise_tree_error(error):
     raise error
 
 
-class OfflineArtifacts(ArtifactStore):
+class OfflineArtifacts(BoundedArtifacts):
     """Permit clone artifacts and audited local reads, refusing external effects."""
 
     problem_objection_offline = True
@@ -106,7 +110,7 @@ class OfflineArtifacts(ArtifactStore):
             Path(transport.__file__).read_bytes()).hexdigest()}
 
 
-class OfflineStore(Store):
+class OfflineStore(BoundedStore):
     """Use the normal clone mutation validators with effect denial underneath."""
 
     def __init__(self, root, local_reads=None):
@@ -166,7 +170,8 @@ def check_snapshot(clone):
 
 def check_integrity(store):
     """Verify artifacts of every historical event, including superseded records."""
-    records = store.snapshot()['records']
+    snapshot = store.snapshot() if isinstance(store, BoundedStore) else BoundedStore(store.root).snapshot()
+    records = snapshot['records']
     from .overrides import read_unrecorded_overrides, verify_override_instructions
     override_instructions = verify_override_instructions(records, store.build_artifact_store(),
                                                         read_unrecorded_overrides(store.root) or [])
@@ -174,29 +179,33 @@ def check_integrity(store):
         records = None
     artifacts = store.build_artifact_store()
     artifact_prefixes = (_OBJECT_DIRECTORY + '/', _SEALED_DIRECTORY + '/')
-    verified = set()
-    workspace_descriptors = set()
-    with store._connection() as connection:
-        for event in connection.execute('SELECT payload, changes, result FROM events ORDER BY revision'):
-            for encoded in event:
-                for reference in protocol.collect_references(json.loads(encoded)):
-                    identity = digest(reference)
-                    path = reference['path']
-                    if not isinstance(path, str) or not path.startswith(artifact_prefixes):
-                        workspace_descriptors.add(identity)
-                        continue
-                    if identity in verified:
-                        continue
-                    if is_sealed_artifact(reference):
-                        artifacts.verify_sealed(reference)
-                    else:
-                        artifacts.read(reference)
-                    verified.add(identity)
-    result = {'artifacts': len(verified), 'workspace_descriptors': len(workspace_descriptors)}
+    # This operation owns its authenticated history spool.
+    spool = snapshot['records']._history.spool
+    for category in ('artifact', 'workspace'):
+        spool.index.execute('DELETE FROM identities WHERE category=?', (category,))
+    roots = spool.index.execute('SELECT * FROM nodes WHERE parent IS NULL ORDER BY id')
+    for document in roots:
+        for reference in spool.collect_references(document['id']):
+            identity = digest(reference)
+            path = reference['path']
+            category = 'artifact' if isinstance(path, str) and path.startswith(artifact_prefixes) else 'workspace'
+            if spool.index.execute('SELECT 1 FROM identities WHERE category=? AND identity=?',
+                                   (category, identity)).fetchone():
+                continue
+            if category == 'artifact':
+                if is_sealed_artifact(reference):
+                    artifacts.verify_sealed(reference)
+                else:
+                    artifacts.verify(reference)
+            spool.index.execute('INSERT INTO identities VALUES (?,?)', (category, identity))
+    result = {'artifacts': spool.index.execute("SELECT count(*) FROM identities WHERE category='artifact'").fetchone()[0],
+              'workspace_descriptors': spool.index.execute(
+                  "SELECT count(*) FROM identities WHERE category='workspace'").fetchone()[0]}
     if override_instructions:
         result['override_instructions'] = override_instructions
     if records is not None:
         from .problem_objection_provenance import verify_carries, source_identity
+        _admit_eager_history(snapshot['records'])
         with store._connection() as connection:
             origin = source_identity(connection, records)
         result['problem_objection_carries'] = verify_carries(records, artifacts, expected_origin=origin)
@@ -259,8 +268,11 @@ def _rebuild_invocation(records, artifacts, invocation, *, kind):
                 protocol=correction.read_protocol(invocation), invocation_id=invocation['id'],
                 as_of_revision=invocation['recorded_revision'])
             prompt, history = correction.prompt_for_protocol(correction.read_protocol(invocation)), []
+    from ci.record_fingerprint import bounded_requests
+    from .storage import _BoundedRecords
     from .review_request_restoration import list_pinned_requests
-    candidates = list_pinned_requests(route, prompt, packet, history,
+    build_candidates = bounded_requests if isinstance(records, _BoundedRecords) else list_pinned_requests
+    candidates = build_candidates(route, prompt, packet, history,
                                       assignment.get('request_policy') if kind == 'review_invocation' else None)
     if kind == 'review_invocation' and assignment.get('staged_review'):
         from .review_staged_protocol import build_assigned_request
@@ -288,10 +300,12 @@ def check_reconstruction(store):
     artifacts = Evaluation(records, store.build_artifact_store())
     result = {}
     for kind in ('review_probe_invocation', 'review_invocation', 'review_output_correction_invocation'):
-        for identifier, invocation in sorted(records.get(kind, {}).items()):
+        for identifier in sorted(records.get(kind, {})):
+            invocation = records[kind][identifier]
             result[kind + ':' + identifier] = rebuild_invocation(records, artifacts, invocation, kind=kind)
     for kind in ('review_task_dispatch', 'review_execution_plan'):
-        for identifier, record in sorted(records.get(kind, {}).items()):
+        for identifier in sorted(records.get(kind, {})):
+            record = records[kind][identifier]
             assignment_id = record.get('assignment_id')
             if assignment_id is None:
                 assignment_id = next((row['key'] for row in record['dependencies']
@@ -493,6 +507,8 @@ def describe_correction_observation(records, artifacts, invocation, observation)
             origin = protocol.read_origin(records, artifacts, invocation['recorded_revision'])
             _authenticate_observation(origin.records, origin, invocation, observation)
         except (ResearchError, json.JSONDecodeError) as error:
+            if isinstance(error, ResearchError) and error.code == 'record_resource_incomplete':
+                raise
             result['error_code'] = error.code if isinstance(error, ResearchError) else 'record_json_invalid'
         else:
             result['authenticated'] = True
@@ -538,6 +554,20 @@ def require_listed_stop(plan):
         raise ResearchError('record_unlisted_stop',
             'The code of this stop or handoff has no row in the stop registry, so the harness names no reviewed '
             'next step for it. Report the code and the refused action as a harness defect.', plan)
+
+
+def _admit_eager_history(records):
+    """Refuse large historical columns before a legacy reader can materialize them.
+
+    Root JSON nodes include every original payload, change list and result,
+    including values superseded in the current projection. Bound their aggregate
+    too, since eager replay and source identity retain multiple decoded values.
+    """
+    total, largest = records._history.spool.index.execute(
+        'SELECT coalesce(sum(end-start),0),coalesce(max(end-start),0) FROM nodes WHERE parent IS NULL'
+    ).fetchone()
+    if total > 128 * 1024 * 1024 or largest > _BOUNDED_VALUE_BYTES:
+        raise _bounded_resource('A legacy consumer requires unsupported eager history')
 
 
 def check_continuation(store):
@@ -586,6 +616,8 @@ def check_continuation(store):
                 try:
                     chain['request'] = check_prospective_request(records, artifacts, plan)
                 except ResearchError as error:
+                    if error.code == 'record_resource_incomplete':
+                        raise
                     decision = describe_capacity_decision(error, plan)
                     if decision is None:
                         require_listed_stop(dict(plan, code=error.code, error=error.as_dict(),
@@ -607,9 +639,19 @@ def check_continuation(store):
                 raise ResearchError('review_series_no_progress', 'Offline continuation repeated an unchanged action', plan)
             executed.add(position)
             try:
+                if isinstance(store, BoundedStore):
+                    _admit_eager_history(records)
+                    spool = records._history.spool
+                    total, largest = spool.index.execute(
+                        'SELECT coalesce(sum(n.end-n.start),0),coalesce(max(n.end-n.start),0) '
+                        'FROM current c JOIN nodes n ON n.id=c.node').fetchone()
+                    if total > 128 * 1024 * 1024 or largest > 8 * 1024 * 1024:
+                        raise _bounded_resource('Offline mutation requires an unsupported eager projection')
                 OPERATIONS[command](store, plan['payload'], expected_revision=snapshot['revision'],
                                     request_id='record-check:' + uuid.uuid4().hex)
             except ResearchError as error:
+                if error.code == 'record_resource_incomplete':
+                    raise
                 decision = describe_capacity_decision(error, plan)
                 if decision is not None:
                     decision_stops.append(decision)
@@ -670,20 +712,25 @@ def run_timed_check(name, check, *, budget=None):
             if timed:
                 signal.setitimer(signal.ITIMER_PROF, budget)
             with describe_tool_timeout():
+                _bounded_memory_check()
                 row['result'] = check()
+                _bounded_memory_check()
         finally:
             if timed:
                 signal.setitimer(signal.ITIMER_PROF, 0)
     except _CommandDeadline:
         stopped = True
+    except (MemoryError, RecursionError) as error:
+        row.update(status='incomplete', error=_bounded_resource(type(error).__name__).as_dict())
     except _CheckEffectRequired as error:
         row.update(status='failed', error={
             'code': 'qualification_unavailable', 'message': 'An external effect is required',
             'details': {'step': name, 'reason': str(error) or 'External tool effect refused'}})
-    except (ResearchError, json.JSONDecodeError) as error:
-        description = (error.as_dict() if isinstance(error, ResearchError) else
+    except (ResearchError, _BoundedResourceIncomplete, json.JSONDecodeError) as error:
+        description = (error.as_dict() if isinstance(error, (ResearchError, _BoundedResourceIncomplete)) else
                        {'code': 'record_json_invalid', 'message': str(error)})
-        row.update(status='failed', error=description)
+        row.update(status='incomplete' if description['code'] == 'record_resource_incomplete' else 'failed',
+                   error=description)
     finally:
         if timed:
             signal.signal(signal.SIGPROF, previous_handler)
@@ -707,6 +754,29 @@ def build_sandbox_profile(clone, report_directory, source):
     ))
 
 
+def _run_bounded_reader(arguments, *, cwd, env, directory=None):
+    """Spool subprocess output before admitting text to qualification readers."""
+    from .storage import _BOUNDED_VALUE_BYTES
+    directory = directory or _BOUNDED_SPOOL_DIRECTORY.get() or (
+        '/private/tmp' if Path('/private/tmp').is_dir() else '/tmp')
+    _bounded_memory_check()
+    with tempfile.TemporaryFile(dir=directory) as output, tempfile.TemporaryFile(dir=directory) as errors:
+        completed = subprocess.run(arguments, cwd=cwd, env=env, stdout=output, stderr=errors)
+        values = []
+        for source, supplied in ((output, completed.stdout), (errors, completed.stderr)):
+            if supplied is not None:
+                # Explicit providers can return captured output themselves.
+                if len(supplied) > _BOUNDED_VALUE_BYTES:
+                    raise _bounded_resource('A qualification subprocess returned oversized output')
+                values.append(supplied.decode('utf-8') if isinstance(supplied, bytes) else supplied)
+                continue
+            if source.seek(0, 2) > _BOUNDED_VALUE_BYTES:
+                raise _bounded_resource('A qualification subprocess returned oversized output')
+            source.seek(0)
+            values.append(source.read().decode('utf-8'))
+        return subprocess.CompletedProcess(completed.args, completed.returncode, *values)
+
+
 def check_math_roots(clone, harness_root, *, time_budget=DEFAULT_TIME_BUDGET_SECONDS):
     """Discover roots on disk, never read or follow the absolute-path registry."""
     results = []
@@ -724,9 +794,9 @@ def check_math_roots(clone, harness_root, *, time_budget=DEFAULT_TIME_BUDGET_SEC
             started, processor_started = time.monotonic(), read_processor_seconds()
             # The launcher arms the processor-time timer in place of preexec_fn, which is not safe
             # in a process with threads.
-            completed = subprocess.run(
+            completed = _run_bounded_reader(
                 [sys.executable, '-I', '-c', CPU_TIMER_LAUNCHER_SOURCE, str(time_budget)] + arguments,
-                cwd=harness_root, capture_output=True, text=True,
+                cwd=harness_root,
                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
             result = {'attack_root': str(root), 'command': arguments, 'returncode': completed.returncode,
                       'seconds': time.monotonic() - started,
@@ -769,7 +839,7 @@ def read_ending_files(workspace):
     """Read workspace receipts even when the database cannot be qualified."""
     from .artifacts import _Workspace
     from .workspace import read_file, strict_json
-    from .review_series import ENDING_RECEIPTS_DIRECTORY
+    from .review_series import ENDING_RECEIPTS_DIRECTORY, classify_series_ending
     result = []
     try:
         with _Workspace(workspace).directory(ENDING_RECEIPTS_DIRECTORY) as directory:
@@ -800,7 +870,7 @@ def read_ending_files(workspace):
                                  'details.receipt.retained_at when it is set, and the modification time of the '
                                  'file when it is absent or null.')
             result.append(dict(place='workspace', path=path, id=None, assignment_id=line['head_id'],
-                state=line['state'], code=line['code'], stop_class=classify_stop(line['code']),
+                state=line['state'], code=line['code'], stop_class=classify_series_ending(line),
                 listed=line['code'] in STOP_REGISTRY, refused_action=line.get('details', {}).get('refused_action'),
                 recorded_revision=line.get('revision'),
                 _retained_at=retained_at))
@@ -812,10 +882,11 @@ def read_ending_files(workspace):
 
 def describe_series_stops(records, files=()):
     """List retained endings independently of whether continuation repeats them."""
+    from .review_series import classify_series_ending
     result = []
     for row in records.get('review_series_stop', {}).values():
         result.append(dict(place='store', id=row['id'], path=None, assignment_id=row['assignment_id'],
-            state=row['plan']['state'], code=row['code'], stop_class=classify_stop(row['code']),
+            state=row['plan']['state'], code=row['code'], stop_class=classify_series_ending(row['plan']),
             listed=row['code'] in STOP_REGISTRY,
             refused_action=row['plan'].get('details', {}).get('refused_action'),
             recorded_revision=row['recorded_revision'],
@@ -836,7 +907,24 @@ def describe_series_stops(records, files=()):
     return retained
 
 
-def qualify_snapshot(clone, report):
+def qualify_snapshot(clone, report, *, spool_directory=None):
+    # The worker's TMPDIR is its allowed report directory. Direct checks use the
+    # system temporary area. Neither stores derived state inside the source.
+    directory = spool_directory or (os.environ.get('TMPDIR') if 'workspace' not in report else None)
+    if directory is None:
+        directory = '/private/tmp' if Path('/private/tmp').is_dir() else '/tmp'
+    source = Path(report['workspace']).resolve() if 'workspace' in report else None
+    selected = Path(directory).resolve()
+    if source is not None and (selected == source or source in selected.parents):
+        raise ResearchError('unsafe_path', 'Bounded reader storage must be outside the source workspace')
+    token = _BOUNDED_SPOOL_DIRECTORY.set(selected)
+    try:
+        return _qualify_snapshot(clone, report)
+    finally:
+        _BOUNDED_SPOOL_DIRECTORY.reset(token)
+
+
+def _qualify_snapshot(clone, report):
     store = OfflineStore(clone, report['local_reads'])
     if 'series_stops' not in report:
         report['series_stops'] = describe_series_stops(store.read_kinds(('review_series_stop',))[2])
@@ -865,12 +953,12 @@ def check_isolated_snapshot(clone, source, report, report_directory):
     executable = Path('/usr/bin/sandbox-exec')
     if sys.platform != 'darwin':
         report['isolation_reason'] = 'sandbox-exec is available only on macOS'
-        return qualify_snapshot(clone, report)
+        return qualify_snapshot(clone, report, spool_directory=report_directory)
     try:
         executable.stat()
     except OSError as error:
         report['isolation_reason'] = 'sandbox-exec is unavailable: ' + str(error)
-        return qualify_snapshot(clone, report)
+        return qualify_snapshot(clone, report, spool_directory=report_directory)
     profile = build_sandbox_profile(clone, report_directory, source)
     try:
         probe = subprocess.run([str(executable), '-p', profile, '/usr/bin/true'],
@@ -878,22 +966,24 @@ def check_isolated_snapshot(clone, source, report, report_directory):
                                cwd=Path(__file__).resolve().parents[1])
     except (OSError, subprocess.TimeoutExpired) as error:
         report['isolation_reason'] = 'sandbox-exec could not apply its profile: ' + str(error)
-        return qualify_snapshot(clone, report)
+        return qualify_snapshot(clone, report, spool_directory=report_directory)
     if probe.returncode:
         report['isolation_reason'] = probe.stderr.strip() or 'sandbox-exec could not apply its profile'
-        return qualify_snapshot(clone, report)
+        return qualify_snapshot(clone, report, spool_directory=report_directory)
     report['isolation'] = 'sandbox-exec'
     report_path = report_directory / 'report.json'
     report_path.write_text(json.dumps(report), encoding='utf-8')
     harness_root = Path(__file__).resolve().parents[1]
-    completed = subprocess.run([
+    completed = _run_bounded_reader([
         str(executable), '-p', profile, sys.executable, '-m', 'research_harness.record_check',
         '--snapshot', str(clone), '--report', str(report_path)], cwd=harness_root,
-        capture_output=True, text=True,
+        directory=report_directory,
         env=dict(os.environ, PYTHONPATH=str(harness_root), PYTHONDONTWRITEBYTECODE='1',
                  TMPDIR=str(report_directory)))
     if completed.returncode:
         raise RuntimeError('Isolated record check failed: ' + completed.stderr)
+    if report_path.stat().st_size > 8 * 1024 * 1024:
+        raise _bounded_resource('The isolated qualification report requires an oversized decoded value')
     return json.loads(report_path.read_text(encoding='utf-8'))
 
 
@@ -952,7 +1042,15 @@ def check_record(workspace, *, keep_clone=None, isolate=True, time_budget=DEFAUL
             except FileExistsError as error:
                 raise ResearchError('unsafe_path', 'The clone destination appeared before copying; '
                                     'its existing content was preserved') from error
-            except (ResearchError, json.JSONDecodeError, OSError, shutil.Error) as error:
+            except (ResearchError, _BoundedResourceIncomplete, json.JSONDecodeError, OSError, shutil.Error) as error:
+                if isinstance(error, (ResearchError, _BoundedResourceIncomplete)) and error.code == 'record_resource_incomplete':
+                    report['steps'].append({'step': 'snapshot', 'status': 'incomplete',
+                                            'seconds': time.monotonic() - started,
+                                            'processor_seconds': read_processor_seconds() - processor_started,
+                                            'error': error.as_dict()})
+                    report['series_stops'].append(dict(place='store', status='not_read',
+                        error=error.as_dict(), message=STORE_ENDINGS_NOT_READ_MESSAGE))
+                    return report
                 failures.append(error.as_dict() if isinstance(error, ResearchError) else
                                 {'code': type(error).__name__, 'message': str(error)})
                 try:
@@ -982,7 +1080,7 @@ def check_record(workspace, *, keep_clone=None, isolate=True, time_budget=DEFAUL
         if isolate:
             return check_isolated_snapshot(clone, source, report, report_directory)
         report['isolation_reason'] = 'Isolation disabled by the in-process caller'
-        return qualify_snapshot(clone, report)
+        return qualify_snapshot(clone, report, spool_directory=report_directory)
 
 
 def main(argv=None):
@@ -991,8 +1089,9 @@ def main(argv=None):
     parser.add_argument('--report', required=True, type=Path)
     args = parser.parse_args(argv)
     report = json.loads(args.report.read_text(encoding='utf-8'))
-    result = qualify_snapshot(args.snapshot, report)
-    args.report.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    result = qualify_snapshot(args.snapshot, report, spool_directory=args.report.parent)
+    with args.report.open('w', encoding='utf-8') as output:
+        json.dump(result, output, ensure_ascii=False, allow_nan=False)
 
 
 if __name__ == '__main__':

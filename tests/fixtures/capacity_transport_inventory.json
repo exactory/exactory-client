@@ -33,14 +33,15 @@
     "research_harness/review_protocol.py:_observed": "896e10fd17b469f2f469fe89b8f07113b9dec3ec9e829e146e300a516bcf5765",
     "research_harness/review_call_admission.py:admit_review_call": "557dbc985019621435bb66d41d84e462636378b658a92c79a1d74134408e988d",
     "research_harness/review_route_capacity.py:describe_session_stop": "65cfe3b9fb9d3f1bf3d0506b7f01594166971485799cafe4497a32b995166af5",
-    "research_harness/review_protocol.py:invoke_assignment": "302b391880d9cb9668fbe4573d2412747f945e072bae7edbf2a0da0591f685f1",
-    "research_harness/review_protocol.py:prepare_assignment_call": "a314db11882dfa7a2b930b6ae02031b9e290bdc219f9b9adf56aa5cc640a34ac"
+    "research_harness/review_protocol.py:invoke_assignment": "fb416bc2211a6c9a5026462e8a7556783df117c66c8630b329317372edb26c1d",
+    "research_harness/review_protocol.py:prepare_assignment_call": "08ccbe84377cc24bdfc9e03571a9c925d164a6c8c67682796f8947efcf170129"
   },
   "limit_readers": [
     "research_harness/batches.py",
     "research_harness/cli.py",
     "research_harness/openness_reading.py",
     "research_harness/problem_openness.py",
+    "research_harness/review_bar_delivery_v1.py",
     "research_harness/review_capacity_evidence.py",
     "research_harness/review_claude_transport.py",
     "research_harness/review_codex_framed_transport.py",

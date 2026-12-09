@@ -33,14 +33,14 @@ class ProblemCase(LiteratureCase):
         """Give the record the retired kind on one ground: the start, a candidate or a forming call. The candidate and
         the forming call are recorded as 0.91.2 recorded them in every record, and both cite the given forming call."""
         from research_harness import problem_candidates, problem_forming
-        from test_research_problem_candidates import build_candidate
+        from test_research_problem_candidates import build_candidate, prospective_candidate
         from test_research_problem_forming import build_forming
         if ground == "start":
             self.restore_start(kind)
         elif ground == "candidate":
             with patch.object(problem_candidates, "RETIRED_KINDS", ()):
-                self.mutate(problem_candidates.record_candidate, build_candidate("earlier-" + kind, source={
-                    "kind": kind, "reference": "A candidate of an earlier release.", "evidence": [forming]}))
+                self.mutate(problem_candidates.record_candidate, prospective_candidate(self, build_candidate("earlier-" + kind, source={
+                    "kind": kind, "reference": "A candidate of an earlier release.", "evidence": [forming]})))
         else:
             with patch.object(problem_forming, "RETIRED_KINDS", ()):
                 self.mutate(problem_forming.record_forming, build_forming("earlier-" + kind, forms=[], question={

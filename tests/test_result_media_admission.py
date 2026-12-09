@@ -249,6 +249,14 @@ class ResultMediaAdmissionTests(unittest.TestCase):
 
 
 class RequiredBodyTests(unittest.TestCase):
+    def test_missing_media_is_a_decision_handoff(self):
+        from research_harness.stop_classes import describe_terminal
+        terminal = describe_terminal('review_required_media_unavailable')
+        self.assertEqual(terminal['stop_class'], 'decision')
+        self.assertEqual(terminal['state'], 'handoff')
+        self.assertEqual(terminal['command'], 'status')
+        self.assertEqual(terminal['details']['next'], dict(kind='handoff'))
+
     def test_small_pdf_representation_controls(self):
         original = authored_pdf()
         import hashlib
@@ -266,6 +274,29 @@ class RequiredBodyTests(unittest.TestCase):
             with self.subTest(representation=representation, reason=reason):
                 classified = parts.classify_required_body(entry, original)
                 self.assertEqual(classified, dict(representation=representation, reason=reason))
+
+    def test_malformed_entries_and_null_artifact_are_structured_refusals(self):
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            from research_harness.artifacts import ArtifactStore
+            artifacts = ArtifactStore(Path(directory))
+            original = authored_pdf()
+            reference = artifacts.put(original, 'application/pdf')
+            packet = make_packet(0)
+            packet['problem_evidence']['assessment_evidence'] = [reference]
+            for entry, reason in [([], 'invalid_representation'),
+                    (dict(artifact=None, encoding='base64', content=base64.b64encode(original).decode()),
+                     'invalid_artifact_binding')]:
+                with self.subTest(reason=reason):
+                    self.assertEqual(parts.classify_required_body(entry, original),
+                                     dict(representation='invalid', reason=reason))
+                    with self.assertRaises(ResearchError) as caught:
+                        protocol.require_result_media({}, artifacts,
+                            dict(id='result', role='result', reviewer_id='first', author_id='author'),
+                            dict(id='text', adapter='codex_cli_v1'), dict(packet, evidence=[entry]), slot_id='slot')
+                    self.assertEqual(caught.exception.code, 'review_parts_delivery_invalid')
+                    self.assertEqual(caught.exception.details['path'], '/evidence/0')
 
     def test_authentic_pdf_has_distinct_sufficient_and_insufficient_capacity_results(self):
         original = authored_pdf()
@@ -286,6 +317,31 @@ class RequiredBodyTests(unittest.TestCase):
 
 
 class VisualMediaAdmissionTests(unittest.TestCase):
+    def test_manifest_page_zero_cannot_satisfy_required_page_one(self):
+        from test_visual_assignment_integration import VisualAssignmentIntegrationTests
+        fixture = VisualAssignmentIntegrationTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        assignment = fixture.assign()
+        artifacts = fixture.case.artifacts
+        packet = json.loads(artifacts.read(assignment['packet']))
+        manifest = packet['visual_source_delivery']
+        self.assertEqual([row['page_index'] for row in manifest['pages']], [0])
+        source = manifest['sources'][0]
+        link = dict(version_id=source['version_id'], source_id=source['source_id'], artifact=source['original'],
+                    locator=dict(kind='pdf', page_index=1, printed_page='2', region=[0, 0, 1, 1]))
+        visible = copy.deepcopy(link)
+        visible['locator'].update(page_index=0, printed_page='1')
+        packet['problem_evidence']['assessment_evidence'] = [dict(kind='source', link=visible)]
+        protocol.require_result_media(fixture.records, artifacts, assignment,
+            fixture.records['review_route']['visual'], packet, slot_id=assignment['slot_id'])
+        packet['problem_evidence']['assessment_evidence'] = [dict(kind='source', link=link)]
+        with self.assertRaises(ResearchError) as caught:
+            protocol.require_result_media(fixture.records, artifacts, assignment,
+                fixture.records['review_route']['visual'], packet, slot_id=assignment['slot_id'])
+        self.assertEqual(caught.exception.code, 'review_required_media_unavailable')
+        self.assertEqual(caught.exception.details['artifact_sha256'], source['original']['sha256'])
+
     def test_visual_transition_validation_precedes_the_missing_text_capacity_path(self):
         import test_visual_result_delivery as visual_fixtures
         from research_harness import review_visual_route as bridge, review_route_capacity as capacity

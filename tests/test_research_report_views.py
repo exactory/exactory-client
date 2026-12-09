@@ -85,6 +85,18 @@ class ReportViewTests(unittest.TestCase):
         self.assertEqual(summary["review_slots"], {"occupied": 2, "complete": 1, "incomplete": 1, "pending": 0})
         self.assertNotIn("PRIVATE", json.dumps(summary))
 
+    def test_next_summary_includes_active_result_sessions(self):
+        report = report_fixture()
+        report['review'] = dict(result_sessions={'chain': dict(phase='objection', message='One concern.',
+            interim_objections=[dict(id='interim:chain:2:gap', reason='Missing comparison.')])})
+        before = copy.deepcopy(report)
+        summary = next_summary(report)
+        self.assertEqual(summary['schema'], 'research-next-summary-v1')
+        self.assertEqual(summary['result_sessions']['chain'], dict(phase='objection', message='One concern.',
+            count=1, ids=['interim:chain:2:gap'], reasons=['Missing comparison.'],
+            pointer='review.result_sessions.chain.interim_objections'))
+        self.assertEqual(report, before)
+
     def test_next_summary_keeps_a_small_exact_recovery_payload(self):
         report = report_fixture()
         action = {"command": "review-run", "payload": {"assignment_id": "controller", "epoch_id": "epoch",
