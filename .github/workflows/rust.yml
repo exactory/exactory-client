@@ -3,21 +3,7 @@ name: Rust CLI
 on:
   push:
     branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "RESEARCH_CONSTITUTION.md"
-      - "skills/*/SKILL.md"
-      - ".github/workflows/rust.yml"
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "RESEARCH_CONSTITUTION.md"
-      - "skills/*/SKILL.md"
-      - ".github/workflows/rust.yml"
 
 permissions:
   contents: read
