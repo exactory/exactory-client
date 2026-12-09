@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 exactory-core = { path = "../exactory-core" }
 reqwest.workspace = true
 rustyline.workspace = true

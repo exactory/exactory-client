@@ -1,0 +1,748 @@
+use std::fmt;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use exactory_core::CLI_VERSION_STR;
+use exactory_core::http_guard::{DEFAULT_ERROR_BODY_MAX_CHARS, truncate_error_body};
+use exactory_core::secret::SecretString;
+use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tracing::debug;
+
+use crate::{AgentError, AgentResult};
+
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6-astra";
+pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_ANTHROPIC_VERSION: &str = "2026-10-21";
+const PROVIDER_TIMEOUT_SECS: u64 = 180;
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    ClaudeCli,
+    CodexCli,
+}
+
+impl ProviderKind {
+    pub fn parse_label(raw: &str) -> AgentResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_responses" | "openai-responses" => Ok(Self::OpenAi),
+            "anthropic" | "anthropic_messages" | "anthropic-messages" => Ok(Self::Anthropic),
+            "claude-cli" | "claude_cli" | "claude_cli_v1" => Ok(Self::ClaudeCli),
+            "codex-cli" | "codex_cli" | "codex_cli_v1" => Ok(Self::CodexCli),
+            other => Err(AgentError::NotConfigured(format!(
+                "unknown provider '{other}'; choose openai, anthropic, claude-cli, or codex-cli"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatMessage {
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolResult {
+        call_id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderTurn {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<TokenUsage>,
+    pub stop_reason: String,
+}
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn provider_name(&self) -> &str;
+    fn model_name(&self) -> &str;
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn>;
+}
+
+fn build_provider_http_client() -> AgentResult<Client> {
+    Client::builder()
+        .user_agent(format!("exactory-cli/{CLI_VERSION_STR}"))
+        .timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| AgentError::Network(format!("failed to create provider HTTP client: {e}")))
+}
+
+pub struct OpenAiProvider {
+    base_url: String,
+    model: String,
+    api_key: SecretString,
+    client: Client,
+}
+
+impl fmt::Debug for OpenAiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiProvider")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .finish()
+    }
+}
+
+impl OpenAiProvider {
+    pub fn build(base_url: String, model: String, api_key: SecretString) -> AgentResult<Self> {
+        if api_key.is_empty() {
+            return Err(AgentError::NotConfigured("OPENAI_API_KEY is empty".into()));
+        }
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            model,
+            api_key,
+            client: build_provider_http_client()?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiProvider {
+    fn provider_name(&self) -> &str {
+        "openai_responses"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let mut input = Vec::new();
+        for msg in messages {
+            match msg {
+                ChatMessage::User(text) => {
+                    input.push(json!({ "role": "user", "content": text }));
+                }
+                ChatMessage::Assistant { text, tool_calls } => {
+                    if !text.is_empty() {
+                        input.push(json!({ "role": "assistant", "content": text }));
+                    }
+                    for call in tool_calls {
+                        let args_str = serde_json::to_string(&call.arguments)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": call.id,
+                            "name": call.name,
+                            "arguments": args_str,
+                        }));
+                    }
+                }
+                ChatMessage::ToolResult {
+                    call_id, output, ..
+                } => {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": output,
+                    }));
+                }
+            }
+        }
+
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })
+            })
+            .collect();
+
+        let mut payload = json!({
+            "model": self.model,
+            "instructions": system_prompt,
+            "input": input,
+        });
+        if !tool_defs.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("tools".into(), Value::Array(tool_defs));
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose_secret()))
+            .map_err(|_| {
+                AgentError::NotConfigured("OPENAI_API_KEY contains invalid header bytes".into())
+            })?;
+        headers.insert(AUTHORIZATION, auth);
+
+        let endpoint = format!("{}/v1/responses", self.base_url);
+        debug!(provider = "openai_responses", model = %self.model, "requesting model turn");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AgentError::Network(format!("OpenAI Responses request failed: {e}")))?;
+
+        let status = resp.status();
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| AgentError::Network(format!("failed reading OpenAI response: {e}")))?;
+        if !status.is_success() {
+            return Err(AgentError::ProviderHttp {
+                status: status.as_u16(),
+                message: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
+            });
+        }
+
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::InvalidResponse(format!("invalid JSON: {e}")))?;
+
+        let mut text_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+        if let Some(items) = parsed.get("output").and_then(Value::as_array) {
+            for item in items {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("message") => {
+                        if let Some(content) = item.get("content").and_then(Value::as_array) {
+                            for block in content {
+                                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Some("function_call") => {
+                        let id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0")
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let args_val = match item.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(other) => other.clone(),
+                            None => json!({}),
+                        };
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments: args_val,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if text_parts.is_empty()
+            && let Some(top_text) = parsed.get("output_text").and_then(Value::as_str)
+            && !top_text.is_empty()
+        {
+            text_parts.push(top_text.to_string());
+        }
+
+        let usage = parsed.get("usage").map(|u| TokenUsage {
+            input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        });
+        let stop_reason = parsed
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("completed")
+            .to_string();
+
+        Ok(ProviderTurn {
+            text: text_parts.join("\n"),
+            tool_calls,
+            usage,
+            stop_reason,
+        })
+    }
+}
+
+pub struct AnthropicProvider {
+    base_url: String,
+    model: String,
+    api_version: String,
+    api_key: SecretString,
+    client: Client,
+}
+
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicProvider")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_version", &self.api_version)
+            .field("api_key", &self.api_key)
+            .finish()
+    }
+}
+
+impl AnthropicProvider {
+    pub fn build(
+        base_url: String,
+        model: String,
+        api_version: String,
+        api_key: SecretString,
+    ) -> AgentResult<Self> {
+        if api_key.is_empty() {
+            return Err(AgentError::NotConfigured(
+                "ANTHROPIC_API_KEY is empty".into(),
+            ));
+        }
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            model,
+            api_version,
+            api_key,
+            client: build_provider_http_client()?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for AnthropicProvider {
+    fn provider_name(&self) -> &str {
+        "anthropic_messages"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let mut wire_messages: Vec<Value> = Vec::new();
+        let mut pending_tool_results: Vec<Value> = Vec::new();
+
+        let flush_tool_results = |pending: &mut Vec<Value>, target: &mut Vec<Value>| {
+            if !pending.is_empty() {
+                target.push(json!({
+                    "role": "user",
+                    "content": std::mem::take(pending),
+                }));
+            }
+        };
+
+        for msg in messages {
+            match msg {
+                ChatMessage::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    pending_tool_results.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": output,
+                        "is_error": is_error,
+                    }));
+                }
+                ChatMessage::User(text) => {
+                    flush_tool_results(&mut pending_tool_results, &mut wire_messages);
+                    wire_messages.push(json!({ "role": "user", "content": text }));
+                }
+                ChatMessage::Assistant { text, tool_calls } => {
+                    flush_tool_results(&mut pending_tool_results, &mut wire_messages);
+                    let mut blocks = Vec::new();
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    for call in tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": call.arguments,
+                        }));
+                    }
+                    wire_messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+        }
+        flush_tool_results(&mut pending_tool_results, &mut wire_messages);
+
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect();
+
+        let mut payload = json!({
+            "model": self.model,
+            "max_tokens": ANTHROPIC_DEFAULT_MAX_TOKENS,
+            "system": system_prompt,
+            "messages": wire_messages,
+        });
+        if !tool_defs.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("tools".into(), Value::Array(tool_defs));
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let key_hv = HeaderValue::from_str(self.api_key.expose_secret()).map_err(|_| {
+            AgentError::NotConfigured("ANTHROPIC_API_KEY contains invalid header bytes".into())
+        })?;
+        headers.insert("x-api-key", key_hv);
+        let ver_hv = HeaderValue::from_str(&self.api_version).map_err(|_| {
+            AgentError::NotConfigured("anthropic-version contains invalid header bytes".into())
+        })?;
+        headers.insert("anthropic-version", ver_hv);
+
+        let endpoint = format!("{}/v1/messages", self.base_url);
+        debug!(provider = "anthropic_messages", model = %self.model, "requesting model turn");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AgentError::Network(format!("Anthropic Messages request failed: {e}")))?;
+
+        let status = resp.status();
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| AgentError::Network(format!("failed reading Anthropic response: {e}")))?;
+        if !status.is_success() {
+            return Err(AgentError::ProviderHttp {
+                status: status.as_u16(),
+                message: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
+            });
+        }
+
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::InvalidResponse(format!("invalid JSON: {e}")))?;
+
+        let mut text_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+        if let Some(blocks) = parsed.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            text_parts.push(t.to_string());
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("toolu_0")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let input_val = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments: input_val,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let usage = parsed.get("usage").map(|u| TokenUsage {
+            input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        });
+        let stop_reason = parsed
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_string();
+
+        Ok(ProviderTurn {
+            text: text_parts.join("\n"),
+            tool_calls,
+            usage,
+            stop_reason,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct SubprocessCliProvider {
+    kind: ProviderKind,
+    binary: String,
+    model: String,
+}
+
+impl SubprocessCliProvider {
+    #[must_use]
+    pub fn new_claude(model: String) -> Self {
+        Self {
+            kind: ProviderKind::ClaudeCli,
+            binary: "claude".into(),
+            model,
+        }
+    }
+
+    #[must_use]
+    pub fn new_codex(model: String) -> Self {
+        Self {
+            kind: ProviderKind::CodexCli,
+            binary: "codex".into(),
+            model,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for SubprocessCliProvider {
+    fn provider_name(&self) -> &str {
+        match self.kind {
+            ProviderKind::ClaudeCli => "claude_cli_v1",
+            ProviderKind::CodexCli => "codex_cli_v1",
+            ProviderKind::OpenAi => "openai_responses",
+            ProviderKind::Anthropic => "anthropic_messages",
+        }
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        _tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let mut transcript = String::new();
+        transcript.push_str(system_prompt);
+        transcript.push_str("\n\n");
+        for msg in messages {
+            match msg {
+                ChatMessage::User(t) => {
+                    transcript.push_str("User:\n");
+                    transcript.push_str(t);
+                    transcript.push_str("\n\n");
+                }
+                ChatMessage::Assistant { text, .. } => {
+                    transcript.push_str("Assistant:\n");
+                    transcript.push_str(text);
+                    transcript.push_str("\n\n");
+                }
+                ChatMessage::ToolResult { name, output, .. } => {
+                    transcript.push_str(&format!("Tool({name}):\n{output}\n\n"));
+                }
+            }
+        }
+
+        let mut cmd = Command::new(&self.binary);
+        match self.kind {
+            ProviderKind::ClaudeCli => {
+                cmd.args([
+                    "-p",
+                    &transcript,
+                    "--model",
+                    &self.model,
+                    "--output-format",
+                    "text",
+                    "--no-session-persistence",
+                    "--tools",
+                    "",
+                ]);
+            }
+            ProviderKind::CodexCli => {
+                cmd.args([
+                    "exec",
+                    "--ignore-user-config",
+                    "--model",
+                    &self.model,
+                    &transcript,
+                ]);
+            }
+            ProviderKind::OpenAi | ProviderKind::Anthropic => {
+                return Err(AgentError::NotConfigured(
+                    "invalid subprocess provider kind".into(),
+                ));
+            }
+        }
+
+        let output = tokio::time::timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS), cmd.output())
+            .await
+            .map_err(|_| AgentError::Network(format!("{} subprocess timed out", self.binary)))?
+            .map_err(|e| AgentError::Network(format!("failed to invoke {}: {e}", self.binary)))?;
+
+        if !output.status.success() {
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentError::ProviderHttp {
+                status: output.status.code().unwrap_or(1) as u16,
+                message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
+            });
+        }
+
+        Ok(ProviderTurn {
+            text: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: "completed".into(),
+        })
+    }
+}
+
+pub fn build_provider_from_env(
+    requested_kind: Option<ProviderKind>,
+    model_override: Option<&str>,
+) -> AgentResult<Box<dyn ModelProvider>> {
+    let openai_key = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let anthropic_key = std::env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let kind = match requested_kind {
+        Some(k) => k,
+        None => {
+            if openai_key.is_some() {
+                ProviderKind::OpenAi
+            } else if anthropic_key.is_some() {
+                ProviderKind::Anthropic
+            } else {
+                return Err(AgentError::NotConfigured(
+                    "set OPENAI_API_KEY or ANTHROPIC_API_KEY, or pass --provider claude-cli / codex-cli"
+                        .into(),
+                ));
+            }
+        }
+    };
+
+    match kind {
+        ProviderKind::OpenAi => {
+            let key = openai_key.ok_or_else(|| {
+                AgentError::NotConfigured("OPENAI_API_KEY is required for openai provider".into())
+            })?;
+            let base = std::env::var("EXACTORY_OPENAI_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into());
+            let model = model_override
+                .map(str::to_string)
+                .or_else(|| std::env::var("EXACTORY_OPENAI_MODEL").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.into());
+            Ok(Box::new(OpenAiProvider::build(
+                base,
+                model,
+                SecretString::new(key),
+            )?))
+        }
+        ProviderKind::Anthropic => {
+            let key = anthropic_key.ok_or_else(|| {
+                AgentError::NotConfigured(
+                    "ANTHROPIC_API_KEY is required for anthropic provider".into(),
+                )
+            })?;
+            let base = std::env::var("EXACTORY_ANTHROPIC_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.into());
+            let model = model_override
+                .map(str::to_string)
+                .or_else(|| {
+                    std::env::var("EXACTORY_ANTHROPIC_MODEL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.into());
+            let version = std::env::var("EXACTORY_ANTHROPIC_VERSION")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_VERSION.into());
+            Ok(Box::new(AnthropicProvider::build(
+                base,
+                model,
+                version,
+                SecretString::new(key),
+            )?))
+        }
+        ProviderKind::ClaudeCli => {
+            let model = model_override
+                .map(str::to_string)
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.into());
+            Ok(Box::new(SubprocessCliProvider::new_claude(model)))
+        }
+        ProviderKind::CodexCli => {
+            let model = model_override
+                .map(str::to_string)
+                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.into());
+            Ok(Box::new(SubprocessCliProvider::new_codex(model)))
+        }
+    }
+}

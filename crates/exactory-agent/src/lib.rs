@@ -1,1 +1,34 @@
 #![forbid(unsafe_code)]
+
+pub mod provider;
+pub mod repl;
+pub mod session;
+pub mod tools;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("provider not configured: {0}")]
+    NotConfigured(String),
+
+    #[error("provider HTTP {status}: {message}")]
+    ProviderHttp { status: u16, message: String },
+
+    #[error("provider network error: {0}")]
+    Network(String),
+
+    #[error("invalid provider response: {0}")]
+    InvalidResponse(String),
+
+    #[error("unknown skill '{0}'")]
+    UnknownSkill(String),
+
+    #[error("turn limit reached ({0} turns)")]
+    TurnLimitReached(usize),
+
+    #[error("I/O error: {0}")]
+    Io(String),
+}
+
+pub type AgentResult<T> = Result<T, AgentError>;
