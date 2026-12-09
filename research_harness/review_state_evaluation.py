@@ -34,6 +34,9 @@ def runtime_scope(records, artifacts):
     if root._runtime_scope[0] is not None:
         yield evaluation
         return
+    # An explicitly supplied Evaluation can outlive a public call. Its optional
+    # results still belong to one operation, including a failed preparation.
+    evaluation._clear_retained()
     before = _runtime_fingerprint(evaluation.records, evaluation)
     scope = {'fingerprint': before, 'arenas': {
         id(root._optional): (root._optional, root._retained_bytes),
@@ -50,12 +53,11 @@ def runtime_scope(records, artifacts):
         yield evaluation
         if before is not None and _runtime_fingerprint(evaluation.records, evaluation) != before:
             raise ResearchError('review_runtime_changed', 'The reviewer runtime changed during this operation; retry against the current runtime.')
-    except BaseException:
+    finally:
         for entries, retained_bytes in scope['arenas'].values():
             entries.clear()
             retained_bytes[0] = 0
-        raise
-    finally:
+        evaluation._clear_retained()
         root._runtime_scope[0] = None
         if attached:
             if previous is None:
@@ -128,13 +130,9 @@ def evaluate_state(records, artifacts, kind, identifier, compute):
         changed = []
         if before is None:
             return copy.deepcopy(calculate())
-        result = evaluation.reuse_value(('review_state', key), calculate, protected=True)
+        result = evaluation.authenticated_value(('review_state', key), calculate)
         if changed:
-            cache_key = ('encoded_value', evaluation._namespace, ('review_state', key))
-            removed = evaluation._requests.pop(cache_key, None)
-            if removed is not None:
-                evaluation._retained_bytes[0] -= removed[1]
-                evaluation._request_bytes[0] -= removed[1]
+            evaluation._forget_value(('authenticated', ('review_state', key)), protected=True)
         return result
     finally:
         active.remove(identity)

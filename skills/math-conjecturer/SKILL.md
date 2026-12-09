@@ -26,9 +26,11 @@ ended ("Exploration"). The
 value record of every problem holds the accounts of its statement: the conjectured answer with
 the evidence for or against it, the nearest alternatives with what the statement asserts beyond
 each, and the relations of the statement, each fact entered once ("Value and the rubric"). It
-also holds the places of the statement, which are the works of its field that state it, need it
-or stop at it, and the public section on what a resolution would change. A
-statement has one subject class, the class of its record, and the record names each further
+also holds the open items to which the statement is tied, the material comparisons and their
+evidence, and the public section on what a resolution would change. Selection first asks
+whether the field already has the question, then assesses its tie, then the evidence for
+beginning work. A statement has one subject class, the class of its record, and the record names
+each further
 area that its statements concern, so that the reviewers state and apply the standard of each
 area ("Further areas"). An exploration that formed statements ends with a report of every form
 and of how each ended ("The end of an exploration"). When the reviews refuse every candidate,
@@ -229,30 +231,438 @@ refuted statement in this sense. Questions about the mechanism or the structure 
 counterexamples and about the results that fall with the refuted statement stay admitted as
 before.
 
-A second principle governs where a problem comes from. A problem has no importance of its own
-when it is posed. Its value is the value that its place in a line of work gives it: it arises
-at a step of a question that the works of a field study, a work states it, needs it or stops at
-it, and its resolution changes something for the work that follows. So look for the statement
-that the work needs, and pose that statement. Do not widen, strengthen or generalize a
-statement so that more follows from it. A statement that this record formed itself, for example
-a theorem carried to another setting, has the standing that the works of that setting give it,
-and no more. The product of this skill is a problem that is not resolved now and whose
-resolution changes something for work that exists.
+### First-question contract
 
-A place of a statement is a work, or a group of works on one question, in which the statement
-arises. The work states the statement as open, needs it as a hypothesis or as a missing step,
-stops at it in an argument, or states an open item that an answer would decide. Results that
-the statement only continues, as a next case, as an analogue in another setting or as a wider
-class, are a place too, and they show no need. The record enters the places in the accounts of
-its value record ("The accounts"), and the reading of "The rubric" grades significance by
-them. This principle excludes no question, unlike the absolute principle. A statement without a
-place that counts stays at level 1 of significance, and evidence can raise it: a work that
-states it, needs it or stops at it. When both principles apply, the absolute one decides first,
-and the places of a question about a refuted conjecture are the refuting work and the works
-that used the conjecture.
+This is exactory-problem-first-question-v1, with decided cases version 1.
 
-The harness does not judge that a statement is natural on its face. The evidence of that is a
-work that states the statement or the question.
+Make three separate judgments in this order:
+
+1. Does the field already have the question?
+2. Does a named answer change an open item through an adequate tie?
+3. Does the evidence justify beginning work under the significance, accessibility and other
+   requirements?
+
+A tie, a high potential grade or an attractive consequence cannot override the first judgment.
+Passing the first judgment alone authorizes neither selection nor posting.
+
+A question is stated when a work states it as open, including when the candidate is an
+instance within the stated question's scope. A question remains stated when no later work has
+pursued it. A documentary refusal names the compared statement, quotes the delivered passage
+and explains the relation, including its property, count, hypotheses, domains and parameters.
+
+A question is pursued when works already treat the same assertion as a series or a form. A
+series requires the same assertion across parameter values, with the relevant hypotheses and
+domains identified. Its universal statement is pursued when the works already treat that
+series. One isolated value does not establish a series. A separately printed general question
+can nevertheless establish that the field already has the general statement.
+
+A form preserves the asserted property and the number or distribution of objects asserted to
+have it. It changes the domain within the same kind of objects. Name the source domain, the
+candidate domain and the preserved quantifiers. Changing the property, count or quantifier
+structure is not automatically a form. Exact rank differs from a lower bound on rank.
+Algebraic rank differs from analytic rank. Infinitude differs from asymptotic density. A
+statement about every positive-density set differs in quantifier structure from a statement
+about every finite colouring. Integers and polynomials are different kinds of objects, as are
+Euclidean spaces and finite-field spaces. A class defined by the desired conclusion does not
+turn a changed property into an ordinary domain restriction.
+
+A method stopping at a value does not alone show that the work states the next value as an
+open question. Conversely, a candidate already stated or pursued gains no exemption by also
+being a stopping point of a method. A recalled statement without delivered documentary
+evidence is a lead. It cannot support stated or pursued.
+
+For an unwritten question, a routine judgment explains a mathematical relation or operation.
+A label, analogy, matching words or citation to a related work is insufficient. Under
+routine_basis = named_statement, name the starting statement, the operation and why it needs
+no new idea. An explicit conjectured answer to an existing determination remains that
+question when a specialist obtains the answer by a known method; name the method and
+computation. Effective forms, converses of theorems of the works and uniformity questions
+retain this reasoned routine default. Reversal of an elementary implication is not
+automatically a converse of a theorem. A printed unresolved hypothesis of a conditional
+theorem is stated. A conditional theorem does not establish that every proposed unconditional
+conclusion has already been posed.
+
+Under routine_basis = both_blind_bars, identify one matching item in each of the two bars.
+Both slate reviewers must judge both items to be questions attributed to the field and
+explain why the candidate is the same question or an instance within their scope. Compare
+property, count, hypotheses, domains and parameters. A gap, suggestion or unclear item cannot
+support this basis. Do not invent a starting statement in a work for this route.
+
+Eligibility as a blind bar depends on authenticated assignment and delivered-context
+evidence, including inherited context and refresh history. A role name or revision order
+alone establishes no eligibility. A bar whose blindness is ineligible or unestablished cannot
+support the both-blind-bars basis. An ineligible basis supplies no refusal by itself.
+Documentary evidence and an independently supported named-statement routine judgment remain
+available. One reviewer does not obtain a decisive routine refusal merely by quoting both
+bars. Different quotation slices must refer to the same authenticated items before agreement
+is credited.
+
+A supported documentary refusal can suffice. An unwritten routine refusal requires the paired
+judgment or the scoped adjudication procedure. The harness authenticates evidence identity,
+delivery and quotation membership. These checks do not establish mathematical entailment.
+
+After a refutation, the purpose test and the three necessary replacement conditions remain
+in force. Passing that test gives no exemption from the first judgment. A theorem of a
+refuting work is compared like any other theorem. Tables of lower bounds alone establish
+neither an exact upper-limit question nor an exact-rank series. Questions about causes,
+counterexample structure or the extent of failure must be compared with what works actually
+state and pursue, and remain subject to routine judgment. A class defined by the demonstrated
+absence of a known mechanism can express a question about its cause; establish what mechanism
+is absent. Restricting a refuted assertion to restore it remains excluded.
+
+A first-question candidate needs an open item and a tie explaining what a named answer would
+change there. Ties can include an established reduction, a precise missing step of an
+argument, a question about the cause or structure of a refutation, or an explanation of a
+pattern reported in a work. A computation of the record alone does not establish an open
+item. Analogy alone supplies no tie.
+
+Credit a consequence to the weakest named alternative that supplies it. Implying a result
+already available in the works supplies no significance credit. An equivalent or stronger
+formulation must bring justified objects, cases or an approach that the existing question
+does not already supply. An immediate restatement remains the existing question. Do not widen
+or strengthen a statement merely to obtain additional consequences.
+
+An expected tie is permitted at selection when the candidate names the relation and the
+evidence supporting that expectation. The final value case must establish the relation for
+the present statement when it relies on it. An exact_reduction formation move still requires
+evidence establishing its claimed reduction: a full reading of its proof, or an accepted
+result of a delivered solver objective. Permission to record an expected tie does not waive
+that formation requirement. New objects introduced by a reduction give no exemption from the
+first judgment.
+
+A candidate with no recorded tie is not thereby a first question. Its first-question status
+is decided separately, and its significance remains at level 1 on both grounds without a
+qualifying tie. Level 2 requires a first question, an established tie for the present text, a
+change attributable to that statement and an answer to the strongest objection to beginning
+work. Level 3 retains that foundation and needs stronger evidence, such as an established
+reduction in both directions, a work identifying the needed step or obstruction, or
+independent works reaching it. No one such fact automatically satisfies the whole rubric.
+Evidence for the conjectured answer alone raises no significance level.
+
+Accessibility is separate. The posting thresholds remain significance at least 2 for E-F,
+and at least 3 for E-A or E-N, together with all admission, priority, attempt and calibration
+requirements. Record the attempted entry and its limits separately.
+
+### Decided cases
+
+Compare a candidate with a numbered case below and explain the relevant similarity or
+difference. A case number alone is insufficient. Cases concern the evidence and judgment date
+stated. They do not override a candidate's actual source evidence. Proposal 20 is not an
+adopted case.
+
+Case 1. Exact rank 5 over Q.
+
+Zywina's general exact-rank question supplies stated; the same infinitude assertion at ranks
+0 to 4 supplies pursued. The candidate's tie to a stopping step does not alter these
+relations. Preserve the field, rank notion and family restrictions. This classification does
+not require an analytic-to-algebraic-rank identification or the use of a result over Q(i) as
+a result over Q. No historical slate review ran in the rank-five record; this is the design's
+classification of its recorded evidence.
+
+Case 2. Restrictions of the rank-five assertion.
+
+A restriction preserving exact rank, infinitude and the relevant hypotheses can be a form.
+Name both domains, for example the original curves and a specified twist or torsion class.
+A demonstrated absence-of-mechanism question requires its separate analysis. Restriction
+alone gives no exemption, and implying the refused rank-five assertion supplies no admission.
+
+Case 3. Analytic rank.
+
+A delivered work stating the analytic-rank question supplies documentary evidence. Without
+that evidence, an algebraic-rank counterpart supplies no automatic equivalence or documentary
+refusal. Apply the paired routine judgment, preserving the rank notion and hypotheses.
+
+Case 4. Printed question and missing step.
+
+A question printed as open is stated. An unwritten stopping step is only a first-question
+candidate: it must pass the documentary and routine comparisons and establish its tie.
+Making a printed question exact, or copying its unresolved hypothesis, does not itself make
+a first question.
+
+Case 5. Questions after a rank-bound refutation.
+
+Preserve the exact rank notion, torsion restrictions and quantifiers of the source. A
+printed rank-seven question supports only the assertion its passage actually states. An
+exact-rank question and an at-least-rank question are not interchangeable. A lower-bound table
+alone does not establish an upper-limit question or a series of the same assertion. For a
+question about which torsion groups exceed a bound, identify a printed general question or
+an actual series. Compare family and cause questions with the nearby high-generic-rank
+discussion before deciding. No routine exemption follows from the refutation or from the
+absence of a printed question.
+
+Case 6. Riemann's root-location question, 1859.
+
+In the 1859 paper, Riemann proposes that the roots of his transformed function are real,
+corresponding to the critical-line assertion for the nontrivial zeta zeros. The question
+concerns objects arising in his analytic treatment of the distribution of primes. The tie
+is his derivation expressing prime-counting information through those zeros.
+
+Treat this as a first-question illustration, supported by the historical account of the new
+connection, rather than as a proof that no earlier work could have asked about the zeros.
+At the date of the paper, distinguish its derivation and sketched zero count from later
+rigorous results. The paper alone does not certify a proved equivalence in both directions
+or a level-3 value case under the present harness.
+
+Later work can substantiate the tie retrospectively. It cannot be imported into the evidence
+available in 1859, and the question would already be stated if assessed at that later date.
+
+Source basis: R10 S6a, the Wilkins translation, especially pages 4 and 8 to 9; S6b, Bombieri's
+account; S6c and S6d for later developments. R10 is the historical source audit used to prepare
+these cases. Its access statements describe that audit, not new full readings by this reviewer.
+
+The later proof chronology attributed to Hadamard, von Mangoldt and von Koch is reported
+through secondary accounts. For those original papers: no full-text source opened. The
+computations in the Nachlass, as reported through the history of Siegel's work, are not
+computations printed in the 1859 paper. For the relevant original Nachlass publication:
+no full-text source opened.
+
+Do not retain the inference that the roots could not have been discussed earlier because the
+continuation was new. The sources support a historical judgment, not that logical
+impossibility. Do not use "level 3 by 1901" as an automatic verdict. A later equivalence
+supports one component of a value case; it does not establish every rubric requirement or
+preserve first-question status at the later date. An identity for a counting function and an
+equivalence between two propositions are distinct claims. Name which relation is established.
+
+Case 7. The abc conjecture, attributed to Oesterle and Masser in 1985.
+
+The integer abc conjecture is compared with the earlier polynomial theorem associated with
+Stothers and Mason. Integers and polynomials are different kinds of objects. This comparison
+does not make the integer conjecture a counterpart-notion substitution on the same objects or
+a next parameter value.
+
+Retain it as a first-question illustration, with historical qualification. The epsilon form
+can illustrate the skill's replacement criteria, but the exact sequence in which a failed
+integer form led to the conjecture is not established by the primary texts available in R10.
+
+A tie must concern an item still open at the judgment date and must use the precise
+implication established by the source or the record. Already proved Roth and Faltings
+theorems supply no open-item credit. Do not equate an ordinary abc consequence for
+sufficiently large exponents with the full Fermat statement or with a consequence of a
+stronger explicit quantitative abc bound.
+
+Source basis: R10 S7c, Baek and Lee, for the reported attribution, polynomial predecessors
+and discussion of consequences. S7a and S7b supply bibliographic metadata.
+
+Stothers's original theorem, Mason's original works, Masser's 1985 text and Oesterle's
+original exposition: no full-text source opened. Stewart and Tijdeman's article and the
+claimed historical sequence of the epsilon-zero failure: no full-text source opened.
+Szpiro's historical role and any precise equivalence used as a tie: no full-text source
+opened. The original derivations supporting the proposed Fermat, effective Roth or effective
+Mordell ties: no full-text source opened. Those ties must not be certified from the list of
+consequences alone.
+
+The design lesson is the distinction between kinds of objects. It does not depend on
+inventing an exact chronology of conjecture formation.
+
+Case 8. Tait's edge-colouring formulation, attributed to 1880.
+
+The formulation that every 2-connected cubic planar graph has a proper edge colouring with
+three colours is reported as equivalent to the four-colour problem. At the historical
+judgment date, the four-colour problem is the open item and the proved equivalence is the
+proposed tie.
+
+Under the equivalent-formulation rule, a new formulation can qualify as a first question when
+the translation requires mathematical work and supplies objects and cases on which work can
+begin. Whether the translation was routine is judged by the knowledge available at its date,
+not by its present textbook familiarity.
+
+Retain this as a qualified illustration. The source record does not establish what two
+contemporary specialists would have judged routine. Nonplanar cubic graphs and snarks are
+related developments, not instances of the planar statement.
+
+Source basis: R10 S8b, Inoue and coauthors, page 2; S8a supplies the bibliographic record for
+Tait's paper. Tait's original 1880 paper, its exact proof and its relation to the Hamiltonicity
+argument: no full-text source opened. The asserted historical judgment that the equivalence
+was not immediate to specialists: no full-text source opened; retain it as a design judgment
+with the stated condition. Later developments do not supply evidence available in 1880.
+
+Case 9. Goldfeld's quadratic-twist conjecture, attributed to 1979.
+
+Use the modern analytic-rank density formulation quoted in R10 S9b. Fix an elliptic curve
+E/Q. For each r in {0, 1}, the proportion of squarefree integers d with 0 < |d| < X and
+r_an(E^d/Q) = r, among all squarefree integers with 0 < |d| < X, tends to 1/2 as X tends to
+infinity. This states the ordering used in the modern formulation; it does not certify
+Goldfeld's original wording.
+
+This is a distribution law. It is not a form of a theorem asserting merely the existence
+of infinitely many rank-zero twists, even when both concern the same twist family.
+
+Retain it as an illustration that changing the count can introduce a new question. Its
+historical classification as a first question remains provisional because the original
+conjecture and the relevant earlier literature were not opened in R10. Do not assert that
+no earlier work pursued such a law.
+
+Source basis: R10 S9b, Kriz, Conjecture 10.16; S9a supplies metadata for Goldfeld's original
+article. S9c is later work and does not establish the pre-1979 state.
+
+R10 records only abstract/introduction retrieval for S9c. Full-text opening is not
+established by that entry, and no full reading is claimed. S9c supplies no evidence about
+the pre-1979 state. This does not assert that a full text was never opened.
+
+Goldfeld's original wording and its treatment of analytic rank, algebraic rank and averages:
+no full-text source opened. The claimed pre-1979 rank-zero twist results, including the
+recollection about Genocchi: no full-text source opened. The absence of a prior proportion
+question: no full-text source opened. Do not add a historical analytic-to-algebraic
+implication without its assumptions and source.
+
+The classification correction survives these source limits: infinitude and density are
+different counts. The historical priority claim does not become verified merely because
+that distinction is clear.
+
+Case 10. The positive-density progression question attributed to Erdos and Turan.
+
+Compare two distinct statements: every finite colouring of the integers contains arbitrarily
+long monochromatic arithmetic progressions; and every set of positive upper density contains
+arbitrarily long arithmetic progressions. The second quantifies over each qualifying set.
+It is not obtained merely by enlarging the object class while preserving the first
+statement's quantifier structure.
+
+Retain the positive-density question, attributed to Erdos and Turan in 1936, as a
+first-question illustration with qualified historical sourcing. It must not be refused
+automatically as a form of van der Waerden's colouring theorem.
+
+This case establishes no completed value case. The colouring theorem was already proved
+and cannot itself supply the required open-item tie. A precise then-open item and an
+established relation must be supplied before assigning a significance level.
+
+Source basis: R10 S10a for the 1936 bibliographic record; S10b, Green and Tao, for the density
+theorem's formulation; S10c for the reported earlier colouring theorem. Erdos and Turan's
+1936 article and its exact formulation: no full-text source opened. Van der Waerden's 1927
+article: no full-text source opened. A dated tie to a particular quantitative problem or a
+prime-progression problem: no full-text source opened.
+
+Do not merge the positive-density question with the stronger divergent-reciprocal-sum
+question. Do not use the primes as an automatic consequence of the positive-density
+statement. R10 proposes possible ties but does not establish them.
+
+Case 11. Finite-field Kakeya, attributed to Wolff in 1999.
+
+In the formulation reported by R10 S11a, the finite-field Kakeya question asks whether, for
+each fixed dimension n, there is a constant C_n > 0, independent of the finite field and the
+set, such that every set K in F_q^n containing an affine line in every direction satisfies
+|K| >= C_n q^n. This is the proposed bound, distinguished from the lower bound with exponent
+(n + 2)/2 also reported there. The question concerns a different kind of object from the
+Euclidean Kakeya question and is not automatically a next dimension or parameter case of it.
+
+The sources reviewed in R10 describe the finite-field problem as a model for the Euclidean
+problem. They do not establish a reduction that supplies the tie required by this design.
+Under the tie requirement, the example therefore remains at level 1 on the evidence
+recorded here and is deferred.
+
+This is an explicit limitation of the design's admission policy. Later success of the model
+problem does not provide a tie available at its original date.
+
+Source basis: R10 S11a, Dvir, for the attributed question and later solution; S11b,
+Mockenhaupt and Tao, for the model relationship. Wolff's original 1999 text: no full-text
+source opened. The universal historical claim that no implication to Euclidean Kakeya
+existed: no full-text source opened. The reviewed evidence establishes no such implication;
+it does not establish its universal historical absence.
+
+Dvir's later proof is evidence about the later outcome, not evidence that the original
+proposal met the present tie requirement.
+
+Case 12. The general exact-rank question.
+
+Separate the owner's hypothetical example from claims about an actual historical day.
+
+In the hypothetical state, assume that the relevant works establish infinitude at one exact
+rank, give lower bounds at other ranks, and neither state nor pursue the general exact-rank
+question. One exact value is not a series, and an exact rank is a different property from a
+lower bound. The general question is a first-question candidate under this example. It still
+needs a tie and the first judgment, including the corrected both-bars rule.
+
+One stated value does not establish a series, and generalizing that value is not by itself
+sufficient reason for a routine refusal. The general statement is a first-question candidate
+needing its tie. It still undergoes the first judgment, including comparison with any printed
+general question, the corrected both-bars rule and any independently supported routine
+judgment.
+
+An actual historical application must identify the field and quantifiers. A result over Q
+is not the same assertion as a result uniformly available over every number field. Knowing
+only one exact rank uniformly does not establish that the general question had not already
+been asked.
+
+At the date of the rank-five record, Zywina's printed general question and theorem for ranks
+0 to 4 over every number field establish that the rank-five candidate over Q is stated and
+pursued. The universal statement of that existing exact-rank series is pursued too. Savoie's
+ranks 4 and 6 over Q(i) retain their field and family restrictions; Naccarato's analytic-rank
+question retains its rank notion and hypotheses.
+
+Source basis: R10 S12c, Zywina, for the printed question, Theorem 1.1 and the account of earlier
+results; S12e, Savoie; S12f, Naccarato.
+
+Mazur and Rubin, Satge, Bhargava and Skinner, and the original earlier results behind the
+proposed historical window: no full-text source opened. Their role here is reported through
+S12c. A claim that a particular interval had "only" rank 0 uniformly available does not
+establish an exhaustive historical state. It is unnecessary for the hypothetical example.
+
+S12a and S12b are described individually as abstract/API retrievals, and S12d as metadata.
+Despite the subsection heading saying that all were opened as full PDFs, these entries must
+be treated as no full-text source opened. The unverified later claim about ranks 5, 6 and 7
+is excluded from this case. It supplies no evidence.
+
+Case 13. Effective forms, converses and uniformity.
+
+These retain the reasoned routine default, subject to the definitions and contest procedure.
+A converse means a converse of a theorem of the works. Conditional results require precise
+comparison; only the printed unresolved hypothesis is automatically covered by case 14.
+
+Case 14. Printed unresolved hypothesis.
+
+The Basilica dimension statement is the unresolved hypothesis printed in the cited
+conditional results. It is stated and refused as a candidate, while remaining an open item
+for a different first question. This does not identify every unconditional conclusion with
+a conditional theorem.
+
+Case 15. Same inequality on a wider class.
+
+The triangle-free example preserves the property and universal assertion of the bipartite
+inequality while widening its graph class. It is refused as a form. Later correspondence
+and solver outcomes are not needed for that classification.
+
+Case 16. Restoring a refuted assertion.
+
+The girth-six Sidorenko proposal's recorded purpose is to restore the refuted inequality by
+excluding a counterexample feature. The refutation-purpose rule excludes it. The
+absence-of-mechanism reading does not override that purpose test.
+
+Case 17. Counterexample structure.
+
+The Z/4 liftability marks of pentagon cocycles retain R8's proposed admission with a tie to
+part of the 2-torsion question. A broad bar item about the 2-torsion law does not alone
+establish that it includes this statistic. Actual source scope and routine status remain
+replay questions. This is a design reading, not a measured reviewer result.
+
+Case 18. One stated parameter value generalized.
+
+Apply the same rule as in case 12: one stated value does not establish a series, and
+generalizing that value is not by itself a sufficient reason for a routine refusal. Treat
+the general power-sum statement as a first-question candidate needing its tie. It still
+undergoes the first judgment, including comparison with any printed general question, the
+corrected both-bars rule, and any independently supported routine judgment. Its relation
+to the degree-three conjecture and the support or use of its additional content must be
+established. Generalization merely to obtain more consequences remains excluded.
+
+Cases 12 and 18 remove an automatic series refusal; they do not confer admission
+independently of current evidence and reviews.
+
+Case 19. Reversing an elementary implication.
+
+The regular-polygon local-to-global proposal is not automatically case 13's converse of a
+theorem. Retain the other-property reading and the tie attributed to the record's reduction.
+R8 records no bars or slate, so the stored record is not an executable slate replay fixture.
+
+### Limits of these cases
+
+An adjudication binds its record and complete scope. It becomes shared precedent only
+through an explicit reviewed case change in a later release.
+
+Two reviewer identities on two routes may use the same model. Their outputs are not thereby
+statistically independent evidence. Withholding the author's dedicated nearest comparison
+still exposes candidate wording, references, observations, potential and the proposed tie.
+These are retained limitations. T104's second-reader classification and model-diversity
+measurement remain outstanding. Deterministic contract tests establish neither reviewer
+reliability nor historical priority.
 
 Candidates come from five kinds of source. Record the kind and the reference with every
 candidate:
@@ -262,10 +672,11 @@ candidate:
   from unresolved attempts, scoped obstructions from demonstrated limitations. The step at
   which an attack on a question that a work states stopped is a candidate with a place: the
   work states the question, and the accepted reduction ties the step to it. "An attack on a
-  stated question", below, says how to work such an attack.
-- `literature`: problem lists and surveys, questions that authors state as open, the gap between
-  the best bound and the best construction in an active line, and conditional theorems whose
-  hypothesis is the question.
+  stated question", below, says how to work such an attack. The step remains subject to the
+  first judgment.
+- `literature`: problem lists, surveys, open questions, gaps between bounds and constructions,
+  and conditional theorems supply research material and open items. A printed question or
+  unresolved hypothesis is already stated. Seek a different first question tied to it.
 - `computation`: a probe pattern that motivates a tentative question. Say whether a structural
   explanation of the pattern is established or conjectural.
 - `section`: the neighbourhood of a posted problem, its discussion, and its proofs and partial
@@ -771,24 +1182,25 @@ limit and refusal.
 - `candidate_ids`, `successor_workspace` and `other_leads` belong to single ways, below. Where a
   way does not use one, send an empty list or null.
 
-The five ways, in their order. The order goes from the evidence that the record holds to the way
-that leaves the record:
+The five ways keep their names and order. Each candidate they produce undergoes the first
+judgment. Obtaining a tie or entry evidence does not waive it. The order goes from the
+evidence that the record holds to the way that leaves the record:
 
-1. `raise_deferred` applies when the slate defers a candidate. The step obtains the evidence
-   that the slate names in `evidence_needed`. `candidate_ids` names the deferred candidates that
-   it works on. Run the search for a place with the three questions of "Candidates and the
-   slate", step 1. Read each work that it finds in full. As another route, establish with a
-   bounded solver objective the relation that ties the statement to an item that a work states.
-   The product is a revised candidate that cites the new evidence.
-2. `pose_stated_item` applies always. The step poses an item that a source states, needs or
-   stops at, in the terms of that source. Go through the passages that you noted in the full
-   readings: what a work states as open, what it assumes or says is sufficient, and where its
-   argument stops. Go through the nearest problems that the bars name, and the items that a
-   slate review names as missing from the slate. A printed conjecture or question that the
-   record only copies restates a known question, and "The rubric" refuses it. Pose the missing
-   step, the hypothesis, the exact form of a question that a work asks in words, or a reduction
-   that the record proves. Where the refused statement is a stronger form of the new candidate,
-   keep it as the stronger alternative.
+1. `raise_deferred` applies when the slate defers a candidate. Obtain the evidence named in
+   `evidence_needed`; `candidate_ids` names the deferred candidates being studied.
+   Follow the bounded search in "Candidates and the slate", step 1, to establish the open
+   item and material comparisons. Obtain the missing tie or entry evidence, using a bounded
+   solver objective when a proof establishes the missing step. Finding the candidate itself
+   printed supports refusal, not a higher grade. Revise the candidate with the new evidence
+   and repeat the first judgment.
+2. `pose_stated_item` applies always. Use printed questions as open items and seek a different
+   first question tied to them. Read the passages that state an open item, identify a needed
+   step or describe where an argument stops. Compare the bars' questions and suggestions with
+   the actual source scope. Finding that the candidate is already stated causes refusal or
+   redirects the search. A printed hypothesis, a next case and an exact restatement receive
+   no exemption. An unwritten stopping step remains a candidate requiring the first judgment
+   and its tie. Keep a related stronger statement as an alternative only when that relation
+   is established.
 3. `study_refutation` applies when a form of the record has the standing `refuted`. When a work
    refutes a conjecture of the field, first record that conjecture as a form. Give the form the
    outcome `refuted`, with the full reading as evidence. The step forms a question about what
@@ -980,32 +1392,43 @@ dropped. Selection authorizes research expenditure; it establishes neither openn
 significance.
 
 1. Record each candidate with `exactory-research problem-candidate`: the tentative `statement`,
-   the `source` (`{kind, reference, evidence}`), the `observation` that produced it, the
-   declared `neighbours` (strengthenings, relaxations, siblings, the next parameter), the
-   `potential` grades and a provisional `disposition`. A candidate that this record formed
-   cites its forming calls and the outcomes of its forms in `source.evidence`, each as
-   `{kind: "record", record_kind, id, digest}` with the record kind `forming_call` or
-   `form_outcome`; the CLI reference says how to compute the digest.
-   In the `observation` of a new candidate, say in three sentences where the candidate arises:
-   the natural question and the works that study it; the step of that question at which the
-   candidate arises; and its place, which is the work that states it, needs it or stops at it,
-   or the results that it only continues. Cite the full readings of those works in
-   `source.evidence`. A new slate review receives the text of each work that a current candidate
-   cites there by a reading of this record or by a source link, and no other work unless it asks
-   for one. Cite every work on which the statement, the reference or the observation rests. When
-   no work that you read states the candidate, needs it or stops at it, run one bounded search
-   before the selection, with three questions: who states it as open, who assumes it or says that
-   it would suffice, and who stops at it. Read each work that the search finds in full.
-2. Grade `potential` as `{significance: {B1, B2}, priority, readiness}` with the levels of the
-   rubric in "Value and the rubric" and a readiness verdict `pass` or `fail`. Grade what the
-   question would be if it holds up; the slate and the attempt test whether it does. For a
-   candidate whose case rests on relations that are expected and not yet established, grade
-   what the record would establish if those relations are proved, and name each expected
-   relation in the `observation` as work that the selection authorizes. A place is a fact of
-   works read, and no expectation. Grade a ground at level 2 only when a work that you read in
-   full states the candidate, needs it or stops at it, or states an open item that an answer
-   would decide. Only the relation that ties the candidate to that item can still be expected
-   at this stage.
+   `source` (`{kind, reference, evidence}`), `observation`, declared `neighbours`, `potential`,
+   `notes`, provisional `disposition`, `nearest` and `open_item`. A candidate formed in the
+   record cites its forming calls and form outcomes in `source.evidence`, each as
+   `{kind: "record", record_kind, id, digest}` with kind `forming_call` or `form_outcome`.
+   The CLI reference gives the complete payload and evidence grammar.
+
+   `nearest` is a nonempty list of `{statement, evidence, difference}`. Each entry preserves
+   the source statement's hypotheses and parameters and cites an authenticated full reading.
+   Explain how the candidate differs in property, count, hypotheses, domain or parameter
+   scope. The comparison is required even when the candidate expects a strong consequence.
+
+   `open_item` is null or `{item, evidence, tie}`. The item's evidence identifies full readings
+   establishing what is open or missing. Its `tie` is `{relation, standing, evidence}`, with
+   `standing` equal to `established` or `expected`. An established tie supplies proof or
+   full-reading evidence. An expected tie names the proposed relation and evidence supporting
+   the expectation. Do not describe it as proved.
+
+   In `observation`, explain the question studied, the step at which the candidate arises and
+   its proposed tie. Cite every work on which the statement, reference or observation rests.
+   Before selection, use a bounded search to find nearby statements and the claimed open or
+   missing item, and read decisive works in full. Finding the candidate already stated or
+   pursued is evidence against selecting it.
+
+   New slate delivery includes works cited by `source.evidence`, `nearest[].evidence`,
+   `open_item.evidence` and `open_item.tie.evidence`. It preserves authenticated imported
+   origins and requires full text where any citation requires it. The reviewer receives
+   `open_item` when present, but not the dedicated `nearest` comparison, notes or disposition.
+   The works behind `nearest` are delivered without the author's comparison text. This
+   withholding does not remove exposure to the author's other framing.
+
+2. Grade `potential` as `{significance: {B1, B2}, priority, readiness}` under the rubric, with
+   readiness `pass` or `fail`. Grade what the record would establish if the candidate and its
+   explicitly expected ties hold up. The open item itself must be supported by full readings;
+   only its tie can remain expected at selection. Without a recorded qualifying tie, give
+   level 1 on both significance grounds and name the missing evidence. Potential does not
+   decide the first judgment. An expected tie does not waive `exact_reduction` formation
+   evidence.
 3. Record a revised candidate as a new candidate whose `previous` names the earlier one. The
    earlier one is then no longer current.
 4. Obtain two blind problem bars from distinct reviewers on distinct review slots before any
@@ -1025,7 +1448,9 @@ significance.
    `review-assignment` with `--check` and take the smaller `review-probe` that its capacity stop
    lists. After any other incomplete call, run `review-probe` again. Two reviewers are two
    routes with distinct models or reviewer ids. Assign each bar with `review-assignment`, role
-   `bar` and `dossier_id: null`; the harness uses the template `exactory-problem-review-v5/bar`.
+   `bar` and `dossier_id: null`; new roots use `exactory-problem-review-v6/bar`.
+   Each nearby item distinguishes a question attributed to the field, a gap or suggestion,
+   and unclear standing. Name the work where known and preserve the scope of its passage.
    A record without a recorded capacity policy runs one reviewer call at a time. `next` gives
    the bar assignment as a step under `problem_bar_pending`. When its payload holds `scheduler`,
    keep that member in the first bar assignment: the two bars then run at the same time on their
@@ -1035,6 +1460,12 @@ significance.
    field before the candidates can shape the answer. When the record names further areas, the
    bar prompt carries the areas paragraph (`exactory-problem-areas-v1`), and each bar states the
    standard of each area separately ("Further areas" in "Exploration").
+
+   When fulltext cannot acquire a complete source, use import-fulltext for a file you have saved.
+   For a PDF without a usable text layer, supply extraction_options: {"ocr": true}.
+   OCR can lose exponents, signs and formulas. Compare every passage used in your notes with
+   the original page image and record a pdf inspection beside its text span.
+   A text-only reviewer has not inspected an image merely because the author inspected it.
 5. When `problem-slate` returns `problem_bar_calibration_required`, the named bar was recorded
    on the version 1 prompt, or it was given before a further area was recorded; the second
    case carries `area_ids`. Assign the bar again to the same reviewer with an empty `context`;
@@ -1042,69 +1473,108 @@ significance.
    further area. The refreshed bar gives a finding on every objection that the earlier bar
    stated; until it is recorded, those objections stay in force. Name the refreshed bar in
    `bar_review_ids`.
-6. Compare the candidates by their mathematical payoff, their neighbours, the tests that would
-   distinguish them, their failure signals and their resource demand. Write that comparison; it
-   goes into the slate. Compare the candidates first on their places: for each one, the work
-   that states it, needs it or stops at it, and what an answer would decide or supply for that
-   work. Between a statement and a form of it that a work states, prefer the stated form.
-7. The harness requires a slate review in two cases. When a carry imported at least one
-   objection, obtain a focused slate review of the current imported set before you record the
-   slate. When the slate selects a candidate formed in this record, obtain a slate review of
-   the current candidates before you record the slate (`problem_slate_review_required`
-   otherwise). A candidate formed in this record is one whose `source.evidence` cites a forming
-   call or a form outcome; a reviewer judges such a statement before a formulation, an attempt
-   and an openness finding are spent on it. The prompt of
-   that slate review carries the slate paragraph (`exactory-problem-slate-forming-v1`). It asks
-   the reviewer which form of gain the candidate expects, what the statement would gather and
-   on which separate grounds, how the statement would stand to the conjunction of what it
-   gathers, whether a nearer alternative already gives what the candidate names, and which
-   part of its strength would be neither supported nor used. The reviewer reads the
-   `source.reference` and the `observation`; the packet names the forming records and does not
-   deliver their content, so write both for that reader. Otherwise the
-   review is optional: obtain it when the comparison leaves you uncertain between candidates,
-   or a candidate's standing rests on a judgment you cannot make yourself. Assign it with
-   `review-assignment`, role `slate` and `dossier_id: null`, to one of the
-   two bar reviewers; the harness builds the packet from the current candidates and the two
-   bars and uses the template `exactory-problem-review-v5/slate`. When a current candidate cites
-   a work, by a reading or by a source link, the slate review is a session of its own in the slot
-   of the reviewer's bar. Its packet delivers the two bars, the candidates and the text of each
-   cited work (`slate_delivery.cited_works`), and its prompt carries the delivery paragraph
-   (`exactory-problem-slate-delivery-v1`). The packet delivers no probe output and no file of the
-   workspace. Write into the `observation` what the reviewer needs from a proof sketch, a table or
-   a probe. Run it with `review-run` and
-   record it with `value-review`. A slate review's objection names the candidates it concerns;
-   such an objection follows the candidate into the result reviews and the post gate of this
-   record until it is resolved with evidence or found not upheld. When the candidate moves to
-   another record, the carry takes the objection with it ("Carry a reviewed candidate to another
-   record" in "Exploration"). A new slate review carries the places paragraph
-   (`exactory-problem-slate-places-v1`). The paragraph asks the reviewer where each candidate
-   arises in the works of the field, whatever the kind of its source, and to give level 1 on
-   both grounds to a candidate whose places show no need. A continuation or a repair of a
-   slate review that a release before 0.91.6 assigned keeps the paragraphs of that review.
-   Obtain a slate review by choice also when the place of a selected candidate rests on a
-   relation that is still expected.
-8. Record the selection with `exactory-research problem-slate`. Give every current candidate
-   exactly one disposition: `selected`, `deferred` with the evidence that raises it, or
-   `rejected` with the reason. A candidate of the excluded kind is `rejected` with the
-   principle as the reason, whatever its potential grades: no evidence can raise it. Name both
-   bars in `bar_review_ids`. When slate reviews were recorded, put their ids in `review_ids` (at
-   most two, from distinct reviewers); otherwise leave `review_ids` empty. Write the
-   `comparison`, and a `reason` when nothing is selected. A slate that selects nothing is
-   followed by a search step ("The search after a slate that selects nothing" in "Exploration").
-9. Select only a candidate whose potential reaches `max(B1, B2) >= 2` with readiness `pass`.
-   Defer a candidate at level 1 with the evidence that would raise it, and reconsider it when
-   that evidence is recorded. For a candidate that only continues results, that evidence is a
-   work that states it, needs it or stops at it: name the search for such a work in
-   `evidence_needed`. The search step `raise_deferred` takes the `evidence_needed` of a deferred
-   candidate as its target.
-10. When a new or revised candidate is recorded, the slate is stale (`problem_slate_stale`):
-    record a new slate that disposes of every current candidate. When the candidates or the bars
-    change after a slate review, assign the slate review again to the same reviewer with an empty
-    `context` before you cite it. The harness refreshes it as a new session in the same slot. The
-    packet holds the current candidates, the text of each cited work and the earlier review, and
-    the request holds no turn of an earlier session. The refreshed review gives a finding on every
-    objection that its earlier review stated, and it takes the place of that review. A slate review
-    that a context repair recorded is refreshed in its own session, as before.
+6. Compare every candidate first under the first-question contract in "Exploration". Then
+   compare its tie, potential, alternatives, distinguishing tests, failure signals and
+   resource demand. Record these judgments separately in the slate comparison.
+
+7. Before any nonempty selection, obtain one current v6 slate review in each effective bar
+   slot, using `review-assignment`, role `slate` and `dossier_id: null`. New roots use
+   `exactory-problem-review-v6/slate`. The first root starts the scientific round. Assign the
+   sibling with `context.first_question_round` naming that root; the harness binds both to
+   the same candidates, bars, imported state, prior objections and contract versions.
+   Run each assignment with `review-run` and record the observed answer with `value-review`.
+
+   Every candidate receives `value.first_question`, including its nearest comparisons,
+   `held`, complete grounds, carried-ground findings, a decided case and a reason. The
+   reviewer gives potential grades separately. A supported refusal derives an objection
+   named `first_question:<review-id>:<candidate-id>`. Every supporting ground belongs to
+   that objection. Changing the candidate ID or obtaining `held: false` does not clear an
+   inherited objection.
+
+   The packet carries the exact bars, their authenticated blindness evidence, the candidates
+   and cited works. The registered paragraphs are `exactory-problem-first-question-v1`,
+   `exactory-problem-slate-delivery-v2` and the applicable places version: v3 for base and
+   session-v4 forms, v4 for parts-v3 final, page and closing forms. Forming, carry and other
+   applicable paragraphs remain. A source identity, a template reference or a citation
+   without delivered content is not evidence that the reviewer read the work.
+
+   An empty selection creates no new first-question pair requirement. A carry importing at
+   least one objection still requires the existing focused review and current findings;
+   `problem_slate_review_unverified` remains effective. Historical reviews keep their
+   recorded contracts and retain their scientific objections.
+
+8. Record `problem-slate` with exactly one disposition for every current candidate:
+   `selected`, `deferred` with the evidence needed, or `rejected` with the reason. Name both
+   bars in `bar_review_ids`. For a nonempty selection, `review_ids` names the qualifying
+   pair. Give `comparison`, and a reason when nothing is selected. An excluded purpose
+   requires rejection whatever the grades. Follow an empty selection with the prescribed
+   search step.
+
+9. The first-question state is evaluated before potential. Only `admitted` passes this
+   judgment. Selection also requires `max(B1, B2) >= 2`, readiness `pass` and the existing
+   carry and bar requirements. A potential shortfall returns
+   `problem_slate_candidate_below_threshold`. Defer a candidate lacking a tie with the
+   specific evidence that could establish it. Finding the candidate already printed does
+   not raise it into a first question.
+
+10. A new or revised candidate makes the slate stale (`problem_slate_stale`). Changed
+    candidates, bars, imported state or applicable outside objections require a new
+    scientific round and a current pair. Preserve the effective slots and admissible
+    continuation paths. Both refreshed reviews address every applicable inherited ground.
+    Outputs of the pair do not invalidate their own frozen input scope. Do not replace one
+    member silently while retaining the other's different scope.
+
+The first-question decision is computed in this order:
+
+1. If either required review is missing, invalid, superseded, not independent, in the wrong
+   slot or bound to different scientific inputs or versions, the state is `unreviewed`.
+   An adjudication cannot replace a missing review.
+2. Collect current and applicable carried objections with their complete ground sets and
+   material versions. Apply only adjudications current for their complete scope.
+3. Clear an objection only through a complete current `not_upheld` adjudication or the
+   complete paired resolution permitted by the carry rules. A partial decision is
+   unresolved. Clearing one objection leaves the others in place.
+4. The state is `held` if a current adjudication upholds an applicable objection, an
+   uncontested supported documentary refusal remains, or both reviewers give supported
+   routine refusals that remain uncontested.
+5. Otherwise the state is `contested` if a refusal remains under contest, an applicable
+   adjudication is unresolved, exactly one reviewer gives an uncleared supported routine
+   refusal, or the pair has not agreed on the evidence required for a both-bars refusal.
+6. Otherwise the state is `admitted`.
+
+A stale adjudication cannot clear or uphold a current objection. Its presence in history is
+not itself a blocker. A surviving carried objection still requires resolution. `admitted`
+means admitted by this judgment only.
+
+The corresponding refusals are `problem_slate_first_question_unreviewed`,
+`problem_candidate_question_held` and `problem_candidate_question_contested`. Their details
+name the candidate, relevant bindings, reviews, objections and next action.
+
+To contest a refusal before a statement exists, assign a fresh independent adjudicator
+outside the relevant bar, slate and result reviewers. Use role `adjudicator`, a null dossier
+and context `{scope_kind, objection_id, review_ids, candidate_id, contest}`.
+Set `scope_kind` to `first_question`, name the current pair in bar-slot order, and give
+`contest: {ground_ids, reason}`. The harness derives the complete scope. The template is
+`exactory-problem-review-v3/adjudicator`.
+
+The adjudicator decides every ground of the named objection version, including uncontested
+grounds. Its `ground_decisions` gives `upheld`, `not_upheld` or `unresolved`, with reason and
+evidence, for each ground exactly once. The overall disposition is `not_upheld` only when
+every ground is rejected; `upheld` when none is unresolved and at least one is upheld; and
+`unresolved` otherwise. `not_binding` cannot waive a first-question refusal.
+Run and record the answer through `review-run` and `review-adjudication`.
+
+The decision applies only to its recorded candidate, pair, bars, objection version,
+imported and carried state, and contract versions. An old post-scoped adjudication cannot
+clear this obligation.
+
+For an unposted stored selection, the harness preserves the slate row and digest and reports
+the same first-question obligations separately. A historical selection lacking the required
+pair needs a new qualifying slate. An already posted subject retains its publication
+standing; another unposted subject in the same workspace receives no such exemption.
+Historical candidates are not padded with new fields. A revised candidate is a successor
+through `previous`. Existing review chains retain their recorded scientific contracts
+through continuations, pages, closing turns and replacements.
 
 For each selected candidate of the record's class, take the following steps in turn. Post each
 one that meets the bar. For a selected candidate of another class, follow "Carry a reviewed
@@ -1136,9 +1606,16 @@ exception.
    Among equivalent forms of the statement, pose the one that allows a reader more derivations
    and more checks. Simplicity stays a preference.
 
-   Pose the item as the works state it or need it, in their objects and their terms. A wider
-   or a stronger form is an alternative with the role `stronger`: record it, and do not pose
-   it because more follows from it.
+   Pose the first question that passed selection, with its open item and tie stated in the
+   standard objects and terms of the area. A wider or stronger form is an alternative with
+   the role `stronger`; do not pose it merely because more follows from it.
+
+   For a question with cases, post the exact proposition where possible. For a "which"
+   question, post an exact conjectured description with its evidence, or the determination
+   with criteria for a complete answer. Settled cases are partial results of that problem.
+   Post the first open case alone only when neither form is possible, and identify the
+   broader question and the case's role in beginning it. The next case of an Exactory
+   problem belongs on that problem's page as a partial result or note.
 
    When the record's own reduction introduces an object that needs a new definition ("An attack
    on a stated question" in "Exploration"), give that definition in the standard objects and
@@ -1359,6 +1836,24 @@ each of these refusals.
 
 ## Openness
 
+New eligible openness chains use finding version 3, independently of their reading protocol.
+They retain version 2's named-gap requirements and add `field_has_question`. This ground
+names the exact compared statement, a delivered work, `way: stated` or `pursued`, the
+property/count/domain comparison and the supporting delivered excerpts. It concerns the
+exact candidate even when a neighbour supplied the comparison.
+
+A supported `field_has_question` ground produces `unresolved` and
+`problem_openness_unresolved`; it does not claim that the candidate was proved or refuted.
+A settled neighbour with a different property or count remains a recorded status. Its
+settledness alone supplies no such ground. A routine concern belongs in the policy or
+coverage explanation for paired result review or adjudication; one openness reviewer cannot
+supply the paired routine refusal.
+
+Withdraw the candidate or correct the disputed relation and obtain a new appropriately
+bound review. The harness reports this action and never records a withdrawal automatically.
+Page and closing forms retain every supported ground and its evidence. Existing chains
+retain their recorded finding version.
+
 1. Search for the exact statement and for each declared neighbour. Each of these formulations
    needs a search whose `question` is the formulation's exact text, character for character:
    for the statement, the whole `statement` field, with its `---` line and details when they
@@ -1406,6 +1901,12 @@ each of these refusals.
    the record of the post. When the harness later fetches the original, the fetched text is
    the main one, and the earlier reading keeps its credit when the two originals have the
    same bytes.
+
+   When fulltext cannot acquire a complete source, use import-fulltext for a file you have saved.
+   For a PDF without a usable text layer, supply extraction_options: {"ocr": true}.
+   OCR can lose exponents, signs and formulas. Compare every passage used in your notes with
+   the original page image and record a pdf inspection beside its text span.
+   A text-only reviewer has not inspected an image merely because the author inspected it.
 3. Write the openness spec `{assignment_id, reviewer_id, minimum: {searches: [{formulation,
    search_id}], settling_work_id, duplicate_resolutions}}`. Each `searches` entry binds one
    formulation to a search that addresses it: the search's `question` is the formulation's exact
@@ -2025,6 +2526,24 @@ public text.
 4. Support every material factual premise with one of these kinds of evidence, within its
    demonstrated scope. Name the premises and the inferential steps of every conceptual argument;
    a reader must be able to see where the argument could fail.
+
+   Keep `accounts_version = 2` and the existing account parts. Enter the open item and its
+   full-reading evidence in `places`; enter an actual tie in `relations` and link it through
+   `places.relation_ids`. Keep expected and established relations distinct. Put what a named
+   resolution changes in `changes_if_resolved`, and the attempted entry and obstruction in
+   `problem_attempt.outcomes` with the existing accessibility assessment.
+
+   All material nearest-statement comparisons and their evidence must reach result reviewers
+   through the accounts and delivered evidence. Those reviewers do not receive the complete
+   candidate or slate comparison merely because it was recorded there. A comparison need
+   not be an implication or equivalence: use an applicable place with empty `relation_ids`,
+   an alternative or cited motivation when that is truthful. Do not invent a relation.
+   `relations.earlier_statement` means an earlier statement of the same content, not every
+   nearby theorem or question.
+
+   Where a source establishes why the question became askable at a particular date, record
+   that fact and cite it in the motivation. Otherwise state the search limit. Silence in
+   the literature does not establish why nobody asked.
 5. Explain the mathematics and its evidential limits in the three texts:
    the ground and the criterion that carry the primary account, the strongest objection and its
    answer, what the attempt proved, left unresolved or demonstrated, and the accessibility.
@@ -2356,7 +2875,12 @@ reading of what it finds, or prove the count in a bounded solver objective.
   the same range and boundary conventions. When `N` is exact and `M = N`, every object in the
   range has the property. When the available theorem gives only `|N - A| <= E`, the number of
   exceptions is at most `A + E - M`. State the numerical bound `E` and the range on which it is
-  proved. An asymptotic error term without explicit constants does not give this finite bound.
+  proved. When this nonnegative upper bound is less than 1, integrality gives no exceptions
+  and `N = M`. Otherwise report the bound without claiming an empty exceptional set. A
+  negative computed upper bound indicates inconsistent premises or certification. For
+  example, `|N - 10| <= 1` and 11 certified distinct qualifying objects give
+  `11 <= N <= 11`. An asymptotic error term without explicit constants does not give this
+  finite bound. Equality with an approximate main term alone certifies no such conclusion.
 - Put the existence of an object without the property in `failure_signals`. Assess that signal as
   `observed` when the computation certifies such an object, or when a complete count of the
   objects with the property proves that their number is smaller than the exact total. Assess it
@@ -2411,12 +2935,16 @@ Admission has seven items, each `pass` or `fail`. A1 precision: the statement an
 are exact mathematical statements, and a proof or a disproof meets them without ambiguity; when
 a formal statement is supplied, its correspondence to the intended mathematics is assessed. A2
 openness: a current `supported_open` finding covers the exact statement, with dated coverage and
-the known status recorded for each declared neighbour (a neighbour found settled is a recorded
-status, not a failure), and every decisive source is read in full. A3 contribution: the record
-identifies what the question adds beyond existing formulations; for an equivalence, reduction or
-sharpening of a known open question, the relationship is established by proof or by a full
-reading, the original is named, and the new contribution is distinguished from what remains
-unresolved. A4 clarity: an appropriate researcher can understand the statement. A5 non-routine,
+the known status recorded for each declared neighbour, and every decisive source is read in
+full. A settled neighbour with a different property or count is a recorded status; it does
+not alone establish that the field has the candidate's question. A3 contribution: repeat
+the first judgment on the full evidence. Identify the compared statements, any documentary
+refusal and its passage, any routine concern and its operation, the candidate's own
+contribution and tie, and the treatment of inherited objections and adjudications. A high
+B1 or B2 grade cannot waive A3. An equivalent or stronger formulation needs an established
+relation and justified objects, cases or an approach that the existing question does not
+already supply. A4 clarity: an appropriate researcher can understand the statement.
+A5 non-routine,
 considered: the record lists the routine routes considered and answers each specific objection of
 triviality. The record certifies nothing about what routine methods cannot do. A6 readiness: the
 harness read every decisive source in full and can state the claim's standing. A decisive source
@@ -2551,38 +3079,37 @@ it with the definition of that item. Grade your self-assessment by it.
   purpose decides. Such a statement meets the three necessary conditions of "Exploration", of
   which none is sufficient. The reviewers receive them in the replacement paragraph
   (`exactory-problem-replacement-v1`) when the accounts hold a replacement part.
-- Places and what a resolution would change. For a value record that holds `places`, grounds B1
-  and B2 are read with the places. This reading governs where it is stricter than an anchor,
-  than the readings above or than the meaning that a bar states. Each result reviewer receives
-  it in the paragraph `exactory-problem-changes-if-resolved-v1`, and an adjudicator of
-  significance or calibration receives it with the definition of the item.
-  1. A place counts for a level when three things hold. The cited passage of a work read in
-     full shows what the entry says. The item is open or missing in that work, and no work
-     read settles it. The item is the statement, or a relation that is established for the
-     present text ties the statement to it, so that a named answer decides the item, supplies
-     the step, or settles a part of the item that is open in the works.
-  2. A place with the role `continues` counts for no level. A relation by which the statement
-     implies a result that the works already have counts for no level: it shows that the
-     statement extends that result.
-  3. A general question of a work, of which the statement is one instance that the record
-     chose, counts only when a work names that instance or its class, or an established
-     relation shows that the instance decides an item that the works state.
-  4. Level 2 on B1 needs a place that counts, in a line that is active now. Level 2 on B2
-     needs a place that counts, in any line, and the argued part: `changes_if_resolved` says
-     what a resolution opens for the line, with premises that hold. An argued part raises no
-     level without a place that counts. A consequence that no work read states, needs or stops
-     at raises no level by itself. A consequence that a weaker alternative gives stays
-     credited to that alternative.
-  5. Level 3 needs level 2 and works that name the item as an obstacle or a need of their
-     line: two or more works reach the step independently, a work says why its method does
-     not pass it, or works name what they would ask or do next once the item is settled.
-  6. No level rests on the judgment that a statement is natural on its face. The evidence of
-     that is a work that states the statement or the question, which is a place with the role
-     `stated` or `decides`.
+- Places and what a resolution would change. New result reviews apply
+  `exactory-problem-changes-if-resolved-v2` with the shared first-question contract.
+  Historical grades retain their recorded definitions.
+  1. First decide whether the field already has the question. A place with the role `stated`
+     can document a refusal; it is not permission to select or post that question.
+  2. A qualifying tie names an item open or missing in full readings and establishes how a
+     named answer to the present statement decides it, supplies its needed step or settles
+     an open part. The source passage must support the item's actual scope. The record's
+     computation alone does not establish an open item.
+  3. A place with the role `continues`, an analogy alone or an implication of an already
+     available result supplies no significance credit. Credit each consequence to the
+     weakest named alternative that supplies it.
+  4. Level 2 requires a first question, a qualifying established tie, a change attributable
+     to the present statement and an answer to the strongest objection to beginning work.
+     B1 also requires an active line. B2 can concern an inactive line, with an argued
+     account of why the change matters. An expected relation supports no established
+     premise of this final value case.
+  5. Level 3 retains level 2 and requires stronger evidence of the change, such as an
+     established reduction in both directions, a work identifying the needed step or
+     obstruction, or independent works reaching it. These facts do not automatically
+     satisfy the other rubric requirements. Evidence for the conjectured answer alone
+     raises no significance level.
+  6. Record entry evidence and accessibility separately. E-F requires significance at least
+     2; E-A and E-N require at least 3. No apparent naturalness, published restatement or
+     unsupported claim of historical priority supplies a level.
 
-  The reviewers judge the two public texts by the same reading: the past line of the
-  motivation, and each sentence of `changes_if_resolved` against the entries that its
-  paragraph cites.
+  The public texts identify the open item, tie, material comparisons and current entry.
+  `changes_if_resolved` states what each answer decides, supplies and opens, with its
+  premises and limits. The motivation gives the sourced past line and the reason for this
+  formulation. The current state reports what is known and what the attempt established.
+  Every sentence has the standing of its cited evidence.
 
 The thresholds for posting are: every admission item `pass`, `max(B1, B2) >= 2`, at least 3 for
 `E-A` or `E-N`, priority at least 2, and attempt and calibration `pass`. The self-assessment and
@@ -2596,25 +3123,24 @@ consequence: pose the weaker alternative that the evidence supports, or obtain t
 A candidate is refused when it is of the excluded kind, an arbitrary parameter variant, a
 conjecture resting on a numerical pattern alone, a question whose only support is the solver's
 exhaustion, a programme without definite resolution conditions, a bare restatement of a known
-question, or a claim about a question whose decisive literature or mathematics the harness cannot
-assess. Evidence cannot repair a question of the excluded kind, and no grade outweighs its
-refusal. A numerical pattern, in this list, is an agreement over a checked range that suggested
+question, a question held under the first-question decision procedure, or a claim whose
+decisive literature or mathematics the harness cannot assess. A supported stated, pursued
+or paired routine refusal cannot be outweighed by a tie or a grade. A disputed comparison
+uses the scoped contest procedure. Evidence cannot repair a question of the excluded kind,
+and no grade outweighs its refusal.
+A numerical pattern, in this list, is an agreement over a checked range that suggested
 the statement, or that its named nearest alternatives allow as well. A passed test, in the sense
 of "A run as a test of the statement", is experimental support within its scope and is no
 pattern.
 
-When significance stays at level 1 because no place counts, defer the candidate with the
-evidence that raises it. The search then goes on ("The search after a slate that selects
-nothing" in "Exploration"), and its first two ways answer this shortfall. Under
-`raise_deferred`, run the search for a place ("Candidates and the slate", step 1), read the
-works in full and enter the place. As another route, establish with a bounded objective the
-relation that ties the statement to a stated item. Under `pose_stated_item`, pose the nearer
-item that the works state: the missing step, the hypothesis, the exact form of their own open
-question, or the weaker alternative whose consequence they ask for. Record that item as a new
-candidate, and keep the present statement as its stronger alternative. When the searches end
-without a place that counts, the candidate stays deferred, and the next search step takes the
-next way. The `reopen_when` of the report names the finding that reopens the exploration: a work
-that states the statement, needs it or stops at it.
+When significance stays at level 1 because no qualifying tie is established, defer the
+candidate with the evidence needed. Under `raise_deferred`, read the works establishing the
+open item and obtain evidence for the relation, using a bounded solver objective where
+appropriate. Under `pose_stated_item`, use a printed item to seek a different first question
+tied to it. Finding the candidate itself printed supports refusal, not a higher grade.
+When the search supplies no qualifying tie, keep the candidate deferred and take the next
+search way. `reopen_when` names a concrete new source, relation or entry result that would
+change the assessment. Every successor still undergoes the first judgment.
 
 Among admissible candidates, class `E-F` is preferred, then the higher significance level, then
 the higher priority level. A reasoned departure for significance is permitted and recorded. The
@@ -2639,6 +3165,13 @@ instead of one request. For a value record with accounts, the check also require
 accounts with the parts that the harness derives, and the records that their entries cite. The
 [CLI reference](../../docs/research-cli.md#problem-creation) states the exact rule.
 
+Before assigning result reviews, inspect each bar's source requests, delivery limits and
+material objections. Use source completion when newly deliverable material addresses an
+authenticated earlier objection, request or delivery limitation. Read the resulting findings.
+Continuing and contested objections remain current; an evidenced resolved finding retires the
+applicable version. Forward remaining delivery limits with the recorded bar standard. Use the
+existing result-pair or focused-adjudication procedure for material objections that remain.
+
 1. Keep the two bars of the slate for the result reviews and the decision.
 2. Assign one result review to each of the two bar reviewers. Each result review continues that
    reviewer's bar session; the harness refuses a reviewer without that session
@@ -2656,7 +3189,8 @@ accounts with the parts that the harness derives, and the records that their ent
    dossier, slot and repair predecessor ended over the output cap, the repair runs as a series of
    fresh-input turns. Run `review-series` as in step 3.
 3. Assign each result review with `review-assignment`, role `result` and `dossier_id: null`;
-   the harness uses the template `exactory-problem-review-v5/result`, delivers the current bars,
+   new roots use `exactory-problem-review-v6/result` and deliver the current bars.
+   Existing chains retain their recorded contract. The packet also delivers
    the statement, the openness finding with its bound search records, the value evidence, the
    assessment with its references resolved, the attempt and the cited results, the citations,
    the readings with their inline passages, the computations, the formal checks, and every
@@ -2682,10 +3216,11 @@ accounts with the parts that the harness derives, and the records that their ent
    record. That paragraph says what these records hold and that a probe has exploratory
    standing. When the accounts hold a replacement part, the prompt carries the replacement
    paragraph (`exactory-problem-replacement-v1`) with the three conditions of "Exploration".
-   When the value record holds `changes_if_resolved`, the prompt carries the paragraph
-   `exactory-problem-changes-if-resolved-v1`: the reviewer judges the places, reads grounds B1
-   and B2 with them, and judges the past line of the motivation and each sentence of the
-   section on what a resolution would change.
+   New result reviews receive `exactory-problem-first-question-v1`. When the value record
+   holds `changes_if_resolved`, they receive `exactory-problem-changes-if-resolved-v2`.
+   They repeat the first judgment under A3, then assess the tie, significance and public
+   texts. Documentary refusals, routine disagreements and adjudications remain distinct
+   in the evidence. Historical reviews and their grades retain their recorded meanings.
    When the record names a further area, the prompt carries the areas
    paragraph (`exactory-problem-areas-v1`): the reviewer judges each relation, each earlier
    statement and each alternative by the standard of the area that it belongs to, and gives
@@ -2917,8 +3452,10 @@ accounts with the parts that the harness derives, and the records that their ent
    new record changes the evidence digest, so the result reviews are refreshed in the same
    way. A missing alternative or a missing earlier statement that a reviewer names is repaired
    with one forming call and one new value record ("Formulation", step 5). A work that a
-   reviewer names because it states the statement, needs it or settles it is repaired with a
-   full reading of that work and a new value record that enters its place.
+   reviewer names is read in full and entered truthfully in the accounts. If it states or
+   pursues the candidate, apply the first judgment; adding its place does not resolve that
+   refusal. If it settles the candidate, correct the openness assessment. A different
+   proposed candidate needs its own comparisons, tie and qualifying slate.
 6. Assign an adjudication with `review-assignment`, role `adjudicator` and `dossier_id: null`,
    to a fresh independent assessor; the harness uses the template
    `exactory-problem-review-v2/adjudicator`. For a rubric grade, set `context.objection_id` to
@@ -2929,8 +3466,11 @@ accounts with the parts that the harness derives, and the records that their ent
    `significance`, `priority` or `calibration` receives the accounts paragraph with the
    definition of the item, and the adjudicator of A7 receives the replacement paragraph when
    the accounts hold a replacement part. With a value record that holds `changes_if_resolved`,
-   the adjudicator of `significance` or `calibration` also receives the paragraph
-   `exactory-problem-changes-if-resolved-v1`. Run the assignment with `review-run` and record the
+   the adjudicator of `significance` or `calibration` receives the changes-if-resolved
+   paragraph selected by the grade's recorded contract: v2 for the new reading, v1 for
+   its historical reading. An old grade is not reinterpreted under v6. First-question
+   contests before selection use the separate v3 scope in "Candidates and the slate".
+   Run the assignment with `review-run` and record the
    observed finding with
    `review-adjudication`. An adjudication whose packet does not fit one input runs as a series of
    fresh-input turns: run `review-series` as in step 3 (each next turn has a new id, the same
@@ -3066,6 +3606,11 @@ It trims the problem's title and texts and a proof's summary before their limits
 
 Write mathematics in TeX: `$...$` inline, `$$...$$` on its own line. Keep inline formulas short,
 and display a long definition or inequality with `$$...$$` on its own line.
+
+For a managed problem export, run exactory-check lookup with --refs-json, --workspace and
+--problem-export. An entry with status verified and verification_basis record passes the
+citation-field check. Keep any incomplete registry-search coverage in the report.
+Separately fetch and inspect each HTTPS locator as required by the publication workflow.
 
 Check every citation locator before posting, exactly as `/exactory:propose-grand-challenge` does:
 
@@ -3247,8 +3792,10 @@ Optional at creation: `--paper <arxiv-id-or-doi>` (repeat, at most 10) and
   did not read in full.
 - Do not pose a question whose purpose is to find where a refuted statement still holds,
   whatever its grades; study the world that the refutation reveals.
-- Do not widen, strengthen or generalize a statement so that more follows from it; pose the
-  statement that the work needs.
+- Do not select a question that the field already has because its tie or grades are strong.
+  Resolve a contested comparison through the scoped procedure before selection.
+- Do not widen, strengthen or generalize a statement merely so that more follows from it.
+  Seek a first question with an evidenced tie to an open item.
 - Do not present results that a statement only continues as a need of the field, and do not
   count a result that the works already have as something that a resolution would change.
 - Do not write that a problem is hard, deep or important, or what people will do with a

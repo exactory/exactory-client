@@ -150,7 +150,7 @@ def _build_parts_v3_handle_packet(packet, artifacts, assignment):
 
 
 def _build_session_handles(packet, artifacts, assignment):
-    from .review_session_v4 import build_handle_packet
+    from .review_session_dispatch import build_handle_packet
     return build_handle_packet(packet, artifacts, assignment)
 
 
@@ -241,7 +241,7 @@ def _expand_answer(packet, output, artifacts):
 def expand_handles(packet, output, *, artifacts=None, assignment=None, raw=False, expanded=False):
     """Expand citations before role validation, preserving legacy outputs exactly."""
     if 'session_final' in packet:
-        from .review_session_v4 import require_single_final_members
+        from .review_session_dispatch import require_single_final_members
         require_single_final_members(packet, output)
     packet = _resolve_packet(packet, artifacts, assignment)
     if HANDLE_TABLE not in packet:
@@ -265,7 +265,7 @@ def expand_observed_output(packet, output, attempt, *, artifacts, assignment):
 def describe_expansion(packet, output, response, *, artifacts=None, assignment=None):
     """Bind expanded native citations to the exact provider answer text."""
     if 'session_final' in packet:
-        from .review_session_v4 import require_single_final_members
+        from .review_session_dispatch import require_single_final_members
         require_single_final_members(packet, output)
     packet = _resolve_packet(packet, artifacts, assignment)
     if HANDLE_TABLE not in packet:

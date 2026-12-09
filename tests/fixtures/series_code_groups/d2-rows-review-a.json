@@ -115,6 +115,9 @@
       "review_correction_route_mismatch": {
         "research_harness/review_output_correction.py:_route#1": [
           "content"
+        ],
+        "research_harness/review_size_correction.py:read_correction_route#1": [
+          "content"
         ]
       },
       "review_history_ambiguous": {
@@ -248,10 +251,25 @@
         "research_harness/review_parts_v3.py:list_series#1": [
           "content"
         ],
+        "research_harness/review_parts_v3.py:list_series#2": [
+          "content"
+        ],
+        "research_harness/review_parts_v3.py:list_series#3": [
+          "content"
+        ],
+        "research_harness/review_parts_v3.py:list_series#4": [
+          "content"
+        ],
+        "research_harness/review_parts_v3.py:list_series#5": [
+          "content"
+        ],
         "research_harness/review_parts_v3.py:observe_series#1": [
           "content"
         ],
         "research_harness/review_parts_v3.py:observe_series.read_turn#1": [
+          "content"
+        ],
+        "research_harness/review_parts_v3.py:read_composite_currency#1": [
           "content"
         ],
         "research_harness/review_parts_v3.py:read_material_texts#1": [
@@ -278,13 +296,28 @@
         "research_harness/review_parts_v3.py:validate_turn_output#1": [
           "content"
         ],
-        "research_harness/review_parts_v3.py:read_composite_currency#1": [
-          "content"
-        ],
         "research_harness/review_parts_v3.py:verify_final_page_plans.read_inputs#1": [
           "content"
         ],
         "research_harness/review_parts_v3.py:verify_final_page_plans.read_inputs#2": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:read_slate_scientific_packet.resolve#1": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:read_slate_scientific_packet.resolve#2": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:read_slate_scientific_packet.resolve#3": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:read_slate_scientific_packet.resolve#4": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:require_result_media#1": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:require_result_media#2": [
           "content"
         ]
       },

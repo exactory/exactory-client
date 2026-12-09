@@ -234,6 +234,84 @@
         "research_harness/operations.py:timestamp#1": [
           "form"
         ],
+        "research_harness/problem_accounts.py:validate_account_evidence#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_accounts#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_accounts#2": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_accounts#3": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_alternatives#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_entry_shapes#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_entry_shapes#2": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_entry_shapes#3": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_entry_shapes#4": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_entry_shapes#5": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_fact#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_paragraph#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_paragraph#2": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_relations#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_relations#2": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_relations#3": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_relations#4": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_replacement#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_replacement#2": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#1": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#2": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#3": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#4": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#5": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#6": [
+          "form"
+        ],
+        "research_harness/problem_accounts.py:validate_tier_two#7": [
+          "form"
+        ],
         "research_harness/problem_attempt.py:validate_attempt#1": [
           "form"
         ],
@@ -250,6 +328,9 @@
           "form"
         ],
         "research_harness/problem_attempt.py:validate_extension_reason#1": [
+          "form"
+        ],
+        "research_harness/problem_citation_editions.py:resolve_citation_identity#1": [
           "form"
         ],
         "research_harness/problem_citation_metadata.py:_resolve_span#1": [
@@ -281,6 +362,9 @@
           "form",
           "record"
         ],
+        "research_harness/problem_evidence.py:project_override_citations.find_group#2": [
+          "form"
+        ],
         "research_harness/problem_evidence.py:validate_formal_request#1": [
           "form"
         ],
@@ -297,6 +381,27 @@
           "form"
         ],
         "research_harness/problem_evidence.py:validate_override_citation_spec#2": [
+          "form"
+        ],
+        "research_harness/problem_evidence.py:validate_value#1": [
+          "form"
+        ],
+        "research_harness/problem_evidence.py:validate_value#2": [
+          "form"
+        ],
+        "research_harness/problem_evidence.py:validate_value#3": [
+          "form"
+        ],
+        "research_harness/problem_evidence.py:validate_value#4": [
+          "form"
+        ],
+        "research_harness/problem_forming.py:validate_evidence_date#1": [
+          "form"
+        ],
+        "research_harness/problem_forming.py:validate_outcome_evidence#1": [
+          "form"
+        ],
+        "research_harness/problem_forming.py:validate_outcome_evidence#2": [
           "form"
         ],
         "research_harness/problem_openness.py:build_minimum#1": [
@@ -338,220 +443,6 @@
           "form"
         ],
         "research_harness/resources.py:charge#1": [
-          "form"
-        ],
-        "research_harness/review_condensing.py:_validate_size#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_condensing.py:cut_condensing_blocks#1": [
-          "limit"
-        ],
-        "research_harness/review_condensing.py:plan_condensing#1": [
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_build_page#1": [
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_forecast_final_turns#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_plan_condensing#1": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_plan_condensing#2": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_read_forecast#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_replace_blocks#1": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_completed#1": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_entries#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_validate_entries#2": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_final_inputs#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:_validate_final_inputs#2": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_final_inputs#3": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_progress#1": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_replacement_cause#1": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:_validate_replacement_cause#2": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:allocate_final_targets#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:prepare_final_turn#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:prepare_final_turn#2": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:split_final_turn#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_final_pages.py:split_final_turn#2": [
-          "form"
-        ],
-        "research_harness/review_final_pages.py:split_final_turn#3": [
-          "form"
-        ],
-        "research_harness/review_parts_v3.py:_read_turn_bound#1": [
-          "form"
-        ],
-        "research_harness/review_parts_v3.py:size_read_turn#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_parts_v3.py:size_read_turn#2": [
-          "limit"
-        ],
-        "research_harness/review_protocol.py:_prepare_review_mutation#1": [
-          "payload"
-        ],
-        "research_harness/review_route_capacity.py:divide_room#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#1": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#10": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#11": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#12": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#2": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#3": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#4": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#5": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#6": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#7": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#8": [
-          "content"
-        ],
-        "research_harness/review_route_capacity.py:prepare_assignment_capacity#9": [
-          "content"
-        ],
-        "research_harness/review_session_v4.py:_require_assignment_id#1": [
-          "limit"
-        ],
-        "research_harness/review_stop.py:request_stop#1": [
-          "form"
-        ],
-        "research_harness/review_task_execution.py:_TransactionRecords.__iter__#1": [
-          "harness"
-        ],
-        "research_harness/review_task_execution.py:_TransactionRecords.__len__#1": [
-          "harness"
-        ],
-        "research_harness/review_task_execution.py:_freeze_plan#1": [
-          "content"
-        ],
-        "research_harness/review_task_execution.py:_mutate_current#1": [
-          "payload"
-        ],
-        "research_harness/review_task_execution.py:_positive#1": [
-          "form",
-          "limit"
-        ],
-        "research_harness/review_task_execution.py:_references#1": [
-          "form"
-        ],
-        "research_harness/review_task_execution.py:_references#2": [
-          "form"
-        ],
-        "research_harness/review_task_execution.py:accept_observation#1": [
-          "harness"
-        ],
-        "research_harness/review_task_execution.py:accept_observation.prepare#1": [
-          "harness"
-        ],
-        "research_harness/review_task_execution.py:read_call_kinds#1": [
-          "form"
-        ],
-        "research_harness/review_task_execution.py:validate_capacity_policy#1": [
-          "form"
-        ],
-        "research_harness/review_task_execution.py:validate_capacity_policy#2": [
-          "form"
-        ],
-        "research_harness/review_worker.py:launch_worker#1": [
-          "form"
-        ],
-        "research_harness/storage.py:Store.read_records#1": [
-          "harness"
-        ],
-        "research_harness/storage.py:_apply_at_revision#1": [
-          "limit"
-        ],
-        "research_harness/storage.py:_canonical#1": [
-          "form"
-        ],
-        "research_harness/storage.py:_check_bounds#1": [
-          "limit"
-        ],
-        "research_harness/storage.py:_check_bounds#2": [
-          "limit"
-        ],
-        "research_harness/storage.py:_encode_mutation_input#1": [
-          "form",
-          "harness"
-        ],
-        "research_harness/storage.py:_encode_mutation_input#2": [
-          "form",
-          "limit"
-        ],
-        "research_harness/storage.py:_encode_record_change#1": [
-          "form"
-        ],
-        "research_harness/storage.py:_encode_record_filter#1": [
-          "harness"
-        ],
-        "research_harness/storage.py:_text#1": [
           "form"
         ],
         "research_harness/review_condensing.py:_validate_size#1": [
@@ -628,6 +519,143 @@
           "form"
         ],
         "research_harness/review_final_pages.py:split_final_turn#3": [
+          "form"
+        ],
+        "research_harness/review_parts_v3.py:_read_turn_bound#1": [
+          "form"
+        ],
+        "research_harness/review_parts_v3.py:size_read_turn#1": [
+          "form",
+          "limit"
+        ],
+        "research_harness/review_parts_v3.py:size_read_turn#2": [
+          "limit"
+        ],
+        "research_harness/review_protocol.py:_prepare_review_mutation#1": [
+          "payload"
+        ],
+        "research_harness/review_route_capacity.py:divide_room#1": [
+          "form",
+          "limit"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#1": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#10": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#11": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#12": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#2": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#3": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#4": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#5": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#6": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#7": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#8": [
+          "content"
+        ],
+        "research_harness/review_route_capacity.py:prepare_assignment_capacity#9": [
+          "content"
+        ],
+        "research_harness/review_session_v4.py:_require_assignment_id#1": [
+          "limit"
+        ],
+        "research_harness/review_session_v5.py:_require_assignment_id#1": [
+          "limit"
+        ],
+        "research_harness/review_stop.py:request_stop#1": [
+          "form"
+        ],
+        "research_harness/review_task_execution.py:_TransactionRecords.__iter__#1": [
+          "harness"
+        ],
+        "research_harness/review_task_execution.py:_TransactionRecords.__len__#1": [
+          "harness"
+        ],
+        "research_harness/review_task_execution.py:_freeze_plan#1": [
+          "content"
+        ],
+        "research_harness/review_task_execution.py:_mutate_current#1": [
+          "payload"
+        ],
+        "research_harness/review_task_execution.py:_positive#1": [
+          "form",
+          "limit"
+        ],
+        "research_harness/review_task_execution.py:_references#1": [
+          "form"
+        ],
+        "research_harness/review_task_execution.py:_references#2": [
+          "form"
+        ],
+        "research_harness/review_task_execution.py:accept_observation#1": [
+          "harness"
+        ],
+        "research_harness/review_task_execution.py:accept_observation.prepare#1": [
+          "harness"
+        ],
+        "research_harness/review_task_execution.py:read_call_kinds#1": [
+          "form"
+        ],
+        "research_harness/review_task_execution.py:validate_capacity_policy#1": [
+          "form"
+        ],
+        "research_harness/review_task_execution.py:validate_capacity_policy#2": [
+          "form"
+        ],
+        "research_harness/review_worker.py:launch_worker#1": [
+          "form"
+        ],
+        "research_harness/storage.py:BoundedStore.read_records#1": [
+          "harness"
+        ],
+        "research_harness/storage.py:Store.read_records#1": [
+          "harness"
+        ],
+        "research_harness/storage.py:_apply_at_revision#1": [
+          "limit"
+        ],
+        "research_harness/storage.py:_canonical#1": [
+          "form"
+        ],
+        "research_harness/storage.py:_check_bounds#1": [
+          "limit"
+        ],
+        "research_harness/storage.py:_check_bounds#2": [
+          "limit"
+        ],
+        "research_harness/storage.py:_encode_mutation_input#1": [
+          "form",
+          "harness"
+        ],
+        "research_harness/storage.py:_encode_mutation_input#2": [
+          "form",
+          "limit"
+        ],
+        "research_harness/storage.py:_encode_record_change#1": [
+          "form"
+        ],
+        "research_harness/storage.py:_encode_record_filter#1": [
+          "harness"
+        ],
+        "research_harness/storage.py:_text#1": [
           "form"
         ],
         "skills/math-solver/harness/search_controller/adoption.py:build_import#1": [
@@ -722,6 +750,33 @@
         "research_harness/native_review.py:require_assignment_identity#1": [
           "content"
         ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#1": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#2": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#3": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#4": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#5": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#6": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#7": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#8": [
+          "content"
+        ],
+        "research_harness/problem_delivery.py:_read_native_closure_binding#9": [
+          "content"
+        ],
         "research_harness/problem_delivery.py:find_review_post#1": [
           "harness",
           "record"
@@ -805,9 +860,39 @@
         ]
       },
       "invalid_review_session_turn": {
+        "research_harness/review_result_objections_v1.py:validate_objection_output#1": [
+          "form"
+        ],
+        "research_harness/review_result_objections_v1.py:validate_objection_output#2": [
+          "form"
+        ],
+        "research_harness/review_result_objections_v1.py:validate_objection_output#3": [
+          "form"
+        ],
         "research_harness/review_session_v4.py:_require_turn#1": [
           "form",
           "limit"
+        ],
+        "research_harness/review_session_v4.py:_validate_request_output#1": [
+          "form"
+        ],
+        "research_harness/review_session_v4.py:_validate_request_output#2": [
+          "form"
+        ],
+        "research_harness/review_session_v4.py:_validate_request_output#3": [
+          "form"
+        ],
+        "research_harness/review_session_v5.py:_require_turn#1": [
+          "form"
+        ],
+        "research_harness/review_session_v5.py:_validate_reading_output#1": [
+          "form"
+        ],
+        "research_harness/review_session_v5.py:_validate_reading_output#2": [
+          "form"
+        ],
+        "research_harness/review_session_v5.py:_validate_reading_output#3": [
+          "form"
         ]
       },
       "invalid_target": {
@@ -1091,8 +1176,32 @@
         "research_harness/review_handles.py:derive_expanded_output#2": [
           "content"
         ],
-        "research_harness/review_output_correction.py:validate_output#1": [
+        "research_harness/review_output_correction.py:_legacy_validate_output#1": [
           "record"
+        ],
+        "research_harness/review_protocol.py:read_slate_scientific_packet.resolve#1": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:_implementation#1": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:implementation_for_assignment#1": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:implementation_for_assignment#2": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:implementation_for_packet#1": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:implementation_for_packet#2": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:validate_transition#1": [
+          "content"
+        ],
+        "research_harness/review_session_dispatch.py:validate_transition#2": [
+          "content"
         ],
         "research_harness/review_session_v4.py:_authenticate_session_binding#1": [
           "content"
@@ -1136,6 +1245,60 @@
         "research_harness/review_session_v4.py:rebuild_session_state#1": [
           "content",
           "record"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#2": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#3": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#4": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#5": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#6": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_authenticate_session_binding#7": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_require_bound_assignment#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:_require_session_members#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:authenticate_final_binding#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:authenticate_final_binding#2": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:authenticate_final_binding#3": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:prospective_logical_packet#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:read_bound_session#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:rebuild_session_state#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5_runtime.py:recheck_transition#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5_runtime.py:require#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5_runtime.py:transition_initial_state#1": [
+          "content"
         ],
         "research_harness/review_staged_protocol.py:_collect_successor_findings#1": [
           "content",
@@ -1231,6 +1394,10 @@
         ],
         "research_harness/review_worker.py:launch_worker#1": [
           "environment"
+        ],
+        "research_harness/storage.py:BoundedStore.bounded_snapshot#1": [
+          "environment",
+          "store"
         ],
         "research_harness/storage.py:Store._check_files#1": [
           "store"

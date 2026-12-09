@@ -217,9 +217,10 @@ def prepare_packet(records, artifacts, assignment_id, *, collect_failures, invoc
     protocol.validate_assignment_inventories(records, artifacts, assignment_id)
     source = protocol._read_json(artifacts, assignment['packet'])
     if not (source.get('reading_turn', source.get('reading_final', {})).get('protocol') == 'exactory-openness-reading-v7'
-            or source.get('source_rules') == 'exactory-independent-review-sources-v4'
+            or source.get('source_rules') in ('exactory-independent-review-sources-v4',
+                                              'exactory-independent-review-sources-v5')
             and ('session_turn' in source or 'session_final' in source)):
-        _reject('Only a supported v7 reading or session-v4 request answer is eligible.')
+        _reject('Only a supported v7 reading or v4/v5 session request answer is eligible.')
     route = records['review_route'][assignment['route_id']]
     if (not protocol._prompt_matches(assignment) or assignment['route_digest'] != digest(route)
             or assignment['route_id'] in protocol.retired_routes(records)

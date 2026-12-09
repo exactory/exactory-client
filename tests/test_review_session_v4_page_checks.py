@@ -701,7 +701,8 @@ class SessionAdmissionTests(unittest.TestCase):
         key = 'research_harness.problem_claims'
         before = sys.modules[key]
         problem = pages.turn_fixtures.problem_fixtures
-        fixture = pages.SessionPagesTests('test_terminal_page_accounts_for_delivered_source_and_composite_part_citation')
+        from test_review_session_v4_pages_journeys_3 import SessionPagesTests
+        fixture = SessionPagesTests('test_terminal_page_accounts_for_delivered_source_and_composite_part_citation')
         try:
             with patch.object(problem, 'install_rubric_anchors', side_effect=RuntimeError('Fixture stopped.')):
                 result = fixture.run()

@@ -373,7 +373,7 @@ def build_refusal_notice(records, artifacts, attempt_ids, *, form='whole', diagn
             context = describe_parts_refusal(records, artifacts, records['review_attempt'][latest['attempt_id']],
                                              entry.get('check'), entry.get('path', ''))
         if context is None:
-            from .review_session_v4 import describe_composed_refusal as describe_session_refusal
+            from .review_session_dispatch import describe_composed_refusal as describe_session_refusal
             context = describe_session_refusal(records, artifacts, records['review_attempt'][latest['attempt_id']],
                                                entry.get('check'), entry.get('path', ''))
         if context is not None:

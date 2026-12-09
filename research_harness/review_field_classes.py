@@ -6,8 +6,12 @@ its ownership; a whole-value overflow owns all of its descendants.
 """
 
 import copy
+from collections.abc import Mapping
+from dataclasses import dataclass
 import json
+import marshal
 from pathlib import Path
+from types import MappingProxyType
 
 from .capture_selection import PACKET_KEY as MAIN_CAPTURE_SELECTIONS
 from .errors import ResearchError
@@ -973,7 +977,10 @@ def _select_table(role, packet):
     elif not packet.get('protocol') and packet.get('kind') in forms:
         form = packet['kind']
     else:
-        form = packet.get('protocol', '')
+        form = (packet['response_contract'] if packet.get('response_contract') == 'exactory-problem-review-v6'
+                and role in ('bar', 'result') else packet.get('protocol', ''))
+    if form == 'exactory-problem-review-v6' and role in ('bar', 'result'):
+        return form, _prospective_field_table(role)
     if form not in forms:
         _refuse_unclassified_field(role, form, '<packet>')
     return form, forms[form]
@@ -984,23 +991,74 @@ def _refuse_unclassified_field(role, form, field):
     raise ResearchError('review_input_unreadable', UNCLASSIFIED_FIELD_MESSAGE.format(**details), details)
 
 
+@dataclass(frozen=True)
+class _CompiledDeclarations(Mapping):
+    """Own ordered declaration bytes and an immutable trie for one operation."""
+
+    _rows: Mapping
+    _trie: tuple
+
+    def __getitem__(self, name):
+        return marshal.loads(self._rows[name])
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def match(self, path, *, inherited=False):
+        nodes, selected = (self._trie,), None
+        for actual in path:
+            component = str(actual)
+            following = []
+            for _, children in nodes:
+                exact = children.get(component)
+                wildcard = children.get('*')
+                if exact is not None:
+                    following.append(exact)
+                if wildcard is not None and wildcard is not exact:
+                    following.append(wildcard)
+            nodes = following
+            if not nodes:
+                if not inherited:
+                    selected = None
+                break
+            leaves = [leaf for leaf, _ in nodes if leaf is not None]
+            if leaves:
+                # Both branches participate. An earlier wildcard beats an exact
+                # declaration at the same depth, as it does in the linear scan.
+                selected = min(leaves, key=lambda leaf: leaf[0])[1]
+            elif not inherited:
+                selected = None
+        return None if selected is None else marshal.loads(selected)
+
+
+def _compile_declarations(table):
+    """Compile pure ordered input without retaining a cache between operations."""
+    if isinstance(table, _CompiledDeclarations):
+        return table
+    rows, trie = {}, [None, {}]
+    for ordinal, (name, row) in enumerate(table.items()):
+        encoded = marshal.dumps(row, 4)
+        rows[name] = encoded
+        node = trie
+        for component in name.split('.'):
+            node = node[1].setdefault(component, [None, {}])
+        node[0] = (ordinal, encoded)
+
+    def freeze(node):
+        return node[0], MappingProxyType({key: freeze(child) for key, child in node[1].items()})
+
+    return _CompiledDeclarations(MappingProxyType(rows), freeze(trie))
+
+
 def _find_declared_row(table, path):
-    if not path:
-        return None
-    for name, row in table.items():
-        components = name.split('.')
-        if len(components) == len(path) and all(expected == '*' or expected == str(actual)
-                                              for expected, actual in zip(components, path)):
-            return row
-    return None
+    return _compile_declarations(table).match(path)
 
 
 def _find_inherited_row(table, path):
-    for length in range(len(path), 0, -1):
-        row = _find_declared_row(table, path[:length])
-        if row is not None:
-            return row
-    return None
+    return _compile_declarations(table).match(path, inherited=True)
 
 
 def _list_value_entries(value):
@@ -1071,6 +1129,7 @@ def _project_field(route, value, path, row, bound, table):
 
 
 def _project_binding_field(route, value, name, members, table):
+    table = _compile_declarations(table)
     path = (name,)
     if members is None:
         return copy.deepcopy(value), [], {path: 'frame'}
@@ -1094,6 +1153,7 @@ def _project_binding_field(route, value, name, members, table):
 
 def _build_classified_frame(route, role, packet, bounded_fields, unit_fields=()):
     form, table = _select_table(role, packet)
+    table = _compile_declarations(table)
     frame, units, owners = {}, [], {}
     moved = set(unit_fields) | {name[len(FRAME_UNIT_FIELD_PREFIX):] for name in bounded_fields
                                if name.startswith(FRAME_UNIT_FIELD_PREFIX)}
@@ -1295,8 +1355,31 @@ def describe_registry_classes(registry=None):
             continue
         identity, field = member.split(':', 1)
         role, protocol = identity.split('/', 1)
-        table = FIELD_CLASSES.get(role, {}).get(protocol, {})
+        table = (_prospective_field_table(role) if protocol == 'exactory-problem-review-v6' and role in ('bar', 'result')
+                 else FIELD_CLASSES.get(role, {}).get(protocol, {}))
         row = _find_inherited_row(table, tuple(field.split('.')))
         if row is not None:
             result[gap][member] = copy.deepcopy(row)
     return result
+
+
+# Prospective response-contract tables are independent of released field maps.
+# Core records remain separately addressable even when their enclosing frame is
+# large. Existing v2 packets retain their original declarations and readers.
+def _prospective_field_table(role):
+    """Build v6 ownership locally without adding aliases to historical tables."""
+    table = copy.deepcopy(FIELD_CLASSES[role]['exactory-problem-review-v2'])
+    table.update(response_contract=dict(**{'class': 'reference'}, characters=256, unit_rule='bound_digest'),
+                 interim_objections=dict(**{'class': 'collection'}, characters=256, unit_rule='each_entry'),
+                 bar_delivery_limits=dict(**{'class': 'collection'}, characters=256, unit_rule='each_entry'))
+    for field in ('problem_contract', 'first_question_contract', 'bar_blindness', 'first_question_scope'):
+        table[field] = dict(**{'class': 'fixed'}, characters=0, overflow_unit=True, unit_rule='whole_value')
+    if role == 'bar':
+        for field in ('field_context', 'source_completion', 'prior_bar_standard', 'material_objections',
+                      'source_needs', 'bar_delivery'):
+            table[field] = dict(**{'class': 'fixed'}, characters=0, overflow_unit=True, unit_rule='whole_value')
+    if role == 'result':
+        for field in ('claim', 'value', 'attempt', 'assessment', 'openness'):
+            table['problem_evidence.' + field] = dict(**{'class': 'fixed'}, characters=0,
+                                                      overflow_unit=True, unit_rule='whole_value')
+    return table

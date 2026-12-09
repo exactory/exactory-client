@@ -784,6 +784,11 @@ def _build_series(records, artifacts, inputs):
         document = {"schema": _SERIES_SCHEMA_NAME, "role": root["role"], "root_assignment_id": root_id,
                     "slot_id": slot, "replaced_by_series": replacements[0]["id"] if replacements else None,
                     "turns": turns}
+        from .review_result_objections_v1 import describe_result_sessions
+        if root.get('prompt', {}).get('parameters', {}).get('source_rules') == 'exactory-independent-review-sources-v5':
+            result_sessions = describe_result_sessions(records, artifacts)
+            if root_id in result_sessions:
+                document['result_session'] = result_sessions[root_id]
         restarts = [dict(other['review_parts_restart'], successor_assignment_id=other['id'])
                     for other in assignments.values() if other.get('review_parts_restart')
                     and other.get('history_assignment_id') in {member['id'] for member in members}]

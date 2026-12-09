@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 from .artifacts import _CheckEffectRequired, _StagedArtifacts
 from .errors import ResearchError
 from .storage import (Transaction, _canonical, _check_stored_bounds, _digest, _encode_mutation_input,
@@ -14,12 +16,33 @@ class _CheckComplete(BaseException):
 
 
 class _CheckTransaction(Transaction):
-    def __init__(self):
-        super().__init__(None)
+    def __init__(self, records, revision):
+        super().__init__(None, revision=revision)
+        self._owned_records = records
+        self._overlay = {}
+
+    def get(self, kind, key):
+        self._check(kind)
+        _text(key, "Record key")
+        return copy.deepcopy(self._overlay.get(kind, {}).get(key, self._owned_records.get(kind, {}).get(key)))
+
+    def records(self, kind):
+        self._check(kind)
+        return copy.deepcopy(dict(self._owned_records.get(kind, {}), **self._overlay.get(kind, {})))
+
+    def read_creation_revision(self, kind, key):
+        self._check(kind)
+        _text(key, "Record key")
+        read = getattr(self._owned_records, "read_creation_revision", None)
+        created = read(kind, key) if read is not None else None
+        if created is None and key in self._overlay.get(kind, {}):
+            return self._revision + 1
+        return created
 
     def put(self, kind, key, value):
         self._check(kind)
-        _encode_record_change(key, value)
+        encoded = _encode_record_change(key, value)
+        self._overlay.setdefault(kind, {})[key] = _load(encoded, dict)
 
 
 class _CheckingStore:
@@ -30,6 +53,7 @@ class _CheckingStore:
         self._store = store
         self._snapshot = None
         self._request_id = request_id
+        self._diagnostic_check = True
         self._artifacts = _StagedArtifacts(self.root)
 
     def read_revision(self):
@@ -92,7 +116,7 @@ class _CheckingStore:
                 original = _read_recorded_result(self, original, request_id)
             raise _CheckComplete(original)
         _check_stored_bounds(payload)
-        transaction = _CheckTransaction()
+        transaction = _CheckTransaction(self._records, self.revision)
         try:
             result = apply(transaction)
             _check_stored_bounds(result)
@@ -128,7 +152,7 @@ class _CheckingStore:
         if operation == 'fulltext.import':
             response.update({key: result[key] for key in ('availability', 'extraction_status', 'extraction',
                                                           'visual_inspection_required', 'pending')})
-        if operation == "research.gate_override":
+        if operation == "research.gate_override" and not getattr(self, "_current_state_preview", False):
             from .overrides import describe_override_write_authorities, read_unrecorded_overrides
             authorities = describe_override_write_authorities(self._records,
                 read_unrecorded_overrides(self.root) or [], result, self._artifacts)
@@ -143,6 +167,8 @@ class _CheckingStore:
         if operation == 'problem.forming_import':
             from .problem_forming_import import describe_import_size
             response['size_report'] = describe_import_size(self._records, self._artifacts, result)
+        if getattr(self, "_current_state_preview", False):
+            return response
         raise _CheckComplete(response)
 
 
@@ -165,6 +191,20 @@ def check_fulltext_import(store, payload, *, expected_revision, request_id):
         result['pending'] = pending
     return store.mutate('fulltext.import', value, lambda transaction: result,
                         expected_revision=expected_revision, request_id=request_id)
+
+
+def check_current_state_mutation(store, operation, payload, *, request_id, instruction_version=None):
+    """One authenticated ordinary view and staged artifacts, without a scoped write proof."""
+    checking = _CheckingStore(store, request_id)
+    checking._current_state_preview = True
+    from .overrides import record_override_current_state
+    kwargs = dict(request_id=request_id)
+    if instruction_version is not None or operation is record_override_current_state:
+        kwargs["instruction_version"] = instruction_version
+    try:
+        return operation(checking, payload, **kwargs)
+    except _CheckEffectRequired as error:
+        raise ResearchError("check_unsupported", "Check mode cannot prepare external tool effects") from error
 
 
 def check_mutation(store, operation, payload, *, expected_revision, request_id, bounded_payload, replay=None,

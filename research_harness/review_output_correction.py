@@ -355,23 +355,23 @@ def composition_for_protocol(selected):
 
 def collect_failures(records, artifacts, assignment, original_packet, output):
     """Collect upper bounds only after the complete original non-size contract passes."""
-    from . import openness_reading_v7 as v7, review_session_v4 as session
+    from . import openness_reading_v7 as v7, review_session_dispatch as session
     if original_packet.get('reading_turn', original_packet.get('reading_final', {})).get('protocol') == v7.PROTOCOL:
         return v7.collect_size_failures(records, artifacts, assignment, original_packet, output)
-    if original_packet.get('source_rules') == session.PROTOCOL:
+    if original_packet.get('source_rules') in session.PROTOCOLS:
         return session.collect_size_failures(records, artifacts, assignment, original_packet, output)
     raise ResearchError('review_size_correction_ineligible', 'Retain a supported reading or session request contract.')
 
 
 def validate_answer(records, artifacts, assignment, original_packet, output):
     """Run the original public validator, including the request rules of a final turn."""
-    from . import openness_reading_v7 as v7, review_session_v4 as session
+    from . import openness_reading_v7 as v7, review_session_dispatch as session
     from .review_handles import expand_handles
     output = expand_handles(original_packet, output, artifacts=artifacts, assignment=assignment, raw=True)
     if original_packet.get('reading_turn', original_packet.get('reading_final', {})).get('protocol') == v7.PROTOCOL:
         v7.validate_turn_output(original_packet, output, artifacts=artifacts, assignment=assignment, records=records)
         return v7.validate_passage_progress(records, artifacts, assignment, original_packet, output)
-    if original_packet.get('source_rules') == session.PROTOCOL:
+    if original_packet.get('source_rules') in session.PROTOCOLS:
         if session.find_session_kind(original_packet) == 'request':
             return session.validate_request_output(artifacts, assignment, original_packet, output)
         return session.validate_final_turn_output(records, artifacts, assignment, original_packet, output)

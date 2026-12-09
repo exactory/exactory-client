@@ -8,6 +8,8 @@ that the guard tests of the process required (ci/evidence_tests.py); run-modules
 compares its wall time with the shard budget of ci/budgets.json. The command verify requires, for each Python
 version, that the run executed each test once and that each evidence test that a shard named ran and passed in a
 shard of the same run."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -33,34 +35,42 @@ INVALID_BUDGETS_ERR_MSG = ("ci/budgets.json needs a positive whole number for te
                            "object core_operations.")
 # The count of the slowest tests that the summary of a run prints. The result file holds the time of every test.
 SLOWEST_TEST_COUNT = 10
-# The test modules with a fixed shard: the tests of the modules of one group run in one shard
-# (select_shard_indices). A group has one of two measured reasons.
-# - Its modules share a costly fixture, so that the fixture has one build in a run (principle 3). The times of the
-#   first three groups are those of the CI of 0.91.14 on Python 3.12.14.
-# - Its module holds a test above 300 s. The shard of every other test is its rank among the discovered tests, so
-#   each added test moves the tests after it to the next shard. In the CI run of c75977ef the slate test of 3,217 s
-#   moved into shard 0 beside the first group, and that shard passed the limit of 180 minutes on Python 3.9.25.
-#   With a fixed shard for each such module, the largest shard of that discovery is 6,766 s for every shift of the
-#   ranks (10,442 s before). The times of these groups are the largest test of the module and the whole module, in
-#   the CI run of d3d6aab7 on Python 3.9.25.
+# Fixed groups keep shared fixtures in one process and long journeys on stable shards. Group index modulo the
+# shard count determines placement. Costs below are historical wall times from CI run 45429333258 at cab284c5,
+# reported in R4-driver-performance.md (PRF-4), on Python 3.12.14. They describe the unsplit workloads, not new
+# measurements of these selections. In particular, splitting does not qualify either large incident against
+# the 600-second implementer budget; that still requires PRF-1 and new measurements (FR-504).
 SHARD_GROUPS = (
-    # The cut of the verification of record 12 (57 review turns), built once in a process: 1,371 s to 1,645 s.
-    ("test_openness_carried_integration", "test_openness_reading_v7_refusal"),
-    # The 11 recorded series of ProblemResultHistoryTests: 107 s.
-    ("test_problem_result_history",),
-    # The deposit workspace of ManagedStreamingTests with two files above 1 MiB: 38 s.
-    # The published submission template is built once for TestSubmitWithAPendingRequest: 52 s for the class.
-    ("test_publication_streaming", "test_pending_remote_requests"),
-    # The slate of incident A1 with 28,600,000 characters, whose size is the cause of the incident: 3,217 s of 3,243 s.
-    ("test_review_parts_slate",),
-    # The paged finding after 57 carried turns: 857 s of 1,394 s.
-    ("test_openness_final_pages",),
-    # The final pages for 5,000 and 20,000 targets: 816 s of 1,183 s.
-    ("test_route_capacity_properties",),
-    # The adapter journeys and the recorded series of the parts protocol v3: 356 s of 1,364 s.
-    ("test_review_parts_v3",),
-    # The dossier result of a session of the rules v4: 300 s of 582 s.
-    ("test_review_session_v4_turns",),
+    # Record 12: 1,548.9 s in the integration class plus 220.3 s in the reading consumer. One cached command build.
+    ("test_openness_carried_record12", "test_openness_reading_v7_record12"),
+    # A1: 4,901.4 s. Keep the original 28.6-million-character slate and all assertions.
+    ("test_review_parts_slate_incident",),
+    # Keep the shared result-history fixture together. The final-request matrix retains all 76 subcases (546.0 s).
+    ("test_problem_result_history", "test_review_parts_v3_pages_matrix",
+     "test_review_parts_v3_pages_incident", "test_review_parts_v3_pages_condensing",
+     "test_review_parts_v3_pages_journeys_1", "test_review_parts_v3_pages_journeys_2",
+     "test_review_parts_v3_pages_journeys_3", "test_review_parts_v3_pages_journeys_4"),
+    # Keep both publication fixtures together. Spread the remaining parts-page journeys from the 2,540.4 s module.
+    ("test_publication_streaming", "test_pending_remote_requests",
+     "test_review_parts_v3_pages_allowances", "test_review_parts_v3_pages_adapters",
+     "test_review_parts_v3_pages_journeys_5", "test_review_parts_v3_pages_journeys_6",
+     "test_review_parts_v3_pages_journeys_7", "test_review_parts_v3_pages_journeys_8",
+     "test_review_parts_v3_pages_journeys_9"),
+    # Final pages: 1,204.9 s before splitting. This incident does not use the record-12 builder.
+    ("test_openness_final_pages_incident", "test_openness_final_pages_commands",
+     "test_openness_final_pages_continuation", "test_route_capacity_properties_commands"),
+    # Capacity properties: 986.6 s before splitting. Keep the 5,000/20,000-target incident explicit.
+    ("test_route_capacity_properties_final_pages", "test_review_parts_v3_adapters",
+     "test_review_parts_v3_scale"),
+    # Parts v3: 1,667.4 s before splitting, including its adapters and scale tests in the preceding group.
+    ("test_review_parts_v3_recorded_1", "test_review_parts_v3_recorded_2", "test_review_parts_v3_recorded_3",
+     "test_openness_carried_selection"),
+    # Session pages and turns: 768.2 s and 518.1 s before splitting. The dossier result is its own selection.
+    ("test_review_session_v4_turns_result", "test_review_session_v4_turns_journeys_1",
+     "test_review_session_v4_turns_journeys_2", "test_review_session_v4_turns_journeys_3",
+     "test_review_session_v4_turns_journeys_4", "test_review_session_v4_pages_journeys_1",
+     "test_review_session_v4_pages_journeys_2", "test_review_session_v4_pages_journeys_3",
+     "test_review_session_v4_pages_journeys_4", "test_review_session_v4_pages_journeys_5"),
 )
 
 

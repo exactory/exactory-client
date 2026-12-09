@@ -83,7 +83,9 @@ class MathSuccessorIncompleteTests(math_fixtures.MathCarriedCase):
             with self.assertRaises(ResearchError) as caught:
                 self.assign('incomplete', reference)
         self.assertEqual(caught.exception.code, 'openness_reading_incomplete')
-        self.assertEqual(caught.exception.details, dict(source_id=source_id))
+        actual_details = {key: value for key, value in (caught.exception.details or {}).items()
+                          if key != 'operation_context'}
+        self.assertEqual(actual_details, dict(source_id=source_id))
         send.assert_not_called()
         self.assertEqual(self.store.snapshot()['records'], records)
 

@@ -252,7 +252,7 @@ def _read_session_delivery(records, artifacts, assignment, delivery):
             unique.append(packet)
     result = fresh.read_series_delivery(records, artifacts, packets=unique)
     if assignment.get('session_chain'):
-        from .review_session_v4 import project_scientific_delivery
+        from .review_session_dispatch import project_scientific_delivery
         result = project_scientific_delivery(artifacts, assignment, result)
     return result
 
@@ -266,7 +266,7 @@ def read_chain_delivery(records, artifacts, assignment, *, attempt=None):
     delivery = _read_session_delivery(records, evaluation, assignment, delivery)
     delivery = _read_replaced_delivery(records, evaluation, assignment, delivery)
     if assignment.get('session_chain'):
-        from .review_session_v4 import project_scientific_delivery
+        from .review_session_dispatch import project_scientific_delivery
         delivery = project_scientific_delivery(evaluation, assignment, delivery)
     return delivery
 

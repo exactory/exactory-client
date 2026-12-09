@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 from unittest.mock import patch
 
-from test_research_problem_candidates import build_candidate, build_slate
+from test_research_problem_candidates import build_candidate, build_slate, prospective_candidate
 from test_research_problem_claims import ProblemCase
 import test_research_problem_reviews as reviewers
 from research_harness import problem_candidates, research_decisions, review_protocol
@@ -154,7 +154,7 @@ class ProblemDeliveryCase(ProblemCase):
             "author_id": author, "context": context})["result"]
 
     def record_candidate(self, identifier="candidate-1", **changes):
-        return self.mutate(problem_candidates.record_candidate, build_candidate(identifier, **changes))["result"]
+        return self.mutate(problem_candidates.record_candidate, prospective_candidate(self, build_candidate(identifier, **changes)))["result"]
 
     def record_slate(self, identifier="slate-1", **changes):
         return self.mutate(problem_candidates.record_slate, build_slate(identifier, **changes))["result"]

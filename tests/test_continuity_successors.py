@@ -5,6 +5,7 @@ from test_series_code_reach import record_reachable_errors
 from unittest.mock import patch
 
 import test_openness_reading_v7_refusal as refusal
+import test_openness_reading_v7_refusal_successors as successor_fixtures
 import test_openness_unread_final as unread
 from research_harness import openness_reading as reading, openness_reading_v7 as v7
 from research_harness import review_failure_class as failures, stop_classes
@@ -28,12 +29,12 @@ class SuccessorJourneyTests(unittest.TestCase):
 
     @record_reachable_errors('plan_next')
     def test_g1_k7_v5_input_stop_exports_v7_carries_and_records(self):
-        case = self.prepare(refusal.LegacySuccessorTests)
+        case = self.prepare(successor_fixtures.LegacySuccessorTests)
         case.test_k7_v5_input_limit_exports_to_v7_carries_and_records()
 
     @record_reachable_errors('plan_next')
     def test_g1_k7_v6_input_stop_exports_v7_carries_and_records(self):
-        case = self.prepare(refusal.LegacySuccessorTests)
+        case = self.prepare(successor_fixtures.LegacySuccessorTests)
         case.test_k7_v6_input_limit_exports_to_v7_carries_and_records()
 
     @record_reachable_errors('plan_next')
@@ -43,7 +44,7 @@ class SuccessorJourneyTests(unittest.TestCase):
         for historical in (True, False):
             for end in ('v7', 'v6', 'neither'):
                 with self.subTest(origin='v5' if historical else 'v6', successor=end):
-                    case = self.prepare(refusal.LegacySuccessorTests)
+                    case = self.prepare(successor_fixtures.LegacySuccessorTests)
                     case.historical_v5 = historical
                     if end == 'v6':
                         case.select_targets(9)
@@ -77,7 +78,7 @@ class SuccessorJourneyTests(unittest.TestCase):
     def test_g1_k7_v5_v6_nine_targets_fall_back_to_v6_and_record(self):
         for historical in (True, False):
             with self.subTest(protocol='v5' if historical else 'v6'):
-                case = self.prepare(refusal.LegacySuccessorTests)
+                case = self.prepare(successor_fixtures.LegacySuccessorTests)
                 case.historical_v5 = historical
                 case.select_targets(9)
                 with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (reading.PROTOCOL_V6,)):
@@ -96,7 +97,7 @@ class SuccessorJourneyTests(unittest.TestCase):
     def test_g1_k7_v5_v6_no_successor_executes_each_answer(self):
         for historical in (True, False):
             with self.subTest(protocol='v5' if historical else 'v6'):
-                case = self.prepare(refusal.LegacySuccessorTests)
+                case = self.prepare(successor_fixtures.LegacySuccessorTests)
                 case.historical_v5 = historical
                 if not historical:
                     original = case.fail_legacy_final
@@ -122,7 +123,7 @@ class SuccessorJourneyTests(unittest.TestCase):
         with patch.object(protocol.transport, 'send_request', side_effect=respond):
             case.mutate(protocol.invoke_assignment, dict(id='dense-final', assignment_id=head), credential='fixture')
         case.fail_legacy_final = lambda: head
-        refusal.LegacySuccessorTests.test_k7_no_successor_stops_with_two_answers_and_an_executable_route(case)
+        successor_fixtures.LegacySuccessorTests.test_k7_no_successor_stops_with_two_answers_and_an_executable_route(case)
 
     @record_reachable_errors('plan_next')
     def test_g1_k7_v7_ratio_v6_fallback_terminates_with_recorded_finding(self):
@@ -133,7 +134,7 @@ class SuccessorJourneyTests(unittest.TestCase):
     def test_g1_k7_v5_v6_last_provider_sequence_names_and_executes_row4(self):
         for historical in (True, False):
             with self.subTest(protocol='v5' if historical else 'v6'):
-                case = self.prepare(refusal.LegacySuccessorTests)
+                case = self.prepare(successor_fixtures.LegacySuccessorTests)
                 case.historical_v5 = historical
                 with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (reading.PROTOCOL_V6,)):
                     native = case.export()

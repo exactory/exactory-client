@@ -881,7 +881,10 @@ The exploration records each candidate question with `problem-candidate`: its
 tentative statement, its source (the harness's own research records, the
 literature, a computation, the Mathematics section or the user's material), the
 observation that produced it, its declared neighbours, the provisional potential
-grades and a provisional disposition. A candidate of any kind can cite forming
+grades, a provisional disposition, `nearest` and `open_item`. `nearest` compares
+nearby statements using full readings. `open_item` is null or identifies an open
+item and an established or explicitly expected tie. The first judgment remains
+separate from both the tie and potential. A candidate of any kind can cite forming
 calls and form outcomes as records. The retired kinds `phenomenon` and
 `thought_experiment` are accepted, as the source kind of a candidate and as the
 kind of a forming question, only in a record that already holds the kind
@@ -905,18 +908,19 @@ does a bar that was given before a further area was recorded; assigning
 the bar again to the same reviewer refreshes it on the current bar template in
 the same slot, with every area: in the session of the bar, or, for a bar that
 a session under the source rules v4 recorded, as a new chain.
-A focused slate review by
-a bar reviewer is required after a carry that imported at least one objection
-(`problem_slate_review_unverified` otherwise), and when the slate selects a
-candidate formed in the record, which is a candidate of the retired source kind
-`phenomenon` or one whose source evidence cites a forming call or a form outcome
-(`problem_slate_review_required` otherwise). It is optional otherwise, when the
-comparison needs an independent judgment. Since 0.91.6 a new slate review
-carries the places paragraph (`exactory-problem-slate-places-v1`), which asks
-for every candidate in which work of the field the candidate arises. A
-continuation or a repair of a slate review that an earlier release assigned
-keeps the paragraphs of that review. The
-review is bound to the exact candidate set,
+Every nonempty selection requires one current v6 slate review in each effective
+bar slot. Each review first decides whether the field already has each candidate's
+question, then assesses its tie and potential. The pair shares one authenticated
+scientific round. A supported documentary refusal can suffice; routine refusals
+require the paired judgment or scoped adjudication. A tie or high grade cannot
+waive the first judgment.
+
+An empty selection creates no new first-question pair requirement. A carry that
+imported at least one objection still requires the existing focused review
+(`problem_slate_review_unverified` otherwise). New reviews receive the shared
+first-question definitions and cases, the applicable new places paragraph and
+the new delivery paragraph. Existing chains retain their recorded texts.
+Each review is bound to the exact candidate set,
 the current bars and the imported set. After a candidate is added or superseded,
 a bar is refreshed or a carry changes the imported set, assigning
 the slate again to the same reviewer refreshes the review. Since 0.93.0 the
@@ -932,6 +936,10 @@ it. A refreshed slate review that keeps such an objection `continuing` or
 `contested` with a new reason or new evidence states a new version of it for the
 same candidates. It is adjudicated with the two bars. A reviewer installed in a
 slate slot by a context repair also refreshes its slate review there.
+
+A blind bar requests the sources needed to establish its field standard. The session delivers eligible held captures to the same reviewer and records unavailable sources and unread ranges as delivery limits. Terminal request processing does not establish delivery. A satisfied passage request covers its span; a whole-unit request supplies uncovered ranges. The recorded bar's delivery limits accompany its standard to result reviewers.
+
+Use source completion for an authenticated earlier objection, request or delivery limitation when relevant material becomes deliverable. Retain the original reviewer, slot and blind field context. Historical material objections keep their identities and material versions until evidenced findings resolve them. Continuing and contested findings remain binding. A concern solely about the bar's own delivery belongs in limitations.
 
 A result review is refused before dispatch while a current or cited bar is on
 the version 1 template, and every result packet carries the current bars, also
@@ -1164,11 +1172,19 @@ review of a candidate formed in the record carries the slate paragraph
 (`exactory-problem-slate-forming-v1`). In a record that names a further area,
 the bar and result prompts carry the areas paragraph
 (`exactory-problem-areas-v1`). When the value record holds
-`changes_if_resolved`, the result prompt carries the paragraph
-`exactory-problem-changes-if-resolved-v1`: the reading of grounds B1 and B2
-with the places of the statement, and the judgment of the section on what a
-resolution would change. The response shapes are unchanged, and
-no rubric item, level or threshold changes. A below-threshold result grade blocks posting
+`changes_if_resolved`, new result prompts carry
+`exactory-problem-changes-if-resolved-v2` with
+`exactory-problem-first-question-v1`. A3 repeats the first judgment. B1 and B2
+then assess the established tie and attributable change. Accessibility remains
+separate, and the numerical rubric and posting thresholds remain unchanged.
+Result response shapes remain unchanged; the new slate response adds
+`value.first_question`, and first-question adjudication adds ground decisions.
+
+Keep `accounts_version = 2`. Put material comparisons and their evidence in the
+existing accounts and public texts so that result reviewers receive them.
+The public fields and export files remain `motivation`, `changes_if_resolved`
+and `current_state`. Historical values, exports and review definitions retain
+their recorded meanings. A below-threshold result grade blocks posting
 until repaired or resolved by a ready focused `not_upheld` adjudication of
 `rubric:<review_id>:<item>` for the same subject and current evidence digest,
 whose packet carried the original calibrations, that is the bars the adjudicated
@@ -1196,6 +1212,11 @@ author, and pending source requests remain obligations. Record a `post`
 decision only after the current minimum and observed pair pass. `unresolved`
 openness blocks; `already_solved` redirects to the established result or a new
 statement. Changed formulations or material evidence require reassessment.
+
+For a managed problem export, run exactory-check lookup with --refs-json, --workspace and
+--problem-export. An entry with status verified and verification_basis record passes the
+citation-field check. Keep any incomplete registry-search coverage in the report.
+Separately fetch and inspect each HTTPS locator as required by the publication workflow.
 
 The only gate is `exactory-research gate post`. `status` and `next` compute the
 milestone and first missing condition in the order slate, statement, attempt,
@@ -1270,6 +1291,16 @@ learned, the evidence, the plan and a reason for each earlier way that it passes
 over. A step with the way `next_exploration` names the workspace of the next
 record. In that record, `problem-search-origin` keeps what the earlier
 exploration learned ([Search steps](research-cli.md#search-steps)).
+
+The search-way identifiers and order remain unchanged. `pose_stated_item` uses a
+printed question as an open item and seeks a different first question tied to
+it. `raise_deferred` obtains missing tie or entry evidence. `study_refutation`
+and `attack_stated_question` retain the purpose test and first judgment.
+
+An unposted stored selection receives the new first-question obligation without
+rewriting its slate or candidate records. An already posted subject retains its
+publication standing. Old reviews and adjudications remain historical evidence;
+they do not become new-contract first-question decisions.
 
 ## Initiate and resume
 
@@ -1554,6 +1585,8 @@ reference state each rule in full.
   returned, finds every work again, and states in `closed_gaps` how it closes
   each earlier gap. An openness minimum can then bind the new search alone. A
   capture with another filter asks another query and completes nothing.
+
+If both rounds were already recorded without completes, keep them unchanged. Record new searches using the retained captures and declare every material predecessor they replace. Bind those new searches in the minimum.
 - An arXiv request by `id_list`. Bind it by the exact `id_list` value as its
   query when the request has no `search_query` value. The search then checks
   that the captured pages return every listed identifier.

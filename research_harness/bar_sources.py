@@ -204,7 +204,7 @@ def require_exact_version(version_id, code='invalid_review_source_request'):
         raise ResearchError(code, 'Request the canonical exact version, including the arXiv version suffix')
 
 
-def requests(output, *, passages=False, staged=False, manifest=None, source_rules=None):
+def requests(output, *, passages=False, staged=False, manifest=None, source_rules=None, allow_null_value=False):
     """The validated source requests of an output. Passage requests belong to a turn under the excerpt rules."""
     if staged:
         from .review_staged import validate_retrieval
@@ -277,6 +277,8 @@ def requests(output, *, passages=False, staged=False, manifest=None, source_rule
                         text(request['query'], 'Literal ID or title query', code='invalid_review_source_request')
     if values or output.get('settled_requests'):
         value = output.get('value')
+        if value is None and allow_null_value and output.get('stage') in ROLES and output.get('support') is None:
+            return values
         if not isinstance(value, dict):
             raise ResearchError('invalid_review_source_request', 'A source request turn requires an unresolved value object',
                                 {'path': '/value'})
@@ -361,6 +363,14 @@ def find_bound_text_forms(packet):
             if 'text_form_of' in row}
 
 
+def allows_null_request_value(packet):
+    """Return True only when packet binds the authenticated first-question contract."""
+    if not isinstance(packet, dict) or 'first_question_contract' not in packet:
+        return False
+    from .problem_first_question import is_first_question_contract
+    return is_first_question_contract(packet.get('first_question_contract'))
+
+
 def pending(packet, output, *, manifest=None):
     if 'staged_review' in packet:
         staged = packet['staged_review']
@@ -378,7 +388,8 @@ def pending(packet, output, *, manifest=None):
     combined = {request['id']: request for request in packet.get('pending_source_requests', [])}
     references = {row['sha256'] for row in collect_record_artifacts(packet)} if packet.get('source_rules') == PROTOCOL_V3 else set()
     for index, request in enumerate(requests(output, passages=review_excerpts.KEY in packet,
-                                            source_rules=packet.get('source_rules'))):
+                                            source_rules=packet.get('source_rules'),
+                                            allow_null_value=allows_null_request_value(packet))):
         if request['id'] in settled:
             raise ResearchError('invalid_review_source_request', SETTLEMENT_MESSAGE,
                                 {'path': '/source_requests/' + str(index) + '/id'})

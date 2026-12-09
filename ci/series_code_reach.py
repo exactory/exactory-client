@@ -185,8 +185,8 @@ COMPUTED_CODE_SITES = {
         'sources': ['research_harness/acquisition.py:_page_update']},
     'research_harness/acquisition.py:acquire_fulltext:extracted["status"]': {
         'sources': ['research_harness/acquisition.py:acquire_fulltext']},
-    "research_harness/acquisition.py:import_fulltext:extracted['status']": {
-        'sources': ['research_harness/acquisition.py:import_fulltext']},
+    "research_harness/acquisition.py:prepare_fulltext_import:extracted['status']": {
+        'sources': ['research_harness/acquisition.py:prepare_fulltext_import']},
     'research_harness/automatic_overrides.py:record_series_stop:code': {
         'sources': ['research_harness/review_continuation.py:plan_next']},
     'research_harness/cli.py:run:args.code': {
@@ -319,6 +319,65 @@ COMPUTED_CODE_SITES.update({
     # recorded.
     "research_harness/review_continuation.py:_plan_ordinary_call:recovery['code']": {
         'sources': ['research_harness/review_failure_class.py:plan_after_failure']},
+})
+
+# Forwarded diagnostics and first-question decisions added by the release lanes.
+COMPUTED_CODE_SITES.update({
+    "research_harness/cli.py:_review_status:failure['code']": {
+        'sources': ['research_harness/problem_delivery.py:collect_review_outcomes']},
+    'research_harness/native_review.py:validate_field_has_question:error.code': {
+        'sources': ['research_harness/source_links.py:validate_link_fields',
+                    'research_harness/source_links.py:read_locator']},
+    "research_harness/openness_successor.py:describe_math_decision:admitted['refusal']['code']": {
+        'codes': ['openness_reading_incomplete']},
+    'research_harness/operations.py:_cleanup_diagnostic:error.code if isinstance(error, ResearchError) else "cleanup_failed"': {
+        'codes': ['cleanup_failed'], 'sources': ['research_harness/operations.py:run_current_state']},
+    'research_harness/problem_candidates.py:assess_slate:code': {
+        'codes': ['problem_slate_first_question_unreviewed', 'problem_candidate_question_held',
+                  'problem_candidate_question_contested']},
+    'research_harness/problem_candidates.py:record_slate.prepare:code': {
+        'codes': ['problem_slate_first_question_unreviewed', 'problem_candidate_question_held',
+                  'problem_candidate_question_contested']},
+    "research_harness/problem_delivery.py:_assess_recorded_post.read:failure['code']": {
+        'sources': ['research_harness/problem_delivery.py:_read_posted_component']},
+    "research_harness/problem_delivery.py:_assess_recorded_post:failure['code']": {
+        'sources': ['research_harness/problem_delivery.py:collect_review_outcomes']},
+    'research_harness/problem_delivery.py:_read_native_closure_binding:error.code': {
+        'sources': ['research_harness/problem_delivery.py:_read_native_closure_binding']},
+    'research_harness/problem_delivery.py:_read_review_closure.visit:error.code': {
+        'sources': ['research_harness/problem_delivery.py:_validate_closure_edge']},
+    "research_harness/problem_delivery.py:_record_review_context_failure:error.code if isinstance(error, ResearchError) else 'review_input_unreadable'": {
+        'codes': ['review_input_unreadable'],
+        'sources': ['research_harness/problem_delivery.py:_read_review_closure',
+                    'research_harness/problem_delivery.py:_assess_recorded_post',
+                    'research_harness/cli.py:_review_status']},
+    "research_harness/problem_first_question.py:build_first_question_scope:STATE_CODES['unreviewed']": {
+        'codes': ['problem_slate_first_question_unreviewed']},
+    "research_harness/problem_first_question.py:evaluate_first_question:STATE_CODES['unreviewed']": {
+        'codes': ['problem_slate_first_question_unreviewed']},
+    'research_harness/problem_first_question.py:evaluate_first_question:code': {
+        'codes': ['problem_candidate_question_held', 'problem_candidate_question_contested']},
+    "research_harness/problem_openness.py:derive_refused_answers:failure['code']": {
+        'sources': ['research_harness/review_refusal.py:reproduce_refusal']},
+    "research_harness/review_continuation.py:_find_head:'review_refusal_recovery_conflict' if recovery else 'review_source_continuation_fork'": {
+        'codes': ['review_refusal_recovery_conflict', 'review_source_continuation_fork']},
+    'research_harness/review_continuation.py:_plan_head:refusal.code': {
+        'sources': ['research_harness/review_protocol.py:check_assignment_admission']},
+    'research_harness/review_protocol.py:find_replacement:code': {
+        'codes': ['review_refusal_recovery_conflict', 'review_source_continuation_fork']},
+    "research_harness/review_route_capacity.py:describe_capacity_probe_offer:getattr(error, 'code', 'retained_evidence_unavailable')": {
+        'codes': ['retained_evidence_unavailable'],
+        'sources': ['research_harness/review_route_capacity.py:describe_capacity_probe_offer']},
+    'research_harness/review_series.py:_DriverContention.ending:self.error.code': {
+        'codes': ['stale_revision', 'review_task_dependency_changed']},
+    'research_harness/review_series.py:_DriverContention.refuse:error.code': {
+        'codes': ['stale_revision', 'review_task_dependency_changed']},
+    "research_harness/review_series.py:_run_series:plan['code']": {
+        'codes': ['stale_revision', 'review_task_dependency_changed']},
+    'research_harness/source_acquisition_diagnostics.py:describe_fulltext_failure:failure.code': {
+        'sources': ['research_harness/http.py:HttpClient._get']},
+    'research_harness/storage.py:_BoundedResourceIncomplete.as_dict:self.code': {
+        'codes': ['record_resource_incomplete']},
 })
 
 # These are public command entry points, not a second registry of error codes.

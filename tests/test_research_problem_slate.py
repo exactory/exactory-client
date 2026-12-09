@@ -30,6 +30,16 @@ class ProblemSlateTests(ProblemDeliveryCase):
 
     def build_slate_output(self, candidate_ids):
         output = self.build_review_output("slate")
+        from test_problem_first_question import entry
+        bars = self.store.snapshot()['records'].get('value_review', {})
+        bar = next((row for row in bars.values() if row['payload']['stage'] == 'bar'), None)
+        if bar is not None:
+            reference = dict(kind='record', record_kind='value_review', id=bar['id'], digest=digest(bar))
+            output['value']['evidence'] = [reference]
+            for check in output['value']['assurances']:
+                check['evidence'] = [reference]
+        if protocol.PROBLEM_PROTOCOL_V6 in protocol.NEW_PROBLEM_CONTRACTS:
+            output["value"]["first_question"] = {identifier: entry() for identifier in candidate_ids}
         for check in output["value"]["assurances"]:
             check["status"] = "not_assessed"
         output["value"]["rubric_potential"] = {identifier: {"significance": {"B1": 2, "B2": 1}, "priority": 2}
@@ -471,12 +481,20 @@ class ProblemSlateTests(ProblemDeliveryCase):
         self.observe_bars()
         review = self.observe("slate", "first", self.build_slate_output(["candidate-1"]))
         assignment, packet = self.read_assignment("slate-first")
-        self.assertEqual(packet["place_review"], {"protocol": "exactory-problem-slate-places-v1"})
-        self.assertIn("exactory-problem-slate-places-v1", assignment["prompt"]["parameters"]["problem_paragraphs"])
-        self.assertIn("/slate-places-v1", assignment["prompt"]["template_id"])
-        self.assertIn(protocol.prompt_paragraphs.SLATE_PLACES_PROMPT, assignment["prompt"]["text"])
+        self.assertEqual(packet["place_review"], {"protocol": "exactory-problem-slate-places-v3"})
+        self.assertIn("exactory-problem-slate-places-v3", assignment["prompt"]["parameters"]["problem_paragraphs"])
+        self.assertIn("/slate-places-v3", assignment["prompt"]["template_id"])
+        self.assertIn(protocol.prompt_paragraphs.SLATE_PLACES_PROMPT_V3, assignment["prompt"]["text"])
         self.assertTrue(protocol._prompt_matches(assignment, packet=packet))
-        self.assertEqual(self.record_slate(review_ids=[review["id"]])["review_ids"], [review["id"]])
+        second_assignment = self.assign("slate", "second", first_question_round=assignment["id"])
+        output = self.build_slate_output(["candidate-1"])
+        with patch("research_harness.review_transport.send_request", return_value=self.build_provider_response(output)):
+            self.mutate(protocol.invoke_assignment, dict(id="attempt-slate-second", assignment_id=second_assignment["id"]),
+                        credential="test-only")
+        second = self.mutate(decisions.record_value_review, dict(output, id="review-slate-second", dossier_id=None,
+                             assignment_id=second_assignment["id"]))["result"]
+        review_ids = [review["id"], second["id"]]
+        self.assertEqual(self.record_slate(review_ids=review_ids)["review_ids"], review_ids)
 
     def test_a_recorded_slate_review_without_the_member_stays_verified(self):
         from research_harness import bar_sources, review_protocol
@@ -520,7 +538,7 @@ class ProblemSlateTests(ProblemDeliveryCase):
                 self.assertEqual("place_review" in packet, not recorded)
                 versions = continued["prompt"]["parameters"].get("problem_paragraphs", [])
                 self.assertEqual(versions, parent["prompt"]["parameters"].get("problem_paragraphs", []))
-                self.assertEqual("exactory-problem-slate-places-v1" in versions, not recorded)
+                self.assertEqual("exactory-problem-slate-places-v3" in versions, not recorded)
                 final = self.build_slate_output(["candidate-1"])
                 with patch("research_harness.review_transport.send_request", return_value=self.build_provider_response(final)):
                     self.mutate(protocol.invoke_assignment, {"id": "attempt-" + continued["id"],
@@ -544,8 +562,8 @@ class ProblemSlateTests(ProblemDeliveryCase):
         self.assertEqual((assignment["context"], assignment["history_assignment_id"], assignment["slot_id"]),
                          ({"session_refresh": {"assignment_id": "slate-first"}}, None, original["slot_id"]))
         self.assertEqual(packet["problem_refresh"]["review_ids"], [first["id"]])
-        self.assertEqual(packet["place_review"], {"protocol": "exactory-problem-slate-places-v1"})
-        self.assertIn("exactory-problem-slate-places-v1", assignment["prompt"]["parameters"]["problem_paragraphs"])
+        self.assertEqual(packet["place_review"], {"protocol": "exactory-problem-slate-places-v3"})
+        self.assertIn("exactory-problem-slate-places-v3", assignment["prompt"]["parameters"]["problem_paragraphs"])
         deferred = [{"candidate_id": "candidate-2", "evidence_needed": "A documented active line."}]
         self.assertEqual(self.record_slate(deferred=deferred, review_ids=[refreshed["id"]])["review_ids"], [refreshed["id"]])
 

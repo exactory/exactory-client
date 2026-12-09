@@ -454,7 +454,8 @@ class ImportedGroundDeliveryTests(unittest.TestCase):
         reference = self.fixture.reference("forming_call", self.calls[0], self.imported["source_origin"])
         self.case.mutate(problem_forming.record_forming, build_forming("linked-call", forms=[
             build_form("linked-form", grounds=[{"description": "The foreign call.", "evidence": [reference]}])]))
-        self.case.mutate(cli.OPERATIONS["problem-candidate"], build_candidate())
+        from test_research_problem_candidates import prospective_candidate
+        self.case.mutate(cli.OPERATIONS["problem-candidate"], prospective_candidate(self.case, build_candidate()))
         third = self.fixture.fixture()
         outer = self.fixture.import_history(destination=third, source=self.case)
         imports = problem_forming_import.describe_imports(third.store.snapshot()["records"], third.artifacts,
@@ -485,7 +486,8 @@ class ImportedGroundDeliveryTests(unittest.TestCase):
         native_reference = self.fixture.reference("probe", outcome)
         source.mutate(problem_forming.record_forming, build_forming(forms=[build_form(
             grounds=[{"description": "An exploratory probe.", "evidence": [native_reference]}])]))
-        source.mutate(cli.OPERATIONS["problem-candidate"], build_candidate())
+        from test_research_problem_candidates import prospective_candidate
+        source.mutate(cli.OPERATIONS["problem-candidate"], prospective_candidate(source, build_candidate()))
         imported = self.fixture.import_history(source=source, identifier="program-import")
         identifier = outcome["id"]
         self.case.mutate(cli.OPERATIONS["probe-intent"], build_probe_intent(self.case.artifacts, identifier))

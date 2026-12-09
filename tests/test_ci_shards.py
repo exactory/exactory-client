@@ -263,8 +263,9 @@ class CIShardTests(unittest.TestCase):
 
     def test_a_module_with_a_test_above_300_seconds_keeps_its_shard_when_tests_are_added_before_it(self):
         api = self.api()
-        carried = "test_openness_carried_integration.Record12ShapeTests.test_0"
-        slate = "test_review_parts_slate.SlateSeriesTests.test_A1_incident_28600000_character_slate_reaches_value_review"
+        carried = "test_openness_carried_record12.Record12ShapeTests.test_0"
+        slate = ("test_review_parts_slate_incident.SlateSeriesTests."
+                 "test_A1_incident_28600000_character_slate_reaches_value_review")
         shards_of_slate = set()
         for added in range(api.SHARD_COUNT + 1):
             # The discovery of the incident: other tests, the first group, other tests, the slate test.
@@ -286,6 +287,22 @@ class CIShardTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertTrue((ROOT / "tests" / (module + ".py")).is_file())
         self.assertLessEqual(len(api.SHARD_GROUPS), api.SHARD_COUNT)
+        # The inventory records all original IDs of the thirteen slow modules. Only the module prefix may move.
+        relocations = json.loads((ROOT / "tests/fixtures/slow_test_relocations.json").read_text(encoding="utf-8"))
+        expected = [target + "." + method for methods in relocations.values()
+                    for method, target in methods.items()]
+        affected = set(relocations) | {target for methods in relocations.values() for target in methods.values()}
+        loader = unittest.TestLoader()
+        discovered = [test.id() for test in api.flatten(loader.discover(str(ROOT / "tests")))]
+        self.assertEqual(loader.errors, [])
+        actual = [identifier for identifier in discovered if api.read_test_module(identifier) in affected]
+        self.assertCountEqual(actual, expected)
+        self.assertEqual(len(actual), len(set(actual)), "An imported TestCase duplicated discovery")
+        selected = [index for shard in range(api.SHARD_COUNT)
+                    for index in api.select_shard_indices(discovered, shard, api.SHARD_COUNT)]
+        self.assertCountEqual(selected, range(len(discovered)))
+        record12 = {"test_openness_carried_record12", "test_openness_reading_v7_record12"}
+        self.assertTrue(any(record12 <= set(group) for group in api.SHARD_GROUPS))
 
     def test_published_submission_template_is_built_in_one_shard(self):
         api = self.api()

@@ -2991,7 +2991,7 @@ def plan_capacity_recovery(records, artifacts, assignment, outcome) -> 'Recovery
                    effort_message=CAPACITY_EFFORT_MESSAGE,
                    at_or_over_limit_share=share, profile_rows=profile_rows, attempts=attempts)
     if row['handler'] in ('request_session_v4', 'final_session_v4'):
-        from .review_session_v4 import plan_turn_recovery
+        from .review_session_dispatch import plan_turn_recovery
         replacement = plan_turn_recovery(records, artifacts, assignment, outcome)
         if replacement is not None:
             replacement['details'].update(details)

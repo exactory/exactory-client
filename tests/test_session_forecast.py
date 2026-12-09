@@ -23,6 +23,9 @@ class SessionForecastTests(unittest.TestCase):
         released = patch.object(review_protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,))
         released.start()
         self.addCleanup(released.stop)
+        previous_problem = patch.object(review_protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        previous_problem.start()
+        self.addCleanup(previous_problem.stop)
         build_response = fixtures.fixtures.ProblemReviewTests.build_provider_response
         def build_bounded_response(case, output):
             response = build_response(case, output)

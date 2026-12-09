@@ -779,7 +779,7 @@ class SuccessorRouteTests(unittest.TestCase):
     """The handoff export of a stopped problem chain, with the store of tests/test_openness_reading_v7_refusal.py."""
 
     def setUp(self):
-        import test_openness_reading_v7_refusal as refusal_tests
+        import test_openness_reading_v7_refusal_successors as refusal_tests
         from research_harness import openness_reading as reading, openness_reading_v7 as v7
         self.v7 = v7
         case = refusal_tests.LegacySuccessorTests('test_k7_v5_input_limit_exports_to_v7_carries_and_records')

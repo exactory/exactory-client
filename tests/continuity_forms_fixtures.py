@@ -120,7 +120,7 @@ def build_turn(owner, family, turn):
 
 
 def walk_session(owner, chain, wanted):
-    import test_review_session_v4_pages as pages
+    import test_review_session_v4_pages_journeys_1 as pages
     from research_harness import review_session_v4 as session
     fixture = prepare_unit_fixture(owner, pages.SessionPagesTests, 'test_a5_a14_bar_pages_reach_recorded_review')
     if chain == ('final',):
@@ -150,7 +150,7 @@ def walk_session(owner, chain, wanted):
 
 
 def walk_series(owner, chain, wanted):
-    import test_review_parts_v3_pages as pages
+    import test_review_parts_v3_pages_journeys_2 as pages
     fixture = prepare_unit_fixture(owner, pages.PagedSeriesTests,
                                    'test_a6_refused_closing_is_replaced_with_notice_then_records')
     form = FormTurn('parts-v3', 'read', fixture, fixture.case, fixture.start(0)['id'])
@@ -758,7 +758,7 @@ def refuse_below_floor(owner, family):
     from codex_route_fixtures import record_codex_route
     from unittest.mock import Mock
     if family == 'session-v4':
-        import test_review_session_v4_turns as turns
+        import test_review_session_v4_turns_journeys_1 as turns
         fixture = prepare_unit_fixture(owner, turns.SessionTurnsTests, 'test_default_remains_v3_and_new_v3_bytes_match_fallback')
         fixture.add_sources([2000])
         case = fixture.case

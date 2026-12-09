@@ -793,6 +793,12 @@ def effective_review_output(controller_id, frozen_selection=None):
 # bindings selects optional harness fields, never their values. Finding closings
 # have the five result findings, outcome, reason and grounds directly.
 FINAL_RULE_PREFIX = 'exactory-final-composition-v1/'
+FIRST_QUESTION_SLATE_RULE_ID = 'exactory-final-composition-v1/slate-first-question-v1'
+FIRST_QUESTION_RESULT_RULE_ID = 'exactory-final-composition-v1/result-first-question-v1'
+FIRST_QUESTION_ADJUDICATOR_RULE_ID = 'exactory-final-composition-v1/adjudicator-first-question-v1'
+OPENNESS_FINDING_V3_RULE_ID = 'exactory-final-composition-v1/problem-openness-finding-v3'
+FIRST_QUESTION_FIELDS_CHARACTERS = 32000
+FIRST_QUESTION_ROW_CHARACTERS = 32400
 SENTENCE_CHARACTERS = 300
 PAGE_FIELDS_CHARACTERS = 1500
 PAGE_ROW_CHARACTERS = 1900
@@ -904,6 +910,10 @@ def _make_value_fields(stage, problem):
 def find_rule(role, packet):
     """Return a fresh table; no store, composite reader or process cache is used."""
     from . import native_review, review_parts_roles
+    if 'first_question_contract' in packet:
+        from .problem_first_question import is_first_question_contract
+        if not is_first_question_contract(packet['first_question_contract']):
+            raise ResearchError('invalid_review_context', 'Unknown first-question composition contract.')
     if role in ROLES_WITHOUT_RULES:
         return None
     if 'context_repair' in packet:
@@ -1008,20 +1018,47 @@ def find_rule(role, packet):
                             row=PAGE_ROW_CHARACTERS, envelope=PAGE_ENVELOPE_CHARACTERS,
                             closing=CLOSING_FIELDS_CHARACTERS, coverage=COVERAGE_CHARACTERS,
                             ground_text=GROUND_TEXT_CHARACTERS, reason=FINDING_REASON_CHARACTERS))
-    if rule['id'].endswith('/problem-openness') and 'finding_index' in packet:
+    if packet.get('first_question_contract'):
+        if role == 'slate':
+            rule['id'] = FIRST_QUESTION_SLATE_RULE_ID
+            rule['fields'].append(_make_field('/value/first_question/*/**', 'page', 'candidate'))
+        elif role == 'result':
+            rule['id'] = FIRST_QUESTION_RESULT_RULE_ID
+        elif role == 'adjudicator' and packet.get('scope_kind') == 'first_question':
+            rule['id'] = FIRST_QUESTION_ADJUDICATOR_RULE_ID
+            rule['fields'] = [_make_field('/objection_id', 'harness')]
+            rule['fields'].extend(_make_field('/' + key + ('/**' if key == 'evidence' else ''), 'closing')
+                                 for key in ('reason', 'evidence', 'disposition', 'correction_admissible'))
+            rule['fields'].extend(_make_field('/ground_decisions/*/' + key + ('/**' if key == 'evidence' else ''), 'page', 'ground')
+                                 for key in ('ground_id', 'disposition', 'reason', 'evidence'))
+    finding_version = native_review.find_packet_finding_version(packet) if role == 'native_math' and finding else 1
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')) and finding_version == 3:
+        rule['id'] = OPENNESS_FINDING_V3_RULE_ID
+        rule['finding_version'] = 3
+        from .native_review import (OPENNESS_COMPOSITION_V3_INSTRUCTION, find_ground_next_steps, find_finding_text)
+        rule['instruction'] = OPENNESS_COMPOSITION_V3_INSTRUCTION
+        rule['ground_next_steps'] = dict(find_ground_next_steps(3))
+        rule['finding_text'] = {stage: find_finding_text(3, stage) for stage in ('base', 'page', 'closing')}
+    elif rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')) and finding_version == 2:
         rule['finding_version'] = 2
+    if rule['id'] in (FIRST_QUESTION_SLATE_RULE_ID, FIRST_QUESTION_ADJUDICATOR_RULE_ID):
+        rule['limits'].update(fields=FIRST_QUESTION_FIELDS_CHARACTERS, row=FIRST_QUESTION_ROW_CHARACTERS)
     return _attach_answer_schemas(rule)
 
 
 def list_targets(rule, packet):
     """Keep adapter identities and order; formulations have short page handles."""
     from . import native_review, review_parts_roles, research_decisions
+    if packet.get('source_rules') == 'exactory-independent-review-sources-v5':
+        ordinary = packet.get('material_objections', [])
+        ids = {row['id'] for row in ordinary}
+        packet = dict(packet, material_objections=ordinary + [row for row in packet.get('interim_objections', []) if row['id'] not in ids])
     name = rule['id'][len(FINAL_RULE_PREFIX):]
     header = packet.get('review_parts', {})
     bound_parts = header.get('protocol') == 'exactory-review-parts-v3' and 'page_plan_digest' in header
     if bound_parts and 'targets' in header:
         targets = copy.deepcopy(header['targets'])
-    elif name in ('problem-openness', 'math-openness'):
+    elif name in ('problem-openness', 'problem-openness-finding-v3', 'math-openness'):
         minimum = packet.get('native', packet)['scientific_context']['openness_minimum']
         targets = [dict(id=value, label=value) for value in [minimum['statement']] + minimum['neighbours']]
         if 'page_plan_digest' in packet.get('reading_final', {}):
@@ -1071,6 +1108,9 @@ def _list_value_objection_ids(rule, packet):
     from .research_decisions import list_required_value_objection_ids
     from .review_supplied_evidence import list_historical_review_objections
     delivered = packet.get('material_objections', []) + list_historical_review_objections(packet)
+    if packet.get('source_rules') == 'exactory-independent-review-sources-v5':
+        ids = {row['id'] for row in delivered}
+        delivered += [row for row in packet.get('interim_objections', []) if row['id'] not in ids]
     return list_required_value_objection_ids(rule['role'], packet.get('dossier', {}),
         problem=packet.get('subject', {}).get('kind') == 'problem', delivered=delivered)
 
@@ -1095,6 +1135,8 @@ def _list_page_entry_ids(rule, packet):
         elif root == '/support/checks':
             from .development import _REVIEW_CHECKS
             entries[root].update(_REVIEW_CHECKS)
+        elif root == '/ground_decisions':
+            entries[root].update('ground:' + key for key in packet['first_question_scope']['ground_ids'])
         elif root == '/checks':
             from .review_parts_study import VERIFICATION_CHECKS
             entries[root].update(VERIFICATION_CHECKS)
@@ -1114,13 +1156,11 @@ def _build_page_pointers(rule, packet, definitions, target_ids, entry_ids):
     first = definitions[0]['id'] if definitions else None
     fields = [(field['path'].removesuffix('/**'), field['target']) for field in rule['fields']
               if field['owner'] == 'page']
-    candidate_root = '/value/rubric_potential'
-    candidate_path = candidate_root + '/*'
-    candidates = set()
-    if (candidate_path, 'candidate') in fields:
-        candidates.update(row['id'] for row in packet.get('candidates', []))
-        if not candidates:
-            empty[candidate_root] = {}
+    candidate_roots = tuple(root for root in ('/value/rubric_potential', '/value/first_question')
+                            if (root + '/*', 'candidate') in fields)
+    candidates = {row['id'] for row in packet.get('candidates', [])} if candidate_roots else set()
+    if not candidates:
+        empty.update((root, {}) for root in candidate_roots)
     pointers = {}
     for identifier in target_ids:
         owned = []
@@ -1132,7 +1172,8 @@ def _build_page_pointers(rule, packet, definitions, target_ids, entry_ids):
                     owned.append(root + '/' + str(index) + '/' + member)
                 elif identifier == first and root in empty and root not in owned:
                     owned.append(root)
-            elif path == candidate_path:
+            elif any(path == root + '/*' for root in candidate_roots):
+                candidate_root = path[:-2]
                 if identifier in candidates:
                     owned.append(candidate_root + '/' + _escape_field(identifier))
                 elif identifier == first and candidate_root in empty:
@@ -1145,7 +1186,7 @@ def _build_page_pointers(rule, packet, definitions, target_ids, entry_ids):
 
 def list_page_pointers(rule, packet, targets):
     """List final-answer pointers in rule order for the specified page handles."""
-    if rule['id'].endswith(('/problem-openness', '/math-openness')):
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3', '/math-openness')):
         return {}
     definitions = list_targets(rule, packet)
     lookup = _index_target_ids(definitions)
@@ -1184,7 +1225,7 @@ def _write_path(value, path, content, *, fields_path=None, items=JSON_COLLECTION
             value[address] = copy.deepcopy(content)
         else:
             if (address >= len(value) if isinstance(value, list) else address not in value) or value[address] is None:
-                value[address] = [] if keys[index + 1].isdigit() and key != 'rubric_potential' else {}
+                value[address] = [] if keys[index + 1].isdigit() and key not in ('rubric_potential', 'first_question') else {}
             value = value[address]
 
 
@@ -1293,6 +1334,8 @@ def _find_target_id(rule, packet, output, field, path):
         return output['support']['checks'][int(parts[2])]['kind']
     if target == 'historical':
         return output['reassessment']['findings'][int(parts[2])]['review_id']
+    if target == 'ground':
+        return 'ground:' + output['ground_decisions'][int(parts[1])]['ground_id']
     if target == 'candidate':
         return parts[2].replace('~1', '/').replace('~0', '~')
     return target
@@ -1304,11 +1347,11 @@ def _build_harness_fields(rule, packet):
         values = {'/' + key: copy.deepcopy(native[key]) for key in ('subject_digest', 'reviewer')}
         if native['kind'] != 'recovery':
             values['/claim_digest'] = native['claim_digest']
-        if rule['id'].endswith('/problem-openness'):
+        if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
             values['/schema_version'] = 3
         elif native['kind'] != 'result':
             values['/schema_version'] = 1
-        if native['kind'] == 'result' and not rule['id'].endswith('/problem-openness'):
+        if native['kind'] == 'result' and not rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
             values['/findings/openness/statement_digest'] = native['claim_digest']
             if 'openness_minimum' in native.get('scientific_context', {}):
                 values['/findings/openness/minimum'] = copy.deepcopy(native['scientific_context']['openness_minimum'])
@@ -1334,7 +1377,7 @@ def split_output(rule, packet, output, pages):
     """Project stored output without normalizing, validating or altering its bytes."""
     if rule['id'].endswith('/math-openness'):
         return _split_math_output(rule, packet, output, pages)
-    if rule['id'].endswith('/problem-openness'):
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
         return _split_finding(rule, packet, output, pages)
     if _uses_native_assessment(rule, output):
         return _split_native_assessment(rule, packet, output, pages)
@@ -1464,7 +1507,7 @@ def compose_output(rule, packet, page_outputs, closing_output):
     """Assemble only owned fields. Authentication and edge validation are callers' work."""
     if rule['id'].endswith('/math-openness'):
         return _compose_math_output(rule, packet, page_outputs, closing_output)
-    if rule['id'].endswith('/problem-openness'):
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
         return _compose_finding(rule, packet, page_outputs, closing_output)
     if 'assessment' in closing_output:
         return copy.deepcopy(closing_output['assessment'])
@@ -1613,6 +1656,8 @@ def _build_neutral_value(rule, packet):
         value['bar_ids'] = packet['bar_ids']
         value['rubric_potential'] = {row['id']: dict(significance={key: 0 for key in GROUNDS}, priority=0)
                                      for row in packet['candidates']}
+    if 'first_question_contract' in packet and stage == 'slate':
+        value['first_question'] = {}
     return value
 
 
@@ -1767,7 +1812,7 @@ def _validate_finding_fields(packet, rows=None, closing=None, *, finding_version
                         _check_serialized_size(row['coverage'], COVERAGE_CHARACTERS, path, 'coverage',
                                                code='openness_finding_invalid')
                     _check_finding_ground_sizes(row['grounds'], '/targets/%d/grounds' % row_index)
-                if finding_version == 2:
+                if finding_version in (2, 3):
                     for ground_index, ground in enumerate(row['grounds']):
                         if isinstance(ground, dict) and ground.get('kind') == 'reviewer_gap':
                             named = ground.get('formulation')
@@ -1902,7 +1947,8 @@ def _validate_adjudicator_fields(packet, output):
     from .review_refusal import contract_check
     with contract_check('adjudication.shape'):
         allowed = ('upheld', 'not_upheld', 'unresolved')
-        if packet.get('subject', {}).get('kind') == 'problem' and 'rubric_definition' not in packet:
+        if (packet.get('subject', {}).get('kind') == 'problem' and 'rubric_definition' not in packet
+                and packet.get('scope_kind') != 'first_question'):
             allowed += ('not_binding',)
         with describe_error_at('/disposition'):
             if output.get('disposition') not in allowed:
@@ -1954,7 +2000,7 @@ def validate_page_output(rule, packet, targets, output, *, finding_version=1, as
     definitions = list_targets(rule, packet)
     lookup = _index_target_ids(definitions)
     expected = [_resolve_target_id(definitions, key, lookup) for key in targets]
-    finding = rule['id'].endswith('/problem-openness')
+    finding = rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3'))
     math = rule['id'].endswith('/math-openness')
     key = 'formulation' if finding or math else 'target'
     with contract_check('review.shape'):
@@ -1977,9 +2023,9 @@ def validate_page_output(rule, packet, targets, output, *, finding_version=1, as
                 row = _strip_ground_formulations(row)
             values = {k: v for k, v in row.items() if k not in ('sentence', key)}
             path = '/targets/' + str(index)
-            _check_serialized_size(values, PAGE_FIELDS_CHARACTERS, path if finding or math else path + '/fields',
+            _check_serialized_size(values, rule['limits']['fields'], path if finding or math else path + '/fields',
                                    'page_fields')
-            _check_serialized_size(row, PAGE_ROW_CHARACTERS, path, 'page_row')
+            _check_serialized_size(row, rule['limits']['row'], path, 'page_row')
     if finding:
         _validate_finding_fields(packet, output['targets'], finding_version=finding_version, row_formulations=actual, assignment=assignment)
     elif math:
@@ -2003,6 +2049,10 @@ def validate_page_output(rule, packet, targets, output, *, finding_version=1, as
                 required = allowed & empty.keys()
                 if rule['role'] == 'adjudicator' and target == 'objection':
                     required.add('/evidence')
+                if rule['id'] == FIRST_QUESTION_SLATE_RULE_ID:
+                    required.update(path for path in allowed if path.startswith('/value/first_question/'))
+                if rule['id'] == FIRST_QUESTION_ADJUDICATOR_RULE_ID and target.startswith('ground:'):
+                    required.update(allowed)
                 fields = row.get('fields')
                 keys = fields.keys() if isinstance(fields, dict) else set()
                 missing = allowed - keys
@@ -2038,6 +2088,15 @@ def validate_page_output(rule, packet, targets, output, *, finding_version=1, as
                 with describe_error_at('/evidence'):
                     _validate_packet_evidence(packet, projected['evidence'],
                                               review_binding=packet.get('subject', {}).get('kind') == 'problem')
+            if rule['role'] == 'adjudicator' and target.startswith('ground:'):
+                from .problem_first_question import validate_first_question_adjudication
+                grounds = [decision for decision in projected.get('ground_decisions', []) if decision is not None]
+                partial = dict(objection_id=packet['objection']['id'], reason='Ground page.',
+                               correction_admissible=None, evidence=grounds[0]['evidence'] if grounds else [],
+                               disposition=grounds[0]['disposition'] if grounds else 'unresolved', ground_decisions=grounds)
+                validate_first_question_adjudication(dict(objection_id=packet['objection']['id'], ground_ids=[target[7:]]), partial)
+                for decision in grounds:
+                    _validate_packet_evidence(packet, decision['evidence'])
             if 'context_repair' in packet:
                 _validate_historical_fields(packet, projected, required=target)
             for path, value in row['fields'].items():
@@ -2095,7 +2154,7 @@ def build_decision_rows(rule, packet, page_outputs, *, measure=None):
     from .review_route_capacity import DECISION_ROW_CHARACTERS
     measure = measure or _measure_final_value
     definitions = list_targets(rule, packet)
-    prefixes = GROUND_REFERENCE_PREFIXES if rule['id'].endswith('/problem-openness') else ()
+    prefixes = GROUND_REFERENCE_PREFIXES if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')) else ()
     handles = {target['id']: target.get('handle', 't' + str(index)) for index, target in enumerate(definitions)}
     lookup = _index_target_ids(definitions)
     result = []
@@ -2138,7 +2197,7 @@ def validate_closing_output(rule, packet, rows, output, *, finding_version=1, as
     if rule['id'].endswith('/math-openness'):
         _validate_math_closing(rule, packet, output)
         return
-    if rule['id'].endswith('/problem-openness'):
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
         check_fields(output, native_review.RESULT_FINDINGS + ('outcome', 'reason', 'grounds'), ('coverage_format',),
                      code='review_composition_conflict')
         _validate_finding_fields(packet, closing=output, finding_version=finding_version, assignment=assignment)
@@ -2240,38 +2299,44 @@ def _attach_answer_schemas(rule):
     rule['field_paths'] = [field['path'] + ('@' + field['when'] if field.get('when') else '')
                            for field in rule['fields']]
     for field in rule['fields']:
-        field['schema'] = _make_json_schema(PAGE_FIELDS_CHARACTERS if field['owner'] == 'page' else JSON_FIELD_CHARACTERS)
+        field['schema'] = _make_json_schema(rule['limits']['fields'] if field['owner'] == 'page' else JSON_FIELD_CHARACTERS)
     sentence = _make_text_schema(SENTENCE_CHARACTERS)
     identity = _make_text_schema(120, 722)
     math = rule['id'].endswith('/math-openness')
-    finding = rule['id'].endswith('/problem-openness')
+    finding = rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3'))
     fields = dict(type='field_map', owner='page', max_properties=64,
-                  max_serialized_characters=PAGE_FIELDS_CHARACTERS)
+                  max_serialized_characters=rule['limits']['fields'])
     if math:
         properties = dict(formulation=identity, coverage=_make_text_schema(COVERAGE_CHARACTERS), sentence=sentence)
     elif finding:
-        from .native_review import GROUND_RULES
-        ground = _make_object_schema(dict(kind=dict(type='enum', values=list(GROUND_RULES), max_serialized_characters=32),
+        from . import native_review
+        from .native_review import find_ground_rules
+        ground_rules = find_ground_rules(rule.get('finding_version', 1))
+        ground = _make_object_schema(dict(kind=dict(type='enum', values=list(ground_rules), max_serialized_characters=32),
             text=_make_text_schema(GROUND_TEXT_CHARACTERS), work_id=_make_text_schema(256),
             refs=dict(type='array', items=_make_json_schema(1024), max_items=GROUND_REFERENCES,
                       max_serialized_characters=6000),
             # Stored v6 findings keep the reference spelling of their protocol.
             turns=dict(type='array', items=_make_text_schema(256), max_items=GROUND_REFERENCES,
                        max_serialized_characters=6000)), required=('kind', 'text'), bound=8000)
-        if rule.get('finding_version') == 2:
+        if rule.get('finding_version') in (2, 3):
             ground['properties'].update(formulation=_make_text_schema(6000),
                 basis=dict(type='array', items=_make_json_schema(6000), max_items=GROUND_REFERENCES,
                            max_serialized_characters=6000), need=_make_text_schema(6000),
                 unsettled=_make_text_schema(6000), work=_make_json_schema(6000), search=_make_json_schema(6000))
+        if rule.get('finding_version') == 3:
+            ground['properties'].update(compared_statement=_make_text_schema(6000),
+                way=dict(type='enum', values=['stated', 'pursued'], max_serialized_characters=16),
+                relation=_make_json_schema(6000))
         grounds = dict(type='array', items=ground, max_items=GROUND_ITEMS, max_serialized_characters=8000)
         properties = dict(formulation=identity, coverage=_make_json_schema(COVERAGE_CHARACTERS),
                           grounds=grounds, sentence=sentence)
     else:
         properties = dict(target=identity, fields=fields, sentence=sentence)
-    row = _make_object_schema(properties, bound=PAGE_ROW_CHARACTERS)
+    row = _make_object_schema(properties, bound=rule['limits']['row'])
     page = _make_object_schema(dict(targets=dict(type='array', items=row, max_items=5000,
                                                 max_serialized_characters=79988)), bound=80000)
-    page.update(id=rule['id'] + '/page', target_payload_bound=PAGE_FIELDS_CHARACTERS)
+    page.update(id=rule['id'] + '/page', target_payload_bound=rule['limits']['fields'])
     closing_fields = dict(type='field_map', owner='closing', max_properties=256,
                           max_serialized_characters=CLOSING_FIELDS_CHARACTERS)
     ordinary = _make_object_schema(dict(fields=closing_fields,
@@ -2309,7 +2374,7 @@ def _attach_answer_schemas(rule):
 
 def _describe_output_variants(rule):
     kind = rule.get('native_kind')
-    if rule['id'].endswith('/problem-openness'):
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
         return ['finding-structured-coverage', 'finding-legacy-text-coverage']
     if kind == 'proposal':
         return ['proposal-approve', 'proposal-revise', 'proposal-reject']
@@ -2432,18 +2497,20 @@ def _describe_validator_contracts(rule):
     contracts = []
     repair = 'base_adapter' in rule
     kind = rule.get('native_kind')
-    if rule['id'].endswith('/problem-openness'):
-        named = rule.get('finding_version') == 2
+    if rule['id'].endswith(('/problem-openness', '/problem-openness-finding-v3')):
+        named = rule.get('finding_version') in (2, 3)
         ground_fields = ('kind', 'text', 'work_id', 'refs', 'turns')
         if named:
             ground_fields += ('formulation', 'basis', 'need', 'unsettled', 'work', 'search')
+        if rule.get('finding_version') == 3:
+            ground_fields += ('compared_statement', 'way', 'relation')
         for subject, path, names in (
                 ('output', '', ('schema_version', 'subject_digest', 'claim_digest', 'reviewer', 'findings')),
                 ('findings', '/findings', native_review.RESULT_FINDINGS + ('openness',)),
                 ('openness', '/findings/openness', ('outcome', 'coverage', 'reason', 'grounds')),
                 ('ground', '/findings/openness/grounds/*', ground_fields)):
             contracts.append(declare('native_review.validate_finding', subject, path, names,
-                                     bindings=dict(gap=named) if subject == 'ground' else None))
+                                     bindings=dict(gap=named, documentary=rule.get('finding_version') == 3) if subject == 'ground' else None))
         if named:
             contracts.extend((
                 declare('native_review._validate_named_gap', 'ground', '/findings/openness/grounds/*',
@@ -2472,17 +2539,26 @@ def _describe_validator_contracts(rule):
             declare('verification.validate_verdict_body', 'body', '/verdict',
                 ('stance', 'summary', 'prediction', 'rationaleSections', 'wouldChange', 'suggestions', 'findings', 'supersedesVerdictId'))))
     elif rule['role'] == 'adjudicator':
-        contracts.append(declare('review_protocol.validate_adjudication_contract', 'output', '',
-            ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible', 'reassessment'),
-            omit=() if repair else ('reassessment',)))
+        if rule['id'].endswith('adjudicator-first-question-v1'):
+            contracts.append(declare('review_protocol._validate_first_question_adjudication_shape', 'output', '',
+                ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible', 'ground_decisions', 'reassessment'),
+                omit=() if repair else ('reassessment',)))
+        else:
+            contracts.append(declare('review_protocol.validate_adjudication_contract', 'output', '',
+                ('objection_id', 'disposition', 'reason', 'evidence', 'correction_admissible', 'reassessment'),
+                omit=() if repair else ('reassessment',)))
     else:
+        scientific_slate = any(field['path'].startswith('/value/first_question/') for field in rule['fields'])
+        value_fields = ('status', 'consequence', 'bar_ids', 'objective_adequacy', 'method_adequacy', 'reason', 'evidence',
+                        'work_items', 'assurances', 'objection_findings')
+        value_fields += ('rubric_potential', 'first_question') if scientific_slate else ('rubric', 'rubric_evidence', 'rubric_potential')
         contracts.extend((declare('research_decisions.validate_review_contract', 'output', '',
             ('stage', 'support', 'value', 'objections', 'limitations', 'source_requests', 'settled_requests', 'reassessment', 'excerpts'),
             omit=() if repair else ('reassessment',)),
-            declare('research_decisions._validate_value', 'value', '/value',
-                ('status', 'consequence', 'bar_ids', 'objective_adequacy', 'method_adequacy', 'reason', 'evidence',
-                 'work_items', 'assurances', 'objection_findings', 'rubric', 'rubric_evidence', 'rubric_potential'),
-                omit=tuple(name for name in ('rubric', 'rubric_evidence', 'rubric_potential')
+            declare('research_decisions._validate_first_question_value_shape' if scientific_slate else 'research_decisions._validate_value',
+                'value', '/value', value_fields,
+                omit=tuple(name for name in (('first_question', 'rubric_potential') if scientific_slate else
+                                            ('rubric', 'rubric_evidence', 'rubric_potential'))
                            if not any(field['path'].startswith('/value/' + name + '/') for field in rule['fields']))),
             declare('research_decisions._validate_checks', 'check', '/value/assurances/*', ('kind', 'status', 'reason', 'evidence')),
             declare('research_decisions._validate_value', 'finding', '/value/work_items/*',

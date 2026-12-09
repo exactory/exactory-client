@@ -7,6 +7,12 @@
         ],
         "research_harness/review_session_v4.py:build_base_prompt#1": [
           "content"
+        ],
+        "research_harness/review_session_v5.py:build_base_prompt#1": [
+          "content"
+        ],
+        "research_harness/review_session_v5.py:build_base_prompt#2": [
+          "content"
         ]
       },
       "invalid_review_role": {

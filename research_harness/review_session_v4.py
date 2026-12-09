@@ -591,7 +591,8 @@ def find_base_orchestration(value):
     return 'problem_creation' if value.get('subject', {}).get('kind') == 'problem' else None
 
 
-def build_base_prompt(role, orchestration, *, common_version=None, repair_suffix=None):
+def build_base_prompt(role, orchestration, *, common_version=None, repair_suffix=None,
+                      problem_contract=None, first_question_contract=None):
     """Return (descriptor, base) for the review template of the role at the common version of a session turn (rule V1).
 
     The descriptor names the canonical base as a parts turn of the protocol v3 names it: the arguments of
@@ -606,6 +607,8 @@ def build_base_prompt(role, orchestration, *, common_version=None, repair_suffix
                      common_version=protocol.TURN_COMMON_VERSION)
     if repair_suffix == repair.EXHAUSTION_PROMPT_V1:
         arguments['repair_prompt'] = repair_suffix
+    if problem_contract is not None:
+        arguments.update(problem_contract=problem_contract, first_question_contract=first_question_contract)
     canonical = protocol.canonical_prompt(role, **arguments)
     descriptor = dict(parameters=arguments, template_id=canonical['template_id'],
                       rendered_prompt_hash=canonical['rendered_prompt_hash'])
@@ -613,20 +616,27 @@ def build_base_prompt(role, orchestration, *, common_version=None, repair_suffix
 
 
 def build_turn_prompt(role, kind, bounds, *, orchestration, paragraphs=None, common_version=None, repair_suffix=None,
-                      refresh=False):
+                      refresh=False, problem_contract=None, first_question_contract=None):
     """The base prompt of the role, its selected paragraphs, and then the turn text of v4
     (rules V1 and V2). paragraphs holds problem_paragraphs and problem_objection_carry as
     review_prompt_paragraphs.select_prompt_parameters gives them; a refusal turn adds its refusal paragraph.
     repair_suffix is the context-repair suffix of review_context_repair that the base of a repair chain holds.
     refresh adds the turn text of a refresh chain (rule F2)."""
     from . import review_protocol as protocol, review_prompt_paragraphs as selection
-    descriptor, base = build_base_prompt(role, orchestration, common_version=common_version, repair_suffix=repair_suffix)
+    descriptor, base = build_base_prompt(role, orchestration, common_version=common_version, repair_suffix=repair_suffix,
+        problem_contract=problem_contract, first_question_contract=first_question_contract)
     prompts = dict(bar=dict(request=BAR_REQUEST_PROMPT, final=BAR_FINAL_PROMPT),
                    slate=dict(request=SLATE_REQUEST_PROMPT, final=SLATE_FINAL_PROMPT),
                    result=dict(request=RESULT_REQUEST_PROMPT, final=RESULT_FINAL_PROMPT))
     for name in prompts:
         prompts[name].update(protocol.SESSION_FINAL_PROMPTS[name])
     text = '\n\n' + prompts[role][kind]
+    if first_question_contract is not None:
+        from . import review_parts_prompts as scientific
+        if role == 'slate' and kind in ('page', 'closing'):
+            text += '\n\n' + (scientific.FIRST_QUESTION_SLATE_PAGE if kind == 'page' else scientific.FIRST_QUESTION_SLATE_CLOSING)
+        elif role == 'result' and kind in ('final', 'page', 'closing'):
+            text += '\n\n' + scientific.FIRST_QUESTION_RESULT_COMPOSITION
     if refresh:
         text += SESSION_REFRESH_PROMPT
     if kind in ('request', 'combine'):
@@ -642,6 +652,8 @@ def build_turn_prompt(role, kind, bounds, *, orchestration, paragraphs=None, com
         text += STUDY_SUPPORT_FORMS_PROMPT
     template = PROTOCOL + '/' + role + '/' + kind + ('/context-repair' if repair_suffix is not None else '')
     parameters = dict(source_rules=PROTOCOL, session_stage=kind, base_prompt=descriptor)
+    if problem_contract is not None:
+        parameters.update(problem_contract=problem_contract, first_question_contract=first_question_contract)
     if refresh:
         parameters[REFRESH_PARAMETER] = True
     # The parameters name the repair suffix as the base does.
@@ -694,7 +706,8 @@ def matches_turn_prompt(assignment, packet=None, logical=None, *, capacity_plan=
     refresh = parameters.get(REFRESH_PARAMETER) is True
     try:
         expected = build_turn_prompt(assignment['role'], kind, bounds, orchestration=find_base_orchestration(assignment),
-            paragraphs=recorded, common_version=common_version, repair_suffix=suffix, refresh=refresh)
+            paragraphs=recorded, common_version=common_version, repair_suffix=suffix, refresh=refresh,
+            **{key: parameters[key] for key in ('problem_contract', 'first_question_contract') if key in parameters})
     except ResearchError:
         # An unregistered or reordered paragraph version.
         return False
@@ -745,7 +758,8 @@ def measure_base_prompt(role, logical):
     repair suffix and the paragraphs that the logical packet selects (rule V3). It depends on the logical packet only.
     A packet of the base path that holds a capacity notice, which a slate series check admits, counts that notice."""
     from . import review_prompt_paragraphs as selection
-    _, base = build_base_prompt(role, find_base_orchestration(logical), repair_suffix=_select_repair_suffix(logical))
+    _, base = build_base_prompt(role, find_base_orchestration(logical), repair_suffix=_select_repair_suffix(logical),
+        **{key: logical[key] for key in ('problem_contract', 'first_question_contract') if key in logical})
     selected = selection.select_prompt_parameters(role, logical, session_rules=PROTOCOL)
     rendered = selection.append_prompt_paragraphs(base, role, selected.get(selection.CARRY_PARAMETER),
         selected.get(selection.PARAMETER), selected.get(selection.CAPACITY_PARAMETER))
@@ -782,7 +796,8 @@ def check_v4_admission(records, artifacts, route, role, packet):
     cited = {(work['version_id'], work['depth']) for work in packet.get(SLATE_DELIVERY_KEY, {}).get('cited_works', [])}
     try:
         while True:
-            frames = classes.describe_role_frame(route, role, logical, ('request', 'final'), unit_fields=moved)
+            from .review_parts import describe_scientific_frame
+            frames = describe_scientific_frame(route, role, logical, ('request', 'final'), unit_fields=moved)
             # Reserve the base prompt, turn text, binding, delivery descriptors and bounded source rows.
             for fields in frames.values():
                 fields[classes.FRAME_DESCRIPTOR_FIELD] += reserve
@@ -1627,6 +1642,8 @@ def prepare_session_assignment(records, artifacts, value, route, revision, *, lo
         if replacement and kind == 'final' and state.get('material_state', {}).get('pending'):
             limits['answer_bound'] = max(plan['task']['final']['smallest_answer_bound'],
                                          before['session_final']['capacity']['answer_bound'] // 2)
+    if value['role'] == 'slate' and 'first_question_scope' in logical:
+        value = dict(value, context=dict(value['context'], first_question_round=logical['first_question_scope']['round_id']))
     if kind == 'request':
         limits = request_limits_with_notice(limits)
     chain['state'] = protocol._put_json(artifacts, state)
@@ -1671,7 +1688,8 @@ def prepare_session_assignment(records, artifacts, value, route, revision, *, lo
         orchestration=find_base_orchestration(value), paragraphs=select_prompt_parameters(value['role'], logical,
             session_rules=PROTOCOL, capacity_plan=plan, turn_kind=find_session_form(packet)),
         common_version=protocol.find_common_prompt_version(parent['prompt']) if parent else None,
-        repair_suffix=_select_repair_suffix(logical), refresh='problem_refresh' in logical)
+        repair_suffix=_select_repair_suffix(logical), refresh='problem_refresh' in logical,
+        **{key: logical[key] for key in ('problem_contract', 'first_question_contract') if key in logical})
     for entry in packet['evidence']:
         artifacts.put(entry['content'].encode('utf-8'), entry['artifact']['media_type'])
     record = dict(value, packet=protocol._put_json(artifacts, packet), packet_digest=packet['digest'], prompt=prompt,
@@ -1941,7 +1959,8 @@ def prepare_refusal_assignment(records, artifacts, value, revision, prior, froze
         prompt = build_turn_prompt(prior['role'], find_session_form(packet), read_session_binding(packet)['capacity'],
                                     orchestration=find_base_orchestration(prior), paragraphs=chosen,
                                     common_version=protocol.find_common_prompt_version(prior['prompt']),
-                                    repair_suffix=_select_repair_suffix(logical), refresh='problem_refresh' in logical)
+                                    repair_suffix=_select_repair_suffix(logical), refresh='problem_refresh' in logical,
+        **{key: logical[key] for key in ('problem_contract', 'first_question_contract') if key in logical})
         return packet, prompt
     selected = notices.select_refusal_notice(records, artifacts, attempt_ids, diagnoses=diagnoses, route=route,
         role=prior['role'], prompt=None, packet=None, prepare_turn=prepare_turn, task_characters=None,

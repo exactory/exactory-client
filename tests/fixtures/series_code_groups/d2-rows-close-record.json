@@ -28,6 +28,12 @@
         "research_harness/publication_scope.py:find_required_corrections#1": [
           "record"
         ],
+        "research_harness/storage.py:_BoundedRecords.read_snapshot#1": [
+          "harness"
+        ],
+        "research_harness/storage.py:_BoundedRecords.read_snapshot#2": [
+          "harness"
+        ],
         "research_harness/storage.py:_HistoricalSnapshot.read_snapshot#1": [
           "record"
         ],
@@ -375,7 +381,7 @@
         "research_harness/problem_attempt.py:validate_attempt#1": [
           "record"
         ],
-        "research_harness/problem_delivery.py:find_review_post#1": [
+        "research_harness/problem_delivery.py:_read_native_closure_binding#1": [
           "content",
           "record"
         ]
@@ -457,6 +463,39 @@
         ],
         "research_harness/direction_reviews.py:_collect_task_graph#2": [
           "record"
+        ],
+        "research_harness/problem_candidates.py:collect_bound_slate_reviews.authenticate#1": [
+          "content"
+        ],
+        "research_harness/problem_candidates.py:collect_bound_slate_reviews.authenticate#2": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:_bar_answer#1": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:collect_first_question_objections#1": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:collect_first_question_objections.collect#1": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:collect_first_question_objections.collect#2": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:collect_first_question_objections.collect#3": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:collect_first_question_objections.collect#4": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:collect_first_question_objections.collect#5": [
+          "content"
+        ],
+        "research_harness/problem_first_question.py:evaluate_first_question#1": [
+          "content"
+        ],
+        "research_harness/review_protocol.py:adjudication_state#1": [
+          "content"
         ]
       },
       "research_review_pair_required": {
@@ -541,6 +580,9 @@
         ]
       },
       "review_objection_missing": {
+        "research_harness/review_protocol.py:add_first_question_adjudication#1": [
+          "record"
+        ],
         "research_harness/review_protocol.py:add_focused_adjudication#1": [
           "record"
         ],
@@ -620,6 +662,10 @@
         ]
       },
       "strategy_evidence_stale": {
+        "research_harness/problem_forming.py:describe_ground_material#1": [
+          "content",
+          "record"
+        ],
         "research_harness/problem_forming_import.py:open_imported_record#1": [
           "content",
           "record"

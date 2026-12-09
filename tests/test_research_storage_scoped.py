@@ -138,6 +138,79 @@ class ScopedStoreTests(unittest.TestCase):
             self.store.mutate_scoped("interrupt", {}, apply, request_id="interrupt", _preparation=proof)
         self.assertEqual(self.store.snapshot(), before)
 
+    def test_sqlite_wait_expires_during_mutex_or_connection_open(self):
+        opened = self.store._open
+        info = (self.root / ".exactory").stat()
+        for stage in ("mutex", "open"):
+            for writable in (True, False):
+                clock, statements = [0.0], []
+                class Mutex:
+                    def _is_owned(mutex):
+                        return False
+                    def acquire(mutex, **kwargs):
+                        if stage == "mutex":
+                            clock[0] = 2.0
+                        return True
+                    def release(mutex):
+                        pass
+                def open_connection(*args, **kwargs):
+                    connection = opened(*args, **kwargs)
+                    connection.set_trace_callback(statements.append)
+                    if stage == "open":
+                        clock[0] = 2.0
+                    return connection
+                with self.subTest(stage=stage, writable=writable):
+                    token = storage._OPERATION_DEADLINE.set(1.0)
+                    try:
+                        with mock.patch.dict(storage._WORKSPACE_LOCKS, {(info.st_dev, info.st_ino): Mutex()}), \
+                                mock.patch.object(storage.time, "monotonic", side_effect=lambda: clock[0]), \
+                                mock.patch.object(self.store, "_open", side_effect=open_connection):
+                            with self.store._connection(writable=writable) as connection:
+                                connection.execute("SELECT 1")
+                    finally:
+                        storage._OPERATION_DEADLINE.reset(token)
+                    waits = [statement for statement in statements if statement.startswith("PRAGMA busy_timeout = ")]
+                    self.assertTrue(waits)
+                    self.assertEqual(set(waits), {"PRAGMA busy_timeout = 0"})
+                    begin = statements.index("BEGIN IMMEDIATE" if writable else "BEGIN")
+                    self.assertEqual(statements[begin - 1], "PRAGMA busy_timeout = 0")
+
+    def test_deferred_read_refreshes_timeout_at_read_lock_acquisition(self):
+        opened = self.store._open
+        clock, reads, statements = [0.0], [], []
+        before = (self.root / ".exactory/research.sqlite3").read_bytes()
+        class Connection:
+            def __init__(connection, original):
+                connection.original = original
+            def __getattr__(connection, name):
+                return getattr(connection.original, name)
+            def execute(connection, statement, *args):
+                if statement.startswith("SELECT"):
+                    timeout = connection.original.execute("PRAGMA busy_timeout").fetchone()[0]
+                    reads.append((clock[0], timeout))
+                result = connection.original.execute(statement, *args)
+                if statement == "BEGIN":
+                    clock[0] = 2.0
+                return result
+        def open_connection(*args, **kwargs):
+            connection = opened(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return Connection(connection)
+        token = storage._OPERATION_DEADLINE.set(1.0)
+        try:
+            with mock.patch.object(storage.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(self.store, "_open", side_effect=open_connection):
+                with self.store._connection() as connection:
+                    connection.execute("SELECT revision FROM metadata").fetchone()
+                    self.assertEqual(connection.execute("PRAGMA query_only").fetchone()[0], 1)
+                    self.assertEqual(connection.total_changes, 0)
+        finally:
+            storage._OPERATION_DEADLINE.reset(token)
+        self.assertTrue(reads)
+        self.assertEqual(set(reads), {(2.0, 0)})
+        self.assertEqual(statements.count("COMMIT"), 1)
+        self.assertEqual((self.root / ".exactory/research.sqlite3").read_bytes(), before)
+
     def test_ordinary_and_scoped_commits_keep_identical_event_and_receipt_bytes(self):
         ordinary = Store(self.root.parent / 'ordinary', create=True)
         scoped = Store(self.root.parent / 'scoped', create=True)

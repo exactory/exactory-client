@@ -34,11 +34,19 @@ def list_units(packet):
             units.append(dict(item=item, occurrences=[dict(path=path, index=index)],
                 bodies=[evidence[reference['sha256']] for reference in references
                         if reference['sha256'] in evidence]))
+    if packet.get('scope_kind') == 'first_question':
+        from . import review_parts_slate
+        units.extend(dict(unit, first_question_unit=True) for unit in review_parts_slate.list_units(packet))
     return units
 
 
 def list_citations(source):
     """Offer the exact record, passage and complete-body reference forms."""
+    if source.get('first_question_unit'):
+        citations = copy.deepcopy(source['citations'])
+        citations.extend(copy.deepcopy(body['artifact']) for body in source['bodies'])
+        by_digest = {digest(citation): citation for citation in citations}
+        return [by_digest[key] for key in sorted(by_digest)]
     citations = problem_result.list_citations(source)
     item = source['item']
     path = source['occurrences'][0]['path']
@@ -60,6 +68,8 @@ def list_citations(source):
 
 def list_targets(packet):
     from .problem_evidence import list_value_sections
+    if packet.get('scope_kind') == 'first_question':
+        return [dict(id='ground:' + key, label=key) for key in packet['first_question_scope']['ground_ids']]
     evidence = packet.get('problem_evidence', {})
     claim = evidence.get('claim') or {}
     targets = [dict(id='objection', label=packet['objection'].get('claim', packet['objection']['id'])),
@@ -76,6 +86,9 @@ def list_targets(packet):
 
 
 def compute_series_key(packet):
+    if packet.get('scope_kind') == 'first_question':
+        return dict(first_question_scope=packet['first_question_scope'],
+                    first_question_contract=packet['first_question_contract'])
     return dict(evidence=packet.get('problem_evidence_digest'),
                 material_version=packet['objection'].get('material_version'),
                 current_sources=digest(packet.get('current_source_delivery')))

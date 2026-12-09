@@ -541,6 +541,9 @@ def build_quantity_shape_packet(shape, registry):
             return [build(path[1:], declaration.get('items', {}))]
         return {component: build(path[1:], declaration['members'][component])}
     packet = build(shape['path'], schema)
+    for name, declaration in schema.get('members', {}).items():
+        if declaration.get('class') == 'fixed' and 'sample' in declaration:
+            packet.setdefault(name, copy.deepcopy(declaration['sample']))
     if 'role' in schema.get('members', {}):
         packet.setdefault('role', role)
     elif 'kind' in schema.get('members', {}):
@@ -574,7 +577,11 @@ def _classify_member(registry, role, protocol, path, value):
     from research_harness.review_route_capacity import measure_capacity_value
     packet = build_quantity_shape_packet(dict(role=role, protocol=protocol, path=path, value=value), registry)
     actual = _find_packet_path(packet, path)
-    classified = classify_packet(FRAME_MEASURE_ROUTE, role, packet)
+    # Measure this member with the classifier's protocol selectors. Other wire
+    # markers select a registry schema, rather than owning this member's bound.
+    projection = {key: item for key, item in packet.items()
+                  if key in ('protocol', 'role', 'kind', 'response_contract') or key == actual[0]}
+    classified = classify_packet(FRAME_MEASURE_ROUTE, role, projection)
     field = next(row for row in classified['fields'] if row['path'] == actual)
     if field['travel'] != 'frame':
         return field, None
@@ -762,6 +769,37 @@ def _collect_symbols(tree, module):
             else:
                 collect(child, prefix)
     collect(tree, module)
+    # A finite globals loop can publish closures, as the recorded-session dispatcher does.
+    if 'globals' in _collect_bound_names(tree):
+        return symbols
+    factories = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for loop in tree.body:
+        if (not isinstance(loop, ast.For) or not isinstance(loop.target, ast.Name)
+                or not isinstance(loop.iter, (ast.Tuple, ast.List))
+                or not all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in loop.iter.elts)):
+            continue
+        for statement in loop.body:
+            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+                continue
+            target, value = statement.targets[0], statement.value
+            if (not isinstance(target, ast.Subscript) or not isinstance(target.value, ast.Call)
+                    or not isinstance(target.value.func, ast.Name) or target.value.func.id != 'globals'
+                    or target.value.args or target.value.keywords
+                    or not isinstance(target.slice, ast.Name) or target.slice.id != loop.target.id
+                    or not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name)
+                    or len(value.args) != 1 or value.keywords or not isinstance(value.args[0], ast.Name)
+                    or value.args[0].id != loop.target.id):
+                continue
+            factory = factories.get(value.func.id)
+            if factory is None or any(not isinstance(node, (ast.FunctionDef, ast.Return)) and not (
+                    isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)) for node in factory.body):
+                continue
+            closures = {node.name for node in factory.body if isinstance(node, ast.FunctionDef)}
+            returns = [node for node in factory.body if isinstance(node, ast.Return)]
+            if (len(returns) == 1 and isinstance(returns[0].value, ast.Name)
+                    and returns[0].value.id in closures):
+                symbols.update(module + '.' + item.value for item in loop.iter.elts)
     return symbols
 
 

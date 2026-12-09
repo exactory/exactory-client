@@ -1758,6 +1758,10 @@ output's digest. `status` shows `answer_recoveries` per assignment (and
 
 ### Sessions under the source rules v4
 
+New eligible problem bars and results use source rules v5. Stored chains retain their recorded rules and response contracts. A result session delivers all required core material, records an objection turn, delivers outstanding requests and remaining required evidence, and then prepares its final.
+
+A result refresh names its predecessor and both review currencies. Its carry receipt identifies authenticated earlier coverage and the remaining obligations. Bar source completion instead names authenticated source needs and newly deliverable material; it does not require result currencies. A legacy result restart retains the reviewer and slot and begins with no carried reading credit.
+
 Since 0.93.0 a new `bar`, `slate` or `result` review starts as a session under
 the source rules `exactory-independent-review-sources-v4` ("the rules v4")
 when the admission of these rules accepts its packet on its route. A new
@@ -4294,6 +4298,8 @@ that every stored entry names a stored search with that digest, lists the
 checked searches under `search_completions`, and fails with
 `search_completion_invalid` and the condition `search_digest` otherwise.
 
+If both rounds were already recorded without completes, keep them unchanged. Record new searches using the retained captures and declare every material predecessor they replace. Bind those new searches in the minimum.
+
 An arXiv request by `id_list`. Since 0.90.0 a captured arXiv request with
 `id_list` and without a `search_query` value is bound by the exact `id_list`
 value as its `query`. The search checks each listed identifier against the
@@ -5197,7 +5203,7 @@ since 0.73.0, and is checked, not refused.
 | --- | --- | --- |
 | `problem-init` | `{slug, area, field, authors}` | Creates the orchestration marker and initial configuration. A payload with `start` is `problem_start_kind_removed` (above). |
 | `problem-area` | `{id, area, reason}` | `problem_area/<id>` names one further area of the record: a `math.*` subject class other than the record's own and other than the areas already recorded (`problem_area_duplicate`), with the reason for naming it. The record adds `recorded_revision`, and the marker keeps its bytes. The command runs while no slate assignment and no result assignment exists (`problem_area_new_record_required` otherwise). The bar and result packets then carry the areas, and their prompts carry the areas paragraph ([Further areas](#further-areas)). |
-| `problem-candidate` | `{id, previous, statement, source, observation, neighbours, potential, notes, disposition}` | `problem_candidate/<id>` records a tentative question, adding `recorded_revision`. `previous` is null or an existing candidate id (`problem_candidate_missing`); a candidate that a later candidate names as `previous` is no longer current. `source` is `{kind, reference, evidence}`: kind `own_record`, `literature`, `computation`, `section` or `user`, a nonempty reference and a possibly empty list of evidence references. The retired kinds `thought_experiment` and `phenomenon` are accepted only in a record that already holds the kind (`problem_start_kind_removed` otherwise; [The removed kind of start](#the-removed-kind-of-start)). The evidence of a `phenomenon` candidate cites at least one forming call as `{kind: "record", record_kind: "forming_call", id, digest}` (`problem_candidate_forming_missing` otherwise). A candidate of any kind can cite forming calls and form outcomes in the same way ([Forming records](#forming-records)). `potential` holds the provisional grades `{significance: {B1, B2}, priority}` with an optional `readiness` verdict (`invalid_rubric_grades`). `notes` is a string, possibly empty. `disposition` is `{status, reason, evidence_needed}` with status `open`, `selected`, `deferred` or `rejected` and `evidence_needed` text or null. It is the author's provisional disposition when the candidate is recorded; the slate's lists are the decision of record, may differ from it, and are the only dispositions the gate reads. |
+| `problem-candidate` | `{id, previous, statement, source, observation, neighbours, potential, notes, disposition, nearest, open_item}` | `problem_candidate/<id>` records a tentative question, adding `recorded_revision`. `previous` is null or an existing candidate id (`problem_candidate_missing`); a candidate that a later candidate names as `previous` is no longer current. `source` is `{kind, reference, evidence}`: kind `own_record`, `literature`, `computation`, `section` or `user`, a nonempty reference and a possibly empty list of evidence references. The retired kinds `thought_experiment` and `phenomenon` are accepted only in a record that already holds the kind (`problem_start_kind_removed` otherwise; [The removed kind of start](#the-removed-kind-of-start)). The evidence of a `phenomenon` candidate cites at least one forming call as `{kind: "record", record_kind: "forming_call", id, digest}` (`problem_candidate_forming_missing` otherwise). A candidate of any kind can cite forming calls and form outcomes in the same way ([Forming records](#forming-records)). `potential` holds the provisional grades `{significance: {B1, B2}, priority}` with an optional `readiness` verdict (`invalid_rubric_grades`). `notes` is a string, possibly empty. `disposition` is `{status, reason, evidence_needed}` with status `open`, `selected`, `deferred` or `rejected` and `evidence_needed` text or null. It is the author's provisional disposition when the candidate is recorded; the slate's lists are the decision of record, may differ from it, and are the only dispositions the gate reads. |
 | `forming` | `{id, question, move, inputs, amounts, dictionary, comparison_count, forms, probes, stopping_reason, performer, usage}` | `forming_call/<id>` records one forming call of the Ideate tool: the question, the move, the inputs, the amounts that the performer reports, every form that the call produced, the probes that it used, the stopping reason and the performer. It adds `recorded_revision` and `recorded_at`. The fields, the rules and the refusals are in [Forming records](#forming-records). |
 | `form-outcome` | `{id, form_id, target, standing, disposition, lack_of_means, outcome, evidence, reason}` | `form_outcome/<id>` records how one form, or one expected relation or planned check of a form, ended, with its evidence. It adds `previous` (the id of the latest earlier outcome of the same item, or null), `refutation_basis`, `recorded_revision` and `recorded_at` ([Forming records](#forming-records)). |
 | `forming-import` | `{id, source_workspace, source_revision, source_candidate_ids}` | `problem_forming_import/<id>` gives this record the forming history of another problem record whose candidates it takes up. The command reads the source at its current revision, keeps a verified snapshot of it in this record's artifact store, and records one manifest of that snapshot: every forming call, outcome, probe, plan, run and assessment of the source, with the searches, readings and solver snapshots that they cite, each with its origin, its original id, its digest, its original date and its standing. No source record becomes a record of this store, and the source is not written. A candidate, an outcome and an entry of the accounts cite an imported record as `{kind: "record", origin, record_kind, id, digest}` ([Imported forming history](#imported-forming-history)). |
@@ -5222,6 +5228,135 @@ since 0.73.0, and is checked, not refused.
 | `problem-report` | `{id, reopen_when}` | `problem_report/<id>` records how the exploration ended. `reopen_when` is nonempty text: the finding that would make the exploration worth reopening. The harness computes every other field from the records at the current revision: the start, every form with its outcome, the forming imports, the candidates with their endings, the statements with their publication and the classification of each post, the counts, what was spent, and one of six outcomes. The record keeps its `cutoff` and the digest of the records that it read. `status` and `next` show a due report and a stale report as advisories, which change no gate. The command refuses a due report while a form is open (`problem_report_forms_open`) ([The report of an exploration](#the-report-of-an-exploration)). |
 | `problem-search-step` | `{id, slate_id, way, candidate_ids, learned, evidence, plan, passed_over, successor_workspace, other_leads}` | `problem_search_step/<id>` records what the search does next after the latest slate, which selects nothing. It holds one of five ways, what the record learned with its evidence, and the plan. It also holds a reason for each earlier way that the step passes over. A step with the way `next_exploration` names the workspace of the next record. `status` and `next` name the step to record ([Search steps](#search-steps)). |
 | `problem-search-origin` | `{id, source_workspace, source_revision}` | `problem_search_origin/<id>` keeps in this record what the earlier exploration of the run learned. The command reads the source record, which names this record in a search step with the way `next_exploration`. It writes nothing in the source ([Search steps](#search-steps)). |
+
+### First-question selection contract
+
+New candidate writes require `nearest` and `open_item`. `nearest` is a nonempty
+list of `{statement, evidence, difference}`; each comparison includes an
+authenticated full reading. `open_item` is null or `{item, evidence, tie}`,
+where `tie` is `{relation, standing, evidence}` and `standing` is `established`
+or `expected`. Full readings establish the open item. An established tie supplies
+its proof or full-reading evidence; an expected tie supplies evidence supporting
+the expectation. Missing keys return `invalid_input` with the member path.
+Existing evidence refusals apply to invalid sources or readings.
+
+Historical candidates remain unchanged, including absent fields. Their complete
+stored rows, including `recorded_revision`, retain their digest meaning. A new
+review can examine such a row and report missing modern inputs without padding
+it. A revision creates a successor through `previous`.
+
+Every nonempty slate requires a current review in each effective bar slot under
+`exactory-problem-review-v6/slate`. The sibling assignment names the first root
+in `context.first_question_round`. The harness freezes and verifies the shared
+scope: round, complete candidate records and set digest, exact bars and slots,
+imported set, applicable prior objection versions, contract and cases version.
+The pair's own outputs do not stale its input scope. Changed external inputs
+require a new round.
+
+The logical packet and prompt parameters identify
+`first_question_contract: {protocol: "exactory-problem-first-question-v1",
+cases_version: 1}`. The packet's `first_question_scope` records the authenticated
+bindings. Its candidate projection includes `open_item` only when stored and
+withholds the dedicated `nearest` comparison, notes and dispositions. Works
+cited by `source.evidence`, `nearest[].evidence`, `open_item.evidence` and
+`open_item.tie.evidence` are delivered through authenticated source paths.
+A required full text takes precedence over an abstract of the same version.
+
+The v6 slate response retains the existing members and adds
+`value.first_question`, keyed by exactly the candidate IDs. Each entry is
+`{nearest, held, grounds, carried_findings, decided_case, reason}`.
+Comparisons preserve property, count, hypotheses, source and candidate domains,
+and parameter scope. Grounds distinguish `stated`, `pursued` and `routine`.
+Documentary grounds quote delivered works. Routine grounds use
+`named_statement` or `both_blind_bars`, under the shared contract.
+`decided_case` is an integer from 1 to 19 with an explained comparison.
+
+A refusal derives `first_question:<review-id>:<candidate-id>` with every
+supporting ground. Carried findings address each applicable objection version
+and every ground exactly once and agree with ordinary `objection_findings`.
+Malformed answers use `invalid_value_review` with `details.rule` and
+`details.path`; source failures retain their evidence codes.
+
+`bar_blindness` is harness-derived. Its eligible, ineligible or unestablished
+status rests on authenticated assignment and delivered-context history,
+including inherited and refreshed context. A role label or earlier revision
+does not establish blindness. Both slate reviewers must identify matching
+field-question items in both eligible bars to support `both_blind_bars`.
+A gap, suggestion, unclear item or unsupported expansion of scope supplies no
+such refusal.
+
+The first-question state is evaluated before potential:
+`unreviewed` for an absent or invalid current pair; then applicable objections
+and current scoped adjudications are evaluated; `held` for a sufficient
+uncontested or upheld refusal; otherwise `contested` for an unresolved contest
+or unpaired routine refusal; otherwise `admitted`. Clearing requires all grounds
+of the identified objection to be resolved. A stale adjudication has no
+independent blocking effect and cannot decide a current objection.
+`admitted` passes only this judgment.
+
+| Refusal | Required action |
+|---|---|
+| `problem_slate_first_question_unreviewed` | Obtain the qualifying current pair in one scientific round. |
+| `problem_candidate_question_held` | Reject the candidate, revise it with a real change, or record a supported contest of the identified refusal. |
+| `problem_candidate_question_contested` | Resolve the current scoped contest before selection. |
+
+The existing potential refusal is `problem_slate_candidate_below_threshold`.
+The slate payload remains unchanged. A new slate stores a harness-derived
+`first_question_binding`; it is not an editable verdict. State is recomputed.
+
+For a first-question contest, assign role `adjudicator` with null dossier and
+context `{scope_kind: "first_question", objection_id, review_ids, candidate_id,
+contest: {ground_ids, reason}}`. `review_ids` names the current pair in bar-slot
+order. The assessor must satisfy the existing independence rules and be outside
+the relevant bar, slate and result reviewers. No statement or value record is
+required. The template is `exactory-problem-review-v3/adjudicator`.
+
+The answer retains `objection_id`, `disposition`, `reason`, `evidence` and
+`correction_admissible`, and adds `ground_decisions`. Each ground decision is
+`{ground_id, disposition, reason, evidence}`. Every ground of the named version
+appears once. The overall disposition is `not_upheld` only if every ground is
+rejected, `upheld` if none is unresolved and at least one is upheld, and
+`unresolved` otherwise. `not_binding` is invalid for this scope.
+`correction_admissible` is null unless the correction procedure is invoked.
+Record the observed answer with `review-adjudication`.
+
+The record binds the complete candidate, pair, bars, objection version, imported
+and carried state, and contract versions. `problem_evidence_digest` does not
+authorize this preselection decision. Historical post-scoped adjudications
+retain their original authority and cannot clear this obligation.
+
+New eligible openness chains record `finding_version: 3` independently of their
+reading protocol. The new `field_has_question` ground is
+`{kind, text, work_id, compared_statement, way, relation, basis}`, with `way`
+equal to `stated` or `pursued` and optional `turns` or `refs` only as the delivery
+form permits. `relation` uses the shared comparison shape; `basis` contains
+authenticated delivered source excerpts. Its target is the exact statement
+under assessment. The ground gives `unresolved` and
+`problem_openness_unresolved`, without asserting proof or refutation.
+A different-property settled neighbour alone supplies no ground. Routine
+concerns go to the policy or coverage explanation for paired result review or
+adjudication. Named-gap rules remain in force.
+
+New result roots use `exactory-problem-review-v6/result`, repeat the first
+judgment under A3 and retain the existing response shape and numerical rubric.
+Keep `accounts_version = 2` and the existing public/export fields. Material
+comparisons must reach result reviewers through accounts and delivered evidence.
+
+New bar roots use `exactory-problem-review-v6/bar`. New-contract paragraphs are
+`exactory-problem-first-question-v1`,
+`exactory-problem-slate-places-v3` for base/session-v4 forms,
+`exactory-problem-slate-places-v4` for parts-v3 final/page/closing forms,
+`exactory-problem-slate-delivery-v2`, and
+`exactory-problem-changes-if-resolved-v2` for the new result reading and its
+adjudication. Old chains retain their recorded paragraphs, schemas, finding
+versions and composition identities through continuation and replacement.
+Unknown or contradictory bindings are refused, never upgraded by fallback.
+
+An unposted stored slate retains its row and digest and receives the new
+obligation separately. A historical selection without qualifying reviews needs
+a new qualifying slate. An already posted subject retains its publication
+standing. An empty selection creates no new first-question pair requirement;
+the existing nonempty-import carry requirement remains effective.
 
 An exploration records its candidates with `problem-candidate` and compares
 them in a slate with `problem-slate`. The slate gives every current candidate
@@ -5248,7 +5383,8 @@ significance.
 
 A version 1 bar lacks the calibration of levels 2 and 3. Assign the bar again to
 the same reviewer with an empty `context`: the assignment refreshes the version 1
-bar on the current bar template, `exactory-problem-review-v5/bar`. It continues
+bar on the eligible root contract. New roots use v6; the historical refresh
+described here used `exactory-problem-review-v5/bar`. It continues
 that reviewer's bar session and slot, the version 1 bar stays in its history, and
 the packet carries `problem_refresh` with `{assignment_id, previous_template_id,
 template_id}`. The refresh packet also carries `historical_reviews` with the
@@ -5262,7 +5398,10 @@ sessions, because only the latest bar of each slot is current. A reviewer whose 
 assigned another bar (`review_resampling_forbidden`), unless its latest bar
 carries `review_evidence_undelivered` (the refresh below).
 
-A focused slate review is optional, with two exceptions. The first is a carry
+Under the historical v5 and earlier selection contract, a focused slate review
+was optional, with two exceptions. The following paragraph describes that
+contract; new nonempty selections use the paired first-question contract above.
+The first exception was a carry
 that imported at least one objection ([Carried objections](#carried-objections)).
 `review_ids` is then nonempty, and an empty list is refused with
 `problem_slate_review_unverified`, which names the current `import_set_digest`
@@ -6442,6 +6581,8 @@ ran, in order. A stored chain keeps its protocol. A chain under v6 follows
   query of that formulation). `problem-openness` builds the index again from
   the records and refuses a finding whose index differs from the bound
   searches and readings with `openness_reading_incomplete`.
+
+  For assignments selecting exactory-openness-gap-basis-v1, a unit-addressed basis quotation requires unit and text. Optional handle, start, end, sha256 and kind must match the same retained entry. Other keys are refused. A gap_basis refusal identifies the indexed quotation path, reason and accepted keys. The checks remain gap_fields, gap_formulation, gap_basis, gap_work_read, gap_term_delivered and gap_term_bound, in that order. Existing assignments retain their saved rules.
 - Carried turns. A new v7 chain takes over reading turns of earlier chains
   under v5, v6 or v7 that have the same reviewer, author, statement,
   formulations and route identity (adapter, model, endpoint and
@@ -7015,7 +7156,11 @@ assigns it, first in check mode. A first turn over a closure subject of
 same kind of step, and `review-run` on that turn is refused with the same
 code. A material search that was recorded after the export gives the stop
 `native_review_stale_minimum`: `details.step` exports a packet whose minimum
-binds the searches that `search_ids` names. In each case take `details.step`,
+binds the searches that `search_ids` names.
+
+If both rounds were already recorded without completes, keep them unchanged. Record new searches using the retained captures and declare every material predecessor they replace. Bind those new searches in the minimum.
+
+In each case take `details.step`,
 and then the steps of its `then` in their order; after the new assignment is
 recorded, the plan of the old head is `done` with
 `details.successor_assignment_id`. A `review-assignment` that names an
@@ -7525,7 +7670,8 @@ cite a record or a span that an accepted task delivered, and the union of the
 delivered spans of one artifact credits a citation inside it without widening
 it.
 
-The problem bar uses `exactory-problem-review-v5/bar` and receives `area`,
+The historical problem bar uses `exactory-problem-review-v5/bar`; new roots use
+`exactory-problem-review-v6/bar`. The bar receives `area`,
 `field` and source inventory/deliveries with the statement, title, neighbours and
 value withheld. The selected statement must retain the record's area, so the
 bars remain established for their original scope; a statement in another area
@@ -7562,8 +7708,8 @@ hashes, under the reason `prompt_contract_changed`, or `evidence_undelivered`
 when the refreshed review also cites content its packets did not deliver.
 Otherwise, under the same currency, a new assignment returns
 `review_resampling_forbidden`, unless the reviewer's latest result review
-carries `review_evidence_undelivered`. The result template
-`exactory-problem-review-v5/result` receives `problem_evidence`
+carries `review_evidence_undelivered`. The historical result template is
+`exactory-problem-review-v5/result`; new roots use v6. Both receive `problem_evidence`
 with the claim, attempt, accepted results, openness, value, assessment, resolved
 `assessment_evidence`, citations, delivered readings/passages,
 admissions/executions/assessments/output validations and bound native closures.

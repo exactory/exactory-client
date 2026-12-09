@@ -193,6 +193,17 @@ outcomes that it derives from as records. Both commands check their own inputs
 and nothing about the milestone, so they are available from the opening of the
 record on.
 
+In problem selection, a forming record grants no first-question standing.
+The comparison sense of a "form" is separate from a tentative forming record:
+it preserves the asserted property and count while changing the domain within
+the same kind of objects. New candidates record `nearest` and `open_item`.
+Every nonempty slate requires the current paired first-question review before
+potential can authorize selection. An `exact_reduction` move still requires
+evidence establishing its reduction, even though a different candidate tie can
+remain explicitly expected at selection. The
+[math-conjecturer skill](../skills/math-conjecturer/SKILL.md#exploration)
+gives the definitions and decided cases.
+
 A forming call records:
 
 - the question, as `{kind, description, places}`. The kind is an open value in

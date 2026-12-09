@@ -17,6 +17,24 @@ def build_candidate(identifier="candidate-1", **changes):
                                       "evidence_needed": None}}, **changes)
 
 
+def prospective_candidate(case, payload):
+    """Add current write fields without changing builders used by stored records."""
+    payload = copy.deepcopy(payload)
+    if 'nearest' in payload and 'open_item' in payload:
+        return payload
+    records = case.store.snapshot()['records']
+    full = next((row for row in records.get('reading', {}).values() if row.get('depth') == 'fulltext'), None)
+    if full is None:
+        note = case.record_full_reading(note_id='candidate-comparison')
+        full = case.store.snapshot()['records']['reading'][note['reading_id']]
+    evidence = [dict(kind='record', record_kind='reading', id=full['id'], digest=digest(full))]
+    payload.setdefault('nearest', [dict(statement='The survey asks about the neighbouring bound.',
+        difference='The candidate changes the exact bound and retains its stated domain.', evidence=evidence)])
+    payload.setdefault('open_item', dict(item='The source leaves the candidate bound unexplained.', evidence=evidence,
+        tie=dict(relation='The candidate is expected to explain the missing bound.', standing='expected', evidence=evidence)))
+    return payload
+
+
 def build_slate(identifier="slate-1", **changes):
     return dict({"id": identifier, "selected": ["candidate-1"], "deferred": [], "rejected": [],
         "bar_review_ids": ["review-bar-first", "review-bar-second"], "review_ids": [],
@@ -28,12 +46,14 @@ class ProblemCandidateTests(ProblemCase):
     def setUp(self):
         super().setUp()
         self.initialize_problem()
+        self.record_full_reading(note_id="candidate-comparison", number=60000)
 
     def load_candidates_module(self):
         from research_harness import problem_candidates
         return problem_candidates
 
     def record_candidate(self, payload):
+        payload.update(prospective_candidate(self, payload))
         return self.mutate(self.load_candidates_module().record_candidate, payload)["result"]
 
     def record_forming_reference(self):

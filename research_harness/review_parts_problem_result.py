@@ -151,7 +151,8 @@ def list_citations(source):
 
 
 def list_targets(packet):
-    labels = dict(line.split(': ', 1) for line in prompts.TARGET_LABELS.splitlines() if ': ' in line)
+    label_text = (prompts.TARGET_LABELS_FIRST_QUESTION_V1 if 'first_question_contract' in packet else prompts.TARGET_LABELS)
+    labels = dict(line.split(': ', 1) for line in label_text.splitlines() if ': ' in line)
     targets = []
     for identifier in PROBLEM_CHECKS + ITEMS:
         if not labels.get(identifier, '').strip():
@@ -173,6 +174,9 @@ def compute_series_key(packet):
     key = dict(evidence=packet.get('problem_evidence_digest'), bars=digest(packet.get('bars', [])))
     if 'problem_objection_carry' in packet:
         key['problem_objection_carry'] = packet['problem_objection_carry']['import_set_digest']
+    for name in ('problem_contract', 'first_question_contract'):
+        if name in packet:
+            key[name] = packet[name]
     return key
 
 

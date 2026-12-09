@@ -7,10 +7,73 @@
         ]
       },
       "corrupt_state": {
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#1": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#10": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#11": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#12": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#13": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#14": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#15": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#16": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#2": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#3": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#4": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#5": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#6": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#7": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#8": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded#9": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore._authenticate_bounded.column#1": [
+          "store"
+        ],
+        "research_harness/storage.py:BoundedStore.bounded_snapshot#1": [
+          "store"
+        ],
         "research_harness/storage.py:Store._check_files#1": [
           "store"
         ],
         "research_harness/storage.py:Store._check_files#2": [
+          "store"
+        ],
+        "research_harness/storage.py:_RawSQLiteColumns._chunks#1": [
+          "store"
+        ],
+        "research_harness/storage.py:_RawSQLiteColumns._chunks#2": [
+          "store"
+        ],
+        "research_harness/storage.py:_RawSQLiteColumns._chunks#3": [
           "store"
         ],
         "research_harness/storage.py:_Replay.add_event#1": [
@@ -38,6 +101,24 @@
           "store"
         ],
         "research_harness/storage.py:_Replay.add_event#9": [
+          "store"
+        ],
+        "research_harness/storage.py:_SpoolJSONParser.malformed#1": [
+          "store"
+        ],
+        "research_harness/storage.py:_SpoolJSONParser.parse#1": [
+          "store"
+        ],
+        "research_harness/storage.py:_SpoolJSONParser.parse#2": [
+          "store"
+        ],
+        "research_harness/storage.py:_SpoolJSONParser.parse#3": [
+          "store"
+        ],
+        "research_harness/storage.py:_SpoolJSONParser.scalar#1": [
+          "store"
+        ],
+        "research_harness/storage.py:_SpoolJSONParser.string#1": [
           "store"
         ],
         "research_harness/storage.py:_check_event#1": [

@@ -209,6 +209,6 @@ class ReadingCapacityGuardTests(unittest.TestCase):
         self.assertNotIn('later', row['expected'])
         final = next(row for row in ledger['incidents'] if row['id'] == 'v7-capacity-guard-57-turn-final')
         self.assertEqual(final['test_kind'], 'real_shape')
-        for owner in ('test_openness_reading_v7_turns', 'test_openness_carried_integration',
+        for owner in ('test_openness_reading_v7_turns', 'test_openness_carried_selection',
                       'test_openness_reading_v7_verification'):
             self.assertTrue(any(test.startswith(owner + '.') for test in final['tests']))

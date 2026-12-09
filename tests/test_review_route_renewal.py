@@ -1197,8 +1197,8 @@ class RouteRenewalStoredShapeTests(unittest.TestCase):
         import test_review_refusal_replacement as session_fixtures
         import test_review_refusal_replacement_incident as incident_fixtures
         import test_review_refusal_replacement_parts as parts_fixtures
-        import test_review_parts_v3_pages as series_v3_fixtures
-        import test_review_session_v4_turns as session_v4_fixtures
+        import test_review_parts_v3_pages_journeys_2 as series_v3_fixtures
+        import test_review_session_v4_turns_journeys_1 as session_v4_fixtures
         for shape, test_class, method, set_up in (
                 ('session', session_fixtures.RefusalReplacementTests,
                  'test_second_replacement_lists_revived_attempt_and_keeps_head_finality', True),
@@ -1232,7 +1232,7 @@ class RouteRenewalReadingRegressionTests(unittest.TestCase):
 
 def build_session_fixture(test):
     """A bar session of exactory-independent-review-sources-v4 on a Codex route."""
-    import test_review_session_v4_turns as session_fixtures
+    import test_review_session_v4_turns_journeys_1 as session_fixtures
     fixture = session_fixtures.SessionTurnsTests('test_refused_final_keeps_level_and_material_with_notice_then_records')
     test.addCleanup(fixture.doCleanups)
     fixture.setUp()
@@ -1241,7 +1241,7 @@ def build_session_fixture(test):
 
 def build_series_fixture(test):
     """A result series of exactory-review-parts-v3 with pages on a Codex route."""
-    import test_review_parts_v3_pages as series_fixtures
+    import test_review_parts_v3_pages_journeys_2 as series_fixtures
     fixture = series_fixtures.PagedSeriesTests('test_a6_refused_closing_is_replaced_with_notice_then_records')
     test.addCleanup(fixture.doCleanups)
     fixture.setUp()

@@ -1,6 +1,7 @@
 """Canonical native mathematical review packets, without strategic-value gates."""
 
 from datetime import date
+from types import MappingProxyType
 import json
 import re
 import unicodedata
@@ -162,6 +163,8 @@ FINDING_GROUNDS_TEXT = {
 
 
 def render_finding_rule(row):
+    if "text" in row:
+        return row["text"]
     return "Rule {number}. When {condition}, return the outcome {outcome}; {text}.".format(
         text=FINDING_GROUNDS_TEXT[row["grounds"]], **row)
 
@@ -202,7 +205,23 @@ GAP_FUNCTION_WORDS = frozenset(('a an and are as at be been being by for from ha
 
 def find_finding_version(assignment):
     """Select the contract recorded by the immutable assignment prompt."""
-    return (assignment or {}).get('prompt', {}).get('parameters', {}).get('finding_version', 1)
+    version = (assignment or {}).get('prompt', {}).get('parameters', {}).get('finding_version', 1)
+    _require_finding_version(version)
+    return version
+
+
+def find_packet_finding_version(packet):
+    """Honor explicit scientific selectors before the historical index fallback."""
+    versions = [packet['finding_version']] if 'finding_version' in packet else []
+    for name in ('reading_turn', 'reading_final', 'reading_combine'):
+        binding = packet.get(name, {})
+        if 'finding_version' in binding:
+            versions.append(binding['finding_version'])
+    for version in versions:
+        _require_finding_version(version)
+    if versions and any(version != versions[0] for version in versions):
+        raise ResearchError('invalid_review_context', 'Conflicting recorded finding versions.')
+    return versions[0] if versions else 2 if 'finding_index' in packet else 1
 
 
 def tokenize_gap_text(value):
@@ -223,6 +242,8 @@ def normalize_gap_identifier(value):
 
 def render_finding_prompt(finding_version=1):
     """Render X1 from the same ordered rules and ground vocabulary used for validation."""
+    rules = FINDING_RULES_V3 if finding_version == 3 else FINDING_RULES
+    grounds = find_ground_rules(finding_version)
     rendered = (
         "This review answers one question: what does the delivered evidence establish about whether the exact "
         "statement in native.subject is open? Your answer is a finding. It is no judgment of the worth of the "
@@ -250,16 +271,16 @@ def render_finding_prompt(finding_version=1):
         "evidence list, the search date and the minimum to the recorded finding, so the answer holds none of "
         "them.\n\n"
         "The outcome follows three rules, read in order. "
-        + " ".join(render_finding_rule(row) for row in FINDING_RULES)
+        + " ".join(render_finding_rule(row) for row in rules)
         + "\n\nA ground is {kind,text}, with work_id where its kind asks for it and with optional turns. text is a "
         "nonempty string. kind is one of the following. "
-        + " ".join(kind + ": " + rule["description"] for kind, rule in GROUND_RULES.items())
+        + " ".join(kind + ": " + rule["description"] for kind, rule in grounds.items())
         + " turns is a list of distinct assignment ids of reading turns of this chain, taken from "
         "reading_record.turns, whose notes hold the detail of the ground, so that the ground does not repeat "
         "them. An argument that you form in the final turn stands in text. A review of one turn has no reading "
         "turns, so its grounds hold no turns."
     )
-    return rendered + (FINDING_V2_TEXT if finding_version == 2 else '')
+    return rendered + find_finding_text(finding_version, 'base')
 
 
 FINDING_V2_PAGE_TEXT = (
@@ -309,15 +330,179 @@ def find_finding_v2_text(stage):
     return FINDING_V2_TEXT
 
 
+FINDING_VERSION_V3 = 3
+GROUND_RULES_V3 = MappingProxyType({
+    **{kind: MappingProxyType(dict(rule)) for kind, rule in GROUND_RULES.items()},
+    "field_has_question": MappingProxyType({
+        "description": (
+            "A delivered work states or pursues the exact candidate question under the shared "
+            "first-question definitions. Supply kind, text, work_id, compared_statement, way, "
+            "relation and basis. way is stated or pursued. relation compares property, count, "
+            "hypotheses, source_domain, candidate_domain and parameter_scope and explains the "
+            "documentary relation. basis quotes authenticated delivered source excerpts. "
+            "Use turns or refs only where the delivery form permits them. The target remains "
+            "the exact candidate even when a neighbour supplied the comparison. This ground "
+            "does not assert that the candidate has been proved or refuted."
+        ),
+        "next": (
+            "Withdraw the candidate or correct the disputed documentary relation with evidence, "
+            "then obtain a new appropriately bound review. The harness reports this obligation "
+            "and does not record a withdrawal automatically."
+        ),
+    }),
+})
+GROUND_NEXT_STEPS_V3 = MappingProxyType({kind: rule["next"] for kind, rule in GROUND_RULES_V3.items()})
+
+FINDING_RULES_V3 = (
+    MappingProxyType(dict(number=1, outcome='already_solved', forecast='already_solved',
+        grounds='empty', text=(
+            'Rule 1. When no field_has_question ground applies, audit_forecast.outcomes.already_solved is '
+            '"possible", and the declared settling work read in full settles the exact statement, return '
+            'already_solved with empty grounds.'
+        ))),
+    MappingProxyType(dict(number=2, outcome='supported_open', forecast='supported_open',
+        grounds='empty', text=(
+            'Rule 2. When audit_forecast.outcomes.supported_open is "possible" and no ground applies, return '
+            'supported_open with empty grounds.'
+        ))),
+    MappingProxyType(dict(number=3, outcome='unresolved', forecast=None,
+        grounds='present_or_both_blocked', text=(
+            'Rule 3. Otherwise return unresolved and retain every applicable ground. grounds may be empty only '
+            'when the forecast blocks both outcomes. A supported field_has_question ground requires unresolved '
+            'and is not a proof-or-refutation finding.'
+        ))),
+)
+
+FINDING_V3_TEXT = FINDING_V2_TEXT.replace(
+    "Finding rules version 2.", "Finding rules version 3.").replace(
+    "Other kinds of ground and the three outcome rules keep their fields and meaning.",
+    "The other historical ground kinds retain their fields and meaning. Apply the version 3 outcome rules.") + (
+    '\n\nThe additional ground field_has_question names a delivered work and the exact compared statement and'
+    ' gives way as stated or pursued, the complete comparison relation, and basis as authenticated '
+    'delivered source excerpts. It concerns the exact candidate, even when a declared neighbour supplied '
+    "the comparison. Explain the source's scope; a related citation or quotation match alone does not "
+    'establish the relation.'
+    '\n\nA supported field_has_question ground requires unresolved and retains its evidence. It does not mean'
+    ' that the exact statement is already proved or refuted. A settled neighbour with a different '
+    'property or count remains a recorded status and does not alone support this ground.'
+    '\n\nReport a routine concern in the policy or coverage explanation for paired result review or '
+    'adjudication. A single openness reviewer does not supply the required paired routine refusal. Do not'
+    ' turn that concern into a reviewer_gap unless it independently satisfies every named-gap field and '
+    'check.'
+)
+
+FINDING_V3_PAGE_TEXT = FINDING_V2_PAGE_TEXT.replace(
+    "Finding rules version 2.", "Finding rules version 3.") + (
+    '\n\nApply the version 3 outcome rules. A page may record field_has_question only on delivered '
+    'documentary evidence, with work_id, compared_statement, way, the complete comparison relation and '
+    "authenticated source excerpts in basis. Use the current form's permitted refs for provenance; a ref "
+    'does not replace the source identity. Preserve the exact candidate as the target even when the '
+    'comparison came from a neighbour.'
+    '\n\nA supported field_has_question ground makes that candidate finding unresolved. Preserve the ground '
+    'and its evidence in the page output. The closing answer cannot discard it. A changed property or '
+    'count is not automatically the same question. Routine concerns remain policy or coverage '
+    'explanations for the paired review or adjudication path.'
+)
+
+FINDING_V3_CLOSING_TEXT = FINDING_V2_CLOSING_TEXT.replace(
+    "Finding rules version 2.", "Finding rules version 3.").replace(
+    "Other kinds of ground and the three outcome rules keep their fields and meaning.",
+    "The other historical ground kinds retain their fields and meaning. Apply the version 3 outcome rules.") + (
+    '\n\nRetain every field_has_question ground and its evidence from the authenticated pages. A closing '
+    "supported_open answer cannot erase a page's documentary refusal. Add a documentary ground of your "
+    'own only when this turn supplies its authenticated source evidence and every required field. A '
+    "closing explanation cannot repair missing page evidence or change an immutable page's judgment."
+    '\n\nThe final outcome is unresolved when a supported field_has_question ground applies. This states that'
+    ' the first-question requirement is unresolved; it does not assert proof or refutation. Preserve '
+    'distinct settled-neighbour statuses and report routine concerns for the paired result-review or '
+    'adjudication path.'
+)
+
+OPENNESS_COMPOSITION_V3_INSTRUCTION = (
+    'Preserve every authenticated page ground and its evidence under finding version 3. In particular, '
+    'field_has_question cannot be discarded by a supported_open closing answer. Apply the version 3 '
+    'outcome rules to the retained findings. Reading-protocol identity and finding-version identity '
+    'remain separate.'
+)
+
+
+def _require_finding_version(finding_version):
+    if type(finding_version) is not int or finding_version not in (1, 2, 3):
+        raise ResearchError('invalid_review_context', 'Use finding version 1, 2 or 3.',
+                            dict(finding_version=finding_version))
+
+
+def find_ground_rules(finding_version):
+    """Select the recorded ground vocabulary, never a current-version fallback."""
+    _require_finding_version(finding_version)
+    return GROUND_RULES_V3 if finding_version == 3 else GROUND_RULES
+
+
+def find_ground_next_steps(finding_version):
+    """Keep next actions bound to the finding's recorded scientific contract."""
+    _require_finding_version(finding_version)
+    return GROUND_NEXT_STEPS_V3 if finding_version == 3 else GROUND_NEXT_STEPS
+
+
+def find_finding_text(finding_version, stage):
+    """Select the additional text for one explicit scientific version and form."""
+    _require_finding_version(finding_version)
+    if stage not in ('base', 'page', 'closing'):
+        raise ResearchError('invalid_review_context', 'Use finding stage base, page or closing.', dict(stage=stage))
+    if finding_version == 1:
+        return ''
+    if finding_version == 2:
+        return find_finding_v2_text(stage)
+    return {'base': FINDING_V3_TEXT, 'page': FINDING_V3_PAGE_TEXT, 'closing': FINDING_V3_CLOSING_TEXT}[stage]
+
+
+def bind_finding_v3_prompt(base, stage):
+    """Bind new scientific text to an otherwise unchanged transport prompt.
+
+    review_protocol's v3 dispatch can use this after constructing its v1 base.
+    Registered shared paragraphs are appended by the protocol owner afterwards.
+    """
+    addition = find_finding_text(3, stage)
+    rendered = base['text']
+    if uses_finding_contract(dict(prompt=base)):
+        historical_rules = ' '.join(render_finding_rule(row) for row in FINDING_RULES)
+        current_rules = ' '.join(render_finding_rule(row) for row in FINDING_RULES_V3)
+        rendered = (rendered.replace(historical_rules, current_rules) if historical_rules in rendered
+                    else rendered + '\n\n' + current_rules)
+        historical = ' '.join(kind + ': ' + rule['description'] for kind, rule in GROUND_RULES.items())
+        current = ' '.join(kind + ': ' + rule['description'] for kind, rule in GROUND_RULES_V3.items())
+        rendered = rendered.replace(historical, current) + addition
+    return dict(base, text=rendered, template_hash=digest(rendered), rendered_prompt_hash=digest(rendered),
+                parameters=dict(base['parameters'], finding_version=3))
+
+
 PROBLEM_OPENNESS_PROMPT = render_finding_prompt()
+
+
+_FINDING_CONTRACT_TEMPLATES = (
+    "exactory-openness-reading-v6/final",
+    "exactory-openness-reading-v7/final",
+    "exactory-review-v7/native_math",
+    "exactory-openness-reading-v7/closing",
+    "exactory-openness-reading-v7/page",
+)
 
 
 def uses_finding_contract(assignment):
     """The saved prompt, rather than today's packet shape, selects the answer contract."""
-    template = assignment.get("prompt", {}).get("template_id", "")
-    return template in ("exactory-openness-reading-v6/final", "exactory-openness-reading-v7/final",
-                        "exactory-review-v7/native_math", "exactory-openness-reading-v7/closing",
-                        "exactory-openness-reading-v7/page")
+    prompt = assignment.get("prompt", {})
+    template = prompt.get("template_id", "")
+    if template in _FINDING_CONTRACT_TEMPLATES:
+        return True
+    if all(key in prompt for key in ("template_id", "text", "parameters")):
+        from .review_prompt_paragraphs import strip_prompt_paragraphs
+        params = prompt["parameters"]
+        cap = params.get("capacity")
+        envelope = (prompt if isinstance(cap, dict) and "protocol" in cap else
+                    dict(prompt, parameters={key: value for key, value in params.items() if key != "capacity"}))
+        base = strip_prompt_paragraphs(envelope, assignment.get("role", "native_math"))
+        return base is not None and base["template_id"] in _FINDING_CONTRACT_TEMPLATES
+    return False
 
 
 def _require_finding(condition, rule, path, forecast):
@@ -372,7 +557,7 @@ def _list_gap_basis(packet):
 
 def accepts_unread_ground(ground, finding_version):
     """Keep a provider delivery defect separate from an unsupported literature gap."""
-    return ground.get('kind') in (('reviewer_gap', 'packet_defect') if finding_version == 2 else ('reviewer_gap',))
+    return ground.get('kind') in (('reviewer_gap', 'packet_defect') if finding_version in (2, 3) else ('reviewer_gap',))
 
 
 GAP_BASIS_KEYS = ('unit', 'text', 'handle', 'start', 'end', 'sha256', 'kind')
@@ -508,13 +693,243 @@ def _validate_named_gap(packet, ground, path, require, *, assignment=None, forec
         require(bool(set(term) - GAP_FUNCTION_WORDS - tokens), 'gap_term_bound', path + '/search/missing_term')
 
 
+
+def _bound_documentary_links(packet, artifacts):
+    """Read source identities only from readings bound by the native minimum.
+
+    Native evidence and retained entries have already been authenticated by the
+    caller. A bibliographic hit or a reviewer-supplied identity grants no credit.
+    """
+    if artifacts is None:
+        return []
+    native = packet.get('native', packet)
+    minimum = native['scientific_context']['openness_minimum']
+    bound = set(minimum.get('reading_digests', [])) | set(minimum.get('supporting_reading_digests', []))
+    links = []
+    for entry in native.get('evidence', []):
+        reference = entry.get('artifact', {})
+        if reference.get('media_type', '').split(';')[0] != 'application/json':
+            continue
+        value = json.loads(artifacts.read(reference))
+        if not isinstance(value, dict) or digest(value) not in bound:
+            continue
+        links.extend(row['link'] for row in value.get('inspections', []) if isinstance(row.get('link'), dict))
+    return links
+
+
+def _list_documentary_texts(packet, inventory):
+    """Include current delivered source text as well as retained verified entries."""
+    sources = _list_gap_basis(packet)
+    if inventory is not None:
+        for row in packet.get('evidence', []):
+            if row.get('encoding') != 'utf-8' or not isinstance(row.get('content'), str):
+                continue
+            # Keep the delivered handle. Physical material and logical units
+            # have separate namespaces, even when both use u handles.
+            sources.append(dict(unit=row.get('handle'), text=row['content'],
+                start=next((part['start'] for part in packet.get('reading_final', {}).get('plan', {}).get('now', [])
+                            if part.get('handle') == row.get('handle')), 0)))
+            for unit in inventory['units']:
+                if (unit['kind'] == 'fulltext' and row.get('handle') in unit.get('bodies', [])
+                        and row.get('artifact') == unit['artifact']):
+                    sources.append(dict(sources[-1], unit=unit['handle']))
+    return sources
+
+
+def _documentary_units(inventory, handle, source):
+    """Resolve a delivered handle through both authenticated inventory directions."""
+    if inventory is None or not _nonempty(handle):
+        return []
+    bodies = [row for row in inventory.get('material', []) if row['handle'] == handle]
+    units = [row for row in inventory['units'] if row['handle'] == handle] if not bodies else [
+        row for row in inventory['units'] if row['handle'] in bodies[0]['units']
+        and handle in row.get('bodies', []) and row['artifact'] == bodies[0]['artifact']]
+    if bodies and bodies[0]['artifact'] != source['artifact']:
+        return []
+    return [row for row in units if row['kind'] == 'fulltext'
+            and row['identity'].get('version_id') == source['version_id']
+            and row['identity'].get('source_id', source['source_id']) == source['source_id']
+            and row['artifact'] == source['artifact']]
+
+
+def _documentary_mismatch(deliveries, unit, quotation, assignment):
+    """Report bounded first differences using exactly the saved matching contract."""
+    from .review_prompt_paragraphs import uses_normalized_quotes
+    from .review_excerpts import describe_delivered_excerpt_mismatch, normalize_with_offsets
+    from .review_text_matching import NORMALIZED_QUOTES_CONTRACT, _walk_prefixes
+    if uses_normalized_quotes(assignment):
+        return describe_delivered_excerpt_mismatch(deliveries, unit, quotation, contract=NORMALIZED_QUOTES_CONTRACT)
+    phrase, quote_offsets = normalize_with_offsets(quotation)
+    best = None
+    for delivery in deliveries:
+        normalized, offsets = normalize_with_offsets(delivery['content'])
+        position, matched = 0, 0
+        for candidate, length in _walk_prefixes(normalized, phrase):
+            if length > matched:
+                position, matched = candidate, length
+        difference = position + matched
+        window = offsets[difference] if difference < len(offsets) else len(delivery['content'])
+        prefix = (quote_offsets[matched] if matched < len(quote_offsets)
+                  else len(quotation)) if matched else 0
+        details = dict(unit=unit, normalized_matching_prefix_characters=matched, matching_prefix_characters=prefix,
+            source_start=delivery['start'] + (offsets[position] if offsets else 0),
+            source_window_start=delivery['start'] + window, source_window=delivery['content'][window:window + 120])
+        if best is None or (-matched, details['source_start']) < (
+                -best['normalized_matching_prefix_characters'], best['source_start']):
+            best = details
+    return best or dict(unit=unit, normalized_matching_prefix_characters=0, matching_prefix_characters=0,
+                        source_start=None, source_window_start=None, source_window='')
+
+
+def _build_documentary_quote_details(excerpt, deliveries, ground, assignment, *, quotation=None):
+    """Build bounded source-identity and first-difference details for a documentary quote error."""
+    from .review_excerpts import _describe_bounded_text
+    from .review_prompt_paragraphs import uses_normalized_quotes
+    from .review_text_matching import NORMALIZED_QUOTES_CONTRACT
+    compared = excerpt['text'] if quotation is None else quotation
+    details = dict(
+        source=excerpt['source'],
+        work_id=ground['work_id'],
+        compared_statement=ground['compared_statement'],
+        submitted_quotation=_describe_bounded_text(excerpt['text']),
+        normalization_contract=NORMALIZED_QUOTES_CONTRACT if uses_normalized_quotes(assignment) else 'legacy_character_nfkc',
+        **_documentary_mismatch(deliveries, excerpt['unit'], compared, assignment),
+    )
+    if quotation is not None and quotation != excerpt['text']:
+        details['locator_quotation'] = _describe_bounded_text(quotation)
+    return details
+
+
+def _require_documentary_quote(excerpt, sources, ground, location, require, *, assignment):
+    """Preserve the submitted quotation while adding the source and first difference."""
+    unit = excerpt['unit']
+    deliveries = [dict(unit=unit, content=row['text'], start=row.get('start', row.get('locator', {}).get('start', 0)))
+                  for row in sources if isinstance(row.get('text'), str)]
+    try:
+        require(any(_gap_quote_occurs(excerpt['text'], row['content'], assignment) for row in deliveries),
+                'documentary_locator' if location.endswith('/source/locator') else 'documentary_excerpt', location)
+    except ResearchError as error:
+        details = dict(error.details) if isinstance(error.details, dict) else {}
+        details.update(_build_documentary_quote_details(excerpt, deliveries, ground, assignment))
+        error.details = details
+        raise
+
+
+def validate_field_has_question(packet, ground, path, require, *, artifacts=None, assignment=None):
+    """Authenticate one v3 documentary refusal without judging mathematical entailment."""
+    from .source_links import validate_link_fields, read_locator
+    from . import review_excerpts
+    required = {'kind', 'text', 'work_id', 'compared_statement', 'way', 'relation', 'basis'}
+    v7 = packet.get('reading_final', {}).get('protocol') == 'exactory-openness-reading-v7'
+    optional = {'refs'} if v7 else ({'turns'} if packet.get('reading_record') else set())
+    require(isinstance(ground, dict) and required <= set(ground) <= required | optional, 'ground_fields', path)
+    for key in ('text', 'work_id', 'compared_statement'):
+        require(_nonempty(ground[key]), 'nonempty_text', path + '/' + key)
+    require(ground['way'] in ('stated', 'pursued'), 'documentary_way', path + '/way')
+    from .problem_first_question import validate_comparison_relation
+    try:
+        validate_comparison_relation(ground['relation'], path=path + '/relation')
+    except ResearchError as error:
+        require(False, error.details['rule'], error.details['path'])
+    links = _bound_documentary_links(packet, artifacts)
+    links = [link for link in links if link.get('version_id') == ground['work_id']]
+    require(bool(links), 'documentary_work', path + '/work_id')
+    basis = ground['basis']
+    require(isinstance(basis, list) and bool(basis), 'documentary_basis', path + '/basis')
+    inventory = None
+    if v7 and artifacts is not None and (assignment or {}).get('reading_chain', {}).get('inventory'):
+        inventory = json.loads(artifacts.read(assignment['reading_chain']['inventory']))
+    sources = _list_documentary_texts(packet, inventory)
+    # Reuse the excerpt contract's version-only resolution. Several inspected
+    # spans of the same body count once; distinct bound bodies stay ambiguous.
+    unit_sources = {}
+    for link in links:
+        if link['locator'].get('kind') in ('text', 'span'):
+            unit_sources.setdefault(('fulltext', ('version_id', link['version_id'])), {})[
+                link['artifact']['sha256']] = link['artifact']
+    from .bar_sources import _reference
+    for row in packet.get('reading_record', {}).get('sources', []):
+        reference = _reference(row['artifact_descriptor'])
+        for identity in row['identities']:
+            if identity['kind'] == 'fulltext' and identity['version_id'] == ground['work_id']:
+                unit_sources.setdefault(('fulltext', ('version_id', identity['version_id'])), {})[
+                    reference['sha256']] = reference
+    for index, excerpt in enumerate(basis):
+        location = path + '/basis/' + str(index)
+        require(isinstance(excerpt, dict) and set(excerpt) == {'source', 'unit', 'text'},
+                'documentary_excerpt_fields', location)
+        require(_nonempty(excerpt['text']), 'nonempty_text', location + '/text')
+        source = excerpt['source']
+        # Evidence references use {kind: source, link}; a bare source link is
+        # also the native reading contract's authenticated source identity.
+        if isinstance(source, dict) and set(source) == {'kind', 'link'} and source['kind'] == 'source':
+            source = source['link']
+        require(isinstance(source, dict) and set(source) == {'version_id', 'source_id', 'artifact', 'locator'},
+                'documentary_source', location + '/source')
+        try:
+            validate_link_fields(source)
+        except ResearchError as error:
+            locator = source.get('locator')
+            quotation = locator['quote'] if isinstance(locator, dict) and isinstance(locator.get('quote'), str) else None
+            details = dict(error.details) if isinstance(error.details, dict) else {}
+            details.setdefault('path', location + '/source')
+            details.setdefault('rule', 'documentary_source')
+            details.update(_build_documentary_quote_details(excerpt, [], ground, assignment, quotation=quotation))
+            raise ResearchError(error.code, error.message, details) from error
+        identity = {key: source[key] for key in ('version_id', 'source_id', 'artifact')}
+        require(any(digest(identity) == digest({key: link[key] for key in identity})
+                    for link in links), 'documentary_source', location + '/source')
+        require(isinstance(source['locator'], dict), 'documentary_locator', location + '/source/locator')
+        textual = source['locator'].get('kind') in ('text', 'span')
+        if textual:
+            try:
+                located = read_locator(artifacts, source['artifact'], source['locator'])
+            except ResearchError as error:
+                locator = source['locator']
+                deliveries = []
+                start = locator.get('start')
+                end = locator.get('end')
+                if (artifacts is not None and type(start) is int and type(end) is int and 0 <= start <= end):
+                    try:
+                        body = artifacts.read(source['artifact']).decode('utf-8')
+                    except (ResearchError, OSError, UnicodeError):
+                        body = None
+                    if body is not None and end <= len(body):
+                        deliveries = [dict(unit=excerpt['unit'], content=body[start:end], start=start)]
+                details = dict(error.details) if isinstance(error.details, dict) else {}
+                details.setdefault('path', location + '/source/locator')
+                details.setdefault('rule', 'documentary_locator')
+                quotation = locator['quote'] if isinstance(locator.get('quote'), str) else excerpt['text']
+                details.update(_build_documentary_quote_details(excerpt, deliveries, ground, assignment,
+                                                                quotation=quotation))
+                raise ResearchError(error.code, error.message, details) from error
+            _require_documentary_quote(excerpt, [dict(text=located, start=source['locator']['start'])], ground,
+                location + '/source/locator', require, assignment=assignment)
+        else:
+            # Neither a visual inspection nor another extracted text of the
+            # same version maps characters to this capture and exact locator.
+            _require_documentary_quote(excerpt, [], ground, location + '/source/locator', require, assignment=assignment)
+        if v7:
+            unit = excerpt['unit']
+            require(bool(_documentary_units(inventory, unit, source)), 'documentary_unit', location + '/unit')
+            matching = [row for row in sources if row.get('unit') == unit]
+        else:
+            require(excerpt['unit'] is None, 'documentary_unit', location + '/unit')
+            matching = [row for row in sources if row.get('version_id') == ground['work_id']
+                        and review_excerpts.find_source_reference({}, ('fulltext',) + tuple(
+                            (key, row[key]) for key in ('version_id', 'text_sha256') if key in row),
+                            unit_sources) == source['artifact']]
+        _require_documentary_quote(excerpt, matching, ground, location + '/text', require, assignment=assignment)
+
+
 def validate_finding(packet, output, *, finding_version=1, artifacts=None, assignment=None):
     """Check a v3 answer using only its immutable assignment packet and output."""
     from .review_refusal import contract_check
+    ground_rules = find_ground_rules(finding_version)
     native = packet.get("native", packet)
     context = native["scientific_context"]
     forecast = context["audit_forecast"]
-    if finding_version == 2:
+    if finding_version in (2, 3):
         from .review_search_delivery import validate_finding_index
         validate_finding_index(packet.get('finding_index'))
     v7 = packet.get('reading_final', {}).get('protocol') == 'exactory-openness-reading-v7'
@@ -554,15 +969,19 @@ def validate_finding(packet, output, *, finding_version=1, artifacts=None, assig
                  if row.get("stage") != "final"}
         for index, ground in enumerate(grounds):
             path = base + "/grounds/" + str(index)
-            gap = finding_version == 2 and isinstance(ground, dict) and ground.get('kind') == 'reviewer_gap'
+            gap = finding_version in (2, 3) and isinstance(ground, dict) and ground.get('kind') == 'reviewer_gap'
+            documentary = finding_version == 3 and isinstance(ground, dict) and ground.get('kind') == 'field_has_question'
+            if documentary:
+                validate_field_has_question(packet, ground, path, require, artifacts=artifacts, assignment=assignment)
             if gap:
                 _validate_named_gap(packet, ground, path, require, assignment=assignment, forecast=forecast)
             require(isinstance(ground, dict) and {"kind", "text"} <= set(ground)
                     and set(ground) <= ({"kind", "text", "work_id", "refs"} if v7
                                         else {"kind", "text", "work_id", "turns"}) | (
-                        {'formulation', 'basis', 'need', 'unsettled', 'work', 'search', 'turns'} if gap else set()),
+                        {'formulation', 'basis', 'need', 'unsettled', 'work', 'search', 'turns'} if gap else set()) | (
+                        {'compared_statement', 'way', 'relation', 'basis'} if documentary else set()),
                     "ground_fields", path)
-            require(isinstance(ground["kind"], str) and ground["kind"] in GROUND_NEXT_STEPS, "ground_kind", path + "/kind")
+            require(isinstance(ground["kind"], str) and ground["kind"] in ground_rules, "ground_kind", path + "/kind")
             require(_nonempty(ground["text"]), "nonempty_text", path + "/text")
             if v7:
                 require(len(ground['text']) <= 600, 'ground_bound', path + '/text')
@@ -590,7 +1009,7 @@ def validate_finding(packet, output, *, finding_version=1, artifacts=None, assig
                            UNREAD_OUTCOME_MESSAGE, base + '/outcome')
             require_unread(any(accepts_unread_ground(ground, finding_version)
                 and unread['artifact'] in ground.get('refs', []) for ground in grounds),
-                'unread_set_reference', UNREAD_SET_V2_MESSAGE if finding_version == 2 else UNREAD_SET_REFERENCE_MESSAGE,
+                'unread_set_reference', UNREAD_SET_V2_MESSAGE if finding_version in (2, 3) else UNREAD_SET_REFERENCE_MESSAGE,
                 base + '/grounds')
             rows = json.loads(artifacts.read(unread['artifact']))['rows']
             units = {row['unit']: row['artifact'] for row in rows}
@@ -599,13 +1018,16 @@ def validate_finding(packet, output, *, finding_version=1, artifacts=None, assig
                 for ground in grounds for reference in ground.get('refs', []) if 'unit' in reference),
                 'unread_unit_reference', UNREAD_UNIT_REFERENCE_MESSAGE, base + '/grounds')
         outcomes = forecast["outcomes"]
-        rule = next((row for row in FINDING_RULES if row["outcome"] == openness["outcome"]), None)
+        rules = FINDING_RULES_V3 if finding_version == 3 else FINDING_RULES
+        rule = next((row for row in rules if row["outcome"] == openness["outcome"]), None)
         require(rule is not None, "outcome", base + "/outcome")
         if rule["grounds"] == "empty":
             accepted = outcomes[rule["forecast"]] == "possible" and not grounds
         else:
             accepted = bool(grounds) or all(value == "blocked" for value in outcomes.values())
         require(accepted, rule["number"], base + "/outcome")
+        if finding_version == 3 and openness['outcome'] == 'already_solved':
+            require(_nonempty(minimum.get('settling_work_id')), 'declared_settling_work', base + '/outcome')
 
 
 def _sha(value):

@@ -939,3 +939,26 @@ PARTS_V3_CONDENSE = (
 )
 PARTS_V3_PROMPTS = dict(read=PARTS_V3_READ, combine=PARTS_V3_COMBINE,
                         check=PARTS_V3_CHECK, final=PARTS_V3_FINAL)
+
+TARGET_LABELS_FIRST_QUESTION_V1 = TARGET_LABELS
+TARGET_LABELS_FIRST_QUESTION_V1 = '\n'.join("problem_openness: The finding supports the exact statement's openness with dated coverage, full readings of decisive sources and the status of every declared neighbour. A different-property or different-count settled neighbour alone is not a first-question refusal." if row.startswith('problem_openness: ') else row for row in TARGET_LABELS_FIRST_QUESTION_V1.split('\n'))
+TARGET_LABELS_FIRST_QUESTION_V1 = '\n'.join("A2: Openness: a current supported-open finding covers the exact statement with dated coverage, full readings of decisive sources and the status of every declared neighbour. Preserve the distinction between a settled neighbour and documentary evidence that the field already has the candidate's question." if row.startswith('A2: ') else row for row in TARGET_LABELS_FIRST_QUESTION_V1.split('\n'))
+TARGET_LABELS_FIRST_QUESTION_V1 = '\n'.join('A3: Contribution: apply exactory-problem-first-question-v1 to the compared statements, documentary passages, routine operations, candidate contribution and tie, and inherited objections. A high significance grade cannot waive this judgment.' if row.startswith('A3: ') else row for row in TARGET_LABELS_FIRST_QUESTION_V1.split('\n'))
+TARGET_LABELS_FIRST_QUESTION_V1 = '\n'.join('B1: Significance on B1, standing (0 to 3): apply the new first-question significance reading to the established tie and attributable change in an active line. Potential expectations do not establish the final tie.' if row.startswith('B1: ') else row for row in TARGET_LABELS_FIRST_QUESTION_V1.split('\n'))
+TARGET_LABELS_FIRST_QUESTION_V1 = '\n'.join('B2: Significance on B2, influence (0 to 3): apply the new first-question significance reading to the established tie and attributable change under each answer, whether or not the line is active.' if row.startswith('B2: ') else row for row in TARGET_LABELS_FIRST_QUESTION_V1.split('\n'))
+
+FIRST_QUESTION_SLATE_PAGE = "This page owns the complete first-question entry and potential assessment of each candidate assigned to it. Fill /value/first_question/<candidate-id> and its candidate potential without splitting one candidate's first-question entry across pages. Include every comparison, refusal ground, applicable carried-ground finding and decided-case explanation. Judge only the assigned candidates. The authenticated composition gives each candidate exactly one owner."
+
+FIRST_QUESTION_SLATE_CLOSING = 'Compose the final slate assessment from the authenticated candidate pages. Preserve every page-owned first-question entry and potential assessment exactly. Do not overwrite a page, omit a refusal or resolve a carried ground by a closing-only statement. Whole-final and composed-final answers obey the same scientific contract. If a page is invalid, use the prescribed recovery path; this closing turn cannot pretend to repair an immutable page.'
+
+FIRST_QUESTION_RESULT_COMPOSITION = "Use the target labels selected by this review's recorded scientific contract. Under v6, A3 applies the shared first-question judgment and the significance targets apply the new tie reading. Preserve each authenticated page finding and its evidence. Keep documentary refusals, routine disagreements and adjudications distinguishable. The result response shape and numerical thresholds remain unchanged."
+
+FIRST_QUESTION_ADJUDICATOR_COMPOSITION = 'The composition must cover every ground of the scoped objection exactly once. Preserve each authenticated ground decision and its evidence. The closing disposition is not_upheld only when every ground is not_upheld, upheld when none is unresolved and at least one is upheld, and unresolved otherwise. Missing ground coverage is invalid. The closing turn cannot drop a ground, use not_binding or repair an immutable page by assertion.'
+
+OPENNESS_V3_COMPOSITION = 'Preserve every authenticated page ground and its evidence under finding version 3. In particular, field_has_question cannot be discarded by a supported_open closing answer. Apply the version 3 outcome rules to the retained findings. Reading-protocol identity and finding-version identity remain separate.'
+
+FINAL_FIRST_QUESTION_ADJUDICATOR = (
+    'The units of this first-question adjudication include the candidate, exact bars and their blindness evidence, '
+    'exact slate reviews, complete objection, carried versions and delivered works. Each scoped ground is a target. '
+    'Give only the ground fields that this turn owns. Keep original refusal evidence separate from current evidence. '
+    'Decide correction admissibility under the supplied original-context procedure.')

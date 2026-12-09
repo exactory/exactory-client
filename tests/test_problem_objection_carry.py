@@ -36,6 +36,9 @@ class CarryFixture(ProblemDeliveryCase):
         released = patch.object(protocol, 'NEW_SESSION_RULES', (bar_sources.PROTOCOL_V3,))
         released.start()
         self.addCleanup(released.stop)
+        previous_problem = patch.object(protocol, 'NEW_PROBLEM_CONTRACTS', ())
+        previous_problem.start()
+        self.addCleanup(previous_problem.stop)
         super().setUp()
 
     def prepare_problem_evidence(self):
@@ -1320,6 +1323,7 @@ class ProblemObjectionCarryDeliveryTests(unittest.TestCase):
         # the established v2-to-v3 rubric upgrade to refresh that frame.
         # Keep the historical single assignments within their output start value.
         with patch.object(protocol, 'canonical_prompt', side_effect=legacy_prompt), \
+             patch.object(protocol, 'require_result_media'), \
              patch.object(review_route_capacity, 'read_profile_priors', return_value=[
                  dict(build_row(level=None, kind='single', thinking=1000), largest_output_tokens=12)]):
             first = source.assign('result', 'first', identifier='image-request')

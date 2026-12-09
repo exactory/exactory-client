@@ -1,5 +1,10 @@
 """Pinned user instructions that advance work without changing gate findings."""
 
+from __future__ import annotations
+
+import contextvars
+from contextlib import contextmanager
+import copy
 import fcntl
 import hashlib
 import json
@@ -11,7 +16,7 @@ from .errors import ResearchError
 from .evidence import digest
 from .gates import STAGES
 from .native_writes import write_atomic
-from .operations import fields, immutable_record, prepared_mutation, text, timestamp
+from .operations import fields, immutable_record, prepared_mutation, run_current_state, text, timestamp
 from .storage import overlay_kinds
 from .workspace import checked_parent, find_workspace, open_file, read_file, strict_json
 
@@ -311,6 +316,132 @@ def describe_override_write_authorities(records, local_overrides, row, artifacts
     return assessments if any(item["conditions"] for item in assessments) or row.get("lifts") else []
 
 
+_CURRENT_AUTHORITY = contextvars.ContextVar("current_state_database_authority", default=False)
+
+
+def _unversioned_authority(dependency, reason, *, record=None, path=None):
+    raise ResearchError("current_state_unversioned_authority",
+        "Current-state authority requires a verified retained instruction and database-backed relationships",
+        dict(dependency=dependency, reason=reason, **({"record": record} if record is not None else {}),
+             **({"path": path} if path is not None else {})))
+
+
+@contextmanager
+def current_state_authority():
+    token = _CURRENT_AUTHORITY.set(True)
+    try:
+        yield
+    finally:
+        _CURRENT_AUTHORITY.reset(token)
+
+
+def check_current_state_authority(root):
+    """Preliminary admission only. Local file absence never supplies authority."""
+    try:
+        with open_file(root, _UNRECORDED_OVERRIDES_PATH) as source:
+            present = bool(source.read(1))
+    except ResearchError as error:
+        if error.code == "artifact_missing":
+            return
+        _unversioned_authority("current_state_admission", "local_fallback_unreadable", path=_UNRECORDED_OVERRIDES_PATH)
+    except OSError:
+        _unversioned_authority("current_state_admission", "local_fallback_unreadable", path=_UNRECORDED_OVERRIDES_PATH)
+    if present:
+        _unversioned_authority("current_state_admission", "local_fallback_present", path=_UNRECORDED_OVERRIDES_PATH)
+
+
+def verify_retained_instructions(records, artifacts):
+    """Authenticate the exact parsed versions before using recorded quotations."""
+    prior = list(records.get("gate_override", {}).values())
+    for row in prior:
+        instruction = row.get("instruction", {})
+        try:
+            data = artifacts.read(instruction["artifact"])
+            if not 0 < len(data) <= _INSTRUCTION_LIMIT_BYTES:
+                raise ValueError("Instruction size")
+            parsed = parse_override_instruction(instruction["path"], data.decode("utf-8"))
+            if not parsed["text"].strip() or dict(parsed, artifact=instruction["artifact"]) != instruction:
+                raise ValueError("Instruction representation")
+        except (ResearchError, KeyError, TypeError, UnicodeError, ValueError):
+            _unversioned_authority("gate_override_instruction", "retained_instruction_unverifiable", record=row.get("id"))
+    for row in prior:
+        validate_override_bindings(row, row["instruction"], [other for other in prior
+            if other.get("recorded_revision", 0) < row.get("recorded_revision", 0)])
+    return prior
+
+
+def record_override_current_state(store, payload, *, request_id, instruction_version):
+    """Evaluate a selected immutable instruction version against current database state."""
+    def admit(value, version):
+        fields(version, ("sha256", "size"), code="gate_override_instruction")
+        if (not isinstance(version["sha256"], str) or len(version["sha256"]) != 64
+                or any(character not in "0123456789abcdef" for character in version["sha256"])
+                or type(version["size"]) is not int or not 1 <= version["size"] <= _INSTRUCTION_LIMIT_BYTES):
+            raise ResearchError("gate_override_instruction", "Give an instruction SHA-256 and integer size from 1 through 65536")
+        validate_override_payload(value)
+
+    def bind(value, version):
+        check_current_state_authority(store.root)
+        data, instruction = read_override_instruction(store.root, value["instruction"])
+        observed = dict(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+        if version != observed:
+            raise ResearchError("gate_override_instruction", "The instruction does not match the selected immutable input version",
+                                dict(reason="input_version_mismatch", expected=version, observed=observed))
+        return data, instruction
+
+    def attempt(snapshot, value, event, bound, resources, target):
+        from .cli import build_gate_report
+        from .problem_claims import compute_statement_digest, find_current_statement
+        artifacts = store.build_artifact_store()
+        data, instruction = bound
+        descriptor = artifacts.put(data, "text/plain; charset=utf-8")
+        expected_instruction = dict(copy.deepcopy(instruction), artifact=descriptor)
+        if (descriptor.get("sha256") != hashlib.sha256(data).hexdigest() or descriptor.get("size") != len(data)
+                or descriptor.get("media_type") != "text/plain; charset=utf-8"):
+            raise ResearchError("gate_override_instruction", "The retained instruction descriptor does not match the selected version")
+
+        def prepare(records, selected):
+            prior = verify_retained_instructions(records, artifacts)
+            transition = selected.get("transition")
+            if transition is not None:
+                study = records.get("workspace", {}).get("study")
+                if study is None or study["stage"] != transition["from"]:
+                    raise ResearchError("gate_override_transition", "transition.from must be the current stage of this study")
+            statement = find_current_statement(records)
+            binding = dict(statement_id=statement["id"], statement_digest=compute_statement_digest(statement)) if statement else {}
+            if selected["gate"] == "post" and statement is None:
+                raise ResearchError("problem_statement_missing", "Select the exact current problem statement")
+            target(dict(gate=selected["gate"], public_action=selected.get("public_action"), transition=transition,
+                        workspace=snapshot._identity, statement_id=binding.get("statement_id"),
+                        statement_digest=binding.get("statement_digest")))
+            validate_override_bindings(selected, instruction, prior)
+            try:
+                report = build_gate_report(records, artifacts, selected["gate"], snapshot.revision)
+                obligations = [{key: row[key] for key in ("code", "explanation")} for row in report["obligations"]]
+            except ResearchError as error:
+                if error.code == "current_state_unversioned_authority":
+                    raise
+                obligations = [dict(code=error.code, explanation=error.message)]
+            existing = records.get("gate_override", {}).get(selected["id"])
+            record = dict(selected, instruction=copy.deepcopy(expected_instruction), authority="user", evidence="reported_by_agent",
+                          obligations=obligations, recorded_revision=existing["recorded_revision"] if existing else snapshot.revision + 1,
+                          **(binding if selected["gate"] == "post" else {}))
+            try:
+                return [immutable_record(records, "gate_override", selected["id"], record)], record
+            except ResearchError as error:
+                raise ResearchError("gate_override_conflict", "Use a new override ID or repeat its original request", error.details) from error
+
+        def validate(transaction, result):
+            if result["instruction"] != expected_instruction:
+                raise ResearchError("gate_override_instruction", "Prepared instruction differs from the selected immutable version")
+        return prepared_mutation(store, "research.gate_override", value, prepare, expected_revision=snapshot.revision,
+            request_id=request_id, _snapshot=snapshot, _event_payload=event, validate_commit=validate)
+
+    with current_state_authority():
+        return run_current_state(store, "research.gate_override", "gate-override", payload, request_id=request_id,
+            instruction_version=instruction_version, admit=admit, bind=bind, attempt=attempt)
+
+
 def record_override(store, payload, *, expected_revision, request_id):
     """Record a reported user instruction and the gate's current unmet obligations."""
     artifacts = store.build_artifact_store()
@@ -435,6 +566,8 @@ def build_unreadable_override(line_number):
 
 def read_unrecorded_overrides(root):
     """Read local fallback entries without importing them into the authoritative store."""
+    if _CURRENT_AUTHORITY.get():
+        _unversioned_authority("live_fallback_authority", "local_fallback_required", path=_UNRECORDED_OVERRIDES_PATH)
     try:
         data = read_file(root, _UNRECORDED_OVERRIDES_PATH)
     except (ResearchError, OSError) as error:

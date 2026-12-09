@@ -33,8 +33,11 @@ def record_candidate(store, payload, *, expected_revision, request_id):
 
     def prepare(records, value):
         require_problem(records)
+        for name in ('nearest', 'open_item'):
+            if isinstance(value, dict) and name not in value:
+                raise ResearchError('invalid_input', 'Supply the required candidate member.', dict(path='/' + name))
         fields(value, ("id", "previous", "statement", "source", "observation", "neighbours", "potential", "notes",
-                       "disposition"))
+                       "disposition", "nearest", "open_item"))
         for key in ("id", "statement", "observation"):
             text(value[key], "Candidate " + key)
         if value["previous"] is not None:
@@ -42,6 +45,8 @@ def record_candidate(store, payload, *, expected_revision, request_id):
             if value["previous"] not in records.get("problem_candidate", {}):
                 raise ResearchError("problem_candidate_missing", "Name an existing candidate as the previous version",
                                     {"candidate_id": value["previous"]})
+        from .problem_first_question import validate_candidate_first_question_fields
+        validate_candidate_first_question_fields(records, artifacts, value)
         source = value["source"]
         fields(source, ("kind", "reference", "evidence"))
         strategy.choice(source["kind"], SOURCE_KINDS, "Candidate source kind", "invalid_input")
@@ -151,6 +156,9 @@ def collect_bound_slate_reviews(records, artifacts):
                         or review.get('composite') != identity):
                     raise ResearchError('research_review_binding_stale', 'The retained slate observation does not verify',
                                         {'review_id': review['id']})
+                if 'first_question_objections' in review:
+                    from .problem_first_question import collect_first_question_objections
+                    collect_first_question_objections(historical, retained, review)
                 return True
             except (KeyError, TypeError, ValueError) as error:
                 raise ResearchError('research_review_binding_stale', 'The retained slate binding is incomplete',
@@ -177,12 +185,21 @@ def project_slate_objection(records, objection):
     return dict(objection, candidate_ids=sorted(lineage & set(find_current_candidates(records))))
 
 
-def describe_candidates(records):
+def describe_candidates(records, *, problem_contract=None, first_question_contract=None):
     """A slate reviewer's view of every current candidate, without the author's notes and disposition."""
-    return [{"id": identifier, "digest": digest(row), "statement": row["statement"],
+    candidates = [{"id": identifier, "digest": digest(row), "statement": row["statement"],
              "source": {"kind": row["source"]["kind"], "reference": row["source"]["reference"]},
              "observation": row["observation"], "neighbours": row["neighbours"], "potential": row["potential"]}
             for identifier, row in sorted(find_current_candidates(records).items())]
+    from .problem_first_question import PROBLEM_PROTOCOL_V6, is_first_question_contract
+    if problem_contract is not None or first_question_contract is not None:
+        if problem_contract != PROBLEM_PROTOCOL_V6 or not is_first_question_contract(first_question_contract):
+            raise ResearchError('invalid_review_context', 'Unknown candidate projection contract.')
+        current = find_current_candidates(records)
+        for candidate in candidates:
+            if 'open_item' in current[candidate['id']]:
+                candidate['open_item'] = current[candidate['id']]['open_item']
+    return candidates
 
 
 def count_candidates(records):
@@ -308,14 +325,31 @@ def record_slate(store, payload, *, expected_revision, request_id):
             text(value["reason"], "Reason for selecting no candidate", code="problem_slate_reason_missing")
         elif value["reason"] != "":
             text(value["reason"], "Slate reason")
+        _verify_bars(records, artifacts, value["bar_review_ids"])
+        first_question_binding = []
+        from .review_protocol import NEW_PROBLEM_CONTRACTS, PROBLEM_PROTOCOL_V6
+        first_question = (PROBLEM_PROTOCOL_V6 in NEW_PROBLEM_CONTRACTS or any(
+            'first_question' in (records.get('value_review', {}).get(identifier, {}).get('payload', {}).get('value') or {})
+            for identifier in value['review_ids']))
+        if value['selected'] and first_question:
+            from .problem_first_question import evaluate_first_question, STATE_CODES, DIAGNOSTIC_MESSAGES
+            for identifier in value['selected']:
+                assessment = evaluate_first_question(records, artifacts, identifier, value['review_ids'])
+                if assessment['state'] != 'admitted':
+                    code = STATE_CODES[assessment['state']]
+                    raise ResearchError(code, DIAGNOSTIC_MESSAGES[code], dict(candidate_id=identifier,
+                        diagnostics=assessment['diagnostics'], objection_ids=[row['id'] for row in assessment['objections']]))
+                first_question_binding.append(assessment['scope'])
+        _verify_reviews(records, artifacts, value["review_ids"], value["bar_review_ids"], sorted(candidates))
         for identifier in value["selected"]:
             shortfalls = problem_rubric.assess_potential(candidates[identifier]["potential"])
+            if candidates[identifier].get("open_item") is None:
+                shortfalls.append(dict(item="significance", required="A qualifying recorded open item and tie",
+                                       graded=candidates[identifier]["potential"]["significance"]))
             if shortfalls:
                 raise ResearchError("problem_slate_candidate_below_threshold",
                                     "Defer a candidate below the potential threshold with the evidence that would raise it",
                                     {"candidate_id": identifier, "shortfalls": shortfalls})
-        _verify_bars(records, artifacts, value["bar_review_ids"])
-        _verify_reviews(records, artifacts, value["review_ids"], value["bar_review_ids"], sorted(candidates))
         if not value["review_ids"] and any(
                 candidates[identifier]["source"]["kind"] == "phenomenon" or any(
                     reference.get("kind") == "record" and reference["record_kind"] in ("forming_call", "form_outcome")
@@ -327,6 +361,8 @@ def record_slate(store, payload, *, expected_revision, request_id):
                                 "this record, one of the kind phenomenon or one whose source evidence cites a forming "
                                 "call or a form outcome")
         record = dict(value, candidate_ids=sorted(candidates), recorded_revision=expected_revision + 1)
+        if first_question_binding:
+            record['first_question_binding'] = first_question_binding
         if records.get('problem_objection_carry'):
             from .problem_objection_carry import import_set_digest
             record['problem_objection_carry_digest'] = import_set_digest(records)
@@ -351,6 +387,21 @@ def assess_slate(records, artifacts):
                            slate_id=slate["id"], missing=sorted(set(current) - set(slate["candidate_ids"])),
                            extra=sorted(set(slate["candidate_ids"]) - set(current)))]
     statement = find_current_statement(records)
+    from .problem_delivery import find_post
+    posted = find_post(records, statement) is not None
+    from .review_protocol import NEW_PROBLEM_CONTRACTS, PROBLEM_PROTOCOL_V6
+    if (not posted and slate['selected']
+            and (PROBLEM_PROTOCOL_V6 in NEW_PROBLEM_CONTRACTS or slate.get('first_question_binding'))):
+        from .problem_first_question import evaluate_first_question, STATE_CODES, DIAGNOSTIC_MESSAGES
+        obligations = []
+        for identifier in slate['selected']:
+            assessment = evaluate_first_question(records, artifacts, identifier, slate['review_ids'])
+            if assessment['state'] != 'admitted':
+                code = STATE_CODES[assessment['state']]
+                obligations.append(obligation(code, DIAGNOSTIC_MESSAGES[code], candidate_id=identifier,
+                    slate_id=slate['id'], diagnostics=assessment['diagnostics']))
+        if obligations:
+            return obligations
     if statement is None or statement.get("candidate_id") in slate["selected"]:
         return []
     return [obligation("problem_candidate_unselected", "Formulate a candidate that the latest slate selects.",

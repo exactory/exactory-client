@@ -18,12 +18,67 @@ from .stop_classes import HARNESS_DEFECT_CODES, REPLAN_CODES, WAITING_CODES, STO
 
 MAX_WAIT_SECONDS = 30 * 60
 MAX_CONSECUTIVE_REFUSALS = 8
+CONCURRENCY_CODES = frozenset(('stale_revision', 'review_task_dependency_changed'))
+MAX_CONFLICTING_ATTEMPTS = 8
+CONFLICT_RETRY_SECONDS = 600
 EXECUTABLE_STATES = frozenset(('run', 'resume', 'continue', 'replace', 'plan', 'record'))
 EXECUTABLE_COMMANDS = frozenset(('review-run', 'review-assignment', 'value-review',
                                  'review-adjudication', 'problem-openness'))
 ENDING_RECEIPTS_DIRECTORY = '.exactory/series-endings'
 FALLBACK_STEP_MESSAGE = 'Run record-check on the workspace. Then run review-series on this head again.'
 SESSION_FORECAST_FIELD = 'capacity_forecast'
+
+
+def classify_series_ending(plan):
+    """Recognize versioned driver waits without reclassifying operation refusals."""
+    from .stop_classes import classify_stop
+    marker = plan.get('details', {}).get('driver_contention', {})
+    if (plan.get('state') == 'wait' and plan.get('code') in CONCURRENCY_CODES
+            and marker.get('version') == 1 and marker.get('exhausted_limit') in ('attempts', 'deadline')):
+        return 'waiting'
+    return classify_stop(plan.get('code'))
+
+
+def _advisory_revision(store):
+    """Observe structural metadata without replaying history or decoding changes."""
+    return store.read_records(())[0]
+
+
+class _DriverContention:
+    def __init__(self, started):
+        self.started_wall, self.started_cpu = started
+        self.attempts = 0
+        self.pending = False
+
+    def refuse(self, plan, error, revision, action):
+        self.attempts += 1
+        # Retain evidence, not the exception traceback and its preparation arena.
+        self.error = ResearchError(error.code, error.message, copy.deepcopy(error.details))
+        self.plan = copy.deepcopy(plan)
+        self.action = copy.deepcopy(action)
+        details = error.details or {}
+        self.prepared_revision = details.get('prepared_revision', details.get('expected_revision', revision))
+        self.observed_revision = details.get('revision')
+        self.pending = True
+
+    def remaining(self):
+        return max(0.0, CONFLICT_RETRY_SECONDS - (time.monotonic() - self.started_wall))
+
+    def exhausted(self):
+        if self.attempts >= MAX_CONFLICTING_ATTEMPTS:
+            return 'attempts'
+        if not self.remaining():
+            return 'deadline'
+        return None
+
+    def ending(self):
+        plan = copy.deepcopy(self.plan)
+        plan.update(state='wait', code=self.error.code)
+        plan.setdefault('details', {})['driver_contention'] = dict(version=1, attempts=self.attempts,
+            prepared_revision=self.prepared_revision, observed_revision=self.observed_revision,
+            elapsed_wall_seconds=time.monotonic() - self.started_wall,
+            elapsed_cpu_seconds=time.process_time() - self.started_cpu, exhausted_limit=self.exhausted())
+        return dict(plan=plan, error=self.error, exit_code=3, current=None, refused_action=self.action)
 
 
 def _emit_json(row):
@@ -42,6 +97,8 @@ def _describe_stop(plan, code, details, *, refused_action=None):
     details = dict(copy.deepcopy(plan.get('details', {})), **details)
     details.pop('refused_action', None)
     terminal = describe_terminal(code, action=refused_action)
+    if classify_series_ending(dict(plan, code=code, details=details)) == 'waiting' and code in CONCURRENCY_CODES:
+        terminal.update(state='wait', stop_class='waiting', details={})
     if refused_action is not None:
         terminal['details']['refused_action'] = copy.deepcopy(refused_action)
     if code in HARNESS_DEFECT_CODES:
@@ -105,8 +162,7 @@ def _enrich_line(store, row, capacity_records, *, usage_snapshot=None):
         except BaseException as error:
             _record_omission(row, 'provider_usage', error)
     if row.get('state') in ('stop', 'wait') and row.get('code'):
-        from .stop_classes import classify_stop
-        row['stop_class'] = classify_stop(row['code'])
+        row['stop_class'] = classify_series_ending(row)
     head = row.get('head_id')
     if (row.get('state') not in ('done', 'handoff') and head is not None
             and head in capacity_records.get('review_assignment', {})):
@@ -259,10 +315,10 @@ def _identify_ending(row):
 
 def _recover_ending_line(row):
     result = {key: copy.deepcopy(row[key]) for key in
-              ('state', 'head_id', 'code', 'stop_class', 'error', 'stop_id', 'series_stop_id') if key in row}
+              ('state', 'head_id', 'code', 'stop_class', 'error', 'stop_id', 'series_stop_id', 'request_id') if key in row}
     if row['state'] == 'wait':
         result['not_before'] = row['not_before']
-    keys = ['intended_step', 'refused_action', 'unlisted', 'receipt', 'omitted', 'stop_id']
+    keys = ['intended_step', 'refused_action', 'unlisted', 'receipt', 'omitted', 'stop_id', 'driver_contention']
     if row['state'] == 'stop':
         keys.append('decision')
     elif row['state'] in ('handoff', 'wait'):
@@ -291,8 +347,7 @@ def _end_series(store, plan, *, error=None, exit_code, output, capacity_records=
     if code:
         if code not in STOP_REGISTRY and error is None:
             row = _describe_stop(row, code, row.get('details', {}))
-        from .stop_classes import classify_stop
-        row['stop_class'] = classify_stop(code)
+        row['stop_class'] = classify_series_ending(row)
     row.setdefault('details', {})
     if refused_action is None:
         row['details'].pop('refused_action', None)
@@ -478,7 +533,9 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
 
     executed = {}
     refusals = 0
+    contention = None
     ready_step = None
+    ready_started = None
     # A refusal whose details name the request of the step says that the same request goes on: after a recorded run
     # whose output refusal the busy store refused, that request records the refusal. The series repeats that step with
     # its request in place of a new plan until a step succeeds.
@@ -498,9 +555,43 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
     while True:
         selected_action = None
         try:
+            if contention is not None:
+                # Release authenticated records before advisory polling. Repeated finishing
+                # writes keep only their action and request identity, then read afresh.
+                if contention.pending:
+                    snapshot = fresh_snapshot = current = None
+                    before_refusals = new_refusals = None
+                    capacity_records = {}
+                    ready_step = None
+                boundary = read_boundary()
+                # Observe the final revision at the deadline so a committed stop takes priority.
+                while contention.pending and boundary is None:
+                    # Older refusals without a reported revision require fresh authentication.
+                    if contention.prepared_revision is None or contention.observed_revision is None:
+                        break
+                    if contention.observed_revision != contention.prepared_revision:
+                        break
+                    observed = read_polling_store(lambda: _advisory_revision(store))
+                    if observed is not None:
+                        contention.observed_revision = observed
+                    if contention.observed_revision != contention.prepared_revision:
+                        boundary = read_boundary()
+                        break
+                    if contention.exhausted():
+                        break
+                    time.sleep(min(1, contention.remaining()))
+                if boundary is not None:
+                    ending = dict(plan=boundary, error=None, exit_code=3, current=None)
+                    break
+                if contention.exhausted():
+                    ending = contention.ending()
+                    break
+                contention.pending = False
+            # Include planning and operation preparation in the first conflict's episode.
+            attempt_started = ready_started if ready_step is not None else (time.monotonic(), time.process_time())
             try:
                 if repeated_step is not None:
-                    snapshot, plan = repeated_step
+                    snapshot, plan = store.snapshot(), repeated_step
                 elif ready_step is None:
                     snapshot, plan = _read_plan(store, assignment_id)
                 else:
@@ -509,6 +600,12 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
             except ResearchError as error:
                 if error.code == 'review_chain_stopped':
                     raise
+                if error.code in CONCURRENCY_CODES:
+                    contention = contention or _DriverContention(attempt_started)
+                    contention.refuse(last_plan, error, None, None)
+                    if not contention.exhausted():
+                        emit_progress(dict(last_plan, error=error.as_dict()))
+                    continue
                 refusals += 1
                 row = dict(last_plan, error=error.as_dict())
                 if error.code not in REPLAN_CODES or refusals >= MAX_CONSECUTIVE_REFUSALS:
@@ -532,6 +629,14 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                 break
             waiting = plan['state'] == 'wait'
             if plan['state'] == 'stop' and plan.get('code') in REPLAN_CODES:
+                if plan['code'] in CONCURRENCY_CODES:
+                    error = ResearchError(plan['code'], 'Review preparation conflicted with another writer',
+                                          plan.get('details', {}))
+                    contention = contention or _DriverContention(attempt_started)
+                    contention.refuse(plan, error, snapshot['revision'], None)
+                    if not contention.exhausted():
+                        emit_progress(plan)
+                    continue
                 refusals += 1
                 if refusals >= MAX_CONSECUTIVE_REFUSALS:
                     ending = dict(plan=plan, error=None, exit_code=3, current=None)
@@ -558,7 +663,7 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                         boundary = read_boundary()
                         if boundary is not None:
                             break
-                        if remaining > 0 and read_polling_store(lambda: store.revision) not in (None, snapshot['revision']):
+                        if remaining > 0 and read_polling_store(lambda: _advisory_revision(store)) not in (None, snapshot['revision']):
                             refresh_wait = True
                             break
                     if boundary is not None:
@@ -566,11 +671,18 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                         break
                 # Another owner can capture, accept or finish during this wait.
                 # Dispatch the newly selected state before acting on its revision.
+                if contention is not None and contention.exhausted():
+                    continue
+                fresh_started = time.monotonic(), time.process_time()
                 try:
                     fresh_snapshot, fresh_plan = _read_plan(store, assignment_id)
                 except ResearchError as error:
                     if error.code not in REPLAN_CODES:
                         raise
+                    if error.code in CONCURRENCY_CODES:
+                        contention = contention or _DriverContention(attempt_started)
+                        contention.refuse(plan, error, snapshot['revision'], None)
+                        continue
                     refusals += 1
                     if refusals >= MAX_CONSECUTIVE_REFUSALS:
                         ending = dict(plan=plan, error=error, exit_code=3, current=None)
@@ -583,8 +695,10 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                         or fresh_plan['progress'] != plan['progress']
                         or _identify_action(fresh_plan) != _identify_action(plan)):
                     ready_step = fresh_snapshot, fresh_plan
+                    ready_started = fresh_started
                     continue
                 snapshot, plan = fresh_snapshot, fresh_plan
+                attempt_started = fresh_started
                 capacity_records = snapshot['records']
                 last_plan = plan
             elif plan['state'] not in EXECUTABLE_STATES:
@@ -607,6 +721,9 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                     successful_request_id=executed[position])), exit_code=3, current=None)
                 break
             request_id = plan.get('request_id') or 'review-series:' + uuid.uuid4().hex
+            if contention is not None and contention.exhausted():
+                ending = contention.ending()
+                break
             try:
                 try:
                     if plan['command'] not in EXECUTABLE_COMMANDS:
@@ -647,13 +764,23 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                     refusals = 0
                     continue
                 if error.code in REPLAN_CODES:
+                    if error.code in CONCURRENCY_CODES:
+                        contention = contention or _DriverContention(attempt_started)
+                        refused = {key: copy.deepcopy(row[key]) for key in ('command', 'state', 'payload', 'request_id')
+                                   if key in row}
+                        contention.refuse(row, error, snapshot['revision'], refused)
+                        if (error.details or {}).get('request_id') == request_id:
+                            repeated_step = dict(plan, request_id=request_id)
+                        if not contention.exhausted():
+                            emit_progress(row)
+                        continue
                     refusals += 1
                     if refusals >= MAX_CONSECUTIVE_REFUSALS:
                         ending = dict(plan=row, error=error, exit_code=3, current=None)
                         break
                     emit_progress(row)
                     if (error.details or {}).get('request_id') == request_id:
-                        repeated_step = snapshot, dict(plan, request_id=request_id)
+                        repeated_step = dict(plan, request_id=request_id)
                     continue
                 # Recording can persist an output refusal before raising it. Only
                 # that durable transition permits the planner to offer a retry.
@@ -673,6 +800,8 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
                 if (new_refusals != before_refusals or error.code == 'review_invocation_pending'):
                     emit_progress(row, usage_snapshot=current)
                     refusals = 0
+                    if new_refusals != before_refusals:
+                        contention = None
                     continue
                 ending = dict(plan=row, error=error, exit_code=4 if error.code in WAITING_CODES else
                                   0 if error.code == 'problem_already_posted' else 3, current=current)
@@ -681,17 +810,23 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
             # owner. Only executable continuation states spend a progress position.
             if not waiting:
                 executed[position] = request_id
+                contention = None
             refusals = 0
             repeated_step = None
             row = dict(plan, request_id=request_id, revision=snapshot['revision'])
             try:
-                ready_step = _read_plan(store, assignment_id)
+                ready_started = time.monotonic(), time.process_time()
+                ready_step = (None if contention is not None and contention.exhausted()
+                              else _read_plan(store, assignment_id))
             except BaseException as read_error:
                 _record_omission(row, 'next_plan', read_error)
-                # The next loop owns read-error recovery, after this executed step is emitted.
                 ready_step = None
+                if isinstance(read_error, ResearchError) and read_error.code in CONCURRENCY_CODES:
+                    contention = contention or _DriverContention(ready_started)
+                    contention.refuse(last_plan, read_error, None, None)
+                # Emit the executed step before the next loop checks exhaustion and recovery.
             else:
-                if 'provider_usage' in ready_step[1]:
+                if ready_step is not None and 'provider_usage' in ready_step[1]:
                     row['provider_usage'] = ready_step[1]['provider_usage']
             emit_progress(row)
         except _ProgressOutputFailure as failure:
@@ -703,8 +838,9 @@ def _run_series(store, assignment_id, driver, *, emit=_emit_json):
             else:
                 ending = dict(plan=last_plan, error=error, exit_code=3, current=None)
             break
-    ending['refused_action'] = ({key: copy.deepcopy(selected_action[key]) for key in ('command', 'state', 'payload')
-                                if key in selected_action} if selected_action is not None else None)
+    ending.setdefault('refused_action', ({key: copy.deepcopy(selected_action[key])
+                                        for key in ('command', 'state', 'payload', 'request_id')
+                                        if key in selected_action} if selected_action is not None else None))
     return _end_series(store, output=emit, capacity_records=capacity_records, driver=driver, **ending)
 
 

@@ -13,10 +13,12 @@ The SQL metadata row holds schema_version and revision. Scientific configuration
 is the ordinary configuration/research record, owned by domain services.
 """
 
+from __future__ import annotations
+
 import contextvars
 import copy
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import math
@@ -48,6 +50,55 @@ _BUSY_COMMIT_DEADLINE_VAR = contextvars.ContextVar("busy_commit_deadline", defau
 # The store wait in seconds (wait_for_store_locks): how long a read waits for a COMMIT in progress, and a COMMIT for
 # the readers of the store. None outside a command, where each of them waits the busy timeout.
 _STORE_WAIT_SECONDS_VAR = contextvars.ContextVar("store_wait_seconds", default=None)
+# One foreground operation owns this absolute allowance across all of its accesses.
+_OPERATION_DEADLINE = contextvars.ContextVar("foreground_operation_deadline", default=None)
+
+_MUTATION_REPLAY = contextvars.ContextVar("foreground_mutation_replay", default=None)
+
+
+@contextmanager
+def observe_mutation_replay(operation, request_id):
+    observation = dict(operation=operation, request_id=request_id, replayed=False)
+    token = _MUTATION_REPLAY.set(observation)
+    try:
+        yield observation
+    finally:
+        _MUTATION_REPLAY.reset(token)
+
+
+def _note_mutation_replay(operation, request_id):
+    observation = _MUTATION_REPLAY.get()
+    if observation is not None and (observation["operation"], observation["request_id"]) == (operation, request_id):
+        observation["replayed"] = True
+
+
+class _UncommittedConflict(ResearchError):
+    """Only storage can certify a conflict after a successful transaction rollback."""
+
+    def __init__(self, code, message, details, kind):
+        super().__init__(code, message, details)
+        self.conflict_kind = kind
+        self.rollback_confirmed = False
+
+
+@contextmanager
+def operation_wait_deadline():
+    inherited = [_OPERATION_DEADLINE.get(), _BUSY_COMMIT_DEADLINE_VAR.get()]
+    allowance = _STORE_WAIT_SECONDS_VAR.get()
+    deadline = time.monotonic() + (_BUSY_TIMEOUT_SECONDS if allowance is None else allowance)
+    deadline = min([deadline] + [value for value in inherited if value is not None])
+    token = _OPERATION_DEADLINE.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _OPERATION_DEADLINE.reset(token)
+
+
+def _remaining_wait(maximum):
+    deadline = _OPERATION_DEADLINE.get()
+    return maximum if deadline is None else min(maximum, max(0.0, deadline - time.monotonic()))
+
+
 _DATABASE = "research.sqlite3"
 _MAX_REVISION = (1 << 63) - 1
 # Every supported Python (3.9 to 3.14) must read back what the store writes. Only writes check these bounds,
@@ -251,7 +302,12 @@ def _commit(connection: sqlite3.Connection):
     store_wait = _STORE_WAIT_SECONDS_VAR.get()
     if deadline is None and store_wait is not None:
         deadline = time.monotonic() + store_wait
+    operation_deadline = _OPERATION_DEADLINE.get()
+    if operation_deadline is not None:
+        deadline = operation_deadline if deadline is None else min(deadline, operation_deadline)
     while True:
+        if operation_deadline is not None:
+            connection.execute("PRAGMA busy_timeout = " + str(int(_remaining_wait(_BUSY_TIMEOUT_SECONDS) * 1000)))
         try:
             connection.commit()
             return
@@ -995,6 +1051,11 @@ def _retains_history(connection: sqlite3.Connection) -> bool:
         markers[row["kind"]] = {row["key"]: {}}
     if uses_claim_dependencies(markers):
         return True
+    # Prospective carry authenticates the exact predecessor admission revision.
+    # Retain history for session chains without changing their recorded readers.
+    if connection.execute("SELECT 1 FROM records WHERE kind = 'review_assignment' "
+                          "AND instr(value, ?) > 0 LIMIT 1", ('"session_chain"',)).fetchone() is not None:
+        return True
     # C21: a selection of carried readings reads each earlier reading chain on the content of its start, and a
     # selection is stored on the first assignment of a reading chain. A reading chain can supply v3 carry; a v2
     # selection needs cutoff history even without a reading_chain.
@@ -1444,8 +1505,11 @@ def _revalidate_scoped(store, connection, proof, revision):
         if inserted or current != set(keys):
             invalid.append({'kind': kind, 'where': where, 'predicate': 'membership'})
     if invalid or proof.global_revision and proof.revision != revision:
-        raise ResearchError("review_task_dependency_changed", "Task dependencies changed; prepare acceptance again",
-                            {"dependencies": invalid, "prepared_revision": proof.revision, "revision": revision})
+        error = _UncommittedConflict("review_task_dependency_changed", "Task dependencies changed; prepare acceptance again",
+                            {"dependencies": invalid, "prepared_revision": proof.revision, "revision": revision},
+                            "commit_dependency")
+        error.global_revision_changed = bool(proof.global_revision and proof.revision != revision)
+        raise error
 
 
 class _GuardedSnapshot:
@@ -1539,7 +1603,7 @@ class Store:
         if mutex._is_owned():
             raise ResearchError("store_reentrant_access", "Research store access cannot reenter the same workspace; "
                                 "use Transaction methods inside callbacks or the active snapshot guard")
-        if not mutex.acquire(timeout=_BUSY_TIMEOUT_SECONDS):
+        if not mutex.acquire(timeout=_remaining_wait(_BUSY_TIMEOUT_SECONDS)):
             raise ResearchError("store_busy", "Research store is active in this process; "
                                 "retry after it finishes")
         try:
@@ -1610,7 +1674,7 @@ class Store:
     def _open(self, path: Path, *, writable: bool):
         self._check_path(path)
         connection = sqlite3.connect(path.as_uri() + ("?mode=rw" if writable else "?mode=ro"),
-                                     uri=True, isolation_level=None, timeout=_BUSY_TIMEOUT_SECONDS)
+                                     uri=True, isolation_level=None, timeout=_remaining_wait(_BUSY_TIMEOUT_SECONDS))
         connection.row_factory = sqlite3.Row
         try:
             self._check_path(path)
@@ -1643,34 +1707,66 @@ class Store:
                         connection = self._open(self._path, writable=writable)
                         # Recheck managed names before SQLite can mutate.
                         self._check_files(directory)
+                        if _OPERATION_DEADLINE.get() is not None:
+                            maximum = _BUSY_TIMEOUT_SECONDS if takes_write_lock or store_wait is None else store_wait
+                            store_wait = _remaining_wait(maximum)
                         if store_wait is not None:
                             # The busy timeout of this connection becomes the store wait, in milliseconds
                             # (https://www.sqlite.org/c3ref/busy_handler.html).
                             connection.execute("PRAGMA busy_timeout = " + str(int(store_wait * 1000)))
                         connection.execute("BEGIN IMMEDIATE" if takes_write_lock else "BEGIN")
                         try:
+                            if not takes_write_lock and _OPERATION_DEADLINE.get() is not None:
+                                # Deferred BEGIN takes no read lock. Refresh at the database read that does.
+                                connection.execute("PRAGMA busy_timeout = " + str(int(_remaining_wait(maximum) * 1000)))
+                                connection.execute("SELECT rootpage FROM sqlite_master LIMIT 1").fetchone()
                             try:
                                 yield connection
                             except BaseException as error:
                                 caller_failure = error
                                 raise
-                            _commit(connection)
-                        except BaseException:
-                            connection.rollback()
+                            try:
+                                _commit(connection)
+                            except BaseException as error:
+                                if takes_write_lock and (not isinstance(error, sqlite3.OperationalError) or not _is_busy_error(error)):
+                                    error._commit_uncertain = True
+                                raise
+                        except BaseException as error:
+                            try:
+                                connection.rollback()
+                            except BaseException as rollback_error:
+                                rollback_error._commit_uncertain = True
+                                raise
+                            if isinstance(error, _UncommittedConflict):
+                                error.rollback_confirmed = True
                             raise
                     finally:
                         if connection is not None:
-                            connection.close()
+                            try:
+                                connection.close()
+                            except BaseException as error:
+                                if takes_write_lock:
+                                    error._commit_uncertain = True
+                                raise
         except FileNotFoundError as error:
             if error is caller_failure:
                 raise
-            raise ResearchError("store_missing", "Research store does not exist; initialize or adopt the workspace") from error
+            refusal = ResearchError("store_missing", "Research store does not exist; initialize or adopt the workspace")
+            if getattr(error, "_commit_uncertain", False):
+                refusal._commit_uncertain = True
+            raise refusal from error
         except OSError as error:
             if error is caller_failure:
                 raise
-            raise _filesystem_error(error) from error
+            refusal = _filesystem_error(error)
+            if getattr(error, "_commit_uncertain", False):
+                refusal._commit_uncertain = True
+            raise refusal from error
         except sqlite3.Error as error:
-            raise _sql_error(error, readonly=not writable) from error
+            refusal = _sql_error(error, readonly=not writable)
+            if getattr(error, "_commit_uncertain", False):
+                refusal._commit_uncertain = True
+            raise refusal from error
 
     def _create(self, directory: int):
         try:
@@ -1839,6 +1935,7 @@ class Store:
         verified = _preparation.verified if isinstance(_preparation, _PreparationProof) else None
         original = self._read_committed_response(operation, encoded_payload, request_id, verified)
         if original is not None:
+            _note_mutation_replay(operation, request_id)
             return original
         if verified is None:
             verified = _verify_without_lock(self, writable=True)
@@ -1850,10 +1947,17 @@ class Store:
                                  verified=verified)
             original = _replay_in_write_transaction(connection, operation, encoded_payload, request_id)
             if original is not None:
+                _note_mutation_replay(operation, request_id)
                 return original
             if revision != expected_revision:
-                raise ResearchError("stale_revision", "Research state changed; read the current revision before a new mutation",
-                                    {"expected_revision": expected_revision, "revision": revision})
+                details = {"expected_revision": expected_revision, "revision": revision}
+                if (isinstance(_preparation, _PreparationProof)
+                        and _preparation.identity == identity == self._read_database_identity()):
+                    raise _UncommittedConflict("stale_revision",
+                        "Research state changed; read the current revision before a new mutation", details, "commit_revision")
+                if isinstance(_preparation, _PreparationProof):
+                    raise _refuse_snapshot_identity(expected_revision, revision)
+                raise ResearchError("stale_revision", "Research state changed; read the current revision before a new mutation", details)
             if _preparation is not None and (not isinstance(_preparation, _PreparationProof)
                     or identity != self._read_database_identity()
                     or not _preparation.matches_snapshot(identity, revision, fingerprint)):
@@ -1878,6 +1982,7 @@ class Store:
         verified = _preparation.verified if isinstance(_preparation, _ScopedProof) else None
         original = self._read_committed_response(operation, encoded_payload, request_id, verified)
         if original is not None:
+            _note_mutation_replay(operation, request_id)
             return original
         if verified is None:
             verified = _verify_without_lock(self, writable=True)
@@ -1886,6 +1991,7 @@ class Store:
             revision = _validate(connection, creation_revisions=creation_revisions, verified=verified)
             original = _replay_in_write_transaction(connection, operation, encoded_payload, request_id)
             if original is not None:
+                _note_mutation_replay(operation, request_id)
                 return original
             _revalidate_scoped(self, connection, _preparation, revision)
             if expected_revision is not None and expected_revision != _preparation.revision:
@@ -1911,3 +2017,989 @@ class Store:
                 return original
             return _apply_at_revision(connection, operation, payload, encoded_payload, apply, revision,
                                       creation_revisions, request_id)
+
+
+# Qualification readers are deliberately separate from mutation proofs. Each use
+# authenticates a fresh private SQLite copy and discards all derived indexes.
+_BOUNDED_CHUNK = 65536
+_BOUNDED_VALUE_BYTES = 8 * 1024 * 1024
+_BOUNDED_SPOOL_DIRECTORY = contextvars.ContextVar('bounded_spool_directory', default=None)
+
+
+class _BoundedResourceIncomplete(Exception):
+    """An unfinished read must escape domain handlers that reject invalid evidence."""
+
+    def __init__(self, reason):
+        self.code = 'record_resource_incomplete'
+        self.message = 'The bounded reader could not complete this operation'
+        self.details = {'status': 'incomplete', 'reason': reason}
+        super().__init__(self.message)
+
+    def as_dict(self):
+        return {'code': self.code, 'message': self.message, 'details': self.details}
+
+
+def _bounded_resource(reason):
+    return _BoundedResourceIncomplete(reason)
+
+
+def _bounded_memory_check():
+    """Leave room for one admitted value before asking a concrete consumer to decode."""
+    import resource
+    import sys
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak = peak if sys.platform == 'darwin' else peak * 1024
+    if peak > 8000000000 - 512 * 1024 * 1024:
+        raise _bounded_resource('Resident memory has reached the concrete-consumer admission limit')
+
+
+class _RawSQLiteColumns:
+    """Incremental BLOB I/O for TEXT too, including on Python 3.9.
+
+    sqlite3_blob_read reads database pages directly into a fixed caller buffer.
+    It does not execute substr(), cast(), or sqlite3_column_text() on a value.
+    The private copy is immutable, so Python metadata queries and these native
+    handles observe exactly the same snapshot. UTF-16 databases are transcoded
+    incrementally to the logical UTF-8 bytes used by the ordinary reader.
+    """
+
+    def __init__(self, path, encoding):
+        import ctypes
+        import ctypes.util
+        self.ctypes = ctypes
+        library = ctypes.util.find_library('sqlite3')
+        if library is None:
+            raise _bounded_resource('Incremental SQLite I/O is unavailable')
+        self.api = ctypes.CDLL(library)
+        pointer, integer, string = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+        signatures = {
+            'sqlite3_open_v2': ([string, ctypes.POINTER(pointer), integer, string], integer),
+            'sqlite3_close': ([pointer], integer),
+            'sqlite3_blob_open': ([pointer, string, string, string, ctypes.c_longlong, integer,
+                                   ctypes.POINTER(pointer)], integer),
+            'sqlite3_blob_bytes': ([pointer], integer),
+            'sqlite3_blob_read': ([pointer, pointer, integer, integer], integer),
+            'sqlite3_blob_close': ([pointer], integer),
+        }
+        for name, (arguments, result) in signatures.items():
+            function = getattr(self.api, name)
+            function.argtypes, function.restype = arguments, result
+        self.connection = pointer()
+        self._streams = weakref.WeakSet()
+        if self.api.sqlite3_open_v2(os.fsencode(path), ctypes.byref(self.connection), 1, None):
+            self.close()
+            raise _bounded_resource('Incremental SQLite connection failed')
+        self.encoding = {'UTF-8': 'utf-8', 'UTF-16le': 'utf-16-le', 'UTF-16be': 'utf-16-be'}[encoding]
+
+    def chunks(self, table, column, rowid, *, text=True):
+        stream = self._chunks(table, column, rowid, text=text)
+        self._streams.add(stream)
+        return stream
+
+    def _chunks(self, table, column, rowid, *, text):
+        import codecs
+        blob = self.ctypes.c_void_p()
+        if self.api.sqlite3_blob_open(self.connection, b'main', table.encode(), column.encode(), rowid, 0,
+                                     self.ctypes.byref(blob)):
+            raise ResearchError('corrupt_state', 'Stored JSON is malformed')
+        try:
+            size = self.api.sqlite3_blob_bytes(blob)
+            buffer = self.ctypes.create_string_buffer(_BOUNDED_CHUNK)
+            decoder = codecs.getincrementaldecoder(self.encoding)(errors='strict')
+            for offset in range(0, size, _BOUNDED_CHUNK):
+                count = min(_BOUNDED_CHUNK, size - offset)
+                if self.api.sqlite3_blob_read(blob, buffer, count, offset):
+                    raise ResearchError('corrupt_state', 'Research SQLite column could not be read')
+                yield decoder.decode(buffer.raw[:count]).encode('utf-8') if text else buffer.raw[:count]
+            if text:
+                yield decoder.decode(b'', final=True).encode('utf-8')
+        except UnicodeError as error:
+            raise ResearchError('corrupt_state', 'Research SQLite state is malformed or inconsistent') from error
+        finally:
+            self.api.sqlite3_blob_close(blob)
+
+    def close(self):
+        # A failed spool write can retain a suspended generator in its traceback.
+        # Finalize its BLOB before closing the owning SQLite connection.
+        for stream in tuple(self._streams):
+            stream.close()
+        self._streams.clear()
+        if self.connection:
+            code = self.api.sqlite3_close(self.connection)
+            if code != 0:
+                raise _bounded_resource('Incremental SQLite close failed with code ' + str(code))
+            self.connection = None
+
+
+class _JSONSpool:
+    """Canonical JSON tokenizer with disk-backed nodes and bounded string scans.
+
+    Containers and oversized strings remain byte ranges. Ordinary domain readers
+    receive concrete Python values only through decode(), with a size admission
+    check before json.loads. Authentication never needs to decode such a value.
+    """
+
+    def __init__(self, directory):
+        self.data = open(directory / 'values', 'w+b')
+        self.index = None
+        try:
+            self.index = sqlite3.connect(directory / 'index.sqlite3')
+            self.index.row_factory = sqlite3.Row
+            self.index.executescript('''
+            PRAGMA journal_mode=OFF;
+            PRAGMA cache_size=-1024;
+            PRAGMA temp_store=FILE;
+            CREATE TABLE nodes(id INTEGER PRIMARY KEY, parent INTEGER, name TEXT,
+                               start INTEGER, end INTEGER, type TEXT, invalid INTEGER DEFAULT 0);
+            CREATE INDEX children ON nodes(parent, name);
+            CREATE TABLE versions(seq INTEGER PRIMARY KEY, kind TEXT, key TEXT, revision INTEGER,
+                                  digest TEXT, node INTEGER);
+            CREATE INDEX history ON versions(kind, key, revision, seq);
+            CREATE INDEX recorded ON versions(kind, key, digest, revision);
+            CREATE TABLE current(kind TEXT, key TEXT, digest TEXT, node INTEGER, revision INTEGER,
+                                 PRIMARY KEY(kind,key));
+            CREATE TABLE identities(category TEXT, identity TEXT, PRIMARY KEY(category,identity));
+            CREATE TABLE event_digests(revision INTEGER PRIMARY KEY, digest TEXT);
+            CREATE TABLE fingerprints(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key));
+            CREATE TABLE relations(kind TEXT, owner TEXT, key TEXT, PRIMARY KEY(kind,owner,key));
+            ''')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            if self.index is not None:
+                self.index.close()
+        finally:
+            self.data.close()
+
+    def append(self, chunks):
+        self.data.seek(0, 2)
+        start = self.data.tell()
+        for chunk in chunks:
+            self.data.write(chunk)
+        return start, self.data.tell()
+
+    def chunks(self, start, end):
+        while start < end:
+            self.data.seek(start)
+            chunk = self.data.read(min(_BOUNDED_CHUNK, end - start))
+            if not chunk:
+                raise _bounded_resource('The private spool was truncated')
+            start += len(chunk)
+            yield chunk
+
+    def node(self, identifier):
+        return self.index.execute('SELECT * FROM nodes WHERE id=?', (identifier,)).fetchone()
+
+    def children(self, identifier):
+        return self.index.execute('SELECT * FROM nodes WHERE parent=? ORDER BY id', (identifier,))
+
+    def child(self, identifier, name):
+        row = self.index.execute('SELECT * FROM nodes WHERE parent=? AND name=?', (identifier, name)).fetchone()
+        return row
+
+    def decode(self, node, limit=_BOUNDED_VALUE_BYTES):
+        _bounded_memory_check()
+        if node['end'] - node['start'] > limit:
+            raise _bounded_resource('A domain consumer requires an oversized decoded JSON value')
+        return json.loads(b''.join(self.chunks(node['start'], node['end'])))
+
+    def hash(self, node):
+        hasher = hashlib.sha256()
+        for chunk in self.chunks(node['start'], node['end']):
+            hasher.update(chunk)
+        return hasher.hexdigest()
+
+    def parse(self, bounds, expected=None, *, binary=False):
+        return _SpoolJSONParser(self, *bounds).parse(expected, binary=binary)
+
+    def collect_references(self, identifier):
+        """Apply collect_references policies without decoding enclosing values."""
+        def child(node, name):
+            return self.child(node['id'], name)
+
+        def scalar(node, default=None):
+            return default if node is None else self.decode(node)
+
+        def truth(node):
+            if node is None:
+                return False
+            if node['type'] in ('object', 'array'):
+                return self.index.execute('SELECT 1 FROM nodes WHERE parent=? LIMIT 1', (node['id'],)).fetchone() is not None
+            if node['type'] == 'string':
+                return node['end'] - node['start'] > 2
+            return bool(self.decode(node))
+
+        def bound_results(node):
+            for key in ('native', 'scientific_context'):
+                nested = child(node, key)
+                if nested is not None and nested['type'] == 'object':
+                    node = nested
+            minimum = child(node, 'openness_minimum')
+            if minimum is None:
+                minimum = child(node, 'minimum')
+            return (minimum is not None and minimum['type'] == 'object'
+                    and scalar(child(minimum, 'schema_version')) == 2 and truth(child(minimum, 'results')))
+
+        def has_keys(node, keys):
+            return all(child(node, key) is not None for key in keys)
+
+        stack = [(iter((self.node(identifier),)), False)]
+        while stack:
+            rows, inherited = stack[-1]
+            node = next(rows, None)
+            if node is None:
+                stack.pop()
+                continue
+            if node['type'] not in ('object', 'array'):
+                continue
+            result_material, excluded = inherited, set()
+            if node['type'] == 'object':
+                result_material = inherited or bound_results(node)
+                if has_keys(node, ('path', 'sha256', 'media_type')):
+                    yield self.decode(node)
+                    continue
+                excluded.add('citation')
+                if result_material:
+                    if has_keys(node, ('cited_as', 'native_attempt_digest', 'acceptance', 'checkpoint', 'review',
+                                       'manifests', 'artifacts', 'note')):
+                        excluded.add('artifacts')
+                    else:
+                        condition = scalar(child(node, 'condition'))
+                        if condition == 'result_described':
+                            excluded.add('artifact')
+                        elif condition == 'result_undelivered':
+                            excluded.add('details')
+            # Each iterator retains at most one SQLite row, even for huge arrays.
+            rows = self.index.execute('SELECT * FROM nodes WHERE parent=? AND '
+                                      '(name IS NULL OR name NOT IN (' + ','.join('?' for _ in excluded)
+                                      + ')) ORDER BY id', (node['id'], *excluded))
+            stack.append((rows, result_material))
+
+
+class _SpoolJSONParser:
+    def __init__(self, spool, start, end):
+        self.spool, self.start, self.end, self.position = spool, start, end, start
+        self.buffer, self.base = b'', start
+        self.canonical, self.finite = True, True
+
+    def peek(self):
+        if self.position == self.end:
+            return None
+        if not self.base <= self.position < self.base + len(self.buffer):
+            self.spool.data.seek(self.position)
+            self.base = self.position
+            self.buffer = self.spool.data.read(min(_BOUNDED_CHUNK, self.end - self.position))
+        return self.buffer[self.position - self.base]
+
+    def take(self):
+        value = self.peek()
+        if value is None:
+            self.malformed()
+        self.position += 1
+        return value
+
+    def whitespace(self):
+        while self.peek() in (32, 9, 10, 13):
+            self.canonical = False
+            self.position += 1
+
+    @staticmethod
+    def malformed():
+        raise ResearchError('corrupt_state', 'Stored JSON is malformed')
+
+    def string(self):
+        import codecs
+        if self.take() != 34:
+            self.malformed()
+        decoder = codecs.getincrementaldecoder('utf-8')('strict')
+        pending_surrogate = False
+        try:
+            while True:
+                byte = self.peek()
+                if byte is None or byte < 32:
+                    self.malformed()
+                if byte == 34:
+                    if pending_surrogate:
+                        self.finite = False
+                    decoder.decode(b'', final=True)
+                    self.position += 1
+                    return
+                if byte == 92:
+                    decoder.decode(b'', final=True)
+                    decoder.reset()
+                    self.position += 1
+                    escaped = self.take()
+                    if escaped == 117:
+                        digits = bytes(self.take() for _ in range(4))
+                        if not re.fullmatch(b'[0-9a-fA-F]{4}', digits):
+                            self.malformed()
+                        number = int(digits, 16)
+                        if 0xDC00 <= number <= 0xDFFF and pending_surrogate:
+                            pending_surrogate = False
+                        else:
+                            if pending_surrogate or 0xDC00 <= number <= 0xDFFF:
+                                self.finite = False
+                            pending_surrogate = 0xD800 <= number <= 0xDBFF
+                        if number >= 32 or number in (8, 9, 10, 12, 13) or digits != ('%04x' % number).encode():
+                            self.canonical = False
+                    elif escaped not in b'"\\bfnrt/':
+                        self.malformed()
+                    elif escaped == 47:
+                        self.canonical = False
+                    if escaped != 117 and pending_surrogate:
+                        self.finite, pending_surrogate = False, False
+                    continue
+                if pending_surrogate:
+                    self.finite, pending_surrogate = False, False
+                offset = self.position - self.base
+                match = re.search(b'["\\\\\x00-\x1f]', self.buffer[offset:])
+                count = len(self.buffer) - offset if match is None else match.start()
+                decoder.decode(self.buffer[offset:offset + count])
+                self.position += count
+        except UnicodeError as error:
+            raise ResearchError('corrupt_state', 'Stored JSON is malformed') from error
+
+    def scalar(self):
+        start = self.position
+        while self.peek() is not None and self.peek() not in b',]} \t\r\n':
+            self.position += 1
+        size = self.position - start
+        if not size:
+            self.malformed()
+        # Long integers are checked without constructing a Python integer.
+        if size > 64:
+            state, floating, exponent_sign, exponent = 'start', False, 1, 0
+            coefficient_digits, integer_digits, first_nonzero, significant = 0, 0, None, bytearray()
+            for chunk in self.spool.chunks(start, self.position):
+                for byte in chunk:
+                    previous = state
+                    digit = 48 <= byte <= 57
+                    if state in ('start', 'sign'):
+                        if byte == 45 and state == 'start':
+                            state = 'sign'
+                        elif digit:
+                            state = 'zero' if byte == 48 else 'integer'
+                        else:
+                            self.malformed()
+                    elif state in ('zero', 'integer', 'fraction'):
+                        if digit and state != 'zero':
+                            pass
+                        elif byte == 46 and state != 'fraction':
+                            state, floating = 'dot', True
+                        elif byte in (69, 101):
+                            state, floating = 'exponent', True
+                        else:
+                            self.malformed()
+                    elif state == 'dot':
+                        if not digit:
+                            self.malformed()
+                        state = 'fraction'
+                    elif state == 'exponent':
+                        if byte in (43, 45):
+                            exponent_sign = -1 if byte == 45 else 1
+                            state = 'exponent_sign'
+                        elif digit:
+                            state = 'exponent_digits'
+                        else:
+                            self.malformed()
+                    elif state in ('exponent_sign', 'exponent_digits'):
+                        if not digit:
+                            self.malformed()
+                        state = 'exponent_digits'
+                    if digit:
+                        if previous in ('exponent', 'exponent_sign', 'exponent_digits'):
+                            exponent = min(10 ** 20, exponent * 10 + byte - 48)
+                        else:
+                            if previous in ('start', 'sign', 'integer'):
+                                integer_digits += 1
+                            if first_nonzero is None and byte != 48:
+                                first_nonzero = coefficient_digits
+                            if first_nonzero is not None and len(significant) < 768:
+                                significant.append(byte)
+                            coefficient_digits += 1
+            if state not in ('zero', 'integer', 'fraction', 'exponent_digits'):
+                self.malformed()
+            if floating:
+                # A canonical float is short. To distinguish noncanonical finite
+                # data from overflow, retain more significant digits than the
+                # exact decimal overflow boundary of an IEEE double needs.
+                if first_nonzero is not None:
+                    power = integer_digits - first_nonzero - 1 + exponent_sign * exponent
+                    representative = significant[:1] + b'.' + significant[1:] + b'e' + str(power).encode()
+                    self.finite = self.finite and math.isfinite(float(representative))
+                self.canonical = False
+            else:
+                import sys
+                limit = getattr(sys, 'get_int_max_str_digits', lambda: 0)()
+                if limit and coefficient_digits > limit:
+                    self.malformed()
+            return 'number'
+        try:
+            encoded = b''.join(self.spool.chunks(start, self.position)).decode('ascii', errors='strict')
+            value = json.loads(encoded)
+        except ValueError:
+            self.malformed()
+        if isinstance(value, (dict, list, str)):
+            self.malformed()
+        if type(value) is float and not math.isfinite(value):
+            self.finite = False
+        elif _encode_json(value, 'corrupt_state') != encoded:
+            self.canonical = False
+        return 'number' if type(value) in (int, float) else 'scalar'
+
+    def value(self, parent=None, name=None):
+        self.whitespace()
+        self.finite = True
+        start, byte = self.position, self.peek()
+        if byte in (123, 91):
+            kind = 'object' if byte == 123 else 'array'
+            self.position += 1
+        elif byte == 34:
+            kind = 'string'
+            self.string()
+        else:
+            kind = self.scalar()
+        identifier = self.spool.index.execute(
+            'INSERT INTO nodes(parent,name,start,end,type,invalid) VALUES (?,?,?,?,?,?)',
+            (parent, name, start, self.position, kind, not self.finite)).lastrowid
+        return identifier, kind
+
+    def parse(self, expected, *, binary=False):
+        if binary:
+            # json.loads detects UTF-16/32 and BOMs for BLOBs, unlike SQL TEXT.
+            # Even valid JSON bytes fail native canonical string comparison.
+            # Admit only bounded BLOBs to that diagnostic path.
+            _bounded_memory_check()
+            if self.end - self.start > _BOUNDED_VALUE_BYTES:
+                raise _bounded_resource('A JSON BLOB requires an oversized diagnostic decode')
+            return _load(b''.join(self.spool.chunks(self.start, self.end)),
+                         {'object': dict, 'array': list}.get(expected))
+        root, kind = self.value()
+        # [node, kind, state, previous key]. This stack does not consume the
+        # interpreter's recursion budget or impose today's write-depth bound.
+        stack = [[root, kind, 'first', None]] if kind in ('object', 'array') else []
+        while stack:
+            frame = stack[-1]
+            identifier, container, state, previous = frame
+            self.whitespace()
+            closing = 125 if container == 'object' else 93
+            if self.peek() == closing and state in ('first', 'after'):
+                self.position += 1
+                # Native dict decoding keeps only the last value of each key.
+                # Invalid values in overwritten subtrees cannot affect encoding.
+                invalid = self.spool.index.execute(
+                    'SELECT coalesce(max(n.invalid),0) FROM nodes n WHERE n.parent=? '
+                    'AND (n.name IS NULL OR NOT EXISTS (SELECT 1 FROM nodes newer '
+                    'WHERE newer.parent=n.parent AND newer.name=n.name AND newer.id>n.id))',
+                    (identifier,)).fetchone()[0]
+                self.spool.index.execute('UPDATE nodes SET end=?,invalid=max(invalid,?) WHERE id=?',
+                                         (self.position, invalid, identifier))
+                stack.pop()
+                continue
+            if state == 'after':
+                if self.take() != 44:
+                    self.malformed()
+                frame[2] = 'next'
+                continue
+            name = None
+            if container == 'object':
+                key_start = self.position
+                self.finite = True
+                self.string()
+                if not self.finite:
+                    self.spool.index.execute('UPDATE nodes SET invalid=1 WHERE id=?', (identifier,))
+                if self.position - key_start > _BOUNDED_VALUE_BYTES:
+                    raise _bounded_resource('An oversized object key requires an unsupported domain representation')
+                name = json.loads(b''.join(self.spool.chunks(key_start, self.position)))
+                if previous is not None and name <= previous:
+                    self.canonical = False
+                frame[3] = name
+                if any(0xD800 <= ord(character) <= 0xDFFF for character in name):
+                    name = ''
+                self.whitespace()
+                if self.take() != 58:
+                    self.malformed()
+            child, child_kind = self.value(identifier, name)
+            frame[2] = 'after'
+            if child_kind in ('object', 'array'):
+                stack.append([child, child_kind, 'first', None])
+        self.whitespace()
+        if self.position != self.end:
+            self.malformed()
+        if expected is not None and kind != expected:
+            raise ResearchError('corrupt_state', 'Stored JSON is not canonical or has the wrong type')
+        if self.spool.node(root)['invalid']:
+            raise ResearchError('corrupt_state', 'Expected finite JSON data with string object keys')
+        if not self.canonical or expected is not None and kind != expected:
+            raise ResearchError('corrupt_state', 'Stored JSON is not canonical or has the wrong type')
+        return self.spool.node(root)
+
+
+class _DiskRecordHistory:
+    def __init__(self, spool):
+        self.spool = spool
+        self._creation_revisions = _DiskCreationRevisions(self)
+        self._versions = _DiskVersions(spool)
+
+    def resolve_record(self, kind, key, revision, recorded_digest=None):
+        query = 'SELECT revision,digest,node FROM versions WHERE kind=? AND key=? AND revision<=?'
+        parameters = (kind, key, revision)
+        if recorded_digest is not None:
+            query += ' AND digest=? ORDER BY revision,seq LIMIT 1'
+            parameters += (recorded_digest,)
+        else:
+            query += ' ORDER BY revision DESC,seq DESC LIMIT 1'
+        row = self.spool.index.execute(query, parameters).fetchone()
+        if row is None:
+            if recorded_digest is not None:
+                return None
+            raise KeyError(key)
+        return tuple(row)
+
+    def read_record(self, kind, key, revision, recorded_digest=None):
+        entry = self.resolve_record(kind, key, revision, recorded_digest)
+        return None if entry is None else self.spool.decode(self.spool.node(entry[2]))
+
+
+class _DiskCreationRevisions(Mapping):
+    def __init__(self, history):
+        self.spool = history.spool
+
+    def __getitem__(self, identity):
+        row = self.spool.index.execute('SELECT min(revision) FROM versions WHERE kind=? AND key=?',
+                                               identity).fetchone()
+        if row[0] is None or identity[0] != 'problem_post':
+            raise KeyError(identity)
+        return row[0]
+
+    def __iter__(self):
+        return ((row[0], row[1]) for row in self.spool.index.execute(
+            "SELECT kind,key FROM versions WHERE kind='problem_post' GROUP BY kind,key ORDER BY kind,key"))
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+
+class _BoundedKind(Mapping):
+    def __init__(self, records, kind):
+        self.records, self.kind = records, kind
+
+    def __getitem__(self, key):
+        return self.records._history.read_record(self.kind, key, self.records._revision)
+
+    def __iter__(self):
+        return (row[0] for row in self.records._history.spool.index.execute(
+            'SELECT key FROM versions WHERE kind=? AND revision<=? GROUP BY key ORDER BY key',
+            (self.kind, self.records._revision)))
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+
+class _BoundedRecords(Mapping):
+    """Lazy concrete values; key iteration never decodes a record or history."""
+
+    def __init__(self, history, revision, current_source=None):
+        self._history, self._revision = history, revision
+        self._current_source = current_source
+
+    def __getitem__(self, kind):
+        if self._history.spool.index.execute('SELECT 1 FROM versions WHERE kind=? AND revision<=? LIMIT 1',
+                                             (kind, self._revision)).fetchone() is None:
+            raise KeyError(kind)
+        return _BoundedKind(self, kind)
+
+    def __iter__(self):
+        return (row[0] for row in self._history.spool.index.execute(
+            'SELECT DISTINCT kind FROM versions WHERE revision<=? ORDER BY kind', (self._revision,)))
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+    def copy(self):
+        return _RecordedSnapshot(self, history=self._history, revision=self._revision, current_source=self)
+
+    def __deepcopy__(self, memo):
+        return self.copy()
+
+    def read_revision(self):
+        return self._revision
+
+    def read_creation_revision(self, kind, key):
+        return _read_creation_revision(self._history._creation_revisions, kind, key, self._revision)
+
+    def read_record(self, kind, key, recorded_digest):
+        return self._history.read_record(kind, key, self._revision, recorded_digest)
+
+    def read_snapshot(self, revision, *, cache=None):
+        if type(revision) is not int or not 0 <= revision <= self._revision:
+            raise ResearchError('claim_reassessment_required',
+                                'The recorded input snapshot is unavailable; reassess the bound record.',
+                                {'record_id': 'snapshot:' + str(revision)})
+        if cache is not None and cache._history is not self._history:
+            raise ResearchError('claim_reassessment_required', 'The historical cache belongs to another snapshot.',
+                                {'record_id': 'snapshot:' + str(revision)})
+        return _BoundedRecords(self._history, revision, self if self._current_source is None else self._current_source)
+
+    def verify_record_version(self, kind, key, revision, identity):
+        if type(revision) is not int or not 0 <= revision <= self._revision:
+            return False
+        try:
+            return self._history.resolve_record(kind, key, revision)[1] == identity
+        except KeyError:
+            return False
+
+    def related(self, kind, owner):
+        for row in self._history.spool.index.execute('SELECT key FROM relations WHERE kind=? AND owner=? ORDER BY key',
+                                                    (kind, owner)):
+            yield row[0], self[kind][row[0]]
+
+    def read_filtered_records(self, record_kind, **where):
+        _encode_record_filter(record_kind, where)
+        spool = self._history.spool
+        latest = spool.index.execute('SELECT coalesce(max(revision),0) FROM event_digests').fetchone()[0]
+        if self._revision == latest and isinstance(where.get('assignment_id'), str):
+            rows = spool.index.execute(
+                'SELECT c.key,c.node FROM current c JOIN relations r ON r.kind=c.kind AND r.key=c.key '
+                'WHERE c.kind=? AND r.owner=? ORDER BY c.key', (record_kind, where['assignment_id']))
+        else:
+            rows = spool.index.execute(
+                'SELECT v.key,v.node FROM versions v WHERE v.kind=? AND v.revision<=? AND NOT EXISTS '
+                '(SELECT 1 FROM versions w WHERE w.kind=v.kind AND w.key=v.key AND w.revision<=? '
+                'AND (w.revision>v.revision OR w.revision=v.revision AND w.seq>v.seq)) ORDER BY v.key',
+                (record_kind, self._revision, self._revision))
+        result = {}
+        for row in rows:
+            matched = True
+            for field, expected in where.items():
+                node = spool.node(row['node'])
+                for part in field.split('.'):
+                    node = None if node is None or node['type'] != 'object' else spool.child(node['id'], part)
+                value = None if node is None else spool.decode(node)
+                if value != expected:
+                    matched = False
+                    break
+            if matched:
+                result[row['key']] = spool.decode(spool.node(row['node']))
+        return result
+
+
+class BoundedStore(Store):
+    """Additive offline reader. This class never changes mutation validation.
+
+    A snapshot owns its copy, authenticated byte spool and indexes. Callers
+    must close it, normally with bounded_snapshot(). Nothing is cached between
+    independent operations, and no derived index is a mutation proof.
+    """
+
+    @contextmanager
+    def bounded_snapshot(self, *, retain=False):
+        import tempfile
+        import shutil
+        # Do not inherit tempfile.tempdir from qualification's confined renderer.
+        directory = tempfile.TemporaryDirectory(prefix='exactory-bounded-', dir=_BOUNDED_SPOOL_DIRECTORY.get()
+                                                or ('/private/tmp' if Path('/private/tmp').is_dir() else '/tmp'))
+        spool = raw = connection = None
+        try:
+            path = Path(directory.name)
+            with self._connection() as source:
+                source.execute('PRAGMA cache_size=-1024')
+                # Acquire SQLite's shared read lock before copying any page.
+                # With rollback journaling, a writer cannot change the database
+                # file while this read transaction remains open. backup() can
+                # retain dirty destination pages proportional to database size.
+                _check_structure(source)
+                with self._workspace.directory('.exactory') as source_directory:
+                    with os.fdopen(_regular_file(source_directory, _DATABASE), 'rb') as original:
+                        identity = os.fstat(original.fileno())
+                        with open(path / 'source.sqlite3', 'wb') as target:
+                            shutil.copyfileobj(original, target, _BOUNDED_CHUNK)
+                        current = os.stat(self._path, follow_symlinks=False)
+                        if (identity.st_dev, identity.st_ino) != (current.st_dev, current.st_ino):
+                            raise ResearchError('unsafe_path', 'Research database changed during snapshot copying')
+            connection = sqlite3.connect(path / 'source.sqlite3')
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA cache_size=-1024')
+            connection.execute('PRAGMA query_only=ON')
+            _, revision = _check_structure(connection)
+            if any(row[0] != 'ok' for row in connection.execute('PRAGMA quick_check')):
+                raise ResearchError('corrupt_state', 'Research SQLite integrity check failed')
+            raw = _RawSQLiteColumns(path / 'source.sqlite3', connection.execute('PRAGMA encoding').fetchone()[0])
+            spool = _JSONSpool(path)
+            self._authenticate_bounded(connection, raw, spool, revision)
+            spool.index.commit()
+            records = _BoundedRecords(_DiskRecordHistory(spool), revision)
+            if retain:
+                weakref.finalize(records._history, _close_bounded_snapshot, spool, directory)
+                spool = directory = None
+            yield {'revision': revision, 'records': records}
+        except (MemoryError, RecursionError) as error:
+            raise _bounded_resource(type(error).__name__) from error
+        except OSError as error:
+            raise _bounded_resource('Disposable storage failed: ' + str(error.errno)) from error
+        except sqlite3.Error as error:
+            if any(word in str(error).lower() for word in ('disk', 'full', 'memory', 'readonly', 'unable to open')):
+                raise _bounded_resource('Disposable SQLite storage is unavailable') from error
+            raise _sql_error(error, readonly=True) from error
+        finally:
+            if raw is not None:
+                raw.close()
+            if spool is not None:
+                spool.close()
+            if connection is not None:
+                connection.close()
+            if directory is not None:
+                directory.cleanup()
+
+    def snapshot(self):
+        with self.bounded_snapshot(retain=True) as snapshot:
+            return snapshot
+
+    @property
+    def revision(self):
+        with self.bounded_snapshot() as snapshot:
+            return snapshot['revision']
+
+    def read_kinds(self, kinds):
+        snapshot = self.snapshot()
+        records = snapshot['records']
+        selected = {kind: records.get(kind, {}) for kind in kinds}
+        row = records._history.spool.index.execute('SELECT digest FROM event_digests WHERE revision=?',
+                                                   (snapshot['revision'],)).fetchone()
+        event_digest = None if row is None else row[0]
+        # This advisory tuple never supplies a transaction proof.
+        return snapshot['revision'], event_digest, selected
+
+    def read_records(self, keys):
+        snapshot = self.snapshot()
+        selected = {}
+        for pair in keys:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ResearchError('invalid_input', 'Advisory record keys must be (kind, key) pairs')
+            kind, key = pair
+            _text(kind, 'Record kind')
+            _text(key, 'Record key')
+            row = snapshot['records'].get(kind, {}).get(key)
+            if row is not None:
+                selected.setdefault(kind, {})[key] = row
+            _bounded_memory_check()
+        row = snapshot['records']._history.spool.index.execute(
+            'SELECT digest FROM event_digests WHERE revision=?', (snapshot['revision'],)).fetchone()
+        event_digest = None if row is None else row[0]
+        return snapshot['revision'], event_digest, selected
+
+    def read_changes(self, after_revision):
+        with self.bounded_snapshot() as snapshot:
+            spool = snapshot['records']._history.spool
+            kinds = set()
+            for row in spool.index.execute('SELECT DISTINCT kind FROM versions WHERE revision>?', (after_revision,)):
+                kinds.add(row[0])
+                _bounded_memory_check()
+            digests = {}
+            for revision in (after_revision, snapshot['revision']):
+                row = spool.index.execute('SELECT digest FROM event_digests WHERE revision=?', (revision,)).fetchone()
+                digests[revision] = None if row is None else row[0]
+            return snapshot['revision'], digests, kinds
+
+    @staticmethod
+    def _authenticate_bounded(connection, raw, spool, revision):
+        columns = {}
+
+        def spool_columns(table, names, rowid):
+            # sqlite3.Row decodes every TEXT column before the native replay can
+            # report an identity or JSON fault. Preserve that diagnostic order,
+            # while keeping only byte ranges in Python, never complete values.
+            for name in names:
+                value_type = connection.execute('SELECT typeof(' + name + ') FROM ' + table + ' WHERE rowid=?',
+                                                (rowid,)).fetchone()[0]
+                bounds = (spool.append(raw.chunks(table, name, rowid, text=value_type == 'text'))
+                          if value_type in ('text', 'blob') else None)
+                columns[(table, name, rowid)] = value_type, bounds
+
+        def column(table, name, rowid, expected=None):
+            value_type, bounds = columns[(table, name, rowid)]
+            if value_type not in ('text', 'blob'):
+                raise ResearchError('corrupt_state', 'Stored JSON is malformed')
+            return spool.parse(bounds, expected, binary=value_type == 'blob')
+
+        def small(table, name, rowid):
+            value_type, bounds = columns[(table, name, rowid)]
+            if value_type == 'text':
+                if bounds[1] - bounds[0] > _BOUNDED_CHUNK:
+                    raise _bounded_resource('An oversized SQL identity is unsupported')
+                return b''.join(spool.chunks(*bounds)).decode('utf-8')
+            if value_type == 'blob':
+                return b''
+            return connection.execute('SELECT ' + name + ' FROM ' + table + ' WHERE rowid=?', (rowid,)).fetchone()[0]
+
+        def update(hasher, node):
+            for chunk in spool.chunks(node['start'], node['end']):
+                hasher.update(chunk)
+
+        accepted = 0
+        for event_row in connection.execute('SELECT rowid,revision FROM events ORDER BY revision'):
+            rowid, current_revision = event_row
+            columns.clear()
+            spool_columns('events', ('request_id', 'operation', 'payload', 'changes', 'result', 'digest'), rowid)
+            if current_revision != accepted + 1:
+                raise ResearchError('corrupt_state', 'Research event revisions are not contiguous')
+            request_id, operation = small('events', 'request_id', rowid), small('events', 'operation', rowid)
+            _text(request_id, 'Stored request ID', 'corrupt_state')
+            _text(operation, 'Stored operation', 'corrupt_state')
+            payload = column('events', 'payload', rowid, 'object')
+            changes = column('events', 'changes', rowid, 'array')
+            result = column('events', 'result', rowid)
+            hasher = hashlib.sha256(b'{"changes":')
+            update(hasher, changes)
+            hasher.update((',"operation":' + json.dumps(operation, ensure_ascii=False) + ',"payload":').encode())
+            update(hasher, payload)
+            hasher.update((',"request_id":' + json.dumps(request_id, ensure_ascii=False) + ',"result":').encode())
+            update(hasher, result)
+            hasher.update((',"revision":' + str(current_revision) + '}').encode())
+            event_digest = small('events', 'digest', rowid)
+            if hasher.hexdigest() != event_digest:
+                raise ResearchError('corrupt_state', 'Research event digest does not match its original values')
+            for change in spool.children(changes['id']):
+                fields = {row['name']: row for row in spool.index.execute(
+                    'SELECT * FROM nodes WHERE parent=? ORDER BY id LIMIT 4', (change['id'],))}
+                if (change['type'] != 'object' or set(fields) != {'kind', 'key', 'value'}
+                        or fields['value']['type'] != 'object'):
+                    raise ResearchError('corrupt_state', 'Research event change is malformed')
+                kind, key = spool.decode(fields['kind']), spool.decode(fields['key'])
+                _text(kind, 'Stored record kind', 'corrupt_state')
+                _text(key, 'Stored record key', 'corrupt_state')
+                value, identity = fields['value'], spool.hash(fields['value'])
+                spool.index.execute('INSERT INTO versions(kind,key,revision,digest,node) VALUES (?,?,?,?,?)',
+                                    (kind, key, current_revision, identity, value['id']))
+                spool.index.execute('INSERT OR REPLACE INTO current VALUES (?,?,?,?,?)',
+                                    (kind, key, identity, value['id'], current_revision))
+            receipt = connection.execute('SELECT rowid,revision FROM receipts WHERE request_id=?',
+                                         (request_id,)).fetchone()
+            if receipt is not None:
+                spool_columns('receipts', ('request_id', 'response', 'digest'), receipt['rowid'])
+            if receipt is None or receipt['revision'] != current_revision:
+                raise ResearchError('corrupt_state', 'Research request receipt does not match its original event')
+            # Receipts are compared as bytes before their digest. Their own JSON
+            # diagnostics have never taken precedence over the receipt mismatch.
+            if connection.execute('SELECT typeof(response) FROM receipts WHERE rowid=?', (receipt['rowid'],)
+                                  ).fetchone()[0] != 'text':
+                raise ResearchError('corrupt_state', 'Research request receipt does not match its original event')
+            response = columns[('receipts', 'response', receipt['rowid'])][1]
+            prefix = ('{"request_id":' + json.dumps(request_id, ensure_ascii=False) + ',"result":').encode()
+            suffix = (',"revision":' + str(current_revision) + '}').encode()
+            expected_size = len(prefix) + result['end'] - result['start'] + len(suffix)
+            if response[1] - response[0] != expected_size:
+                raise ResearchError('corrupt_state', 'Research request receipt does not match its original event')
+            offset, response_hash = response[0], hashlib.sha256()
+            import itertools
+            for chunk in itertools.chain((prefix,), spool.chunks(result['start'], result['end']), (suffix,)):
+                # chunks() shares a file, so every read is positioned explicitly.
+                spool.data.seek(offset)
+                if spool.data.read(len(chunk)) != chunk:
+                    raise ResearchError('corrupt_state', 'Research request receipt does not match its original event')
+                response_hash.update(chunk)
+                offset += len(chunk)
+            if response_hash.hexdigest() != small('receipts', 'digest', receipt['rowid']):
+                raise ResearchError('corrupt_state', 'Research request receipt does not match its original event')
+            spool.index.execute('INSERT INTO event_digests VALUES (?,?)', (current_revision, event_digest))
+            accepted = current_revision
+            spool.index.commit()
+        if accepted != revision or connection.execute('SELECT count(*) FROM receipts').fetchone()[0] != revision:
+            raise ResearchError('corrupt_state', 'Research revision, events, and receipts disagree')
+        count = 0
+        for row in connection.execute('SELECT rowid FROM records ORDER BY kind,key'):
+            rowid = row[0]
+            columns.clear()
+            spool_columns('records', ('kind', 'key', 'value', 'digest'), rowid)
+            kind, key = small('records', 'kind', rowid), small('records', 'key', rowid)
+            identity = spool.index.execute('SELECT digest,node FROM current WHERE kind=? AND key=?',
+                                            (kind, key)).fetchone()
+            value_type, bounds = columns[('records', 'value', rowid)]
+            if value_type not in ('text', 'blob'):
+                raise ResearchError('corrupt_state', 'Stored JSON is malformed')
+            node = {'start': bounds[0], 'end': bounds[1]}
+            if (identity is None or small('records', 'digest', rowid) != identity['digest']
+                    or value_type != 'text' or spool.hash(node) != identity['digest']):
+                spool.parse(bounds, 'object', binary=value_type == 'blob')
+                raise ResearchError('corrupt_state', 'Research record differs from its committed history')
+            count += 1
+            # Index assignment relationships without decoding their large values.
+            owner = spool.child(identity['node'], 'assignment_id')
+            owner = None if owner is None else spool.decode(owner)
+            if owner is None and kind in ('review_task_dispatch', 'review_execution_plan'):
+                dependencies = spool.child(identity['node'], 'dependencies')
+                if dependencies is not None:
+                    for dependency in spool.children(dependencies['id']):
+                        item_kind = spool.child(dependency['id'], 'kind')
+                        if item_kind is not None and spool.decode(item_kind) == 'review_assignment':
+                            item_key = spool.child(dependency['id'], 'key')
+                            if item_key is not None and item_key['type'] == 'string':
+                                owner = spool.decode(item_key)
+                            break
+            if isinstance(owner, str):
+                spool.index.execute('INSERT INTO relations VALUES (?,?,?)', (kind, owner, key))
+        if count != spool.index.execute('SELECT count(*) FROM current').fetchone()[0]:
+            raise ResearchError('corrupt_state', 'Research records are missing committed values')
+
+
+class BoundedArtifacts(ArtifactStore):
+    """Stream authentication before admitting concrete bytes to domain readers."""
+
+    def read(self, reference):
+        _bounded_memory_check()
+        with self.open_verified(reference) as frozen:
+            if frozen.size > _BOUNDED_VALUE_BYTES:
+                raise _bounded_resource('A domain consumer requires an oversized artifact body')
+            return frozen.stream.read()
+
+
+def _close_bounded_snapshot(spool, directory):
+    spool.close()
+    directory.cleanup()
+
+
+class _DiskVersions(Mapping):
+    def __init__(self, spool, kind=None):
+        self.spool, self.kind = spool, kind
+
+    def __getitem__(self, key):
+        if self.kind is None:
+            if self.spool.index.execute('SELECT 1 FROM versions WHERE kind=? LIMIT 1', (key,)).fetchone() is None:
+                raise KeyError(key)
+            return _DiskVersions(self.spool, key)
+        if self.spool.index.execute('SELECT 1 FROM versions WHERE kind=? AND key=? LIMIT 1',
+                                    (self.kind, key)).fetchone() is None:
+            raise KeyError(key)
+        return _DiskVersionSequence(self.spool, self.kind, key)
+
+    def __iter__(self):
+        if self.kind is None:
+            return (row[0] for row in self.spool.index.execute('SELECT DISTINCT kind FROM versions ORDER BY kind'))
+        return (row[0] for row in self.spool.index.execute(
+            'SELECT DISTINCT key FROM versions WHERE kind=? ORDER BY key', (self.kind,)))
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+
+class _DiskVersionSequence(Sequence):
+    def __init__(self, spool, kind, key):
+        self.spool, self.kind, self.key = spool, kind, key
+
+    def __len__(self):
+        return self.spool.index.execute('SELECT count(*) FROM versions WHERE kind=? AND key=?',
+                                        (self.kind, self.key)).fetchone()[0]
+
+    def __getitem__(self, index):
+        if not isinstance(index, int):
+            raise _bounded_resource('Historical version slices are unsupported')
+        order, offset = ('DESC', -index - 1) if index < 0 else ('ASC', index)
+        row = self.spool.index.execute('SELECT revision,digest,node FROM versions WHERE kind=? AND key=? '
+                                      'ORDER BY revision ' + order + ',seq ' + order + ' LIMIT 1 OFFSET ?',
+                                      (self.kind, self.key, offset)).fetchone()
+        if row is None:
+            raise IndexError(index)
+        return tuple(row)

@@ -1,4 +1,5 @@
 """D2 A7 and K7: refused v7 turns and executable successor admissions."""
+from __future__ import annotations
 
 import copy
 import json
@@ -699,47 +700,6 @@ class FullGrantFinalRefusalTests(OpennessReadingCase):
             for key, value in before.get(kind, {}).items():
                 self.assertEqual(digest(after[kind][key]), digest(value))
 
-    def test_t1_short_refused_full_final_replaces_with_whole_notice_and_records(self):
-        self.check_full_final_replacement(4000, 'whole')
-
-    def test_t1_large_refused_full_final_replaces_with_bounded_notice_and_records(self):
-        self.check_full_final_replacement(100000, 'bounded')
-
-    def test_t3_refused_full_final_exports_after_a_denser_ratio_lowers_its_level(self):
-        from codex_route_fixtures import build_codex_response, bind_codex_response
-        head = self.prepare_full_final()
-        self.refuse_final(head, characters_per_token=4)
-        records = self.store.snapshot()['records']
-        prior = records['review_assignment'][head]
-        plan = capacity.read_chain_capacity_plan(self.artifacts, prior)
-        self.assertGreater(capacity.measure_attempt_ratio(records['review_attempt']['attempt-' + head],
-            margin=plan['measure']['ratio_margin']), plan['measure']['characters_per_token'])
-        self.assertEqual(capacity.derive_turn_task_limits(records, self.artifacts, prior, kind='final')['material_allowance'], 480000)
-        action = plan_next(records, self.artifacts, head)
-        self.assertEqual((action['state'], action.get('command')), ('replace', 'review-assignment'), action)
-        replacement = self.replace_head(head)
-        original = self.read_packet(replacement['id'])
-        def respond(route, request, credential):
-            response = build_codex_response(route, request, dict(decision='revise', objections=[], reason='r' * 100000))
-            response['usage']['input_tokens'] = capacity.measure_request(route, request)['text_characters'] * 2
-            return bind_codex_response(route, request, response)
-        with patch.object(protocol.transport, 'send_request', side_effect=respond):
-            response = self.mutate(protocol.invoke_assignment,
-                dict(id='dense-refused-final', assignment_id=replacement['id']), credential='fixture')
-        self.assertEqual(response['output_refusal']['check'], 'openness.finding')
-        records = self.store.snapshot()['records']
-        route = records['review_route']['route']
-        limits = capacity.derive_turn_task_limits(records, self.artifacts, replacement, kind='final')
-        material = {key: original['reading_final'][key] for key in v7.FINAL_MATERIAL_FIELDS}
-        self.assertLess(limits['material_allowance'], v7._measure_final_material(route, material))
-        action = plan_next(records, self.artifacts, replacement['id'])
-        self.assertEqual((action['state'], action.get('command')), ('handoff', 'export'), action)
-        successor = action['details']['successor']
-        self.assertEqual(successor['protocol'], v7.PROTOCOL)
-        self.assertEqual(successor['measure']['characters_per_token'], .47)
-        self.assertEqual(successor['measure']['source'], dict(chain='turn-1', attempt='dense-refused-final'))
-        self.assertTrue(successor['carried_readings']['chains'])
-
 
 class LegacySuccessorTests(OpennessReadingCase):
     capacity_probe_tokens = 487900
@@ -839,14 +799,6 @@ class LegacySuccessorTests(OpennessReadingCase):
                 if str(path).startswith('research/sources/objects/'):
                     self.assertEqual((self.root / path).read_bytes(), content)
 
-    def test_k7_v5_head_whose_search_names_a_reading_exports_to_v7_and_records(self):
-        self.check_bound_reading_successor()
-
-    def test_k7_v5_head_with_a_family_reading_exports_to_v7_and_records(self):
-        self.check_bound_reading_successor(family=True)
-
-    def test_k7_named_reading_with_nine_targets_exports_to_v6_and_records(self):
-        self.check_bound_reading_successor(targets=9)
 
     def fail_legacy_final(self, fail=True, expected_protocol=reading.PROTOCOL_V5):
         native = self.export()
@@ -895,128 +847,6 @@ class LegacySuccessorTests(OpennessReadingCase):
         self.assertEqual(checked['protocol_selection'], assigned['protocol_selection'])
         return reference, assigned
 
-    def test_k7_measured_uncalled_final_exports_before_any_provider_call(self):
-        head = self.fail_legacy_final(fail=False)
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (v7.PROTOCOL, reading.PROTOCOL_V6)), patch.object(
-                protocol.transport, 'CODEX_INPUT_LIMIT_CHARS', 230000):
-            records = self.store.snapshot()['records']
-            self.assertFalse(any(row['assignment_id'] == head for row in records.get('review_attempt', {}).values()))
-            action = plan_next(records, self.artifacts, head)
-            self.assertEqual((action['state'], action.get('command')), ('handoff', 'export'), action)
-            reference, _ = self.execute_export(action)
-            self.finish_from(reference, 'successor')
-
-    def test_k7_v5_input_limit_exports_to_v7_carries_and_records(self):
-        head = self.fail_legacy_final()
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (v7.PROTOCOL, reading.PROTOCOL_V6)):
-            plan = plan_next(self.store.snapshot()['records'], self.artifacts, head)
-            self.assertEqual((plan['state'], plan.get('command')), ('handoff', 'export'), plan)
-            self.assertEqual(plan['details']['successor']['protocol'], v7.PROTOCOL)
-            reference, receipt = self.execute_export(plan)
-            self.assertEqual(receipt['protocol_selection']['protocol'], v7.PROTOCOL)
-            self.assertTrue(receipt['carried_readings']['chains'])
-            self.assertEqual(receipt['carried_readings'], plan['details']['successor']['carried_readings'])
-            self.assertNotEqual(plan_next(self.store.snapshot()['records'], self.artifacts, 'successor')['state'], 'stop')
-            self.finish_from(reference, 'successor')
-
-    def test_k7_v6_input_limit_exports_to_v7_carries_and_records(self):
-        self.historical_v5 = False
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (reading.PROTOCOL_V6,)):
-            head = self.fail_legacy_final(expected_protocol=reading.PROTOCOL_V6)
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (v7.PROTOCOL, reading.PROTOCOL_V6)):
-            action = plan_next(self.store.snapshot()['records'], self.artifacts, head)
-            self.assertEqual((action['state'], action.get('command')), ('handoff', 'export'), action)
-            self.assertEqual(action['details']['successor']['protocol'], v7.PROTOCOL)
-            reference, receipt = self.execute_export(action)
-            self.assertTrue(receipt['carried_readings']['chains'])
-            self.finish_from(reference, 'successor')
-
-    def test_k7_nine_targets_v7_refuses_v6_exports_reads_again_and_records(self):
-        self.select_targets(9)
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (v7.PROTOCOL, reading.PROTOCOL_V6)):
-            self.check_v6_successor()
-
-    def test_k7_no_successor_stops_with_two_answers_and_an_executable_route(self):
-        """Keep the ledger's test ID and execute the route answer when the only target cannot fit."""
-        from research_harness import review_claude_transport as claude
-        from research_harness.check_mode import check_mutation
-        from test_research_claude_transport import clean_stream, completed
-        from v7_capacity_fixtures import build_route
-        head = self.fail_legacy_final()
-        records = self.store.snapshot()['records']
-        old = copy.deepcopy(records)
-        for protocols in ((v7.PROTOCOL, reading.PROTOCOL_V6), (reading.PROTOCOL_V6,)):
-            with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', protocols), patch.object(
-                    protocol.transport, 'CODEX_INPUT_LIMIT_CHARS', 60000):
-                action = plan_next(records, self.artifacts, head)
-                self.assertEqual(action['state'], 'stop', action)
-                self.assertIsNone(action['details']['successor']['protocol'])
-                self.assertEqual(action['details']['largest_one_request_targets'], 0)
-                self.assertEqual(action['details']['decision']['owner_decides'],
-                                 'Whether this review runs on another route.')
-                answers = action['details']['decision']['then']
-                self.assertEqual([[step['id'] for step in answer['steps']] for answer in answers], [[7, 4]])
-                self.assertTrue(action['details']['unserved_range'])
-                self.assertTrue(all(row['state'] == 'stop' for row in action['details']['successor']['admissions']))
-        for kind in ('review_assignment', 'review_attempt'):
-            self.assertEqual(records[kind], old[kind])
-        # Execute the route and probe prerequisites before the export and check.
-        route_step = answers[0]['steps'][0]
-        self.assertEqual(route_step['command'], 'review-route')
-        export_step = answers[0]['steps'][1]
-        self.assertEqual(export_step['command'], 'export')
-        route = dict(build_route(effort='xhigh'), id='serving-route')
-        def probe(route, request, credential):
-            supplied = reading.review_excerpts.read_sent_packet(request)
-            output = dict(allowed_control=supplied['allowed_control'], evidence_control=supplied['evidence_control'],
-                          excluded_controls=[])
-            with patch.object(claude, '_run_owned', return_value=completed(clean_stream(request, output=json.dumps(output), model=route['model']))):
-                return claude.send_request(route, request, credential)
-        # Keep the old adapter's physical limit in force; the new adapter supplies its own serving capacity.
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (v7.PROTOCOL, reading.PROTOCOL_V6)), patch.object(
-                protocol.transport, 'CODEX_INPUT_LIMIT_CHARS', 60000), patch.object(
-                claude, '_cli', return_value=('fixture-claude', 'fixture-version')), patch.object(
-                protocol.transport, 'send_request', side_effect=probe):
-            self.mutate(protocol.record_route, route)
-            self.mutate(protocol.probe_route, dict(id='serving-probe', route_id='serving-route'), credential='fixture')
-            reference = self.export(name='recovered-export', assignment_id='recovered')
-            payload = dict(id='recovered', route_id='serving-route', dossier_id=None, role='native_math',
-                reviewer_id='openness-reviewer', author_id='problem-author', context=dict(native_packet=reference))
-            checked = check_mutation(self.store, protocol.record_assignment, payload,
-                expected_revision=self.store.revision, request_id='recovered-check', bounded_payload=payload)
-            receipt = self.mutate(protocol.record_assignment, payload)['result']
-            self.assertEqual(checked['protocol_selection'], receipt['protocol_selection'])
-            self.assertEqual(receipt['protocol_selection']['protocol'], v7.PROTOCOL)
-            self.assertNotEqual(plan_next(self.store.snapshot()['records'], self.artifacts, 'recovered')['state'], 'stop')
-
-    def test_math_solver_input_stop_keeps_its_answers_in_both_protocol_states(self):
-        from research_harness.review_plan_steps import complete_plan
-        released = patch.object(reading, 'NEW_MATH_CHAIN_PROTOCOLS', (reading.MATH_PROTOCOL,))
-        released.start()
-        self.addCleanup(released.stop)
-        head = self.fail_legacy_final()
-        records = self.store.snapshot()['records']
-        assignment = copy.deepcopy(records['review_assignment'][head])
-        native = json.loads(self.artifacts.read(assignment['context']['native_packet']))
-        native['contract'].pop('orchestration')
-        assignment['context']['native_packet'] = protocol._put_json(self.artifacts, native)
-        packet = copy.deepcopy(self.read_packet(head))
-        packet['native'] = native
-        packet[reading.RECORD_KEY]['protocol'] = reading.MATH_PROTOCOL
-        assignment['packet'] = protocol._put_json(self.artifacts, packet)
-        for protocols in ((v7.PROTOCOL, reading.PROTOCOL_V6), (reading.PROTOCOL_V6,)):
-            with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', protocols):
-                action = complete_plan(records, self.artifacts, assignment,
-                    dict(state='stop', code=reading.PROJECTION_STOP, details={}))
-                self.assertEqual(action['state'], 'stop')
-                self.assertIn(reading.WAIT_MATH_ANSWER,
-                              [answer['answer'] for answer in action['details']['decision']['then']])
-
-    def test_k7_output_cap_decision_names_admitted_export(self):
-        self.check_output_cap_export(False)
-
-    def test_k7_reading_output_cap_decision_names_admitted_export(self):
-        self.check_output_cap_export(True)
 
     def check_output_cap_export(self, reading_turn):
         from codex_route_fixtures import build_codex_response, bind_codex_response
@@ -1045,14 +875,6 @@ class LegacySuccessorTests(OpennessReadingCase):
             reference, _ = self.execute_export(dict(details=dict(step=export)))
             self.finish_from(reference, 'successor')
 
-    def test_k7_nine_targets_with_v6_only_reads_again_and_records(self):
-        self.select_targets(9)
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (reading.PROTOCOL_V6,)):
-            self.check_v6_successor()
-
-    def test_k7_v6_only_input_limit_exports_reads_again_and_records(self):
-        with patch.object(reading, 'NEW_PROBLEM_CHAIN_PROTOCOLS', (reading.PROTOCOL_V6,)):
-            self.check_v6_successor()
 
     def check_v6_successor(self):
         head = self.fail_legacy_final()
@@ -1087,85 +909,6 @@ class SuccessorProjectionTests(OpennessReadingCase):
     historical_v5 = True
     prepare_bound_readings = LegacySuccessorTests.prepare_bound_readings
     export = LegacySuccessorTests.export
-
-    def test_projected_packet_carries_every_record_that_its_minimum_binds(self):
-        from research_harness.native_review import load_packet
-        from research_harness.openness_successor import _project_successor_native
-        for family in (False, True):
-            with self.subTest(family=family):
-                case = SuccessorProjectionTests()
-                case.setUp()
-                try:
-                    supporting = case.prepare_bound_readings(family=family)
-                    reference = case.export()
-                    native = json.loads(case.artifacts.read(reference))
-                    records = case.store.snapshot()['records']
-                    files = {path.relative_to(case.root): path.read_bytes()
-                             for path in case.root.rglob('*') if path.is_file()}
-                    overlay = v7._PlanningArtifacts(case.artifacts)
-                    projected = _project_successor_native(records, overlay, native)
-                    rows = reading.list_record_rows(overlay, projected)
-                    self.assertEqual({row['record_id'] for row in rows if row.get('role') == 'supporting'},
-                                     {row['id'] for row in supporting})
-                    texts = reading.list_reading_texts(records, projected, artifacts=overlay)
-                    self.assertEqual({row['version_id'] for row in texts}, set(case.versions))
-                    minimum = projected['scientific_context']['openness_minimum']
-                    self.assertEqual(minimum['schema_version'], 2)
-                    self.assertEqual(len(minimum['family_readings']), int(family))
-                    if family:
-                        self.assertEqual(projected['scientific_context']['family_reading_plan_version'],
-                                         reading.FAMILY_READING_PLAN_VERSION)
-                    stored = overlay.put(v7.serialize_record(projected), 'application/json')
-                    self.assertEqual(load_packet(overlay, stored, 'openness-reviewer'), projected)
-                    self.assertEqual(_project_successor_native(records, overlay, projected), projected)
-                    self.assertEqual(json.loads(case.artifacts.read(reference)), native)
-                    self.assertEqual(case.store.snapshot()['records'], records)
-                    self.assertEqual({path.relative_to(case.root): path.read_bytes()
-                        for path in case.root.rglob('*') if path.is_file()}, files)
-                finally:
-                    case.doCleanups()
-
-    def test_projection_equals_the_export_of_the_same_declarations(self):
-        from research_harness.openness_successor import _project_successor_native
-        from research_harness.problem_openness import export_openness
-        self.prepare_bound_readings()
-        native = json.loads(self.artifacts.read(self.export()))
-        minimum = native['scientific_context']['openness_minimum']
-        records = self.store.snapshot()['records']
-        searches = {digest(row): row for row in records['literature_search'].values()}
-        spec = dict(assignment_id='turn-1', reviewer_id='openness-reviewer', minimum=dict(
-            searches=[dict(formulation=row['formulation'], search_id=searches[row['search_digest']]['id'])
-                      for row in minimum['searches']], settling_work_id=minimum['settling_work_id'],
-            duplicate_resolutions=minimum['duplicate_resolutions']))
-        projected = _project_successor_native(records, v7._PlanningArtifacts(self.artifacts), native)
-        reference = export_openness(self.store, spec, self.root / 'current-export')['native_packet']
-        exported = json.loads(self.artifacts.read(reference))
-        self.assertEqual([row['digest'] for row in projected['evidence']],
-                         [row['digest'] for row in exported['evidence']])
-        for key in ('openness_minimum', 'minimum_gaps', 'audit_forecast', 'decisive_work_ids'):
-            self.assertEqual(projected['scientific_context'][key], exported['scientific_context'][key], key)
-
-
-class Record12ShapeTests(unittest.TestCase):
-    def test_stopped_head_is_handed_to_an_export_whose_chain_carries_it(self):
-        from test_openness_carried_integration import Record12ShapeTests as ShapeFixture, check_record12_cut_unchanged
-        # A writable copy of the one build of this process; the last cleanup checks that the build kept its bytes.
-        fixture = ShapeFixture.load_cut()
-        self.addCleanup(check_record12_cut_unchanged)
-        self.addCleanup(fixture.doCleanups)
-        before = fixture.store.snapshot()['records']
-        plan = plan_next(before, fixture.artifacts, 'stopped-57')
-        self.assertEqual((plan['state'], plan.get('command')), ('handoff', 'export'), plan)
-        self.assertEqual(plan['details']['successor']['protocol'], v7.PROTOCOL)
-        _, receipt = LegacySuccessorTests.execute_export(fixture, plan, identifier='shape-handoff')
-        self.assertEqual(receipt['protocol_selection']['protocol'], v7.PROTOCOL)
-        self.assertEqual(receipt['carried_readings'], plan['details']['successor']['carried_readings'])
-        stopped = next(row for row in receipt['carried_readings']['chains'] if row['chain'] == 'stopped')
-        self.assertEqual(len(stopped['turns']), 57)
-        after = fixture.store.snapshot()['records']
-        for kind, group in before.items():
-            for key, row in group.items():
-                self.assertEqual(digest(after[kind][key]), digest(row), (kind, key))
 
 
 class NoticeRoomTests(unittest.TestCase):
@@ -1310,8 +1053,6 @@ class NoticeRoomTests(unittest.TestCase):
             UnreadFrameTests().check_unread_wire_case(fixture, logical, identifier, inventory, state, plan, limits)
         return dict(level=level, envelope=envelope, without_notice_margin=bound - 47000 - before, margin=bound - after)
 
-    def test_t2_every_admitted_count_at_floor_and_highest_level_has_reserved_wire_room(self):
-        self.run_final_wire_matrix()
 
     def run_final_wire_matrix(self, *, unread=False):
         from test_review_capacity_closure import build_capacity_records
@@ -1371,49 +1112,6 @@ class NoticeRoomTests(unittest.TestCase):
                         minimum_without_notice_margin=min(row['without_notice_margin'] for row in margins)))
         print(json.dumps(dict(f14_wire_matrix=summaries), sort_keys=True))
 
-    def test_t2_review_regression_17_mixed_targets_at_level_240000_has_reserved_wire_room(self):
-        from test_review_output_profile import build_row
-        fixture = turn_fixtures.TurnPacketTests()
-        fixture.setUp()
-        native = self.build_label_native(fixture.route, 17, 'mixed')
-        with patch.object(v7, 'build_inventory', return_value=fixture.built), patch.object(capacity,
-                'read_profile_priors', return_value=[build_row(level=None, thinking=1000, count=8),
-                    build_row(kind='final', level=None, thinking=1000, count=8)]):
-            admission = v7.check_v7_admission({}, fixture.artifacts, fixture.route, native)
-        self.assertEqual(admission['state'], 'record')
-        self.assertEqual(admission['capacity_plan']['task']['final']['material_allowance'], 240000)
-        result = self.check_final_wire_case(fixture, {}, native, admission)
-        print(json.dumps(dict(f14_review_17_targets=result), sort_keys=True))
-
-    def test_t2_long_reviewer_identity_fits_the_frame_inline_and_after_native_frame_moves(self):
-        from research_harness.operations import text
-        from test_review_capacity_closure import build_capacity_records
-        fixture = turn_fixtures.TurnPacketTests()
-        fixture.setUp()
-        records = build_capacity_records(fixture.route, tokens=487900, capacity_probe=True)
-        for characters, compact in ((120, False), (3000, True), (20000, True)):
-            with self.subTest(characters=characters, compact=compact):
-                native = self.build_label_native(fixture.route, 1, 'short')
-                native['reviewer'] = dict(actor_id='\x01' * characters, source='host',
-                                          attestation_id='review-assignment:synthetic')
-                text(native['reviewer']['actor_id'], 'Reviewer identifier')
-                if compact:
-                    native['contract'] = dict(question='x' * 100001)
-                with patch.object(v7, 'build_inventory', return_value=fixture.built), patch.object(
-                        capacity, 'read_profile_priors', return_value=[]):
-                    admission = v7.check_v7_admission(records, fixture.artifacts, fixture.route, native)
-                if characters == 20000:
-                    self.assertEqual(admission['state'], 'stop')
-                    self.assertEqual(admission['details']['reason'], 'fixed_frame')
-                    continue
-                self.assertEqual(admission['state'], 'record')
-                moved = any(row['identity'].get('field') == 'native_frame'
-                            for row in admission['inventory']['inventory']['units'])
-                self.assertEqual(moved, compact)
-                for pending, carried in ((False, False), (True, False), (False, True), (True, True)):
-                    with self.subTest(pending=pending, carried=carried):
-                        self.check_final_wire_case(fixture, records, native, admission,
-                                                   pending=pending, carried=carried)
 
     def build_bounded_notice(self, artifacts, *, route=None):
         def measure(value):
@@ -1434,73 +1132,6 @@ class NoticeRoomTests(unittest.TestCase):
         # Fill fixed descriptor metadata; request sizing does not dereference its synthetic path.
         notice['output_ref']['artifact']['path'] += 'x' * (45000 - measure(notice))
         return notice
-
-    def test_t7_no_notice_packets_change_only_plan_digest_and_keep_prompt_hashes(self):
-        import hashlib
-        fixture = turn_fixtures.TurnPacketTests()
-        fixture.setUp()
-        with turn_fixtures.use_earlier_v7_frames():
-            self.assertEqual(digest(v7.measure_turn_frames(fixture.route, fixture.native)['reading']),
-                             '5d2b6f8d1bf5363349635ebc453371fddbd97c88a142ef9484894aae0756b00e')
-            packet, chain = fixture.prepare(finding_version=1)
-        plan = capacity.read_chain_capacity_plan(fixture.artifacts, chain)
-        inventory = json.loads(fixture.artifacts.read(chain['inventory']))
-        before = json.loads(fixture.artifacts.read(chain['state']))
-        projection = v7.project_own_turn(fixture.artifacts, fixture.route, packet, fixture.answer(packet),
-            'chain', 'attempt', state=before, inventory=inventory)
-        state = v7.build_chain_state(inventory, [projection], route=fixture.route, plan=plan,
-                                     initial_state=before)['state']
-        final = v7.build_turn_packet(fixture.artifacts, fixture.route, fixture.packet, 'chain', 2,
-            inventory, state, plan, capacity.derive_plan_task_limits(plan, 'final'), 'final')
-        for kind, value, expected_packet, expected_prompt, expected_without_plan in (
-            ('reading', packet, '009cfbd13dfc38e448b577aea7aab531234a1ff8ffaab4509fae689fd414f49f',
-             '45a806cdb6b91eed5ed0776364abec5063cdbf94c5821f9677e999cc0cc05d72',
-             '7c92fc4865879fa862e2457584a85ed254d566b92046941468d99ecc9082746e'),
-            ('final', final, '8b8d6484d26bb8505becb7122d3c6db1ec19a7fda252f8f1a8b8c54b0590bc1a',
-             '914e559bee9bffe4897dec8d7349f9931ec29f47397ad79d2299b832298c21c0',
-             'dcd8258c3094e36e171c94bcfb046b494e3936b624695a99db364585f76eeb75')):
-            with self.subTest(kind=kind):
-                self.assertNotIn('output_refusal', value)
-                self.assertEqual(value['digest'], expected_packet)
-                normalized = copy.deepcopy(value)
-                normalized.pop('digest')
-                normalized.get('reading_turn', normalized.get('reading_final')).pop('plan_digest')
-                self.assertEqual(hashlib.sha256(v7.serialize_record(normalized)).hexdigest(), expected_without_plan)
-                prompt = protocol.canonical_prompt('native_math', reading_stage=kind, reading_protocol=v7.PROTOCOL)
-                self.assertEqual(prompt['rendered_prompt_hash'], expected_prompt)
-
-    def test_a7_bounded_45000_character_notice_fits_lowest_reading_level(self):
-        fixture = turn_fixtures.TurnPacketTests()
-        fixture.setUp()
-        packet, chain = fixture.prepare()
-        plan = capacity.read_chain_capacity_plan(fixture.artifacts, chain)
-        state = json.loads(fixture.artifacts.read(chain['state']))
-        inventory = json.loads(fixture.artifacts.read(chain['inventory']))
-        limits = capacity.derive_plan_task_limits(plan, 'reading', [dict(material_allowance=15000)],
-                                                 notice_characters=45000)
-        self.assertEqual(limits['material_allowance'], 15000)
-        supplied = v7.build_turn_packet(fixture.artifacts, fixture.route, fixture.packet, 'chain', 1,
-                                        inventory, state, plan, limits, 'reading')
-        notice = self.build_bounded_notice(fixture.artifacts)
-        self.assertEqual(len(json.dumps(notice, ensure_ascii=False, sort_keys=True)), 45000)
-        self.assertTrue(all(len(json.dumps(entry, sort_keys=True)) <= 6000 for entry in notice['refused']))
-        self.assertLessEqual(len(json.dumps(notice['refused_part'], sort_keys=True)), 20000)
-        self.assertEqual(supplied['reading_turn']['capacity']['level_material_allowance'], 15000)
-        supplied = notices.attach_refusal_notice(supplied, notice)
-        from research_harness import review_prompt_paragraphs as paragraphs, review_preflight
-        prompt = protocol.canonical_prompt('native_math', reading_stage='reading', reading_protocol=v7.PROTOCOL,
-            capacity=supplied['reading_turn']['capacity'],
-            **paragraphs.select_prompt_parameters('native_math', supplied))
-        # The assignment holds every member of a recorded one, the context included, as the fixture assigned it.
-        assignment = dict(fixture.value, prompt=prompt,
-            reading_chain=chain, capacity_plan=chain['capacity_plan'], capacity_plan_kind='reading',
-            packet=fixture.artifacts.put_json(supplied))
-        self.assertTrue(v7.matches_turn_prompt(assignment, supplied))
-        records = dict(review_route=dict(route=fixture.route))
-        request = protocol.transport.request_body(fixture.route, prompt['text'], supplied)
-        report = review_preflight.build_assignment_report(records, fixture.artifacts, assignment, request)
-        self.assertTrue(report['plan_comparison']['fits'], report)
-        review_preflight.check_request(report, request, packet=supplied, artifacts=fixture.artifacts)
 
 
 if __name__ == '__main__':

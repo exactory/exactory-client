@@ -13,7 +13,7 @@ from . import (acquisition, challenge, cohort_evidence, contribution, developmen
 from .artifacts import ArtifactStore
 from . import fulltext_jobs
 from .import_io import read_import_input
-from .check_mode import check_mutation
+from .check_mode import check_current_state_mutation, check_mutation
 from .drafting import find_draft_obligations
 from .errors import ResearchError, describe_tool_timeout
 from .evaluation import Evaluation
@@ -260,8 +260,18 @@ GATES = ("cohort", "foundation", "preparation", "direction", "readiness", "manus
 RECORD_CHECK_HELP_MSG = "Qualify a copy of a research record offline; print a JSON report and exit 0 when ready is true, 1 otherwise."
 
 
-def add_identity(parser, *, required=True):
-    parser.add_argument("--expected-revision", type=int, required=required,
+CURRENT_STATE_OPERATIONS = {
+    "gate-override": overrides.record_override_current_state,
+    "review-assignment": review_protocol.record_result_assignment_current_state,
+}
+
+
+def add_identity(parser, *, required=True, allow_current_state=False):
+    revision = parser.add_mutually_exclusive_group(required=required) if allow_current_state else parser
+    if allow_current_state:
+        revision.add_argument("--current-state", action="store_true",
+                              help="Own the current snapshot; at most two preparations of one fixed request.")
+    revision.add_argument("--expected-revision", type=int, required=required and not allow_current_state,
                         help="Revision from current status; conflicting new mutations fail.")
     parser.add_argument("--request-id", required=required,
                         help="Stable unique request identity; identical retries return the original receipt.")
@@ -359,12 +369,14 @@ def build_parser():
                           help="Validate against one snapshot, write nothing; acquisitions, reviewer calls, "
                                "reconciliations, a result PDF page count (pdfinfo) and a second commit refuse with "
                                "check_unsupported.")
-        add_identity(item, required=command != "import-response")
+        add_identity(item, required=command != "import-response", allow_current_state=command in CURRENT_STATE_OPERATIONS)
         if command == "gate-auto-pass":
             item.description = ('Record an automatic internal continuation from {"stop_id":"RECORDED_STOP"}. '
                                 'The harness checks the class, ended retries and all remaining gate items. '
                                 'Public writes require the user\'s instruction.')
         if command == "gate-override":
+            item.add_argument("--instruction-sha256", help="SHA-256 of the selected immutable owner instruction.")
+            item.add_argument("--instruction-size", type=int, help="Size in bytes of the selected owner instruction.")
             item.description = ('Record the pinned user instruction. Optional public_action is the exact '
                                 '"METHOD /path" for another public write after an automatic pass.')
         if command == "import-response":
@@ -610,6 +622,10 @@ def _review_status(records, artifacts, *, context_failures=None):
     for attempt in completed:
         by_assignment.setdefault(attempt['assignment_id'], []).append(attempt)
     result = dict(assignments={identifier: {} for identifier in assignments})
+    from .review_result_objections_v1 import describe_result_sessions
+    result_sessions = read('reviews.result_sessions', lambda: describe_result_sessions(records, artifacts))
+    if result_sessions:
+        result['result_sessions'] = result_sessions
     from .review_refusal_replacement import find_output_successor, NOT_SELECTED_MSG
     for identifier, assignment in sorted(assignments.items()):
         entry = result['assignments'][identifier]
@@ -916,9 +932,10 @@ def _build_status_report(store, *, counters=False, context_failures=None, snapsh
         advisories = find_view_advisories(store, snapshot["revision"])
         if "problem" in records.get("workspace", {}):
             advisories += describe_report_advisories(records)
-            from .problem_claims import find_latest
             from .problem_openness import refused_answers_advisory
-            refusal_advisory = refused_answers_advisory(find_latest(records, 'problem_openness') or {})
+            latest_openness = max(records.get('problem_openness', {}).values(),
+                                  key=lambda item: item.get('recorded_revision', 0), default={})
+            refusal_advisory = refused_answers_advisory(latest_openness)
             if refusal_advisory:
                 advisories.append(dict(code='openness_refused_answers', reason=refusal_advisory))
             report = gate_state(records, evaluation, "post")
@@ -1171,6 +1188,26 @@ def normalize_request_payload(root, command, payload, committed=None, *, request
     return normalize_payload_paths(root, command, payload)
 
 
+def _project_current_state_receipt(store, command, payload, envelope):
+    """Keep a committed receipt usable when an advisory projection cannot be read."""
+    if "receipt" not in envelope or command != "review-assignment":
+        return envelope
+    import copy
+    import time
+    wall, cpu = time.monotonic(), time.process_time()
+    try:
+        projected = describe_review_receipt(store, command, payload, copy.deepcopy(envelope["receipt"]))
+        envelope["projection"] = {key: value for key, value in projected.items() if key not in envelope["receipt"]}
+    except Exception as error:
+        envelope["projection_error"] = (error.as_dict() if isinstance(error, ResearchError) else
+                                        dict(code="projection_failed", message="Receipt projection is unavailable.",
+                                             exception_type=type(error).__name__))
+    finally:
+        envelope["operation_context"]["wall_seconds"] += time.monotonic() - wall
+        envelope["operation_context"]["cpu_seconds"] += time.process_time() - cpu
+    return envelope
+
+
 def run(args):
     if args.command == "record-check":
         from .record_check import check_record
@@ -1200,6 +1237,23 @@ def run(args):
             payload = strict_json(raw)
         else:
             payload = strict_json(Path(args.file).read_bytes())
+        if args.command == "gate-override":
+            supplied = (args.instruction_sha256 is not None, args.instruction_size is not None)
+            if getattr(args, "current_state", False):
+                if not all(supplied):
+                    raise ResearchError("invalid_input", "--current-state requires --instruction-sha256 and --instruction-size")
+            elif any(supplied):
+                raise ResearchError("invalid_input", "Instruction version flags require --current-state")
+        if getattr(args, "current_state", False):
+            current_store = Store(find_workspace(root))
+            current_operation = CURRENT_STATE_OPERATIONS[args.command]
+            current_identity = dict(request_id=args.request_id)
+            if args.command == "gate-override":
+                current_identity["instruction_version"] = dict(sha256=args.instruction_sha256, size=args.instruction_size)
+            if checking:
+                return check_current_state_mutation(current_store, current_operation, payload, **current_identity)
+            envelope = current_operation(current_store, payload, **current_identity)
+            return _project_current_state_receipt(current_store, args.command, payload, envelope)
         bounded_payload = (review_protocol.drop_repeated_bundle(payload)
                            if args.command == "review-assignment" else payload)
         within_bounds = True

@@ -302,10 +302,60 @@ def describe_serving_repair_steps(records, artifacts, assignment, route, repair_
     return steps
 
 
+RESULT_RESTART_CAPACITY_EXPLANATIONS = (
+    "The refused request needs {tokens_upper} input tokens. This route's admitted input ceiling is {documented_input_limit}; the model context window is {model_window}. A larger probe cannot make this request fit that admitted ceiling. The listed result-session assignment divides the evidence into bounded turns.",
+    "The refused request needs {tokens_upper} input tokens. This route's documented admitted input ceiling is {documented_input_limit}; the model context window is {model_window}. Follow the listed eligible recovery actions.",
+    'The retained capacity evidence does not establish every value needed for a numeric comparison. See the structured capacity fields and the listed eligible recovery actions.',
+)
+
+
+def describe_restart_capacity_explanation(evidence):
+    """Select approved advice only from established numeric capacity evidence."""
+    values = {key: evidence.get(key) for key in ('tokens_upper', 'documented_input_limit', 'model_window')}
+    if any(type(value) is not int or value < 0 for value in values.values()):
+        return RESULT_RESTART_CAPACITY_EXPLANATIONS[2]
+    index = 0 if values['tokens_upper'] > values['documented_input_limit'] else 1
+    return RESULT_RESTART_CAPACITY_EXPLANATIONS[index].format(**values)
+
+
+def _restart_capacity_fields(records, artifacts, assignment, refusal):
+    from . import review_route_capacity as capacity
+    route = records['review_route'][assignment['route_id']]
+    limits = capacity.describe_route_capacity(route, records=records, artifacts=artifacts)
+    documented = limits['input_limits']['documented']
+    model = next((row for row in capacity.MODEL_LIMITS if row[0] == route['model']), None)
+    return dict(tokens_upper=((refusal.get('details') or {}).get('measure') or {}).get('tokens_upper'),
+                documented_input_limit=documented['value'] if documented is not None else None,
+                model_window=model[1] if model is not None else None)
+
+
 def describe_capacity_steps(records, artifacts, assignment, serving_routes, probe_tokens=None, *, body=None,
                             packet=None, series_body=False, repair_plan=None, public_assignment=None, probe_offer=None):
     """Resume a refused first assignment without inventing a slot or a repair event."""
     answers = []
+    if assignment.get('review_parts') and assignment.get('role') == 'result':
+        from .review_result_legacy_restart_v1 import (plan_legacy_result_restart, preview_legacy_result_restart,
+                                                       CAPACITY_CODES, ACTION, CONDITION)
+        from .errors import ResearchError
+        try:
+            refusal = {}
+            restart_context = plan_legacy_result_restart(records, artifacts, assignment, capacity_evidence=refusal)
+            payload, forecast = preview_legacy_result_restart(records, artifacts, assignment, restart_context)
+        except ResearchError as error:
+            if error.code not in CAPACITY_CODES + ('invalid_review_context', 'review_required_media_unavailable',
+                                                  'review_parts_delivery_invalid'):
+                raise
+        else:
+            stop_id = restart_context['result_session_restart']['stop_id']
+            stop = records['review_stop'][stop_id]
+            steps = []
+            if stop['release'] is None:
+                steps.append(dict(command='review-stop', payload=dict(id='release:' + stop_id, action='release',
+                    stop_id=stop_id, reason='Continue the same reviewer through the admitted result session.')))
+            steps.append(dict(command='review-assignment', payload=payload))
+            capacity_fields = _restart_capacity_fields(records, artifacts, assignment, refusal)
+            answers.append(dict(answer=ACTION, condition=CONDITION, forecast=forecast, steps=steps,
+                capacity=capacity_fields, capacity_explanation=describe_restart_capacity_explanation(capacity_fields)))
     if public_assignment is None:
         public_assignment = assignment
     if repair_plan is None:

@@ -119,17 +119,17 @@ def _validate_parts_composite(records, artifacts, assignment, packet, output):
 
 
 def _list_session_final_turns(records, artifacts, assignment):
-    from .review_session_v4 import list_composite_turns
+    from .review_session_dispatch import list_composite_turns
     return list_composite_turns(records, artifacts, assignment)
 
 
 def _read_session_currency(records, artifacts, assignment):
-    from .review_session_v4 import read_composite_currency
+    from .review_session_dispatch import read_composite_currency
     return read_composite_currency(records, artifacts, assignment)
 
 
 def _validate_session_composite(records, artifacts, assignment, packet, output):
-    from .review_session_v4 import validate_composite_output
+    from .review_session_dispatch import validate_composite_output
     return validate_composite_output(records, artifacts, assignment, packet, output)
 
 
@@ -141,6 +141,8 @@ FINAL_FAMILIES = {
         read_currency=_read_v7_currency, validate_output=_validate_v7_composite),
     'exactory-review-parts-v3': dict(list_turns=_list_parts_final_turns,
         read_currency=_read_parts_currency, validate_output=_validate_parts_composite),
+    'exactory-independent-review-sources-v5': dict(list_turns=_list_session_final_turns,
+        read_currency=_read_session_currency, validate_output=_validate_session_composite),
     'exactory-independent-review-sources-v4': dict(list_turns=_list_session_final_turns,
         read_currency=_read_session_currency, validate_output=_validate_session_composite)}
 
@@ -243,7 +245,16 @@ def _check_page_targets(records, artifacts, composite, family, turns, authentica
                     or seen.intersection(targets)):
                 _refuse_composite(3)
             seen.update(targets)
-        if seen != set(plan['targets']['handles']):
+        expected_handles = plan['targets']['handles']
+        closing = records['review_assignment'][composite['closing']['assignment_id']]
+        if closing.get('prompt', {}).get('parameters', {}).get('source_rules') == 'exactory-independent-review-sources-v5':
+            from .review_session_v5 import read_bound_session, final_targets
+            _, inventory, state = read_bound_session(artifacts, closing)
+            targets = final_targets(inventory, state)
+            if composite['currency'].get('final_targets_digest') != digest(targets):
+                _refuse_composite(3)
+            expected_handles = [row['handle'] for row in targets]
+        if seen != set(expected_handles):
             _refuse_composite(3)
         expected = turns['pages'] + [turns['closing']] + turns['condensing']
         for row, turn in zip([row for row, _, _ in authenticated], expected):
@@ -329,8 +340,13 @@ def prepare_composite(records, artifacts, assignment, attempt, closing_output):
     attempt's output artifact is available through the caller's staged artifacts.
     The family recorder writes this returned pair together with that attempt.
     """
-    pending = records.copy()
-    pending['review_attempt'] = dict(records.get('review_attempt', {}), **{attempt['id']: attempt})
+    attempts = dict(records.get('review_attempt', {}), **{attempt['id']: attempt})
+    if assignment.get('prompt', {}).get('parameters', {}).get('source_rules') == 'exactory-independent-review-sources-v5':
+        from .storage import overlay_kinds
+        pending = overlay_kinds(records, dict(review_attempt=attempts))
+    else:
+        pending = records.copy()
+        pending['review_attempt'] = attempts
     composite, artifact = build_composite(pending, artifacts, assignment)
     if composite['closing']['attempt_id'] != attempt['id'] or composite['closing']['output_digest'] != digest(closing_output):
         _refuse_composite(1, assignment_id=assignment['id'])

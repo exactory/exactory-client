@@ -1,5 +1,7 @@
 """Slate records, their occurrences and carried artifact bodies for parts v3."""
 
+import copy
+
 from . import review_parts_prompts as prompts
 from .errors import ResearchError
 from .evidence import digest
@@ -62,7 +64,11 @@ def list_targets(packet):
 
 
 def compute_series_key(packet):
-    return dict(candidates=packet.get('candidate_set_digest'), bars=digest(packet.get('bars', [])))
+    key = dict(candidates=packet.get('candidate_set_digest'), bars=digest(packet.get('bars', [])))
+    for name in ('problem_contract', 'first_question_contract', 'first_question_scope'):
+        if name in packet:
+            key[name] = copy.deepcopy(packet[name])
+    return key
 
 
 def derive_text_capture_id(body):
