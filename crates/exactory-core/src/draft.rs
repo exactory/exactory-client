@@ -583,7 +583,7 @@ pub async fn deposit_draft(
 ) -> CoreResult<DepositOutcome> {
     if is_legacy_sqlite_workspace(&options.workspace) {
         return Err(CoreError::Validation(
-            "this workspace uses a v1 Python research.sqlite3 store; finish managed deposits with exactory-client 0.93.x"
+            "this workspace uses a v1 Python research.sqlite3 store; finish managed deposits with exactory-client exactory--v0.94.2"
                 .into(),
         ));
     }

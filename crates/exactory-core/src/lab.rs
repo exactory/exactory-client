@@ -246,7 +246,7 @@ pub fn update_study_state(
 ) -> CoreResult<Value> {
     if is_legacy_sqlite_workspace(workspace) {
         return Err(CoreError::Validation(
-            "this workspace uses a v1 Python research.sqlite3 store; finish it with exactory-client 0.93.x"
+            "this workspace uses a v1 Python research.sqlite3 store; finish it with exactory-client exactory--v0.94.2"
                 .into(),
         ));
     }
@@ -322,7 +322,7 @@ pub fn append_decision(
 ) -> CoreResult<Value> {
     if is_legacy_sqlite_workspace(workspace) {
         return Err(CoreError::Validation(
-            "this workspace uses a v1 Python research.sqlite3 store; finish it with exactory-client 0.93.x"
+            "this workspace uses a v1 Python research.sqlite3 store; finish it with exactory-client exactory--v0.94.2"
                 .into(),
         ));
     }
