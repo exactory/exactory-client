@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,9 +13,10 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::error::{CoreError, CoreResult, EXIT_CODE_OK, EXIT_CODE_RESPONSE_ECHO_MISMATCH};
+use crate::config::{resolve_home_dir, resolve_state_dir};
+use crate::error::{CoreError, CoreResult, EXIT_CODE_RESPONSE_ECHO_MISMATCH};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
-use crate::market::{MarketClient, Method};
+use crate::market::{MarketClient, Method, check_public_write_override_guard};
 use crate::validation::{build_api_path, count_utf16_units, parse_strict_json, trim_js_whitespace};
 
 pub const MATH_PREFLIGHT_PROTOCOL: &str = "exactory-math-render-preflight-v1";
@@ -426,17 +427,15 @@ pub fn format_origin(base_url: &str) -> CoreResult<String> {
 }
 
 fn resolve_default_receipt_path(payload_sha256: &str) -> CoreResult<PathBuf> {
-    let state_base = match std::env::var("XDG_STATE_HOME") {
-        Ok(val) if !val.trim().is_empty() => PathBuf::from(val.trim()),
-        _ => {
-            let home = std::env::var("HOME").map_err(|_| {
-                CoreError::Validation(
-                    "HOME and XDG_STATE_HOME are unset; pass --receipt-file explicitly.".into(),
-                )
-            })?;
-            PathBuf::from(home).join(".local").join("state")
-        }
-    };
+    let xdg_state = std::env::var("XDG_STATE_HOME").ok();
+    let home_dir = resolve_home_dir();
+    let state_base =
+        resolve_state_dir(xdg_state.as_deref(), home_dir.as_deref()).map_err(|_| {
+            CoreError::Validation(
+                "HOME and XDG_STATE_HOME are unset or empty; pass --receipt-file explicitly."
+                    .into(),
+            )
+        })?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -444,24 +443,24 @@ fn resolve_default_receipt_path(payload_sha256: &str) -> CoreResult<PathBuf> {
     let seq = RECEIPT_COUNTER.fetch_add(1, Ordering::Relaxed);
     let unique = compute_sha256_hex(format!("{payload_sha256}:{nanos}:{pid}:{seq}").as_bytes());
     let file_name = format!("{}.json", &unique[..32]);
-    Ok(state_base
-        .join("exactory")
-        .join("math-posts")
-        .join(file_name))
+    Ok(state_base.join("math-posts").join(file_name))
 }
 
 fn expand_receipt_path(path_arg: &Path) -> CoreResult<PathBuf> {
     let raw = path_arg.to_string_lossy();
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var("HOME").map_err(|_| {
-            CoreError::Validation("HOME is unset; pass an absolute --receipt-file path.".into())
+        let home = resolve_home_dir().ok_or_else(|| {
+            CoreError::Validation(
+                "HOME is unset or empty; pass an absolute --receipt-file path.".into(),
+            )
         })?;
-        PathBuf::from(home).join(rest)
+        home.join(rest)
     } else if raw == "~" {
-        let home = std::env::var("HOME").map_err(|_| {
-            CoreError::Validation("HOME is unset; pass an absolute --receipt-file path.".into())
-        })?;
-        PathBuf::from(home)
+        resolve_home_dir().ok_or_else(|| {
+            CoreError::Validation(
+                "HOME is unset or empty; pass an absolute --receipt-file path.".into(),
+            )
+        })?
     } else {
         path_arg.to_path_buf()
     };
@@ -477,7 +476,7 @@ fn sync_directory_strict(dir: &Path) -> CoreResult<()> {
     let handle = File::open(dir).map_err(|e| CoreError::format_io(dir, e))?;
     match handle.sync_all() {
         Ok(()) => Ok(()),
-        // Some virtual filesystems on Linux disallow fsync on the root mountpoint itself.
+        // Some virtual root filesystems return EINVAL for fsync on directory descriptors.
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
         Err(err) => Err(CoreError::format_io(dir, err)),
     }
@@ -493,22 +492,29 @@ fn ensure_private_dir_chain(target: &Path) -> CoreResult<()> {
             _ => break,
         }
     }
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
     for dir in missing.into_iter().rev() {
-        fs::create_dir(&dir).map_err(|e| CoreError::format_io(&dir, e))?;
-        #[cfg(unix)]
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| CoreError::format_io(&dir, e))?;
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(CoreError::format_io(&dir, err)),
+        }
     }
-    for ancestor in target.ancestors() {
+    let target_meta = fs::symlink_metadata(target).map_err(|e| CoreError::format_io(target, e))?;
+    if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "refusing symlink or non-directory receipt directory: {}",
+            target.display()
+        )));
+    }
+    let canonical_target = fs::canonicalize(target).map_err(|e| CoreError::format_io(target, e))?;
+    for ancestor in canonical_target.ancestors() {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
-        let meta = fs::symlink_metadata(ancestor).map_err(|e| CoreError::format_io(ancestor, e))?;
-        if meta.is_dir() && ancestor == target {
-            sync_directory_strict(ancestor)?;
-        } else if meta.is_dir() {
-            let _ = File::open(ancestor).and_then(|f| f.sync_all());
-        }
+        sync_directory_strict(ancestor)?;
     }
     Ok(())
 }
@@ -516,7 +522,12 @@ fn ensure_private_dir_chain(target: &Path) -> CoreResult<()> {
 pub fn write_math_receipt(path: &Path, receipt: &Value) -> CoreResult<()> {
     let mut encoded = format_canonical_json(receipt)?;
     encoded.push('\n');
-    write_atomic_bytes(path, encoded.as_bytes(), true)
+    write_atomic_bytes(path, encoded.as_bytes(), true)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_directory_strict(parent)
 }
 
 pub fn prepare_math_receipt(
@@ -1152,51 +1163,50 @@ impl HtmlTree {
         Ok(true)
     }
 
-    fn has_presentation(&self, id: usize) -> CoreResult<bool> {
+    fn has_presentation(&self, root_id: usize) -> CoreResult<bool> {
         static DIM_RE: OnceLock<Regex> = OnceLock::new();
-        if !self.is_visible(id)? {
-            return Ok(false);
-        }
-        let node = &self.nodes[id];
-        if node.tag == "path" && node.attrs.get("d").is_some_and(|d| !d.trim().is_empty()) {
-            return Ok(true);
-        }
-        if matches!(
-            node.tag.as_str(),
-            "line" | "rect" | "circle" | "ellipse" | "polygon" | "polyline"
-        ) && ["x2", "width", "r", "rx", "points"]
-            .iter()
-            .any(|attr| node.attrs.get(*attr).is_some_and(|v| !v.is_empty()))
-        {
-            return Ok(true);
-        }
-        if ["mspace", "rule", "hline"]
-            .iter()
-            .any(|c| self.has_class(id, c))
-        {
-            let dim_re = get_or_compile_regex(
-                &DIM_RE,
-                r"(?:width|margin-right|border-(?:right|top|bottom)-width)\s*:\s*([+-]?(?:[0-9]*\.)?[0-9]+)(?:em|ex|px|pt)",
-                false,
-            )?;
-            let style = node.attrs.get("style").map_or("", String::as_str);
-            for caps in dim_re.captures_iter(style) {
-                if caps[1].parse::<f64>().is_ok_and(|v| v != 0.0) {
-                    return Ok(true);
+        let dim_re = get_or_compile_regex(
+            &DIM_RE,
+            r"(?:width|margin-right|border-(?:right|top|bottom)-width)\s*:\s*([+-]?(?:[0-9]*\.)?[0-9]+)(?:em|ex|px|pt)",
+            false,
+        )?;
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            if !self.is_visible(id)? {
+                continue;
+            }
+            let node = &self.nodes[id];
+            if node.tag == "path" && node.attrs.get("d").is_some_and(|d| !d.trim().is_empty()) {
+                return Ok(true);
+            }
+            if matches!(
+                node.tag.as_str(),
+                "line" | "rect" | "circle" | "ellipse" | "polygon" | "polyline"
+            ) && ["x2", "width", "r", "rx", "points"]
+                .iter()
+                .any(|attr| node.attrs.get(*attr).is_some_and(|v| !v.is_empty()))
+            {
+                return Ok(true);
+            }
+            if ["mspace", "rule", "hline"]
+                .iter()
+                .any(|c| self.has_class(id, c))
+            {
+                let style = node.attrs.get("style").map_or("", String::as_str);
+                for caps in dim_re.captures_iter(style) {
+                    if caps[1].parse::<f64>().is_ok_and(|v| v != 0.0) {
+                        return Ok(true);
+                    }
                 }
             }
-        }
-        for child in &node.children {
-            match child {
-                HtmlChild::Text(t) => {
-                    if t.chars().any(is_visible_glyph) {
-                        return Ok(true);
+            for child in node.children.iter().rev() {
+                match child {
+                    HtmlChild::Text(t) => {
+                        if t.chars().any(is_visible_glyph) {
+                            return Ok(true);
+                        }
                     }
-                }
-                HtmlChild::Element(cid) => {
-                    if self.has_presentation(*cid)? {
-                        return Ok(true);
-                    }
+                    HtmlChild::Element(cid) => stack.push(*cid),
                 }
             }
         }
@@ -1205,38 +1215,38 @@ impl HtmlTree {
 
     fn collect_text(
         &self,
-        id: usize,
+        root_id: usize,
         field_owner: Option<usize>,
         include_invisible_self: bool,
     ) -> CoreResult<String> {
         let mut out = String::new();
-        self.append_text(id, field_owner, include_invisible_self, &mut out)?;
-        Ok(out)
-    }
-
-    fn append_text(
-        &self,
-        id: usize,
-        field_owner: Option<usize>,
-        is_root: bool,
-        out: &mut String,
-    ) -> CoreResult<()> {
-        if let Some(owner) = field_owner
-            && self.has_attr(id, "data-math-field")
-            && id != owner
-        {
-            return Ok(());
-        }
-        if !is_root && !self.is_visible(id)? {
-            return Ok(());
-        }
-        for child in &self.nodes[id].children {
-            match child {
-                HtmlChild::Text(t) => out.push_str(t),
-                HtmlChild::Element(cid) => self.append_text(*cid, field_owner, false, out)?,
+        let mut stack: Vec<(Option<usize>, Option<&str>, bool)> =
+            vec![(Some(root_id), None, include_invisible_self)];
+        while let Some((node_opt, text_opt, is_root)) = stack.pop() {
+            if let Some(t) = text_opt {
+                out.push_str(t);
+                continue;
+            }
+            let Some(id) = node_opt else {
+                continue;
+            };
+            if let Some(owner) = field_owner
+                && self.has_attr(id, "data-math-field")
+                && id != owner
+            {
+                continue;
+            }
+            if !is_root && !self.is_visible(id)? {
+                continue;
+            }
+            for child in self.nodes[id].children.iter().rev() {
+                match child {
+                    HtmlChild::Text(t) => stack.push((None, Some(t.as_str()), false)),
+                    HtmlChild::Element(cid) => stack.push((Some(*cid), None, false)),
+                }
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -1298,7 +1308,8 @@ fn parse_html_attrs(html: &str, start: usize) -> (BTreeMap<String, String>, bool
                 decoded
             } else {
                 let val_start = i;
-                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/')
+                {
                     i += 1;
                 }
                 decode_html_entities(&html[val_start..i])
@@ -1348,16 +1359,11 @@ fn decode_html_entities(raw: &str) -> String {
     let mut i = 0usize;
     while i < len {
         if bytes[i] == b'&'
-            && let Some(semi_rel) = bytes[i + 1..(i + 32).min(len)]
-                .iter()
-                .position(|b| *b == b';')
+            && let Some((decoded, next_i)) = parse_html_entity_at(raw, bytes, i)
         {
-            let entity = &raw[i + 1..i + 1 + semi_rel];
-            if let Some(decoded) = resolve_html_entity(entity) {
-                out.push_str(&decoded);
-                i += 1 + semi_rel + 1;
-                continue;
-            }
+            out.push_str(&decoded);
+            i = next_i;
+            continue;
         }
         if let Some(ch) = raw[i..].chars().next() {
             out.push(ch);
@@ -1369,30 +1375,92 @@ fn decode_html_entities(raw: &str) -> String {
     out
 }
 
-fn resolve_html_entity(entity: &str) -> Option<String> {
-    if let Some(num_str) = entity.strip_prefix('#') {
-        let code = if let Some(hex_str) = num_str
-            .strip_prefix('x')
-            .or_else(|| num_str.strip_prefix('X'))
-        {
-            u32::from_str_radix(hex_str, 16).ok()?
-        } else {
-            num_str.parse::<u32>().ok()?
-        };
-        let ch = if code == 0 {
+fn parse_html_entity_at(raw: &str, bytes: &[u8], amp: usize) -> Option<(String, usize)> {
+    let len = bytes.len();
+    if bytes.get(amp + 1) == Some(&b'#') {
+        let mut cursor = amp + 2;
+        let is_hex = matches!(bytes.get(cursor), Some(b'x' | b'X'));
+        if is_hex {
+            cursor += 1;
+        }
+        let digit_start = cursor;
+        let mut code: u32 = 0;
+        let radix: u32 = if is_hex { 16 } else { 10 };
+        while cursor < len {
+            let Some(d) = (bytes[cursor] as char).to_digit(radix) else {
+                break;
+            };
+            code = code.saturating_mul(radix).saturating_add(d);
+            cursor += 1;
+        }
+        if cursor == digit_start {
+            return None;
+        }
+        if bytes.get(cursor) == Some(&b';') {
+            cursor += 1;
+        }
+        let ch = if code == 0 || code > 0x10_FFFF {
             '\u{FFFD}'
         } else {
             char::from_u32(code).unwrap_or('\u{FFFD}')
         };
-        return Some(ch.to_string());
+        return Some((ch.to_string(), cursor));
     }
+    let mut cursor = amp + 1;
+    let max_end = (amp + 48).min(len);
+    while cursor < max_end && bytes[cursor].is_ascii_alphanumeric() {
+        cursor += 1;
+    }
+    if cursor > amp + 1 && bytes.get(cursor) == Some(&b';') {
+        let entity = &raw[amp + 1..cursor];
+        if let Some(mapped) = resolve_named_html_entity(entity) {
+            return Some((mapped.to_string(), cursor + 1));
+        }
+    }
+    None
+}
+
+fn resolve_named_html_entity(entity: &str) -> Option<&'static str> {
     let mapped = match entity {
         "amp" | "AMP" => "&",
         "lt" | "LT" => "<",
         "gt" | "GT" => ">",
         "quot" | "QUOT" => "\"",
         "apos" => "'",
+        "colon" => ":",
+        "semi" => ";",
+        "Tab" | "tab" => "\t",
+        "NewLine" | "newline" => "\n",
+        "excl" => "!",
+        "num" => "#",
+        "dollar" => "$",
+        "percnt" => "%",
+        "lpar" => "(",
+        "rpar" => ")",
+        "ast" => "*",
+        "plus" => "+",
+        "comma" => ",",
+        "period" => ".",
+        "sol" => "/",
+        "bsol" => "\\",
+        "equals" => "=",
+        "quest" => "?",
+        "commat" => "@",
+        "lbrack" => "[",
+        "rbrack" => "]",
+        "Hat" => "^",
+        "lowbar" => "_",
+        "grave" => "`",
+        "lbrace" | "lcub" => "{",
+        "verbar" | "vert" => "|",
+        "rbrace" | "rcub" => "}",
+        "tilde" => "~",
         "nbsp" => "\u{00a0}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
+        "zwnj" => "\u{200c}",
+        "zwj" => "\u{200d}",
         "minus" => "\u{2212}",
         "times" => "\u{00d7}",
         "cdot" => "\u{00b7}",
@@ -1400,7 +1468,62 @@ fn resolve_html_entity(entity: &str) -> Option<String> {
         "le" | "leq" => "\u{2264}",
         "ge" | "geq" => "\u{2265}",
         "ne" => "\u{2260}",
+        "equiv" => "\u{2261}",
+        "approx" => "\u{2248}",
+        "sim" => "\u{223c}",
+        "cong" => "\u{2245}",
+        "prop" => "\u{221d}",
         "infin" => "\u{221e}",
+        "larr" => "\u{2190}",
+        "rarr" => "\u{2192}",
+        "harr" => "\u{2194}",
+        "forall" => "\u{2200}",
+        "exist" => "\u{2203}",
+        "empty" => "\u{2205}",
+        "nabla" => "\u{2207}",
+        "isin" => "\u{2208}",
+        "notin" => "\u{2209}",
+        "prod" => "\u{220f}",
+        "sum" => "\u{2211}",
+        "part" => "\u{2202}",
+        "int" => "\u{222b}",
+        "and" => "\u{2227}",
+        "or" => "\u{2228}",
+        "cap" => "\u{2229}",
+        "cup" => "\u{222a}",
+        "sub" => "\u{2282}",
+        "sup" => "\u{2283}",
+        "sube" => "\u{2286}",
+        "supe" => "\u{2287}",
+        "perp" => "\u{22a5}",
+        "not" => "\u{00ac}",
+        "deg" => "\u{00b0}",
+        "prime" => "\u{2032}",
+        "Prime" => "\u{2033}",
+        "alpha" => "\u{03b1}",
+        "beta" => "\u{03b2}",
+        "gamma" => "\u{03b3}",
+        "delta" => "\u{03b4}",
+        "epsilon" => "\u{03b5}",
+        "lambda" => "\u{03bb}",
+        "mu" => "\u{03bc}",
+        "pi" => "\u{03c0}",
+        "sigma" => "\u{03c3}",
+        "omega" => "\u{03c9}",
+        "Gamma" => "\u{0393}",
+        "Delta" => "\u{0394}",
+        "Lambda" => "\u{039b}",
+        "Pi" => "\u{03a0}",
+        "Sigma" => "\u{03a3}",
+        "Omega" => "\u{03a9}",
+        "eacute" => "\u{00e9}",
+        "egrave" => "\u{00e8}",
+        "aacute" => "\u{00e1}",
+        "oacute" => "\u{00f3}",
+        "uacute" => "\u{00fa}",
+        "ouml" => "\u{00f6}",
+        "uuml" => "\u{00fc}",
+        "auml" => "\u{00e4}",
         "ndash" => "\u{2013}",
         "mdash" => "\u{2014}",
         "lsquo" => "\u{2018}",
@@ -1410,20 +1533,33 @@ fn resolve_html_entity(entity: &str) -> Option<String> {
         "hellip" => "\u{2026}",
         _ => return None,
     };
-    Some(mapped.to_string())
+    Some(mapped)
 }
 
 fn is_unicode_format_char(ch: char) -> bool {
     matches!(
         ch as u32,
         0x00AD
+            | 0x0600..=0x0605
             | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
             | 0x180E
             | 0x200B..=0x200F
             | 0x202A..=0x202E
-            | 0x2060..=0x206F
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
             | 0xFEFF
             | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
     )
 }
 
@@ -1611,8 +1747,12 @@ pub fn check_math_page(
         .attr(identity, "data-math-renderer")
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or(Value::Null);
-    let receipt_renderer = receipt.get("renderer").unwrap_or(&Value::Null);
-    if format_canonical_json(&page_renderer)? != format_canonical_json(receipt_renderer)? {
+    let receipt_renderer = receipt.get("renderer");
+    if !receipt_renderer.is_some_and(Value::is_object)
+        || !page_renderer.is_object()
+        || format_canonical_json(&page_renderer)?
+            != format_canonical_json(receipt_renderer.unwrap_or(&Value::Null))?
+    {
         errors.push(
             "The public page renderer metadata is absent or incompatible with preflight.".into(),
         );
@@ -1668,9 +1808,16 @@ pub fn check_math_page(
         }
     }
 
-    if let Some(fields_map) = receipt
+    let Some(fields_map) = receipt
         .pointer("/preflight/fields")
         .and_then(Value::as_object)
+    else {
+        errors.push("The receipt preflight fields manifest is absent or invalid.".into());
+        return Ok(MathPageCheck {
+            errors,
+            css_warnings,
+        });
+    };
     {
         for (field, entry) in fields_map {
             if entry.get("present") != Some(&Value::Bool(true)) {
@@ -1840,13 +1987,9 @@ pub async fn verify_math_receipt(
         let detail_resp = client
             .send_request(Method::GET, &api_path, &[], None, true)
             .await?;
-        let Some(detail_obj) = detail_resp.body.as_object() else {
+        if detail_resp.status != 200 || !detail_resp.body.is_object() {
             errors.push("The API detail is not an HTTP 200 JSON object.".into());
-            return Ok(());
-        };
-        if detail_resp.status != 200 {
-            errors.push("The API detail is not an HTTP 200 JSON object.".into());
-        } else {
+        } else if let Some(detail_obj) = detail_resp.body.as_object() {
             let declared_changes = receipt
                 .pointer("/preflight/math_fields")
                 .and_then(Value::as_array)
@@ -2063,10 +2206,13 @@ pub async fn post_math_problem_with_receipt(
         ))
     })?;
 
+    // Run the public-write override guard before reserving an outcome_unknown receipt on disk.
+    check_public_write_override_guard(client.cwd(), Some("post"), "POST /api/v1/math-problems")?;
+
     let (path, mut receipt) =
         prepare_math_receipt(receipt_file, &origin, payload, &preflight_resp.body)?;
     let advice = format_uncertain_advice(&path);
-    let create_resp = client
+    let create_resp = match client
         .send_request(
             Method::POST,
             "/api/v1/math-problems",
@@ -2075,7 +2221,23 @@ pub async fn post_math_problem_with_receipt(
             true,
         )
         .await
-        .map_err(|err| CoreError::Validation(format!("{err}. {advice}")))?;
+    {
+        Ok(resp) => resp,
+        Err(
+            err @ (CoreError::GateDenied(_)
+            | CoreError::AuthMissing(_)
+            | CoreError::Usage(_)
+            | CoreError::Validation(_)
+            | CoreError::Json(_)
+            | CoreError::RefusedRedirect(_)),
+        ) => return Err(err),
+        Err(err @ CoreError::Http { status, .. })
+            if (400..500).contains(&status) && !matches!(status, 408 | 409 | 425 | 429) =>
+        {
+            return Err(err);
+        }
+        Err(err) => return Err(CoreError::Validation(format!("{err}. {advice}"))),
+    };
     let answer = create_resp.body;
     let public_id = extract_created_public_id(&answer);
 
@@ -2163,27 +2325,33 @@ pub async fn post_math_problem_with_receipt(
         });
     };
 
-    let outcome = verify_math_receipt(client, &path, &mut receipt).await?;
-    let error_message = if outcome.errors.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{}\n{}",
-            outcome.errors.join("\n"),
-            format_retry_advice(&pid, &path, false)
-        ))
-    };
-    Ok(MathPostOutcome {
-        creation_response: answer,
-        receipt_path: path,
-        exit_code: if error_message.is_some() {
-            1
-        } else {
-            EXIT_CODE_OK
-        },
-        css_warnings: outcome.css_warnings,
-        error_message,
-    })
+    match verify_math_receipt(client, &path, &mut receipt).await {
+        Ok(outcome) => {
+            let error_message = if outcome.errors.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{}\n{}",
+                    outcome.errors.join("\n"),
+                    format_retry_advice(&pid, &path, false)
+                ))
+            };
+            Ok(MathPostOutcome {
+                creation_response: answer,
+                receipt_path: path,
+                exit_code: i32::from(error_message.is_some()),
+                css_warnings: outcome.css_warnings,
+                error_message,
+            })
+        }
+        Err(err) => Ok(MathPostOutcome {
+            creation_response: answer,
+            receipt_path: path,
+            exit_code: 1,
+            css_warnings: Vec::new(),
+            error_message: Some(err.to_string()),
+        }),
+    }
 }
 
 #[cfg(test)]

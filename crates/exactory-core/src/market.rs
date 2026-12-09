@@ -21,6 +21,7 @@ use crate::secret::SecretString;
 use crate::validation::{build_api_path, encode_uri_component};
 
 const MARKET_TIMEOUT_SECS: u64 = 30;
+const MAX_PUBLIC_MATH_PAGE_BYTES: usize = 16 * 1024 * 1024;
 const AUTH_MISSING_ERR_MSG: &str = "EXACTORY_API_KEY is not set and no credentials file was found. Run `exactory login --email <your email>` or set EXACTORY_API_KEY.";
 
 #[derive(Debug, Clone)]
@@ -177,6 +178,11 @@ impl MarketClient {
         })
     }
 
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
     pub async fn post_math_preflight(&self, payload: &Value) -> CoreResult<MarketResponse> {
         self.send_request(
             Method::POST,
@@ -203,11 +209,21 @@ impl MarketClient {
         let response =
             send_same_origin_request(&self.client, Method::GET, &url, headers, None).await?;
         let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| CoreError::Network(format!("failed to read public math page: {e}")))?;
-        let html = String::from_utf8(bytes.to_vec()).map_err(|e| {
+            .map_err(|e| CoreError::Network(format!("failed to read public math page: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_PUBLIC_MATH_PAGE_BYTES {
+                return Err(CoreError::Validation(format!(
+                    "public math page exceeded maximum size of {MAX_PUBLIC_MATH_PAGE_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let html = String::from_utf8(bytes).map_err(|e| {
             CoreError::Validation(format!("public math page is invalid UTF-8: {e}"))
         })?;
         Ok((status, html))

@@ -2,10 +2,11 @@ use std::error::Error;
 use std::fs;
 
 use exactory_core::config::ApiBaseUrl;
+use exactory_core::error::CoreError;
 use exactory_core::market::MarketClient;
 use exactory_core::math_preflight::{
     MATH_CSS_UNVERIFIED_OFFLINE, MATH_CSS_VERIFIED_OFFLINE, MATH_PREFLIGHT_PROTOCOL,
-    MATH_RECEIPT_PROTOCOL, MATH_VERIFICATION_SCOPE, build_expected_math_renderer,
+    MATH_RECEIPT_PROTOCOL, MATH_VERIFICATION_SCOPE, build_expected_math_renderer, check_math_page,
     compute_math_payload_digest, format_origin, load_math_receipt_for_verify,
     post_math_problem_with_receipt, verify_math_receipt, write_math_receipt,
 };
@@ -250,13 +251,14 @@ async fn refuses_existing_receipt_path_and_allows_preflight_under_override_marke
     fs::create_dir_all(&auto_dir)?;
     fs::write(auto_dir.join("marker.json"), r#"{"gate":"post"}"#)?;
 
+    let new_receipt_path = dir.path().join("blocked-by-guard.json");
     let receipt_path = dir.path().join("existing.json");
     fs::write(&receipt_path, "{}")?;
 
     Mock::given(method("POST"))
         .and(path("/api/v1/math-problems/preflight"))
         .respond_with(ResponseTemplate::new(200).set_body_json(sample_preflight(true)))
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -275,7 +277,17 @@ async fn refuses_existing_receipt_path_and_allows_preflight_under_override_marke
     let pre = client.post_math_preflight(&sample_payload()).await?;
     assert_eq!(pre.status, 200);
 
-    // Reusing an existing receipt path is refused before POST /api/v1/math-problems is called.
+    // Override guard denies posting before creating any submission receipt on disk.
+    let guard_err =
+        post_math_problem_with_receipt(&client, &sample_payload(), Some(&new_receipt_path))
+            .await
+            .err()
+            .ok_or("expected GateDenied under automatic-pass marker")?;
+    assert!(matches!(guard_err, CoreError::GateDenied(_)));
+    assert!(!new_receipt_path.exists());
+
+    // After removing the marker, reusing an existing receipt path is refused before POST /api/v1/math-problems.
+    fs::remove_file(auto_dir.join("marker.json"))?;
     let err = post_math_problem_with_receipt(&client, &sample_payload(), Some(&receipt_path))
         .await
         .err()
@@ -285,5 +297,37 @@ async fn refuses_existing_receipt_path_and_allows_preflight_under_override_marke
             .contains("Cannot prepare submission receipt")
     );
     assert!(err.to_string().contains("No creation request was sent."));
+    Ok(())
+}
+
+#[test]
+fn detects_html5_entity_obfuscated_inline_hiding_and_deep_nesting() -> Result<(), Box<dyn Error>> {
+    let receipt = json!({
+        "protocol": MATH_RECEIPT_PROTOCOL,
+        "renderer": build_expected_math_renderer(),
+        "payload": sample_payload(),
+        "preflight": sample_preflight(true),
+    });
+    for style in [
+        "display&colon;none",
+        "display&#58none",
+        "display&#000000000000000000058;none",
+        "display&#x3Anone",
+    ] {
+        let html = sample_html("prob-ent", "", style);
+        let check = check_math_page(&html, "prob-ent", &receipt)?;
+        assert!(
+            !check.errors.is_empty(),
+            "expected hidden inline style '{style}' to fail check_math_page"
+        );
+    }
+
+    let open = "<span>".repeat(5_000);
+    let close = "</span>".repeat(5_000);
+    let deep_html = format!(
+        r#"<!doctype html><html><body>{open}<article data-math-problem-id="prob-deep"></article>{close}</body></html>"#
+    );
+    let deep_check = check_math_page(&deep_html, "prob-deep", &receipt)?;
+    assert!(!deep_check.errors.is_empty());
     Ok(())
 }
