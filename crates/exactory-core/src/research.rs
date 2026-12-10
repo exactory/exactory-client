@@ -271,7 +271,8 @@ pub fn record_literature_search(
         };
         if !DISPOSITIONS.contains(&dstr) {
             return Err(CoreError::Validation(format!(
-                "invalid disposition '{dstr}' for work '{wid}'"
+                "invalid disposition '{dstr}' for work '{wid}' (expected one of: {})",
+                DISPOSITIONS.join(", ")
             )));
         }
     }

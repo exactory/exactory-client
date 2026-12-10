@@ -66,6 +66,7 @@ const CLAIM_STANDINGS: &[&str] = &[
 ];
 const FORM_DISPOSITIONS: &[&str] = &["open", "superseded", "taken_up_as_candidate", "set_aside"];
 const ADMISSIBLE_EVIDENCE_KINDS: &[&str] = &["reading", "computation", "result"];
+const ADMISSIBLE_EVIDENCE_SCHEMAS_HINT: &str = "reading: {\"kind\": \"reading\", \"reading_id\"|\"id\": \"...\", optional \"version_id\": \"...\"}; computation: {\"kind\": \"computation\", \"computation_id\"|\"run_id\"|\"id\"|\"digest\": \"...\" or \"artifact\": {\"sha256\", \"path\", \"size\", \"media_type\"}}; result: {\"kind\": \"result\", \"result_id\"|\"acceptance_id\"|\"id\"|\"digest\": \"...\" or \"artifact\": {\"sha256\", \"path\", \"size\", \"media_type\"}}; record: {\"kind\": \"record\", \"record_kind\": \"reading\"|\"computation\"|\"result\", \"id\": \"...\", optional \"digest\": \"<sha256>\"}";
 const READING_ID_FIELDS: &[&str] = &["reading_id", "id"];
 const COMPUTATION_ID_FIELDS: &[&str] = &["computation_id", "run_id", "id", "digest"];
 const RESULT_ID_FIELDS: &[&str] = &["result_id", "acceptance_id", "id", "digest"];
@@ -246,13 +247,17 @@ fn validate_admissible_evidence_entry(
         false
     };
     if !has_any_non_empty_str_field(obj, required_any) && !has_valid_artifact {
-        let artifact_hint = if matches!(kind, "computation" | "result") {
-            ", or a valid 4-field 'artifact' object"
-        } else {
-            ""
+        let shape_hint = match kind {
+            "reading" => {
+                ", optional version_id (for example {\"kind\": \"reading\", \"version_id\": \"...\", \"reading_id\": \"...\"})"
+            }
+            "computation" | "result" => {
+                ", or a valid 4-field 'artifact' object {\"sha256\", \"path\", \"size\", \"media_type\"}"
+            }
+            _ => "",
         };
         return Err(CoreError::Validation(format!(
-            "evidence.shape: evidence[{idx}] with kind '{kind}' requires one of: {}{artifact_hint}",
+            "evidence.shape: evidence[{idx}] with kind '{kind}' requires one of: {}{shape_hint}",
             required_any.join(", ")
         )));
     }
@@ -315,11 +320,11 @@ fn explain_inadmissible_evidence_entry(entry: &Value, idx: usize) -> Option<Stri
                 .map(|e| e.to_string())
         }
         Some(other) => Some(format!(
-            "kind '{other}' is not admissible (expected reading, computation, result, or record with matching record_kind)"
+            "kind '{other}' is not admissible (expected one of: {ADMISSIBLE_EVIDENCE_SCHEMAS_HINT})"
         )),
-        None => Some(
-            "missing string field 'kind' (expected reading, computation, result, or record)".into(),
-        ),
+        None => Some(format!(
+            "missing string field 'kind' (expected one of: {ADMISSIBLE_EVIDENCE_SCHEMAS_HINT})"
+        )),
     }
 }
 
@@ -412,7 +417,9 @@ fn parse_forming_artifact_ref(obj: &Map<String, Value>, label: &str) -> CoreResu
         .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            CoreError::Validation(format!("evidence.shape: {label} missing sha256/digest/id"))
+            CoreError::Validation(format!(
+                "evidence.shape: {label} missing sha256/digest/id (expected a 4-field artifact reference {{sha256, path, size, media_type}}, {{\"kind\": \"source\", \"link\": ...}}, or {{\"kind\": \"record\", \"record_kind\", \"id\", \"digest\"}})"
+            ))
         })?;
     validate_sha256_hex(sha256)?;
     let path = require_str(obj, "path")?;
@@ -1189,7 +1196,8 @@ pub fn record_problem_candidate(
     let src_kind = require_str(source, "kind")?;
     if RETIRED_KINDS.contains(&src_kind) || !CANDIDATE_SOURCE_KINDS.contains(&src_kind) {
         return Err(CoreError::Validation(format!(
-            "invalid or retired candidate source.kind '{src_kind}'"
+            "invalid or retired candidate source.kind '{src_kind}' (expected one of: {})",
+            CANDIDATE_SOURCE_KINDS.join(", ")
         )));
     }
     if let Some(ev) = source.get("evidence").and_then(Value::as_array) {
@@ -3045,20 +3053,41 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
         obligations.push(json!({"code": "problem_statement_missing"}));
     }
 
-    let attempts: Vec<Value> = snap
-        .list_kind("problem_attempt")
-        .into_values()
+    let all_attempts = snap.list_kind("problem_attempt");
+    let attempts: Vec<&Value> = all_attempts
+        .values()
         .filter(|a| a.get("statement_id").and_then(Value::as_str) == Some(stmt_id))
         .collect();
     let mut attempt_ok = true;
     if attempts.is_empty() {
-        obligations.push(json!({"code": "problem_attempt_missing"}));
+        let mut entry = build_statement_obligation("problem_attempt_missing", has_stmt, stmt_id);
+        if has_stmt && !stmt_id.is_empty() {
+            let prior_statement_ids: Vec<String> = all_attempts
+                .values()
+                .filter_map(|a| a.get("statement_id").and_then(Value::as_str))
+                .filter(|sid| !sid.is_empty() && *sid != stmt_id)
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !prior_statement_ids.is_empty() {
+                entry.insert(
+                    "prior_attempt_statement_ids".into(),
+                    json!(prior_statement_ids),
+                );
+            }
+        }
+        obligations.push(Value::Object(entry));
         attempt_ok = false;
     } else if attempts
         .iter()
         .any(|a| a["outcomes"].get("resolved").and_then(Value::as_bool) == Some(true))
     {
-        obligations.push(json!({"code": "problem_attempt_resolved"}));
+        obligations.push(Value::Object(build_statement_obligation(
+            "problem_attempt_resolved",
+            has_stmt,
+            stmt_id,
+        )));
         attempt_ok = false;
     }
 
@@ -3071,7 +3100,11 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
         .values()
         .any(|v| v.get("statement_id").and_then(Value::as_str) == Some(stmt_id));
     if !has_val {
-        obligations.push(json!({"code": "problem_value_missing"}));
+        obligations.push(Value::Object(build_statement_obligation(
+            "problem_value_missing",
+            has_stmt,
+            stmt_id,
+        )));
     }
 
     let assess = snap
@@ -3079,7 +3112,11 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
         .into_values()
         .rfind(|a| a.get("statement_id").and_then(Value::as_str) == Some(stmt_id));
     match assess {
-        None => obligations.push(json!({"code": "problem_assessment_missing"})),
+        None => obligations.push(Value::Object(build_statement_obligation(
+            "problem_assessment_missing",
+            has_stmt,
+            stmt_id,
+        ))),
         Some(a) => {
             if a.get("shortfalls")
                 .and_then(Value::as_array)
@@ -3281,6 +3318,10 @@ fn prepare_problem_post_external(
         if expected_ed.is_none() {
             rec.insert("export_digest".into(), Value::String(verified_digest));
         }
+    } else if expected_ed.is_none()
+        && let Some(matched_digest) = find_unique_matching_export_digest(workspace, &stmt_digest)?
+    {
+        rec.insert("export_digest".into(), Value::String(matched_digest));
     }
     rec.insert("gate".into(), Value::String("bypassed".into()));
     Ok((id, Value::Object(rec)))
@@ -3471,6 +3512,54 @@ pub fn record_problem_search_step(
             Ok(payload)
         },
     )
+}
+
+fn build_statement_obligation(code: &str, has_stmt: bool, stmt_id: &str) -> Map<String, Value> {
+    let mut entry = Map::new();
+    entry.insert("code".into(), Value::String(code.to_string()));
+    if has_stmt && !stmt_id.is_empty() {
+        entry.insert("statement_id".into(), Value::String(stmt_id.to_string()));
+    }
+    entry
+}
+
+fn find_unique_matching_export_digest(
+    workspace: &Path,
+    stmt_digest: &str,
+) -> CoreResult<Option<String>> {
+    let exports_root = workspace.join("final").join("problem").join("exports");
+    let entries = match fs::read_dir(&exports_root) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::format_io(&exports_root, err)),
+    };
+    let mut matching_digests = BTreeSet::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| CoreError::format_io(&exports_root, err))?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || !path.join("manifest.json").is_file()
+        {
+            continue;
+        }
+        if let Ok((export_digest, _manifest)) =
+            verify_problem_export_dir(workspace, &path, Some(stmt_digest), None, true)
+        {
+            matching_digests.insert(export_digest);
+        }
+    }
+    match matching_digests.len() {
+        0 => Ok(None),
+        1 => Ok(matching_digests.into_iter().next()),
+        _ => {
+            let listed = matching_digests.into_iter().collect::<Vec<_>>().join(", ");
+            Err(CoreError::Validation(format!(
+                "problem_export_ambiguous: multiple verified exports under final/problem/exports match statement_digest '{stmt_digest}' ({listed}); pass 'export_digest' or 'export_directory'"
+            )))
+        }
+    }
 }
 
 pub(crate) fn summarize_problem_post(post: &Value) -> Value {

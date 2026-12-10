@@ -88,6 +88,34 @@ fn merge_email_leak_guard(
     (context_evidence, reasons)
 }
 
+fn redact_agent_error(err: crate::AgentError) -> crate::AgentError {
+    match err {
+        crate::AgentError::NotConfigured(msg) => {
+            crate::AgentError::NotConfigured(redact_inline_secrets(&msg))
+        }
+        crate::AgentError::ProviderHttp { status, message } => crate::AgentError::ProviderHttp {
+            status,
+            message: redact_inline_secrets(&message),
+        },
+        crate::AgentError::SubprocessFailed {
+            binary,
+            exit_code,
+            message,
+        } => crate::AgentError::SubprocessFailed {
+            binary,
+            exit_code,
+            message: redact_inline_secrets(&message),
+        },
+        crate::AgentError::Network(msg) => crate::AgentError::Network(redact_inline_secrets(&msg)),
+        crate::AgentError::InvalidResponse(msg) => {
+            crate::AgentError::InvalidResponse(redact_inline_secrets(&msg))
+        }
+        crate::AgentError::UnknownSkill(msg) => crate::AgentError::UnknownSkill(msg),
+        crate::AgentError::TurnLimitReached(turns) => crate::AgentError::TurnLimitReached(turns),
+        crate::AgentError::Io(msg) => crate::AgentError::Io(redact_inline_secrets(&msg)),
+    }
+}
+
 fn classify_probe_failure_kind(err: &crate::AgentError) -> &'static str {
     let lower = err.to_string().to_ascii_lowercase();
     if [
@@ -169,7 +197,7 @@ pub async fn probe_review_route_live(
                 "usage": {},
             });
             let _ = record_route_probe(workspace, failed_payload, expected_revision, request_id);
-            return Err(err);
+            return Err(redact_agent_error(err));
         }
     };
     let turn = review_turn.turn;
@@ -247,7 +275,8 @@ pub async fn run_review_assignment_live(
     );
     let review_turn = provider
         .generate_isolated_review_turn(&system_prompt, &packet_text, &[])
-        .await?;
+        .await
+        .map_err(redact_agent_error)?;
     let turn = review_turn.turn;
 
     let is_completed = turn.stop_reason == "completed";
