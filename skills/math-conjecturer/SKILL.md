@@ -52,7 +52,7 @@ review-stop` prints the payload), send it again with a new request ID, or take t
 result, until every call that is not `historical` is `settled`, confirm by your own check that
 the old processes of each `historical` call have ended, and leave the stop standing through the
 post, so that no reviewer call of the record runs when the post closes its review chains
-([Review chains and `review-series`](../../docs/research-cli.md#review-chains-and-review-series)).
+([Review chains and `review-series`](../../docs/research-cli.md#review-chains-and-review-series)). In `0.95.x`, `exactory` does not register `antigravity_cli_v1` because `agy --print` lacks isolation flags to attest `EXCLUDED_SOURCES`. The `problem slate` command stays fail-closed on `problem_bar_pending`. Owner-authorized override posting uses `problem statement`, `problem export --kind problem-override`, and `problem post-external`. Recorded live `review_route_probe` invocations, including failed exits, count toward `review_budget.charged_calls`.
 
 Every `exactory` store mutation below takes `--file FILE --expected-revision REVISION
 --request-id ID`. Read `exactory research status` before each mutation and use its revision.
@@ -69,7 +69,7 @@ call itself with its original request id (state `resume`) and reconciles an unca
 call through a `wait` with a new request id; a call of 0.69.x, which has no pool membership, is
 the handoff `review_worker_reconciliation_required` (command `review-attempt`). Run it instead of
 repeating `review-run` by hand ("Reviews and the decision", step 3).
-`exactory research example OPERATION` prints a complete example payload. Use `--workspace <DIR>` (not `--root`). Key 0.95 Rust CLI notes: `exactory research acquire` takes `--provider <PROVIDER> --identifier <ID>`; `exactory research artifact` takes `--file <FILE> --media-type <TYPE> --request-id <ID>` (not `--path`/`--description`/`--summary`); `exactory problem openness-export` takes `--spec <FILE>` (not `--file`, with optional `--preview`); `exactory research example problem-attempt-literature` prints a `kind: "literature"` attempt template whose `literature.readings[]` entries are `{"reading_id", "version_id"}` objects referencing `depth: "fulltext"` readings; `exactory problem form-outcome` requires `target: {"kind": "form", "id": "<form_id>"}` (plus `candidate_id` when `disposition` is `taken_up_as_candidate`, and at least one admissible `reading`, `computation`, `result`, or matching `record` ref for `standing` in `proved`, `implied_by_known_results`, `found_in_literature`); setting `checks[].passed: true` in `exactory problem value` activates tier-two requirements (`checks`, non-null `gain`, non-empty `search_coverage`), and `accounts.replacement[].evidence` accepts `reading`, `computation` (id/digest or 4-field `artifact`), `result` (id/digest or 4-field `artifact`), or matching `record` refs (or `evidence_ids`); `exactory problem post-external` supports `--check` and requires canonical `statement_digest` (`problem_statement.statement_digest` / export `manifest.statement_digest`, not `manifest.files["statement.json"]`); `exactory check lookup --refs-json` expects a JSON array of `{"bibliography": {...}}` objects (emitted as `citation-refs.json` by `exactory problem export`). `exactory research next`
+`exactory research example OPERATION` prints a complete example payload. Use `--workspace <DIR>` (not `--root`). Key 0.95 Rust CLI notes: `exactory research acquire` takes `--provider <PROVIDER> --identifier <ID>`. `exactory research artifact` takes `--id <ID> --file <FILE> --media-type <TYPE> --request-id <ID>` (not `--path`/`--description`/`--summary`). `exactory problem openness-export` takes `--spec <FILE>` (not `--file`, with optional `--preview`). `exactory research example problem-attempt-literature` prints a `kind: "literature"` attempt template whose `literature.readings[]` entries are `{"reading_id", "version_id"}` objects that reference `depth: "fulltext"` readings. `exactory problem form-outcome` requires `target: {"kind": "form", "id": "<form_id>"}`. Add `candidate_id` when `disposition` is `taken_up_as_candidate`. For `standing` in `proved`, `implied_by_known_results`, or `found_in_literature`, supply at least one admissible `reading`, `computation`, `result`, or matching `record` ref (`standing: "proved"` also accepts a validated `local_artifact` record ref). `exactory review budget` accepts `--file` or `--max-calls`/`--unlimited` with `--reason`. `exactory review probe --execute` and `exactory review run --execute` accept route or assignment IDs from `--file` or CLI flags. JSON mutation commands under `problem`, `review` (including `review stop`), and `research` support `--check` without `--request-id` (`review probe`, `review run`, `review series`, and `review strategy-packet` do not). Setting `checks[].passed: true` in `exactory problem value` activates tier-two requirements (`checks`, non-null `gain`, non-empty `search_coverage`). `accounts.replacement[].evidence` accepts `reading`, `computation` (id/digest or 4-field `artifact`), `result` (id/digest or 4-field `artifact`), or matching `record` refs (or `evidence_ids`). `exactory problem post-external` supports `--check` and requires canonical `statement_digest` (`problem_statement.statement_digest` / export `manifest.statement_digest`, not `manifest.files["statement.json"]`). `exactory check lookup --refs-json` expects a JSON array of `{"bibliography": {...}}` objects (emitted as `citation-refs.json` by `exactory problem export`). `exactory research next`
 names the first missing condition with the action that clears it. Add `--check` to validate a payload without writing: the harness reports the first refusal
 or `{check: "accepted", revision, recorded: false, ...}` from one snapshot of the store and
 records nothing, so an accepted check is no evidence for any gate, and the write validates
@@ -3535,9 +3535,7 @@ files is returned as it is; one that holds other files is refused with
 is refused (`export_destination_outside_final`). On the native Rust CLI (`0.95.x`),
 `exactory problem export` writes `statement.json`, `readiness.json`, `value.json`,
 optional `citations.json`, and `manifest.json` under `final/problem/exports/<short_digest>/`.
-On legacy Python v0.94 exports, use the exported `title.txt`,
-`statement.md`, `motivation.md`, `state.md`, `criteria.md` and `citations.json`;
-`problem-export.json` identifies the approved claim, evidence, decision and area.
+Use the exported `title.txt`, `statement.md`, `motivation.md`, `current-state.md`, `resolution-criteria.md`, and `citations.json`. The `statement.json` file identifies the claim and area, and `manifest.json` lists exported file digests.
 Keep an exported `formal-statement.txt` when the record includes one. The export
 holds `changes-if-resolved.md` when the value record holds `changes_if_resolved`:
 pass that file to the post command as the second command block below shows. The export
@@ -3611,10 +3609,7 @@ It trims the problem's title and texts and a proof's summary before their limits
 Write mathematics in TeX: `$...$` inline, `$$...$$` on its own line. Keep inline formulas short,
 and display a long definition or inequality with `$$...$$` on its own line.
 
-For a managed problem export, run exactory-check lookup with --refs-json, --workspace and
---problem-export. An entry with status verified and verification_basis record passes the
-citation-field check. Keep any incomplete registry-search coverage in the report.
-Separately fetch and inspect each HTTPS locator as required by the publication workflow.
+For a managed problem export, run `exactory check lookup --refs-json "$EXPORT/citation-refs.json" --workspace "$WS" --out "$WS/work/problem-citation-report.json"`. Pass `--problem-export "$EXPORT"` to read `$EXPORT/citation-refs.json` without `--refs-json`. Omitting `--out` without `--workspace` writes under `./.exactory/`. An entry with status `verified` and `verification_basis` `record` passes the citation-field check. Keep any incomplete registry-search coverage in the report. Separately fetch and inspect each HTTPS locator as required by the publication workflow.
 
 Check every citation locator before posting, exactly as `/exactory:propose-grand-challenge` does:
 
@@ -3631,9 +3626,10 @@ Check every citation locator before posting, exactly as `/exactory:propose-grand
    exported `citation-refs.json`. Do not build a list from the `citation` strings of
    `citations.json` either, because a split of such a string at a full stop breaks a name that
    has an initial.
-2. Run `exactory-check lookup --refs-json problem-refs.json --out problem-citation-report.json`.
-   For a problem with a research record, give the exported list in place of `problem-refs.json`:
-   `--refs-json "$EXPORT/citation-refs.json"`, where `EXPORT` is the export directory.
+2. Run `exactory check lookup --refs-json "$EXPORT/citation-refs.json" --workspace "$WS" --out "$WS/work/problem-citation-report.json"`.
+   The `--problem-export "$EXPORT"` option is also accepted instead of `--refs-json`.
+   Omitting `--out` without `--workspace` writes under `./.exactory/`.
+   For a standalone problem without a research record, run `exactory check lookup --refs-json problem-refs.json --out problem-citation-report.json`.
    Always give `--out`, with a path outside the export directory. The default path belongs to
    a draft workspace's citation gate, and a report inside the export directory changes the
    file set that `problem-posted` compares.
@@ -3692,20 +3688,20 @@ exactory post-problem \
   --title "<title>" --area math.CO \
   --statement-file statement.md --motivation-file motivation.md \
   --changes-if-resolved-file changes-if-resolved.md \
-  --current-state-file state.md --resolution-criteria-file criteria.md \
+  --current-state-file current-state.md --resolution-criteria-file resolution-criteria.md \
   --citations-file citations.json
 ```
 
 For a problem with a research record, pass the exported files to the same command.
 Set `EXPORT` to the directory that the export named under `destination`, and read
-the area from its `problem-export.json`; use that exact value for `AREA`:
+the area from its `statement.json` (see `manifest.json` for exported digests); use that exact value for `AREA`:
 
 ```sh
 exactory post-problem \
   --title "$(cat "$EXPORT/title.txt")" --area "$AREA" \
   --statement-file "$EXPORT/statement.md" --motivation-file "$EXPORT/motivation.md" \
   --changes-if-resolved-file "$EXPORT/changes-if-resolved.md" \
-  --current-state-file "$EXPORT/state.md" --resolution-criteria-file "$EXPORT/criteria.md" \
+  --current-state-file "$EXPORT/current-state.md" --resolution-criteria-file "$EXPORT/resolution-criteria.md" \
   --citations-file "$EXPORT/citations.json"
 ```
 

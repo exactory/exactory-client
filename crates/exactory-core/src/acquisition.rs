@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -14,7 +17,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::CLI_VERSION_STR;
-use crate::check::{RegistryEndpoints, clean_doi};
+use crate::check::{RegistryEndpoints, clean_doi, clean_markup_title, extract_crossref_authors};
 use crate::cohort::CohortDefinition;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped};
@@ -41,6 +44,12 @@ pub const DEFAULT_COHORT_PAGE_SIZE: usize = 100;
 pub const MAX_COHORT_PAGE_SIZE: usize = 2000;
 pub const MAX_FULLTEXT_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
 const ACQUISITION_TIMEOUT_SECS: u64 = 120;
+const PDFTOTEXT_BIN_NAME: &str = if cfg!(windows) {
+    "pdftotext.exe"
+} else {
+    "pdftotext"
+};
+const PDF_TEXT_REMEDIATION: &str = "Extract UTF-8 plain text with pdftotext and import that file, or pass --visual-inspection-required for scanned PDFs without embedded text.";
 
 #[derive(Debug, Clone)]
 pub struct CollectCohortOptions {
@@ -1060,32 +1069,9 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 .and_then(|arr| arr.first())
                 .and_then(Value::as_str)
                 .or_else(|| msg.get("title").and_then(Value::as_str))
-                .map(collapse_whitespace)
+                .map(clean_markup_title)
                 .filter(|s| !s.is_empty());
-            let authors = msg
-                .get("author")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|a| {
-                            if let Some(name) = a
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                return Some(name.to_string());
-                            }
-                            let given = a.get("given").and_then(Value::as_str).unwrap_or("");
-                            let family = a.get("family").and_then(Value::as_str).unwrap_or("");
-                            let full = format!("{} {}", given.trim(), family.trim())
-                                .trim()
-                                .to_string();
-                            (!full.is_empty()).then_some(full)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let authors = extract_crossref_authors(msg);
             let doi = msg
                 .get("DOI")
                 .or_else(|| msg.get("doi"))
@@ -1351,6 +1337,7 @@ pub async fn acquire_work(
             detail,
             error_code: None,
             successor_id: None,
+            retry_after_seconds: None,
         });
     }
     let parsed_meta = parse_work_metadata(&active_provider, &body);
@@ -1609,6 +1596,94 @@ pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Val
     Ok(out)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_pdftotext_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(PDFTOTEXT_BIN_NAME);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback in ["/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext"] {
+        let candidate = PathBuf::from(fallback);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn extract_pdf_text(path: &Path) -> CoreResult<Vec<u8>> {
+    let binary = find_pdftotext_binary().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "Cannot extract PDF text because pdftotext is not installed. {PDF_TEXT_REMEDIATION}"
+        ))
+    })?;
+    let output = Command::new(&binary)
+        .args(["-enc", "UTF-8"])
+        .arg(path)
+        .arg("-")
+        .output()
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "Failed to run pdftotext at {}: {err}. {PDF_TEXT_REMEDIATION}",
+                binary.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = truncate_error_body(
+            &String::from_utf8_lossy(&output.stderr),
+            DEFAULT_ERROR_BODY_MAX_CHARS,
+        );
+        let trimmed_stderr = stderr.trim();
+        let detail = if trimmed_stderr.is_empty() {
+            format!("pdftotext exited with status {}", output.status)
+        } else {
+            format!(
+                "pdftotext exited with status {}: {trimmed_stderr}",
+                output.status
+            )
+        };
+        return Err(CoreError::Validation(format!(
+            "Failed to extract text from PDF ({detail}). {PDF_TEXT_REMEDIATION}"
+        )));
+    }
+    if (output.stdout.len() as u64) > MAX_FULLTEXT_IMPORT_BYTES {
+        return Err(CoreError::Validation(format!(
+            "Extracted PDF text exceeds the {MAX_FULLTEXT_IMPORT_BYTES}-byte import limit. {PDF_TEXT_REMEDIATION}"
+        )));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|err| {
+        CoreError::Validation(format!(
+            "Extracted PDF text is not valid UTF-8: {err}. {PDF_TEXT_REMEDIATION}"
+        ))
+    })?;
+    if text.trim().is_empty() {
+        return Err(CoreError::Validation(format!(
+            "PDF contains no extractable text. {PDF_TEXT_REMEDIATION}"
+        )));
+    }
+    Ok(text.into_bytes())
+}
+
 pub fn import_fulltext_file(
     workspace: &Path,
     identifier: &str,
@@ -1651,6 +1726,15 @@ pub fn import_fulltext_file_with_options(
     }
     let validated = read_and_validate_fulltext_file(file_path, None)?;
     let is_pdf = validated.media_type == "application/pdf";
+    let pdf_text_bytes = if is_pdf {
+        if options.visual_inspection_required {
+            extract_pdf_text(file_path).ok()
+        } else {
+            Some(extract_pdf_text(file_path)?)
+        }
+    } else {
+        None
+    };
 
     if options.check_only {
         let resolved_id = ResearchStore::open(workspace, false)
@@ -1681,7 +1765,9 @@ pub fn import_fulltext_file_with_options(
     let store = ResearchStore::open(workspace, true)?;
     let artifacts = store.build_artifact_store();
     let artifact = artifacts.put_bytes(&validated.raw_bytes, validated.media_type)?;
-    let text_artifact = if is_pdf {
+    let text_artifact = if let Some(ref extracted_bytes) = pdf_text_bytes {
+        Some(artifacts.put_bytes(extracted_bytes, "text/plain")?)
+    } else if is_pdf {
         None
     } else if let Some(ref utf8_bytes) = validated.utf8_text_bytes {
         Some(artifacts.put_bytes(utf8_bytes, "text/plain")?)

@@ -1,9 +1,4 @@
 {
-  "select-main-capture": {
-    "version_id": "arxiv:2307.02749v3",
-    "source_id": "acq:compact-capture",
-    "reason": "Use the complete extraction without layout padding for this original."
-  },
   "problem-init": {
     "slug": "extremal-sequence-bound",
     "area": "math.CO",
@@ -110,9 +105,20 @@
     "assignment_id": "problem-openness-review",
     "reviewer_id": "openness-reviewer",
     "minimum": {
-      "searches": [{"formulation": "The exact recorded statement.", "search_id": "statement-search"}],
+      "searches": [
+        {
+          "formulation": "The exact recorded statement.",
+          "search_id": "statement-search"
+        }
+      ],
       "settling_work_id": null,
-      "duplicate_resolutions": []
+      "duplicate_resolutions": [
+        {
+          "search_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "work_id": "arxiv:2501.00001v1",
+          "canonical_work_id": "doi:10.1000/example-survey"
+        }
+      ]
     }
   },
   "problem-value": {
@@ -132,8 +138,43 @@
         "text": null,
         "evidence_ids": []
       },
-      "answer_evidence": [],
-      "boundaries": [],
+      "answer_evidence": [
+        {
+          "id": "answer-ev-1",
+          "direction": "for",
+          "kind": {
+            "kind": "structural_heuristic",
+            "description": "Small-length enumerations match the quadratic constant."
+          },
+          "fact": "The cited survey checks B(n) <= n^2 for all tested finite lengths.",
+          "scope": "Tested finite lengths only.",
+          "date": "unknown",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2601.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
+      "boundaries": [
+        {
+          "id": "boundary-constant",
+          "fact": "Balanced constructions attain B(n) = n^2, so no smaller constant holds for all n.",
+          "scope": "All lengths n >= 1.",
+          "date": "unknown",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2601.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
       "explanatory_use": [
         {
           "id": "use",
@@ -151,7 +192,15 @@
           "answer_argument": null
         }
       ],
-      "alternatives": [],
+      "alternatives": [
+        {
+          "id": "alt-weaker-constant",
+          "role": "weaker",
+          "neighbour": "For every admissible sequence of length $n$, does $B(n) \\leq 2n^2$ hold?",
+          "statement": "For every admissible sequence of length $n$, $B(n) \\leq 2n^2$.",
+          "difference": "Replaces the sharp leading constant 1 with 2."
+        }
+      ],
       "strength": [
         {
           "id": "strength-range",
@@ -197,8 +246,38 @@
           "consequence": null
         }
       ],
-      "refuted_conjectures": [],
-      "replacement": [],
+      "refuted_conjectures": [
+        {
+          "id": "refuted-half-quadratic",
+          "statement": "Earlier naive bound $B(n) \\leq n^2 / 2$ for every admissible sequence of length $n$.",
+          "counterexample": "The balanced construction of length $n \\geq 2$ attains $B(n) = n^2 > n^2 / 2$.",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2601.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
+      "replacement": [
+        {
+          "id": "replacement-quadratic",
+          "refuted_id": "refuted-half-quadratic",
+          "all_objects": "Applies to every admissible sequence of length $n$, including the balanced counterexamples.",
+          "no_restored_clause": "Retains no restricted subclass carrying $B(n) \\leq n^2 / 2$.",
+          "threshold_ground": "Fixes the leading constant 1 from the exact value of the balanced construction.",
+          "evidence": [
+            {
+              "kind": "reading",
+              "version_id": "arxiv:2601.00001v1",
+              "reading_id": "full-reading-1"
+            }
+          ],
+          "evidence_ids": []
+        }
+      ],
       "places": [
         {
           "id": "place-source",
@@ -393,14 +472,6 @@
       "value": "earlier_statement",
       "description": "An earlier statement of the same mathematical content."
     }
-  },
-  "gate-override": {
-    "id": "override-1",
-    "gate": "readiness",
-    "instruction": "context/instruction.txt",
-    "reason": "The study stopped at the readiness gate. The user instructed it to go on to writing, with the unmet obligations kept in the record.",
-    "stop_code": "readiness_required",
-    "transition": {"from": "experiment", "to": "write"}
   },
   "gate-auto-pass": {"stop_id": "SERIES_STOP_ID"},
   "problem-post-time": {
@@ -1075,33 +1146,6 @@
     },
     "extraction_options": {"layout": false}
   },
-  "fulltext": {
-    "identifier": "arxiv:2601.00001v1",
-    "url": "https://arxiv.org/html/2601.00001v1",
-    "max_requests": 2,
-    "extraction_options": {
-      "layout": true
-    }
-  },
-  "import-response": {
-    "provider": "web",
-    "response_file": "original-citations.json",
-    "source_url": "https://api.semanticscholar.org/graph/v1/paper/arXiv:1208.4714/citations",
-    "captured_at": "2026-09-07T12:00:00Z",
-    "media_type": "application/json",
-    "mappings": {
-      "records": [
-        {
-          "id": "/data/0/citingPaper/url",
-          "title": "/data/0/citingPaper/title"
-        }
-      ],
-      "query_path": {
-        "template": "/graph/v1/paper/{paper_id}/citations",
-        "segment": "paper_id"
-      }
-    }
-  },
   "roots": {
     "profile": "research",
     "roots": [
@@ -1311,6 +1355,13 @@
             "how": "The complete later capture includes the missing page."
           }
         ]
+      }
+    ],
+    "coverage": [
+      {
+        "query": "arXiv:1208.4714",
+        "kind": "complete",
+        "inspected_count": 1
       }
     ]
   },
@@ -4171,21 +4222,6 @@
     "max_calls": 20,
     "reason": "Bound cumulative review calls."
   },
-  "budget": {
-    "profile": "research",
-    "purpose": "literature",
-    "limits": {
-      "network_requests": 2000,
-      "source_bytes": null,
-      "readings": 600,
-      "screenings": null,
-      "model_input_tokens": null,
-      "model_output_tokens": null,
-      "wall_seconds": null,
-      "rounds": null
-    },
-    "reason": "The user approved this preparation budget before the cohort readings."
-  },
   "policy": {
     "previous": "exhaustive-v1",
     "policy": "screened-v1",
@@ -4816,30 +4852,19 @@
     "elapsed_seconds": 0.25,
     "observation": "A four-row certificate, still exploratory until independently checked."
   },
-  "fulltext-start": {
-    "identifier": "arxiv:2601.00001v1",
-    "url": "https://arxiv.org/pdf/2601.00001v1",
-    "allowances": {
-      "original_bytes": 536870912,
-      "retained_bytes": 4294967296,
-      "text_bytes": 268435456,
-      "network_attempts": 100,
-      "invocation_seconds": 120,
-      "pages_per_resume": 20,
-      "range_bytes": 8388608
-    }
-  },
-  "fulltext-resume": {
-    "job_id": "fulltext:JOB_DIGEST",
-    "max_requests": 2,
-    "max_pages": 10
-  },
   "forming": {
     "id": "forming-1",
     "question": {
       "kind": "field_question",
       "description": "How large can $B(n)$ be over the admissible sequences of length $n$?",
-      "places": []
+      "places": [
+        {
+          "kind": "record",
+          "record_kind": "reading",
+          "id": "full-reading-1",
+          "digest": null
+        }
+      ]
     },
     "move": {
       "kind": "expectation",
@@ -4897,13 +4922,7 @@
     },
     "usage": null
   },
-  "forming-import": {
-    "id": "forming-import-001",
-    "source_workspace": "/absolute/path/to/source-problem",
-    "source_revision": 12,
-    "source_candidate_ids": ["candidate-001"]
-  },
-  "form-outcome": {
+  "problem-form-outcome": {
     "id": "outcome-1",
     "form_id": "form-1",
     "target": {
@@ -4938,11 +4957,6 @@
     "passed_over": [],
     "successor_workspace": null,
     "other_leads": []
-  },
-  "problem-search-origin": {
-    "id": "search-origin-1",
-    "source_workspace": "/absolute/path/to/earlier-problem",
-    "source_revision": 371
   },
   "review-stop": {
     "id": "stop-1",

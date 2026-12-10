@@ -37,10 +37,12 @@ const VALID_STATUSES: &[&str] = &[
     "title_mismatch",
     "author_mismatch",
     "year_mismatch",
+    "incomplete",
     "no_query",
     "network_error",
     "search_incomplete",
 ];
+const ACCEPTED_REFS_JSON_KEYS: &[&str] = &["arxivId", "doi", "title", "pmid", "year", "authors"];
 
 #[derive(Debug, Clone)]
 pub struct RegistryEndpoints {
@@ -160,6 +162,7 @@ pub enum LookupSource {
 pub struct LookupOptions {
     pub source: LookupSource,
     pub out_path: PathBuf,
+    pub cache_path: Option<PathBuf>,
     pub search_pages: usize,
     pub endpoints: RegistryEndpoints,
 }
@@ -516,6 +519,119 @@ fn strip_html_tags(raw: &str) -> String {
     )
 }
 
+#[must_use]
+pub(crate) fn clean_markup_title(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut math_depth: usize = 0;
+    let mut rest = raw;
+    while let Some(lt_idx) = rest.find('<') {
+        stripped.push_str(&rest[..lt_idx]);
+        let after_lt = &rest[lt_idx + 1..];
+        let Some(gt_idx) = after_lt.find('>') else {
+            stripped.push('<');
+            rest = after_lt;
+            continue;
+        };
+        let tag_inner = &after_lt[..gt_idx];
+        let starts_like_tag = tag_inner
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'));
+        if !starts_like_tag {
+            stripped.push('<');
+            rest = after_lt;
+            continue;
+        }
+        let trimmed_tag = tag_inner.trim();
+        let is_self_closing = trimmed_tag.ends_with('/');
+        let (is_closing, after_slash) = trimmed_tag
+            .strip_prefix('/')
+            .map_or((false, trimmed_tag), |tail| (true, tail.trim_start()));
+        let tag_name = after_slash
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .next()
+            .unwrap_or("");
+        if tag_name.eq_ignore_ascii_case("math") || tag_name.eq_ignore_ascii_case("mml:math") {
+            if is_closing {
+                math_depth = math_depth.saturating_sub(1);
+            } else if !is_self_closing {
+                math_depth = math_depth.saturating_add(1);
+            }
+            stripped.push(' ');
+        } else if math_depth == 0 {
+            stripped.push(' ');
+        }
+        rest = &after_lt[gt_idx + 1..];
+    }
+    stripped.push_str(rest);
+
+    let mut decoded = String::with_capacity(stripped.len());
+    let mut entity_rest = stripped.as_str();
+    while let Some(amp_idx) = entity_rest.find('&') {
+        decoded.push_str(&entity_rest[..amp_idx]);
+        let after_amp = &entity_rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            let replacement = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity.strip_prefix('#').and_then(|num| {
+                    let code = num
+                        .strip_prefix('x')
+                        .or_else(|| num.strip_prefix('X'))
+                        .map_or_else(
+                            || num.parse::<u32>().ok(),
+                            |hex| u32::from_str_radix(hex, 16).ok(),
+                        )?;
+                    char::from_u32(code)
+                }),
+            };
+            if let Some(ch) = replacement {
+                decoded.push(ch);
+                entity_rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+        decoded.push('&');
+        entity_rest = after_amp;
+    }
+    decoded.push_str(entity_rest);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[must_use]
+pub(crate) fn extract_crossref_authors(msg: &Value) -> Vec<String> {
+    let Some(arr) = msg.get("author").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut personal = Vec::new();
+    let mut named = Vec::new();
+    for entry in arr {
+        let given = entry
+            .get("given")
+            .and_then(Value::as_str)
+            .map_or("", str::trim);
+        let family = entry
+            .get("family")
+            .and_then(Value::as_str)
+            .map_or("", str::trim);
+        if !given.is_empty() || !family.is_empty() {
+            personal.push(format!("{given} {family}").trim().to_string());
+        } else if let Some(name) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            named.push(name.to_string());
+        }
+    }
+    if personal.is_empty() { named } else { personal }
+}
+
 fn transliterate_special_chars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -827,8 +943,8 @@ fn parse_crossref_work(msg: &Value) -> RegistryRecord {
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .map(clean_markup_title)
+        .unwrap_or_default();
     let mut titles = Vec::new();
     if !raw_title.is_empty() {
         titles.push(raw_title.clone());
@@ -837,28 +953,13 @@ fn parse_crossref_work(msg: &Value) -> RegistryRecord {
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .and_then(Value::as_str)
+            .map(clean_markup_title)
             .filter(|s| !s.is_empty())
         {
             titles.push(format!("{raw_title}: {sub}"));
         }
     }
-    let authors = msg
-        .get("author")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| {
-                    if let Some(name) = a.get("name").and_then(Value::as_str) {
-                        return Some(name.to_string());
-                    }
-                    let given = a.get("given").and_then(Value::as_str).unwrap_or("");
-                    let family = a.get("family").and_then(Value::as_str).unwrap_or("");
-                    let full = format!("{given} {family}").trim().to_string();
-                    (!full.is_empty()).then_some(full)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let authors = extract_crossref_authors(msg);
 
     let year = [
         "published-print",
@@ -1250,8 +1351,14 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
 }
 
 fn compare_entry_with_record(entry: &BibEntry, rec: &RegistryRecord) -> (String, String) {
-    let raw_title = entry.fields.get("title").map(String::as_str).unwrap_or("");
+    let raw_title = entry.fields.get("title").map_or("", String::as_str);
     let norm_bib = normalize_title_for_match(raw_title);
+    if norm_bib.is_empty() && !rec.titles.is_empty() {
+        return (
+            "incomplete".into(),
+            "entry title is missing; cannot verify against registry title".into(),
+        );
+    }
     if !norm_bib.is_empty() && !rec.titles.is_empty() {
         let title_matches = rec.titles.iter().any(|cand| {
             let nc = normalize_title_for_match(cand);
@@ -1338,7 +1445,7 @@ async fn search_by_title(
         };
 
         let header_ref = auth_header.as_ref().map(|(k, v)| (*k, v.as_str()));
-        let Some((200, body)) = fetch_with_retry(
+        let body = match fetch_with_retry(
             client,
             &url,
             "application/json",
@@ -1346,9 +1453,16 @@ async fn search_by_title(
             ep.default_pace_ms,
         )
         .await
-        else {
-            termination = "network_error".into();
-            break;
+        {
+            Some((200, body)) => body,
+            Some((429, _)) => {
+                termination = "rate_limited".into();
+                break;
+            }
+            _ => {
+                termination = "network_error".into();
+                break;
+            }
         };
         let Ok(val) = parse_strict_json(&body, DEFAULT_JSON_MAX_DEPTH) else {
             termination = "malformed_response".into();
@@ -1866,6 +1980,22 @@ fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
                     "refs[{idx}] must contain a 'bibliography' object (expected JSON array of {{\"bibliography\": {{\"title\": \"...\", \"authors\": [...], \"doi\": \"...\", \"arxivId\": \"...\"}}}})"
                 ))
             })?;
+        for key in bib.keys() {
+            if !ACCEPTED_REFS_JSON_KEYS.contains(&key.as_str()) {
+                let hint = if key.eq_ignore_ascii_case("arxiv_id")
+                    || key.eq_ignore_ascii_case("arxiv")
+                    || key.eq_ignore_ascii_case("eprint")
+                {
+                    " (use 'arxivId' instead)"
+                } else {
+                    ""
+                };
+                return Err(CoreError::Usage(format!(
+                    "refs[{idx}].bibliography contains unknown field '{key}'{hint}; accepted keys: {}",
+                    ACCEPTED_REFS_JSON_KEYS.join(", ")
+                )));
+            }
+        }
         let mut fields = BTreeMap::new();
         for (src, dst) in [
             ("doi", "doi"),
@@ -1896,9 +2026,19 @@ fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         });
+        let entry_key = ["key", "id"]
+            .iter()
+            .find_map(|field| {
+                obj.get(*field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("ref-{}", idx + 1));
         entries.push(BibEntry {
             entry_type: "misc".into(),
-            key: format!("ref-{}", idx + 1),
+            key: entry_key,
             fields,
             structured_authors,
         });
@@ -1955,7 +2095,13 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(out_parent).map_err(|e| CoreError::format_io(out_parent, e))?;
 
-    let cache_path = out_parent.join("citation-cache.json");
+    let cache_path = options
+        .cache_path
+        .clone()
+        .unwrap_or_else(|| out_parent.join("citation-cache.json"));
+    if let Some(cache_parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(cache_parent).map_err(|e| CoreError::format_io(cache_parent, e))?;
+    }
     let mut cache = load_positive_cache(&cache_path);
     let client = build_check_client(&options.endpoints)?;
 
@@ -1970,7 +2116,17 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
         if let Some(ref ck) = cache_key
             && let Some(cached) = cache.records.get(ck)
         {
-            let (status, detail) = compare_entry_with_record(entry, cached);
+            let (status, detail) = match compare_entry_with_record(entry, cached) {
+                (st, _) if st == "title_mismatch" && !doi.is_empty() => {
+                    try_match_doi_without_articles(entry, &title, cached).unwrap_or_else(|| {
+                        (
+                            st,
+                            format!("registry title '{}' does not match", cached.registry_title),
+                        )
+                    })
+                }
+                other => other,
+            };
             if !(status == "title_mismatch" && cached.registry_title.is_empty()) {
                 entry_reports.push(CitationEntryReport {
                     key: entry.key.clone(),
@@ -2043,6 +2199,47 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
     Ok(report)
 }
 
+fn try_match_doi_without_articles(
+    entry: &BibEntry,
+    title: &str,
+    rec: &RegistryRecord,
+) -> Option<(String, String)> {
+    if rec.authors.is_empty() || !match_author_lists(entry, &rec.authors) {
+        return None;
+    }
+    let norm_bib = normalize_title_for_match(title);
+    let bib_tokens: Vec<&str> = norm_bib
+        .split_whitespace()
+        .filter(|tok| !matches!(*tok, "a" | "an" | "the"))
+        .collect();
+    let matches_without_articles = bib_tokens.len() >= 3
+        && rec.titles.iter().any(|cand| {
+            let norm_cand = normalize_title_for_match(cand);
+            let cand_tokens: Vec<&str> = norm_cand
+                .split_whitespace()
+                .filter(|tok| !matches!(*tok, "a" | "an" | "the"))
+                .collect();
+            cand_tokens == bib_tokens
+        });
+    if !matches_without_articles {
+        return None;
+    }
+    if let (Some(bib_year), Some(reg_year)) = (
+        entry
+            .fields
+            .get("year")
+            .and_then(|y| extract_year_from_str(y)),
+        rec.year,
+    ) && bib_year != reg_year
+    {
+        return Some((
+            "year_mismatch".into(),
+            format!("year {bib_year} differs from registry year {reg_year}"),
+        ));
+    }
+    Some(("verified".into(), format!("verified via {}", rec.source)))
+}
+
 struct EntryLookupQuery<'a> {
     doi: &'a str,
     arxiv_id: &'a str,
@@ -2064,9 +2261,37 @@ async fn resolve_entry_cascade(
     let search_pages = query.search_pages;
     if !doi.is_empty() {
         match fetch_by_doi(client, ep, doi).await {
-            FetchOutcome::Found(rec) => {
-                let (st, det) = compare_entry_with_record(entry, &rec);
-                return (st, det, Vec::new(), Some(*rec));
+            FetchOutcome::Found(doi_rec) => {
+                let (st, det) = compare_entry_with_record(entry, &doi_rec);
+                if st == "title_mismatch" {
+                    let doi_authors_match =
+                        !doi_rec.authors.is_empty() && match_author_lists(entry, &doi_rec.authors);
+                    if !arxiv_id.is_empty()
+                        && let FetchOutcome::Found(ax_rec) =
+                            fetch_by_arxiv(client, ep, arxiv_id).await
+                    {
+                        let (ax_st, ax_det) = compare_entry_with_record(entry, &ax_rec);
+                        let links_same_doi = !ax_rec.published_doi.is_empty()
+                            && clean_doi(&ax_rec.published_doi)
+                                .eq_ignore_ascii_case(&clean_doi(doi));
+                        if matches!(ax_st.as_str(), "verified" | "year_mismatch")
+                            && (links_same_doi || doi_authors_match)
+                        {
+                            return (
+                                ax_st,
+                                format!("{ax_det} (cross-checked DOI {})", doi_rec.doi),
+                                Vec::new(),
+                                Some(*ax_rec),
+                            );
+                        }
+                    }
+                    if let Some((matched_st, matched_det)) =
+                        try_match_doi_without_articles(entry, title, &doi_rec)
+                    {
+                        return (matched_st, matched_det, Vec::new(), Some(*doi_rec));
+                    }
+                }
+                return (st, det, Vec::new(), Some(*doi_rec));
             }
             FetchOutcome::NetworkError => {
                 return (
@@ -2676,7 +2901,7 @@ pub fn format_lookup_report(report: &CitationReport, out_path: &Path) -> String 
             "year_mismatch" => {
                 lines.push(format!("[warning] {}: {}", entry.key, entry.detail));
             }
-            "no_query" | "network_error" | "search_incomplete" => {
+            "incomplete" | "no_query" | "network_error" | "search_incomplete" => {
                 lines.push(format!("[incomplete] {}: {}", entry.key, entry.detail));
             }
             _ => {

@@ -34,21 +34,30 @@ pub fn compute_cohort_window(published: &str) -> CoreResult<(String, String)> {
             "published date must start with YYYY-MM (got '{published}')"
         )));
     }
-    let year: i32 = prefix[0..4]
-        .parse()
-        .map_err(|_| CoreError::Validation(format!("invalid publication year in '{published}'")))?;
-    let month: u32 = prefix[5..7].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid publication month in '{published}'"))
-    })?;
+    let year: i32 = prefix
+        .get(0..4)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            CoreError::Validation(format!("invalid publication year in '{published}'"))
+        })?;
+    let month: u32 = prefix
+        .get(5..7)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            CoreError::Validation(format!("invalid publication month in '{published}'"))
+        })?;
     if !(1..=12).contains(&month) {
         return Err(CoreError::Validation(format!(
             "publication month must be 01..12 (got '{month}')"
         )));
     }
     if prefix.len() >= 10 && prefix.as_bytes().get(7) == Some(&b'-') {
-        let day: u32 = prefix[8..10].parse().map_err(|_| {
-            CoreError::Validation(format!("invalid publication day in '{published}'"))
-        })?;
+        let day: u32 = prefix
+            .get(8..10)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                CoreError::Validation(format!("invalid publication day in '{published}'"))
+            })?;
         if NaiveDate::from_ymd_opt(year, month, day).is_none() {
             return Err(CoreError::Validation(format!(
                 "invalid calendar date in '{published}'"

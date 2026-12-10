@@ -8,8 +8,10 @@ use std::sync::OnceLock;
 use chrono::Utc;
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::acquisition::extract_normalized_doi;
+use crate::check::normalize_title_for_match;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
     compute_file_hashes, compute_sha256_hex, ensure_private_dir, read_regular_file_capped,
@@ -332,26 +334,47 @@ fn is_admissible_evidence_entry(entry: &Value) -> bool {
     explain_inadmissible_evidence_entry(entry, 0).is_none()
 }
 
-fn resolve_relation_kind(obj: &Map<String, Value>) -> CoreResult<&str> {
+fn extract_local_artifact_record_ref(entry: &Value) -> Option<(&str, &str)> {
+    let obj = entry.as_object()?;
+    if obj.get("kind").and_then(Value::as_str) != Some("record")
+        || obj.get("record_kind").and_then(Value::as_str) != Some("local_artifact")
+    {
+        return None;
+    }
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let digest = obj
+        .get("digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((id, digest))
+}
+
+fn resolve_relation_kind<'a>(obj: &'a Map<String, Value>, path: &str) -> CoreResult<&'a str> {
     let has_relation = obj.get("relation").is_some_and(|v| !v.is_null());
     let has_kind = obj.get("kind").is_some_and(|v| !v.is_null());
+    let rel_path = format!("{path}.relation");
+    let kind_path = format!("{path}.kind");
     match (has_relation, has_kind) {
         (true, true) => {
-            let rel = require_enum(obj, "relation", RELATION_KINDS)?;
-            let kind = require_enum(obj, "kind", RELATION_KINDS)?;
+            let rel = require_enum_at(obj, "relation", RELATION_KINDS, &rel_path)?;
+            let kind = require_enum_at(obj, "kind", RELATION_KINDS, &kind_path)?;
             if rel != kind {
                 return Err(CoreError::Validation(format!(
-                    "conflicting accounts.relations[] fields: relation '{rel}' differs from kind '{kind}'"
+                    "conflicting {path} fields: relation '{rel}' differs from kind '{kind}'"
                 )));
             }
             Ok(rel)
         }
-        (true, false) => require_enum(obj, "relation", RELATION_KINDS),
-        (false, true) => require_enum(obj, "kind", RELATION_KINDS),
-        (false, false) => Err(CoreError::Validation(
-            "missing or empty string field 'relation' (or legacy 'kind') on accounts.relations[]"
-                .into(),
-        )),
+        (true, false) => require_enum_at(obj, "relation", RELATION_KINDS, &rel_path),
+        (false, true) => require_enum_at(obj, "kind", RELATION_KINDS, &kind_path),
+        (false, false) => Err(CoreError::Validation(format!(
+            "missing or empty string field '{rel_path}' (or legacy '{kind_path}')"
+        ))),
     }
 }
 
@@ -666,12 +689,33 @@ fn require_obj<'a>(value: &'a Value, label: &str) -> CoreResult<&'a Map<String, 
         .ok_or_else(|| CoreError::Validation(format!("{label} must be a JSON object")))
 }
 
-fn require_str<'a>(obj: &'a Map<String, Value>, field: &str) -> CoreResult<&'a str> {
+fn require_str_at<'a>(obj: &'a Map<String, Value>, field: &str, path: &str) -> CoreResult<&'a str> {
     obj.get(field)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| CoreError::Validation(format!("missing or empty string field '{field}'")))
+        .ok_or_else(|| CoreError::Validation(format!("missing or empty string field '{path}'")))
+}
+
+fn require_enum_at<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    allowed: &[&str],
+    path: &str,
+) -> CoreResult<&'a str> {
+    let val = require_str_at(obj, field, path)?;
+    if allowed.contains(&val) {
+        Ok(val)
+    } else {
+        Err(CoreError::Validation(format!(
+            "invalid {path} '{val}' (expected one of: {})",
+            allowed.join(", ")
+        )))
+    }
+}
+
+fn require_str<'a>(obj: &'a Map<String, Value>, field: &str) -> CoreResult<&'a str> {
+    require_str_at(obj, field, field)
 }
 
 fn require_enum<'a>(
@@ -679,15 +723,7 @@ fn require_enum<'a>(
     field: &str,
     allowed: &[&str],
 ) -> CoreResult<&'a str> {
-    let val = require_str(obj, field)?;
-    if allowed.contains(&val) {
-        Ok(val)
-    } else {
-        Err(CoreError::Validation(format!(
-            "invalid {field} '{val}' (expected one of: {})",
-            allowed.join(", ")
-        )))
-    }
+    require_enum_at(obj, field, allowed, field)
 }
 
 fn validate_math_area_prefix(area: &str) -> CoreResult<()> {
@@ -1092,6 +1128,7 @@ pub fn record_form_outcome(
 
     let mut rec = obj.clone();
     let mut required_candidate_id: Option<String> = None;
+    let mut required_local_artifacts: Vec<(String, String)> = Vec::new();
     if target_kind == "form" {
         let standing = require_enum(obj, "standing", CLAIM_STANDINGS)?;
         let disp = require_enum(obj, "disposition", FORM_DISPOSITIONS)?;
@@ -1105,15 +1142,26 @@ pub fn record_form_outcome(
             .and_then(Value::as_array)
             .ok_or_else(|| CoreError::Validation("field 'evidence' must be an array".into()))?;
         let has_admissible = evidence.iter().any(is_admissible_evidence_entry);
+        let local_artifact_refs: Vec<(String, String)> = evidence
+            .iter()
+            .filter_map(extract_local_artifact_record_ref)
+            .map(|(art_id, digest)| (art_id.to_string(), digest.to_string()))
+            .collect();
         if matches!(standing, "refuted" | "supported") && evidence.is_empty() {
             return Err(CoreError::Validation(format!(
                 "standing '{standing}' requires at least one evidence item"
             )));
         }
-        if matches!(
-            standing,
-            "proved" | "implied_by_known_results" | "found_in_literature"
-        ) && !has_admissible
+        if standing == "proved" && !has_admissible {
+            if local_artifact_refs.is_empty() {
+                return Err(CoreError::Validation(
+                    "standing 'proved' requires at least one admissible evidence item (reading, computation, or result) or a local_artifact record reference with non-empty 'id' and 'digest'".into(),
+                ));
+            }
+            required_local_artifacts = local_artifact_refs;
+            rec.insert("proof_basis".into(), Value::String("local_artifact".into()));
+        }
+        if matches!(standing, "implied_by_known_results" | "found_in_literature") && !has_admissible
         {
             return Err(CoreError::Validation(format!(
                 "standing '{standing}' requires at least one admissible evidence item (reading, computation, or result)"
@@ -1172,6 +1220,21 @@ pub fn record_form_outcome(
                 return Err(CoreError::Validation(format!(
                     "disposition 'taken_up_as_candidate' references unknown candidate '{cid}'"
                 )));
+            }
+            for (art_id, expected_digest) in &required_local_artifacts {
+                validate_sha256_hex(expected_digest)?;
+                let stored_digest = RecordSource::Tx(tx)
+                    .get_record_digest("local_artifact", art_id)?
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "form_outcome_evidence_missing: form outcome '{id}' references unknown record 'local_artifact/{art_id}'"
+                        ))
+                    })?;
+                if stored_digest != *expected_digest {
+                    return Err(CoreError::Validation(format!(
+                        "form_outcome_evidence_digest_mismatch: form outcome '{id}' digest mismatch for 'local_artifact/{art_id}'"
+                    )));
+                }
             }
             put_immutable_record(tx, "form_outcome", &id, stored.clone())?;
             Ok(stored)
@@ -2283,10 +2346,16 @@ fn check_account_graph_acyclic(edges: &BTreeMap<String, Vec<String>>) -> CoreRes
     Ok(())
 }
 
+struct ValidatedAccountIds {
+    all_ids: BTreeSet<String>,
+    expected_rel_ids: BTreeSet<String>,
+    none_answer_id: Option<String>,
+}
+
 fn validate_accounts_v2(
     accounts: &Map<String, Value>,
     neighbours: &[String],
-) -> CoreResult<(BTreeSet<String>, BTreeSet<String>)> {
+) -> CoreResult<ValidatedAccountIds> {
     for req in REQUIRED_ACCOUNT_SECTIONS {
         if !accounts.contains_key(*req) {
             return Err(CoreError::Validation(format!(
@@ -2295,10 +2364,44 @@ fn validate_accounts_v2(
         }
     }
     let answer = require_obj(&accounts["answer"], "accounts.answer")?;
-    let ans_status = require_enum(answer, "status", &["none", "forecast", "conjectured"])?;
+    let ans_status = require_enum_at(
+        answer,
+        "status",
+        &["none", "forecast", "conjectured"],
+        "accounts.answer.status",
+    )?;
+    let answer_id = answer
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut all_ids = BTreeSet::new();
+    let mut none_answer_id = None;
+    if let Some(aid) = answer_id {
+        if aid == "statement" {
+            return Err(CoreError::Validation(
+                "problem_account_id_conflict: invalid or duplicate account entry id 'statement'"
+                    .into(),
+            ));
+        }
+        if ans_status == "none" {
+            none_answer_id = Some(aid);
+        } else {
+            all_ids.insert(aid);
+        }
+    }
     let ans_ev = accounts["answer_evidence"]
         .as_array()
         .ok_or_else(|| CoreError::Validation("accounts.answer_evidence must be an array".into()))?;
+    for (idx, entry) in ans_ev.iter().enumerate() {
+        let item_path = format!("accounts.answer_evidence[{idx}]");
+        let eobj = require_obj(entry, &item_path)?;
+        if eobj.get("direction").is_some_and(|v| !v.is_null()) {
+            let dir_path = format!("{item_path}.direction");
+            let _ = require_str_at(eobj, "direction", &dir_path)?;
+        }
+    }
     if ans_status == "conjectured"
         && !ans_ev
             .iter()
@@ -2314,9 +2417,11 @@ fn validate_accounts_v2(
         .as_array()
         .ok_or_else(|| CoreError::Validation("accounts.alternatives must be an array".into()))?;
     let mut alt_neighbours = BTreeSet::new();
-    for a in alts {
-        let aobj = require_obj(a, "alternatives[]")?;
-        let _ = require_enum(aobj, "role", ALTERNATIVE_ROLES)?;
+    for (idx, a) in alts.iter().enumerate() {
+        let item_path = format!("accounts.alternatives[{idx}]");
+        let role_path = format!("{item_path}.role");
+        let aobj = require_obj(a, &item_path)?;
+        let _ = require_enum_at(aobj, "role", ALTERNATIVE_ROLES, &role_path)?;
         if let Some(n) = aobj.get("neighbour").and_then(Value::as_str) {
             alt_neighbours.insert(n.to_string());
         }
@@ -2332,9 +2437,11 @@ fn validate_accounts_v2(
         .as_array()
         .ok_or_else(|| CoreError::Validation("accounts.strength must be an array".into()))?;
     let mut heads = BTreeSet::new();
-    for s in strengths {
-        let sobj = require_obj(s, "strength[]")?;
-        heads.insert(require_enum(sobj, "head", STRENGTH_HEADS)?);
+    for (idx, s) in strengths.iter().enumerate() {
+        let item_path = format!("accounts.strength[{idx}]");
+        let head_path = format!("{item_path}.head");
+        let sobj = require_obj(s, &item_path)?;
+        heads.insert(require_enum_at(sobj, "head", STRENGTH_HEADS, &head_path)?);
     }
     if heads.len() != STRENGTH_HEADS.len() {
         return Err(CoreError::Validation(
@@ -2342,7 +2449,6 @@ fn validate_accounts_v2(
         ));
     }
 
-    let mut all_ids = BTreeSet::new();
     let mut expected_rel_ids = BTreeSet::new();
     let mut admissible_entry_ids = BTreeSet::new();
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2350,12 +2456,15 @@ fn validate_accounts_v2(
         let Some(arr) = sec_val.as_array() else {
             continue;
         };
-        for item in arr {
+        for (idx, item) in arr.iter().enumerate() {
             let Some(iobj) = item.as_object() else {
                 continue;
             };
             if let Some(eid) = iobj.get("id").and_then(Value::as_str) {
-                if eid == "statement" || !all_ids.insert(eid.to_string()) {
+                if eid == "statement"
+                    || none_answer_id.as_deref() == Some(eid)
+                    || !all_ids.insert(eid.to_string())
+                {
                     return Err(CoreError::Validation(format!(
                         "problem_account_id_conflict: invalid or duplicate account entry id '{eid}'"
                     )));
@@ -2368,8 +2477,15 @@ fn validate_accounts_v2(
                     admissible_entry_ids.insert(eid.to_string());
                 }
                 if sec_name == "relations" {
-                    let _ = resolve_relation_kind(iobj)?;
-                    let standing = require_enum(iobj, "standing", &["established", "expected"])?;
+                    let rel_path = format!("accounts.relations[{idx}]");
+                    let standing_path = format!("{rel_path}.standing");
+                    let _ = resolve_relation_kind(iobj, &rel_path)?;
+                    let standing = require_enum_at(
+                        iobj,
+                        "standing",
+                        &["established", "expected"],
+                        &standing_path,
+                    )?;
                     if standing == "expected" {
                         expected_rel_ids.insert(eid.to_string());
                     }
@@ -2485,7 +2601,11 @@ fn validate_accounts_v2(
             }
         }
     }
-    Ok((all_ids, expected_rel_ids))
+    Ok(ValidatedAccountIds {
+        all_ids,
+        expected_rel_ids,
+        none_answer_id,
+    })
 }
 
 fn validate_value_section(
@@ -2493,8 +2613,7 @@ fn validate_value_section(
     section: &Value,
     min_utf16: usize,
     max_utf16: usize,
-    account_ids: &BTreeSet<String>,
-    expected_rel_ids: &BTreeSet<String>,
+    validated_accounts: &ValidatedAccountIds,
 ) -> CoreResult<()> {
     let paragraphs = section
         .as_array()
@@ -2506,8 +2625,9 @@ fn validate_value_section(
         })?;
     let mut joined = Vec::with_capacity(paragraphs.len());
     for (idx, p) in paragraphs.iter().enumerate() {
-        let pobj = require_obj(p, &format!("{name}[{idx}]"))?;
-        let text = require_str(pobj, "text")?;
+        let para_path = format!("{name}[{idx}]");
+        let pobj = require_obj(p, &para_path)?;
+        let text = require_str_at(pobj, "text", &format!("{para_path}.text"))?;
         joined.push(text);
         let field_fact = pobj.get("field_fact").and_then(Value::as_bool) == Some(true);
         let evs = pobj
@@ -2518,23 +2638,29 @@ fn validate_value_section(
                 CoreError::Validation(format!("{name}[{idx}] must cite non-empty evidence"))
             })?;
         let mut all_expected = true;
-        for e in evs {
-            let eobj = require_obj(e, &format!("{name}[{idx}].evidence[]"))?;
+        for (ev_idx, e) in evs.iter().enumerate() {
+            let ev_path = format!("{para_path}.evidence[{ev_idx}]");
+            let eobj = require_obj(e, &ev_path)?;
             match eobj.get("kind").and_then(Value::as_str) {
                 Some("account") => {
-                    let aid = require_str(eobj, "id")?;
-                    if !account_ids.contains(aid) {
+                    let aid = require_str_at(eobj, "id", &format!("{ev_path}.id"))?;
+                    if validated_accounts.none_answer_id.as_deref() == Some(aid) {
+                        return Err(CoreError::Validation(format!(
+                            "{name}[{idx}] cites account entry '{aid}', which is unavailable while accounts.answer.status is 'none' (cite concrete answer_evidence entries or set accounts.answer.status to 'forecast' or 'conjectured')"
+                        )));
+                    }
+                    if !validated_accounts.all_ids.contains(aid) {
                         return Err(CoreError::Validation(format!(
                             "{name}[{idx}] cites unknown account entry '{aid}'"
                         )));
                     }
-                    if !expected_rel_ids.contains(aid) {
+                    if !validated_accounts.expected_rel_ids.contains(aid) {
                         all_expected = false;
                     }
                 }
                 Some("reading") if field_fact => {
-                    let _ = require_str(eobj, "version_id")?;
-                    let _ = require_str(eobj, "reading_id")?;
+                    let _ = require_str_at(eobj, "version_id", &format!("{ev_path}.version_id"))?;
+                    let _ = require_str_at(eobj, "reading_id", &format!("{ev_path}.reading_id"))?;
                     all_expected = false;
                 }
                 _ => {
@@ -2617,31 +2743,28 @@ fn validate_problem_value_payload(
                 .collect()
         })
         .unwrap_or_default();
-    let (account_ids, expected_rel_ids) = validate_accounts_v2(accounts, &neighbours)?;
+    let validated_accounts = validate_accounts_v2(accounts, &neighbours)?;
 
     validate_value_section(
         "motivation",
         obj.get("motivation").unwrap_or(&Value::Null),
         100,
         10_000,
-        &account_ids,
-        &expected_rel_ids,
+        &validated_accounts,
     )?;
     validate_value_section(
         "current_state",
         obj.get("current_state").unwrap_or(&Value::Null),
         100,
         10_000,
-        &account_ids,
-        &expected_rel_ids,
+        &validated_accounts,
     )?;
     validate_value_section(
         "changes_if_resolved",
         obj.get("changes_if_resolved").unwrap_or(&Value::Null),
         100,
         5_000,
-        &account_ids,
-        &expected_rel_ids,
+        &validated_accounts,
     )?;
     let forming_evidence = resolve_forming_evidence_for_value(src, artifacts, obj)?;
     Ok((id, forming_evidence))
@@ -3703,27 +3826,208 @@ pub fn assess_problem_post_readiness(workspace: &Path) -> CoreResult<Value> {
     Ok(compute_problem_post_readiness_from_snapshot(&snap))
 }
 
+struct ExportBindingCandidate {
+    is_prose_only: u8,
+    is_missing_metadata: u8,
+    has_mathml: u8,
+    identifier: String,
+    norm_doi: Option<String>,
+    arxiv_base: Option<String>,
+    norm_title: String,
+    author_surnames: BTreeSet<String>,
+    value: Value,
+}
+
+struct ExportWorkIds {
+    work_ids: Vec<String>,
+    active_count: usize,
+}
+
+struct SearchDispositionScope {
+    out_of_scope: BTreeSet<String>,
+    other: BTreeSet<String>,
+}
+
+fn normalize_raw_doi(raw: &str) -> Option<String> {
+    if let Some(doi) = extract_normalized_doi(raw) {
+        return Some(doi);
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    (lower.starts_with("10.") && lower.contains('/')).then_some(lower)
+}
+
+fn extract_arxiv_base_id(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("arxiv:")?.trim();
+    let base = strip_arxiv_version_suffix(rest);
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+fn has_arxiv_version_suffix(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("arxiv:").map(str::trim) else {
+        return false;
+    };
+    !rest.is_empty() && strip_arxiv_version_suffix(rest) != rest
+}
+
+fn format_lowercase_arxiv_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("arxiv:") {
+        return None;
+    }
+    let rest = trimmed.get(6..)?.trim().to_ascii_lowercase();
+    (!rest.is_empty()).then(|| format!("arxiv:{rest}"))
+}
+
+fn has_title_and_authors(work: &Value) -> bool {
+    let has_title = work
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_authors = work
+        .get("authors")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|a| a.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    has_title && has_authors
+}
+
+fn extract_author_surnames(authors: Option<&Value>) -> BTreeSet<String> {
+    let mut surnames = BTreeSet::new();
+    let Some(arr) = authors.and_then(Value::as_array) else {
+        return surnames;
+    };
+    for raw in arr.iter().filter_map(Value::as_str) {
+        let folded: String = raw
+            .nfkd()
+            .filter(char::is_ascii)
+            .map(|ch| {
+                if ch.is_ascii_alphabetic() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        if let Some(surname) = folded.split_whitespace().next_back() {
+            surnames.insert(surname.to_string());
+        }
+    }
+    surnames
+}
+
+fn is_duplicate_binding(a: &ExportBindingCandidate, b: &ExportBindingCandidate) -> bool {
+    if let (Some(doi_a), Some(doi_b)) = (&a.norm_doi, &b.norm_doi)
+        && doi_a == doi_b
+    {
+        return true;
+    }
+    if let (Some(arxiv_a), Some(arxiv_b)) = (&a.arxiv_base, &b.arxiv_base)
+        && arxiv_a == arxiv_b
+    {
+        return true;
+    }
+    !a.norm_title.is_empty()
+        && a.norm_title == b.norm_title
+        && !a.author_surnames.is_empty()
+        && a.author_surnames
+            .iter()
+            .any(|surname| b.author_surnames.contains(surname))
+}
+
+fn merge_duplicate_binding_metadata(
+    winner: &mut ExportBindingCandidate,
+    loser: &ExportBindingCandidate,
+) {
+    let Some(winner_obj) = winner.value.as_object_mut() else {
+        return;
+    };
+    let Some(loser_obj) = loser.value.as_object() else {
+        return;
+    };
+    let winner_missing_title = winner_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .is_none_or(|t| t.trim().is_empty());
+    if winner_missing_title
+        && let Some(loser_title) = loser_obj
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+    {
+        winner_obj.insert("title".into(), Value::String(loser_title.to_string()));
+        winner.norm_title.clone_from(&loser.norm_title);
+    }
+    let winner_missing_authors = winner_obj
+        .get("authors")
+        .and_then(Value::as_array)
+        .is_none_or(|arr| {
+            arr.iter()
+                .all(|a| a.as_str().is_none_or(|s| s.trim().is_empty()))
+        });
+    if winner_missing_authors
+        && let Some(loser_authors) = loser_obj
+            .get("authors")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+    {
+        winner_obj.insert("authors".into(), Value::Array(loser_authors.clone()));
+        winner.author_surnames.clone_from(&loser.author_surnames);
+    }
+    let same_arxiv_base = winner.arxiv_base.is_some() && winner.arxiv_base == loser.arxiv_base;
+    let winner_ver = winner_obj
+        .get("version_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let loser_ver = loser_obj
+        .get("version_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if same_arxiv_base
+        && !has_arxiv_version_suffix(winner_ver)
+        && has_arxiv_version_suffix(loser_ver)
+    {
+        winner_obj.insert("version_id".into(), Value::String(loser_ver.to_string()));
+    }
+}
+
 #[must_use]
 pub fn resolve_export_citation_bindings(snap: &StoreSnapshot, work_ids: &[String]) -> Vec<Value> {
+    resolve_export_citation_bindings_prioritized(snap, work_ids, work_ids.len())
+}
+
+fn resolve_export_citation_bindings_prioritized(
+    snap: &StoreSnapshot,
+    work_ids: &[String],
+    active_count: usize,
+) -> Vec<Value> {
     let works = snap.list_kind("work");
     let correspondences = snap.list_kind("publication_correspondence");
     let mut seen = BTreeSet::new();
-    let mut bindings = Vec::new();
+    let mut candidates = Vec::new();
 
-    for raw_wid in work_ids {
+    for (idx, raw_wid) in work_ids.iter().enumerate() {
         let wid = raw_wid.trim();
         if wid.is_empty() || !seen.insert(wid.to_string()) {
             continue;
         }
-        let work = works.get(wid);
-        let version_id = work
-            .and_then(|w| {
+        let canonical_key = canonicalize_export_work_id(&works, wid);
+        let work = works.get(wid).or_else(|| works.get(&canonical_key));
+        let version_id = if has_arxiv_version_suffix(wid) {
+            format_lowercase_arxiv_id(wid).unwrap_or_else(|| wid.to_string())
+        } else {
+            work.and_then(|w| {
                 w.get("version_id")
                     .or_else(|| w.get("id"))
                     .and_then(Value::as_str)
             })
             .unwrap_or(wid)
-            .to_string();
+            .to_string()
+        };
         let source_id = work
             .and_then(|w| w.get("source_id").and_then(Value::as_str))
             .map(str::to_string);
@@ -3736,13 +4040,20 @@ pub fn resolve_export_citation_bindings(snap: &StoreSnapshot, work_ids: &[String
             .unwrap_or_else(|| json!([]));
         let mut doi = work
             .and_then(|w| w.get("doi").and_then(Value::as_str))
-            .map(str::to_string);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_raw_doi(s).unwrap_or_else(|| s.to_ascii_lowercase()));
 
         let matching_corr = correspondences.iter().find(|(_, corr)| {
-            corr.get("work_id").and_then(Value::as_str) == Some(wid)
-                || corr.get("version_id").and_then(Value::as_str) == Some(version_id.as_str())
-                || corr.get("from_work_id").and_then(Value::as_str) == Some(wid)
-                || corr.get("source_work_id").and_then(Value::as_str) == Some(wid)
+            let matches_key = |field: &str| {
+                corr.get(field).and_then(Value::as_str).is_some_and(|val| {
+                    val == wid || val == canonical_key.as_str() || val == version_id.as_str()
+                })
+            };
+            matches_key("work_id")
+                || matches_key("version_id")
+                || matches_key("from_work_id")
+                || matches_key("source_work_id")
                 || source_id
                     .as_deref()
                     .is_some_and(|sid| corr.get("source_id").and_then(Value::as_str) == Some(sid))
@@ -3756,7 +4067,10 @@ pub fn resolve_export_citation_bindings(snap: &StoreSnapshot, work_ids: &[String
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                doi = Some(new_doi.to_string());
+                doi = Some(
+                    normalize_raw_doi(new_doi)
+                        .unwrap_or_else(|| new_doi.trim().to_ascii_lowercase()),
+                );
             }
             if let Some(new_title) = corr
                 .get("journal_title")
@@ -3780,7 +4094,25 @@ pub fn resolve_export_citation_bindings(snap: &StoreSnapshot, work_ids: &[String
             (false, None)
         };
 
-        bindings.push(json!({
+        let norm_doi = doi
+            .as_deref()
+            .and_then(normalize_raw_doi)
+            .or_else(|| normalize_raw_doi(wid))
+            .or_else(|| normalize_raw_doi(&canonical_key));
+        let arxiv_base = extract_arxiv_base_id(wid)
+            .or_else(|| extract_arxiv_base_id(&version_id))
+            .or_else(|| extract_arxiv_base_id(&canonical_key));
+        let norm_title = title
+            .as_deref()
+            .map(normalize_title_for_match)
+            .unwrap_or_default();
+        let author_surnames = extract_author_surnames(Some(&authors));
+        let has_mathml = u8::from(
+            title
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("<mml:")),
+        );
+        let value = json!({
             "identifier": wid,
             "version_id": version_id,
             "title": title,
@@ -3788,9 +4120,49 @@ pub fn resolve_export_citation_bindings(snap: &StoreSnapshot, work_ids: &[String
             "doi": doi,
             "upgraded": upgraded,
             "correspondence_id": correspondence_id,
-        }));
+        });
+        let is_missing_metadata = u8::from(!has_title_and_authors(&value));
+        candidates.push(ExportBindingCandidate {
+            is_prose_only: u8::from(idx >= active_count),
+            is_missing_metadata,
+            has_mathml,
+            identifier: wid.to_string(),
+            norm_doi,
+            arxiv_base,
+            norm_title,
+            author_surnames,
+            value,
+        });
     }
-    bindings
+
+    // Sort highest-priority representatives first so duplicate elimination is deterministic.
+    candidates.sort_by(|a, b| {
+        (
+            a.is_prose_only,
+            a.is_missing_metadata,
+            a.has_mathml,
+            a.identifier.as_str(),
+        )
+            .cmp(&(
+                b.is_prose_only,
+                b.is_missing_metadata,
+                b.has_mathml,
+                b.identifier.as_str(),
+            ))
+    });
+
+    let mut kept: Vec<ExportBindingCandidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if let Some(existing) = kept
+            .iter_mut()
+            .find(|existing| is_duplicate_binding(existing, &candidate))
+        {
+            merge_duplicate_binding_metadata(existing, &candidate);
+        } else {
+            kept.push(candidate);
+        }
+    }
+    kept.into_iter().map(|candidate| candidate.value).collect()
 }
 
 fn collect_referenced_work_ids_from_doc(doc: &Value, out: &mut BTreeSet<String>) {
@@ -3820,27 +4192,63 @@ fn canonicalize_export_work_id(works: &BTreeMap<String, Value>, raw_id: &str) ->
     if works.contains_key(trimmed) {
         return trimmed.to_string();
     }
-    if let Some(norm_doi) = extract_normalized_doi(trimmed)
-        && let Some((key, _)) = works.iter().find(|(k, w)| {
-            extract_normalized_doi(k).as_deref() == Some(norm_doi.as_str())
-                || w.get("doi")
-                    .and_then(Value::as_str)
-                    .is_some_and(|d| d.trim().eq_ignore_ascii_case(&norm_doi))
-        })
+    if let Some(norm_doi) = normalize_raw_doi(trimmed)
+        && let Some((_, key)) = works
+            .iter()
+            .filter_map(|(k, w)| {
+                let matches = normalize_raw_doi(k).as_deref() == Some(norm_doi.as_str())
+                    || w.get("doi")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_raw_doi)
+                        .as_deref()
+                        == Some(norm_doi.as_str());
+                matches.then_some((u8::from(!has_title_and_authors(w)), k.as_str()))
+            })
+            .min()
     {
-        return key.clone();
+        return key.to_string();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(arxiv_rest) = lower.strip_prefix("arxiv:")
-        && let Some((key, _)) = works.iter().find(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            kl.strip_prefix("arxiv:")
-                .is_some_and(|kr| kr == arxiv_rest || kr.split('v').next() == Some(arxiv_rest))
-        })
+    if let Some(target_base) = extract_arxiv_base_id(trimmed)
+        && let Some((_, key)) = works
+            .iter()
+            .filter_map(|(k, w)| {
+                let key_base = extract_arxiv_base_id(k);
+                let ver = w.get("version_id").and_then(Value::as_str).map(str::trim);
+                let ver_base = ver.and_then(extract_arxiv_base_id);
+                if key_base.as_deref() != Some(target_base.as_str())
+                    && ver_base.as_deref() != Some(target_base.as_str())
+                {
+                    return None;
+                }
+                let rank: u8 = if k.eq_ignore_ascii_case(trimmed) {
+                    0
+                } else if ver.is_some_and(|v| v.eq_ignore_ascii_case(trimmed)) {
+                    1
+                } else if has_title_and_authors(w) {
+                    2
+                } else {
+                    3
+                };
+                Some((rank, k.as_str()))
+            })
+            .min()
     {
-        return key.clone();
+        return key.to_string();
     }
     trimmed.to_string()
+}
+
+fn resolve_export_work_id(works: &BTreeMap<String, Value>, raw_id: &str) -> String {
+    let trimmed = raw_id.trim();
+    let canonical = canonicalize_export_work_id(works, trimmed);
+    if has_arxiv_version_suffix(trimmed)
+        && !trimmed.eq_ignore_ascii_case(&canonical)
+        && let Some(versioned) = format_lowercase_arxiv_id(trimmed)
+    {
+        versioned
+    } else {
+        canonical
+    }
 }
 
 fn collect_work_ids_from_evidence_array(
@@ -3862,7 +4270,7 @@ fn collect_work_ids_from_evidence_array(
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            out.insert(canonicalize_export_work_id(works, vid));
+            out.insert(resolve_export_work_id(works, vid));
             continue;
         }
         if let Some(rid) = entry
@@ -3873,7 +4281,7 @@ fn collect_work_ids_from_evidence_array(
             .and_then(|rec| rec.get("version_id").and_then(Value::as_str))
             .filter(|s| !s.trim().is_empty())
         {
-            out.insert(canonicalize_export_work_id(works, rid));
+            out.insert(resolve_export_work_id(works, rid));
         }
     }
 }
@@ -3894,7 +4302,10 @@ fn contains_ascii_case_insensitive_token(haystack_lower: &str, needle_lower: &st
         if left_ok && right_ok {
             return true;
         }
-        offset = start + 1;
+        offset = haystack_lower[start..]
+            .chars()
+            .next()
+            .map_or(bytes.len(), |c| start + c.len_utf8());
     }
     false
 }
@@ -3906,9 +4317,113 @@ fn strip_arxiv_version_suffix(id: &str) -> &str {
     }
 }
 
+fn collect_work_match_keys(
+    raw_id: &str,
+    work: Option<&Value>,
+    works: &BTreeMap<String, Value>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let trimmed = raw_id.trim();
+    if !trimmed.is_empty() {
+        keys.push(format!("id:{}", trimmed.to_ascii_lowercase()));
+    }
+    let canonical = canonicalize_export_work_id(works, trimmed);
+    if !canonical.is_empty() {
+        keys.push(format!("id:{}", canonical.to_ascii_lowercase()));
+    }
+    if let Some(doi) = normalize_raw_doi(trimmed) {
+        keys.push(format!("doi:{doi}"));
+    }
+    if let Some(base) = extract_arxiv_base_id(trimmed) {
+        keys.push(format!("arxiv:{base}"));
+    }
+    let resolved = work
+        .or_else(|| works.get(trimmed))
+        .or_else(|| works.get(&canonical));
+    if let Some(entry) = resolved {
+        if let Some(doi) = entry
+            .get("doi")
+            .and_then(Value::as_str)
+            .and_then(normalize_raw_doi)
+        {
+            keys.push(format!("doi:{doi}"));
+        }
+        if let Some(vid) = entry
+            .get("version_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            keys.push(format!("id:{}", vid.to_ascii_lowercase()));
+            if let Some(base) = extract_arxiv_base_id(vid) {
+                keys.push(format!("arxiv:{base}"));
+            }
+        }
+    }
+    keys
+}
+
+fn collect_search_disposition_scope(
+    snap: &StoreSnapshot,
+    works: &BTreeMap<String, Value>,
+) -> SearchDispositionScope {
+    let mut out_of_scope = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    for search in snap.list_kind("literature_search").values() {
+        if let Some(disps) = search.get("dispositions").and_then(Value::as_object) {
+            for (wid, dval) in disps {
+                if let Some(disp) = dval.as_str().map(str::trim) {
+                    let target = if disp == "out_of_scope" {
+                        &mut out_of_scope
+                    } else {
+                        &mut other
+                    };
+                    target.extend(collect_work_match_keys(wid, None, works));
+                }
+            }
+        }
+    }
+    SearchDispositionScope {
+        out_of_scope,
+        other,
+    }
+}
+
+fn is_strictly_out_of_scope(keys: &[String], scope: &SearchDispositionScope) -> bool {
+    keys.iter().any(|k| scope.out_of_scope.contains(k))
+        && !keys.iter().any(|k| scope.other.contains(k))
+}
+
+fn find_latest_attempt_for_statement<'a>(
+    snap: &'a StoreSnapshot,
+    stmt_id: &str,
+) -> Option<&'a Value> {
+    let is_for_stmt =
+        |rec: &Value| rec.get("statement_id").and_then(Value::as_str) == Some(stmt_id);
+    snap.events
+        .iter()
+        .rev()
+        .flat_map(|event| event.changes.iter().rev())
+        .filter(|change| change.kind == "problem_attempt")
+        .find_map(|change| {
+            snap.get_record("problem_attempt", &change.key)
+                .filter(|rec| is_for_stmt(rec))
+        })
+        .or_else(|| {
+            snap.records.get("problem_attempt").and_then(|entries| {
+                entries
+                    .values()
+                    .rev()
+                    .map(|record| &record.value)
+                    .find(|rec| is_for_stmt(rec))
+            })
+        })
+}
+
 fn collect_acquired_works_cited_in_prose(
     works: &BTreeMap<String, Value>,
     prose_parts: &[&str],
+    disposition_scope: &SearchDispositionScope,
     out: &mut BTreeSet<String>,
 ) {
     if works.is_empty() || prose_parts.is_empty() {
@@ -3916,6 +4431,10 @@ fn collect_acquired_works_cited_in_prose(
     }
     let haystack_lower = prose_parts.join("\n").to_ascii_lowercase();
     for (work_key, work_val) in works {
+        let match_keys = collect_work_match_keys(work_key, Some(work_val), works);
+        if is_strictly_out_of_scope(&match_keys, disposition_scope) {
+            continue;
+        }
         let mut matched = false;
         let key_lower = work_key.to_ascii_lowercase();
         if contains_ascii_case_insensitive_token(&haystack_lower, &key_lower) {
@@ -3948,7 +4467,7 @@ fn collect_export_work_ids(
     snap: &StoreSnapshot,
     stmt: &Value,
     value_rec: Option<&Value>,
-) -> Vec<String> {
+) -> ExportWorkIds {
     let works = snap.list_kind("work");
     let readings = snap.list_kind("reading");
     let mut raw_ids = BTreeSet::new();
@@ -3960,15 +4479,15 @@ fn collect_export_work_ids(
         }
     }
     let stmt_id = stmt.get("id").and_then(Value::as_str).unwrap_or("");
-    let mut ids: BTreeSet<String> = raw_ids
+    let mut active_ids: BTreeSet<String> = raw_ids
         .into_iter()
-        .map(|id| canonicalize_export_work_id(&works, &id))
+        .map(|id| resolve_export_work_id(&works, &id))
         .collect();
     if let Some(val) = value_rec {
         let mut val_raw = BTreeSet::new();
         collect_referenced_work_ids_from_doc(val, &mut val_raw);
         for id in val_raw {
-            ids.insert(canonicalize_export_work_id(&works, &id));
+            active_ids.insert(resolve_export_work_id(&works, &id));
         }
         for sec in ["motivation", "current_state", "changes_if_resolved"] {
             if let Some(paragraphs) = val.get(sec).and_then(Value::as_array) {
@@ -3977,7 +4496,12 @@ fn collect_export_work_ids(
                         prose_parts.push(text);
                     }
                     if let Some(evs) = p.get("evidence").and_then(Value::as_array) {
-                        collect_work_ids_from_evidence_array(&readings, &works, evs, &mut ids);
+                        collect_work_ids_from_evidence_array(
+                            &readings,
+                            &works,
+                            evs,
+                            &mut active_ids,
+                        );
                     }
                 }
             }
@@ -3987,29 +4511,45 @@ fn collect_export_work_ids(
                 if let Some(items) = sec_val.as_array() {
                     for item in items {
                         if let Some(evs) = item.get("evidence").and_then(Value::as_array) {
-                            collect_work_ids_from_evidence_array(&readings, &works, evs, &mut ids);
+                            collect_work_ids_from_evidence_array(
+                                &readings,
+                                &works,
+                                evs,
+                                &mut active_ids,
+                            );
                         }
                     }
                 }
             }
         }
     }
-    for att in snap.list_kind("problem_attempt").values() {
-        if att.get("statement_id").and_then(Value::as_str) == Some(stmt_id)
-            && let Some(att_readings) = att
-                .get("literature")
-                .and_then(|l| l.get("readings"))
-                .and_then(Value::as_array)
-        {
-            for r in att_readings {
-                if let Some(vid) = r.get("version_id").and_then(Value::as_str) {
-                    ids.insert(canonicalize_export_work_id(&works, vid));
-                }
+    if let Some(att) = find_latest_attempt_for_statement(snap, stmt_id)
+        && let Some(att_readings) = att
+            .get("literature")
+            .and_then(|l| l.get("readings"))
+            .and_then(Value::as_array)
+    {
+        for r in att_readings {
+            if let Some(vid) = r.get("version_id").and_then(Value::as_str) {
+                active_ids.insert(resolve_export_work_id(&works, vid));
             }
         }
     }
-    collect_acquired_works_cited_in_prose(&works, &prose_parts, &mut ids);
-    ids.into_iter().collect()
+    let disposition_scope = collect_search_disposition_scope(snap, &works);
+    let mut prose_ids = BTreeSet::new();
+    collect_acquired_works_cited_in_prose(&works, &prose_parts, &disposition_scope, &mut prose_ids);
+    let active_count = active_ids.len();
+    let mut work_ids: Vec<String> = Vec::with_capacity(active_count + prose_ids.len());
+    work_ids.extend(active_ids.iter().cloned());
+    for pid in prose_ids {
+        if !active_ids.contains(&pid) {
+            work_ids.push(pid);
+        }
+    }
+    ExportWorkIds {
+        work_ids,
+        active_count,
+    }
 }
 
 fn collapse_single_line_text(raw: &str) -> String {
@@ -4017,7 +4557,11 @@ fn collapse_single_line_text(raw: &str) -> String {
 }
 
 fn extract_export_binding_year(snap: &StoreSnapshot, identifier: &str) -> Option<String> {
-    let work = snap.get_record("work", identifier)?;
+    let works = snap.list_kind("work");
+    let canonical_key = canonicalize_export_work_id(&works, identifier);
+    let work = works
+        .get(identifier)
+        .or_else(|| works.get(&canonical_key))?;
     if let Some(year_val) = work.get("year") {
         if let Some(n) = year_val.as_i64() {
             return Some(n.to_string());
@@ -4029,7 +4573,11 @@ fn extract_export_binding_year(snap: &StoreSnapshot, identifier: &str) -> Option
     let meta_match = snap
         .list_kind("problem_citation_metadata")
         .into_values()
-        .rfind(|m| m.get("version_id").and_then(Value::as_str) == Some(identifier));
+        .rfind(|m| {
+            m.get("version_id")
+                .and_then(Value::as_str)
+                .is_some_and(|vid| vid == identifier || vid == canonical_key.as_str())
+        });
     meta_match
         .and_then(|m| m.get("year").and_then(Value::as_str).map(str::to_string))
         .filter(|s| !s.trim().is_empty())
@@ -4629,9 +5177,13 @@ pub fn export_problem_bundle_with_kind(
         }
     }
 
-    let work_ids = collect_export_work_ids(&snap, &stmt, value_rec.as_ref());
-    if !work_ids.is_empty() {
-        let bindings = resolve_export_citation_bindings(&snap, &work_ids);
+    let export_works = collect_export_work_ids(&snap, &stmt, value_rec.as_ref());
+    if !export_works.work_ids.is_empty() {
+        let bindings = resolve_export_citation_bindings_prioritized(
+            &snap,
+            &export_works.work_ids,
+            export_works.active_count,
+        );
         let (post_entries, lookup_refs) = build_post_citation_entries_and_refs(&snap, &bindings);
         emitted_files.insert(
             "citation-bindings.json".into(),

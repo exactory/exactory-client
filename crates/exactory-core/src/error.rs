@@ -27,6 +27,7 @@ pub enum CoreError {
         detail: String,
         error_code: Option<String>,
         successor_id: Option<String>,
+        retry_after_seconds: Option<u64>,
     },
 
     #[error("network error: {0}")]

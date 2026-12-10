@@ -315,6 +315,9 @@ pub enum Command {
         /// Probe configured API endpoints and CLI auth status without printing secrets
         #[arg(long)]
         check_auth: bool,
+        /// Inspect .exactory workspace state inside this directory instead of the current directory
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     /// Check for or install exactory CLI updates from GitHub Releases
     #[command(disable_version_flag = true)]
@@ -626,12 +629,23 @@ pub enum CheckCommand {
     Lookup {
         #[arg(long, conflicts_with = "refs_json")]
         bib: Option<PathBuf>,
+        /// JSON array of {"bibliography": {"title": "...", "authors": [...], "doi": "...", "arxivId": "...", "pmid": "...", "year": 2024}} objects (for example citation-refs.json emitted by exactory problem export)
         #[arg(long, conflicts_with = "bib")]
         refs_json: Option<PathBuf>,
+        /// Export directory emitted by exactory problem export (defaults --refs-json to <DIR>/citation-refs.json)
+        #[arg(long, conflicts_with = "bib")]
+        problem_export: Option<PathBuf>,
         #[arg(long)]
         main: Option<String>,
-        #[arg(long, default_value = ".exactory/citation-check.json")]
-        out: PathBuf,
+        /// Write default report and cache files under <DIR>/.exactory/ instead of the current directory
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Output JSON report path (defaults to <workspace>/.exactory/citation-check.json or .exactory/citation-check.json)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Positive lookup cache JSON path (defaults to <workspace>/.exactory/citation-cache.json)
+        #[arg(long)]
+        cache_path: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         search_pages: usize,
     },
@@ -870,10 +884,13 @@ pub struct LabProbeArgs {
 pub struct ResearchJsonMutationArgs {
     #[arg(long)]
     pub file: PathBuf,
-    #[arg(long)]
-    pub request_id: String,
+    #[arg(long, required_unless_present = "check")]
+    pub request_id: Option<String>,
     #[arg(long)]
     pub expected_revision: Option<u64>,
+    /// Validate the payload against the workspace without mutating the store
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -890,8 +907,8 @@ pub struct ResearchImportFulltextArgs {
     pub obtained_at: String,
     #[arg(long)]
     pub statement: String,
-    #[arg(long)]
-    pub request_id: String,
+    #[arg(long, required_unless_present = "check")]
+    pub request_id: Option<String>,
     #[arg(long)]
     pub expected_revision: Option<u64>,
     /// Validate the local file without mutating the store
@@ -1057,6 +1074,9 @@ pub struct ReviewRunArgs {
 pub enum ReviewCommand {
     /// Inspect or update the store-wide independent review call budget
     Budget {
+        /// JSON file supplying max_calls, optional unlimited flag, and reason
+        #[arg(long)]
+        file: Option<PathBuf>,
         #[arg(long, conflicts_with = "unlimited")]
         max_calls: Option<u64>,
         #[arg(long, conflicts_with = "max_calls")]
@@ -1067,6 +1087,9 @@ pub enum ReviewCommand {
         request_id: Option<String>,
         #[arg(long)]
         expected_revision: Option<u64>,
+        /// Validate the budget update without mutating the store
+        #[arg(long)]
+        check: bool,
     },
     /// Register an immutable review model route
     Route(ResearchJsonMutationArgs),
@@ -1115,8 +1138,8 @@ pub enum ReviewCommand {
     Stop {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        request_id: String,
+        #[arg(long, required_unless_present = "check")]
+        request_id: Option<String>,
         #[arg(long)]
         expected_revision: Option<u64>,
         #[arg(long)]
@@ -1184,13 +1207,7 @@ pub enum ProblemCommand {
         preview: bool,
     },
     /// Record a v2 structured problem value case (accounts_version = 2)
-    Value {
-        #[command(flatten)]
-        mutation: ResearchJsonMutationArgs,
-        /// Preview validation and forming evidence without mutating the store
-        #[arg(long)]
-        check: bool,
-    },
+    Value(ResearchJsonMutationArgs),
     /// Record a 13-item rubric self-assessment
     Assessment(ResearchJsonMutationArgs),
     /// Record a post, revise, or withdraw decision
@@ -1198,13 +1215,7 @@ pub enum ProblemCommand {
     /// Record a verified publication under final/problem/exports/
     Posted(ResearchJsonMutationArgs),
     /// Record an external (gate-bypassed) problem post; statement_digest must match problem_statement.statement_digest (manifest.statement_digest), not manifest.files["statement.json"]
-    PostExternal {
-        #[command(flatten)]
-        mutation: ResearchJsonMutationArgs,
-        /// Validate payload and canonical statement_digest without mutating the store
-        #[arg(long)]
-        check: bool,
-    },
+    PostExternal(ResearchJsonMutationArgs),
     /// Attach a sourced post-publication fact to an existing problem post
     PostFact(ResearchJsonMutationArgs),
     /// Record a closing problem report once no forms remain open

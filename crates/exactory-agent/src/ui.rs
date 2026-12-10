@@ -204,7 +204,7 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
     let dim_dot = Style::new().dim().apply_to("○").to_string();
 
     let sha = compute_constitution_sha256();
-    let short_sha = &sha[..12.min(sha.len())];
+    let short_sha: String = sha.chars().take(12).collect();
     let env_key = std::env::var("EXACTORY_API_KEY").ok();
     let account_text = match inspect_whoami(env_key.as_deref(), state.credentials_path) {
         WhoamiStatus::Environment => format!(

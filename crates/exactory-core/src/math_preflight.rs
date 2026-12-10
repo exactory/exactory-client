@@ -2236,7 +2236,54 @@ pub async fn post_math_problem_with_receipt(
         {
             return Err(err);
         }
-        Err(err) => return Err(CoreError::Validation(format!("{err}. {advice}"))),
+        Err(err) => {
+            if let CoreError::Http {
+                status: 429,
+                error_code,
+                retry_after_seconds,
+                ..
+            } = &err
+            {
+                let is_definite_rate_limit = error_code.as_deref() == Some("rate_limited");
+                let retry_after_secs = *retry_after_seconds;
+                let submission_state = if is_definite_rate_limit {
+                    "rejected_rate_limited"
+                } else {
+                    "outcome_unknown"
+                };
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.insert("creation_http_status".into(), json!(429));
+                    obj.insert(
+                        "retry_after_seconds".into(),
+                        retry_after_secs.map_or(Value::Null, |secs| json!(secs)),
+                    );
+                    obj.insert(
+                        "submission_state".into(),
+                        Value::String(submission_state.into()),
+                    );
+                }
+                let save_err = write_math_receipt(&path, &receipt).err();
+                let wait_hint = retry_after_secs
+                    .map_or_else(String::new, |secs| format!(" Retry after {secs} seconds."));
+                let mut msg = if is_definite_rate_limit {
+                    format!(
+                        "{err}.{wait_hint} The rate-limit gate rejected the request before creation. Receipt: {}.",
+                        path.display()
+                    )
+                } else {
+                    format!("{err}.{wait_hint} {advice}")
+                };
+                if let Some(write_err) = save_err {
+                    let _ = write!(
+                        msg,
+                        " Cannot save rate-limit status in receipt {}: {write_err}.",
+                        path.display()
+                    );
+                }
+                return Err(CoreError::Validation(msg));
+            }
+            return Err(CoreError::Validation(format!("{err}. {advice}")));
+        }
     };
     let answer = create_resp.body;
     let public_id = extract_created_public_id(&answer);

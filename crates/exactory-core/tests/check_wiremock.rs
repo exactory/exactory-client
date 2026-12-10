@@ -107,6 +107,7 @@ async fn lookups_citations_falls_back_to_datacite_caches_and_passes_gate()
             main_rel: None,
         },
         out_path: out_path.clone(),
+        cache_path: None,
         search_pages: 1,
         endpoints: make_endpoints(&server.uri()),
     })

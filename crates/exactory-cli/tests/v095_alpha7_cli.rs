@@ -42,11 +42,7 @@ fn read_store_revision(workspace: &Path) -> Result<u64, Box<dyn Error>> {
         .ok_or_else(|| format!("missing revision in store: {store}").into())
 }
 
-fn register_route(
-    workspace: &Path,
-    route: &Value,
-    request_id: &str,
-) -> Result<(), Box<dyn Error>> {
+fn register_route(workspace: &Path, route: &Value, request_id: &str) -> Result<(), Box<dyn Error>> {
     let ws_str = format_path(workspace)?;
     let _ = run_cli_json(&["research", "init", "--workspace", ws_str])?;
     let route_file = workspace.join(format!("{request_id}.json"));
@@ -186,7 +182,10 @@ fn accepts_review_budget_file_and_cli_max_calls_override() -> Result<(), Box<dyn
         "--request-id",
         "req-budget",
     ])?;
-    assert_eq!(receipt["result"]["max_calls"].as_u64(), Some(template_max_calls));
+    assert_eq!(
+        receipt["result"]["max_calls"].as_u64(),
+        Some(template_max_calls)
+    );
     let usage = run_cli_json(&["review", "budget", "--workspace", ws_str])?;
     assert_eq!(usage["max_calls"].as_u64(), Some(template_max_calls));
 
@@ -249,8 +248,15 @@ fn reads_review_probe_execute_ids_from_file_and_preserves_openai_provider()
         ])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "expected provider mismatch failure");
-    assert_ne!(output.status.code(), Some(2), "unexpected usage error: {stderr}");
+    assert!(
+        !output.status.success(),
+        "expected provider mismatch failure"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "unexpected usage error: {stderr}"
+    );
     assert!(
         !stderr.contains("--route-id is required"),
         "review probe --execute ignored route_id in --file: {stderr}"
@@ -300,8 +306,15 @@ fn preserves_raw_claude_provider_on_openai_route_probe_mismatch() -> Result<(), 
         ])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "expected provider mismatch failure");
-    assert_ne!(output.status.code(), Some(2), "unexpected usage error: {stderr}");
+    assert!(
+        !output.status.success(),
+        "expected provider mismatch failure"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "unexpected usage error: {stderr}"
+    );
     assert!(
         stderr.contains("route_provider_mismatch"),
         "expected route_provider_mismatch: {stderr}"

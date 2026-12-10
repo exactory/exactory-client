@@ -371,7 +371,10 @@ fn exports_versioned_arxiv_reading_as_single_enriched_entry() -> Result<(), Box<
         "expected 1 citation ref, got: {:?}",
         exported.refs
     );
-    let binding = exported.bindings.first().ok_or("missing exported binding")?;
+    let binding = exported
+        .bindings
+        .first()
+        .ok_or("missing exported binding")?;
     let citation = exported
         .citations
         .first()
@@ -496,7 +499,12 @@ fn deduplicates_case_insensitive_doi_entries_on_problem_export() -> Result<(), B
 #[test]
 fn excludes_superseded_crossref_from_prior_attempt_on_export() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
-    let mut rev = init_problem(ws.path(), "alpha7-attempt-scope", "math.OA", "operator algebras")?;
+    let mut rev = init_problem(
+        ws.path(),
+        "alpha7-attempt-scope",
+        "math.OA",
+        "operator algebras",
+    )?;
     rev = seed_works(
         ws.path(),
         rev,
@@ -610,7 +618,12 @@ fn excludes_superseded_crossref_from_prior_attempt_on_export() -> Result<(), Box
 #[test]
 fn deduplicates_matching_title_and_author_overlap_on_export() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
-    let mut rev = init_problem(ws.path(), "alpha7-title-dedup", "math.OA", "operator algebras")?;
+    let mut rev = init_problem(
+        ws.path(),
+        "alpha7-title-dedup",
+        "math.OA",
+        "operator algebras",
+    )?;
     rev = seed_works(
         ws.path(),
         rev,
@@ -685,7 +698,12 @@ fn deduplicates_matching_title_and_author_overlap_on_export() -> Result<(), Box<
 #[test]
 fn excludes_out_of_scope_prose_work_on_problem_export() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
-    let mut rev = init_problem(ws.path(), "alpha7-out-of-scope", "math.FA", "functional analysis")?;
+    let mut rev = init_problem(
+        ws.path(),
+        "alpha7-out-of-scope",
+        "math.FA",
+        "functional analysis",
+    )?;
     rev = seed_works(
         ws.path(),
         rev,
@@ -739,7 +757,12 @@ fn excludes_out_of_scope_prose_work_on_problem_export() -> Result<(), Box<dyn Er
             "crossref:10.1007/BF01390031": "relevant"
         }),
     );
-    rev = extract_rev(&record_literature_search(ws.path(), search_payload, rev, "req-search")?)?;
+    rev = extract_rev(&record_literature_search(
+        ws.path(),
+        search_payload,
+        rev,
+        "req-search",
+    )?)?;
     rev = extract_rev(&record_problem_statement(
         ws.path(),
         make_statement(
