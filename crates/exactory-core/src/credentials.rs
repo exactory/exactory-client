@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{ensure_private_dir, read_regular_file, write_atomic_bytes};
@@ -58,15 +59,18 @@ pub fn save_api_key(
         ensure_private_dir(parent)?;
     }
 
-    let payload = StoredCredentials {
+    let mut payload = StoredCredentials {
         api_key: api_key.expose_secret().to_string(),
         email: email.to_string(),
         label: label.to_string(),
     };
     let mut rendered = serde_json::to_string_pretty(&payload)
         .map_err(|e| CoreError::Json(format!("failed to serialize credentials: {e}")))?;
+    payload.api_key.zeroize();
     rendered.push('\n');
-    write_atomic_bytes(credentials_path, rendered.as_bytes(), true)
+    let result = write_atomic_bytes(credentials_path, rendered.as_bytes(), true);
+    rendered.zeroize();
+    result
 }
 
 pub fn remove_credentials(credentials_path: &Path) -> CoreResult<Option<String>> {

@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub mod codex_declarations;
+pub mod probe;
 pub mod provider;
 pub mod repl;
 pub mod review_runner;
 pub mod session;
 pub mod tools;
+pub mod ui;
+pub mod wizard;
 
 use thiserror::Error;
 

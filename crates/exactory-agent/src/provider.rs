@@ -1,7 +1,9 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +13,14 @@ use exactory_core::CLI_VERSION_STR;
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::http_guard::{DEFAULT_ERROR_BODY_MAX_CHARS, truncate_error_body};
 use exactory_core::secret::SecretString;
+pub use exactory_core::settings::{
+    ApprovalMode, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_VERSION,
+    DEFAULT_CUSTOM_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL, DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_MODEL,
+    ProviderId as ProviderKind, ResolvedAgentSettings, ThinkingLevel,
+};
 use exactory_core::store::compute_canonical_digest;
+use exactory_core::vault::{SecretSource, resolve_secret_with_source};
 use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -19,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::debug;
+use url::Url;
 
 use crate::codex_declarations::{
     CLAUDE_CLEAN_ENV_KEYS, CLAUDE_ISOLATION_FLAGS, CODEX_CLEAN_ENV_KEYS, CODEX_EXEC_CONTROLS,
@@ -26,37 +36,8 @@ use crate::codex_declarations::{
 };
 use crate::{AgentError, AgentResult};
 
-pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6-astra";
-pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
-pub const DEFAULT_ANTHROPIC_VERSION: &str = "2026-10-21";
 const PROVIDER_TIMEOUT_SECS: u64 = 180;
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderKind {
-    OpenAi,
-    Anthropic,
-    ClaudeCli,
-    CodexCli,
-}
-
-impl ProviderKind {
-    pub fn parse_label(raw: &str) -> AgentResult<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "openai" | "openai_responses" | "openai_responses_v1" | "openai-responses" => {
-                Ok(Self::OpenAi)
-            }
-            "anthropic" | "anthropic_messages" | "anthropic-messages" => Ok(Self::Anthropic),
-            "claude-cli" | "claude_cli" | "claude_cli_v1" => Ok(Self::ClaudeCli),
-            "codex-cli" | "codex_cli" | "codex_cli_v1" => Ok(Self::CodexCli),
-            other => Err(AgentError::NotConfigured(format!(
-                "unknown provider '{other}'; choose openai, anthropic, claude-cli, or codex-cli"
-            ))),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolSpec {
@@ -111,6 +92,12 @@ pub struct ReviewTurn {
 pub trait ModelProvider: Send + Sync {
     fn provider_name(&self) -> &str;
     fn model_name(&self) -> &str;
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        None
+    }
+    fn approval_mode(&self) -> Option<ApprovalMode> {
+        None
+    }
     async fn generate_turn(
         &self,
         system_prompt: &str,
@@ -149,6 +136,7 @@ fn build_provider_http_client() -> AgentResult<Client> {
 pub struct OpenAiProvider {
     base_url: String,
     model: String,
+    thinking_level: Option<ThinkingLevel>,
     api_key: SecretString,
     client: Client,
 }
@@ -171,9 +159,16 @@ impl OpenAiProvider {
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
+            thinking_level: None,
             api_key,
             client: build_provider_http_client()?,
         })
+    }
+
+    #[must_use]
+    pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = Some(level);
+        self
     }
 }
 
@@ -185,6 +180,10 @@ impl ModelProvider for OpenAiProvider {
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
     }
 
     async fn generate_turn(
@@ -243,10 +242,16 @@ impl ModelProvider for OpenAiProvider {
             "instructions": system_prompt,
             "input": input,
         });
-        if !tool_defs.is_empty()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("tools".into(), Value::Array(tool_defs));
+        if let Some(obj) = payload.as_object_mut() {
+            if !tool_defs.is_empty() {
+                obj.insert("tools".into(), Value::Array(tool_defs));
+            }
+            if let Some(effort) = self
+                .thinking_level
+                .and_then(ThinkingLevel::as_openai_effort)
+            {
+                obj.insert("reasoning".into(), json!({ "effort": effort }));
+            }
         }
 
         let mut headers = HeaderMap::new();
@@ -356,6 +361,7 @@ pub struct AnthropicProvider {
     base_url: String,
     model: String,
     api_version: String,
+    thinking_level: Option<ThinkingLevel>,
     api_key: SecretString,
     client: Client,
 }
@@ -387,9 +393,16 @@ impl AnthropicProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
             api_version,
+            thinking_level: None,
             api_key,
             client: build_provider_http_client()?,
         })
+    }
+
+    #[must_use]
+    pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = Some(level);
+        self
     }
 }
 
@@ -401,6 +414,10 @@ impl ModelProvider for AnthropicProvider {
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
     }
 
     async fn generate_turn(
@@ -471,16 +488,28 @@ impl ModelProvider for AnthropicProvider {
             })
             .collect();
 
+        let thinking_budget = self
+            .thinking_level
+            .and_then(ThinkingLevel::as_anthropic_budget_tokens);
+        let max_tokens = thinking_budget.map_or(ANTHROPIC_DEFAULT_MAX_TOKENS, |budget| {
+            budget.saturating_add(ANTHROPIC_DEFAULT_MAX_TOKENS)
+        });
         let mut payload = json!({
             "model": self.model,
-            "max_tokens": ANTHROPIC_DEFAULT_MAX_TOKENS,
+            "max_tokens": max_tokens,
             "system": system_prompt,
             "messages": wire_messages,
         });
-        if !tool_defs.is_empty()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("tools".into(), Value::Array(tool_defs));
+        if let Some(obj) = payload.as_object_mut() {
+            if !tool_defs.is_empty() {
+                obj.insert("tools".into(), Value::Array(tool_defs));
+            }
+            if let Some(budget) = thinking_budget {
+                obj.insert(
+                    "thinking".into(),
+                    json!({ "type": "enabled", "budget_tokens": budget }),
+                );
+            }
         }
 
         let mut headers = HeaderMap::new();
@@ -572,11 +601,460 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
+#[must_use]
+pub fn is_loopback_base_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
+}
+
+pub struct OpenAiCompatibleProvider {
+    kind: ProviderKind,
+    base_url: String,
+    model: String,
+    thinking_level: Option<ThinkingLevel>,
+    api_key: Option<SecretString>,
+    client: Client,
+}
+
+impl fmt::Debug for OpenAiCompatibleProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatibleProvider")
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("thinking_level", &self.thinking_level)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish()
+    }
+}
+
+impl OpenAiCompatibleProvider {
+    pub fn build(
+        kind: ProviderKind,
+        base_url: String,
+        model: String,
+        api_key: Option<SecretString>,
+    ) -> AgentResult<Self> {
+        let trimmed_url = base_url.trim().trim_end_matches('/').to_string();
+        if trimmed_url.is_empty() {
+            return Err(AgentError::NotConfigured(format!(
+                "base_url is required for {} provider",
+                kind.as_str()
+            )));
+        }
+        let non_empty_key = api_key.filter(|k| !k.is_empty());
+        if non_empty_key.is_none() && !is_loopback_base_url(&trimmed_url) {
+            let env_name = kind.api_key_env_name().unwrap_or("API key");
+            return Err(AgentError::NotConfigured(format!(
+                "{env_name} is required for non-local {} endpoint",
+                kind.as_str()
+            )));
+        }
+        Ok(Self {
+            kind,
+            base_url: trimmed_url,
+            model,
+            thinking_level: None,
+            api_key: non_empty_key,
+            client: build_provider_http_client()?,
+        })
+    }
+
+    #[must_use]
+    pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = Some(level);
+        self
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiCompatibleProvider {
+    fn provider_name(&self) -> &str {
+        self.kind.runtime_name()
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let mut wire_messages = vec![json!({ "role": "system", "content": system_prompt })];
+        for msg in messages {
+            match msg {
+                ChatMessage::User(text) => {
+                    wire_messages.push(json!({ "role": "user", "content": text }));
+                }
+                ChatMessage::Assistant { text, tool_calls } => {
+                    let mut entry = json!({ "role": "assistant" });
+                    if let Some(obj) = entry.as_object_mut() {
+                        if !text.is_empty() {
+                            obj.insert("content".into(), Value::String(text.clone()));
+                        } else if tool_calls.is_empty() {
+                            obj.insert("content".into(), Value::String(String::new()));
+                        }
+                        if !tool_calls.is_empty() {
+                            let encoded: Vec<Value> = tool_calls
+                                .iter()
+                                .map(|call| {
+                                    let args_str = serde_json::to_string(&call.arguments)
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                    json!({
+                                        "id": call.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": call.name,
+                                            "arguments": args_str,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            obj.insert("tool_calls".into(), Value::Array(encoded));
+                        }
+                    }
+                    wire_messages.push(entry);
+                }
+                ChatMessage::ToolResult {
+                    call_id, output, ..
+                } => {
+                    wire_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": output,
+                    }));
+                }
+            }
+        }
+
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
+
+        let mut payload = json!({
+            "model": self.model,
+            "messages": wire_messages,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if !tool_defs.is_empty() {
+                obj.insert("tools".into(), Value::Array(tool_defs));
+            }
+            if let Some(effort) = self
+                .thinking_level
+                .and_then(ThinkingLevel::as_openai_compat_effort)
+            {
+                obj.insert("reasoning_effort".into(), Value::String(effort.into()));
+            }
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(ref key) = self.api_key {
+            let auth = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret())).map_err(
+                |_| {
+                    AgentError::NotConfigured(format!(
+                        "{} API key contains invalid header bytes",
+                        self.kind.as_str()
+                    ))
+                },
+            )?;
+            headers.insert(AUTHORIZATION, auth);
+        }
+
+        let endpoint = format!("{}/chat/completions", self.base_url);
+        debug!(provider = self.kind.runtime_name(), model = %self.model, "requesting chat completion");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                AgentError::Network(format!("{} request failed: {e}", self.kind.as_str()))
+            })?;
+
+        let status = resp.status();
+        let raw = resp.text().await.map_err(|e| {
+            AgentError::Network(format!(
+                "failed reading {} response: {e}",
+                self.kind.as_str()
+            ))
+        })?;
+        if !status.is_success() {
+            return Err(AgentError::ProviderHttp {
+                status: status.as_u16(),
+                message: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
+            });
+        }
+
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| AgentError::InvalidResponse(format!("invalid JSON: {e}")))?;
+        let choice = parsed
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| {
+                AgentError::InvalidResponse("response did not include choices[0]".into())
+            })?;
+        let message = choice.get("message").unwrap_or(&Value::Null);
+        let text = match message.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let mut tool_calls = Vec::new();
+        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            for (idx, item) in calls.iter().enumerate() {
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                let func = item.get("function").unwrap_or(&Value::Null);
+                let name = func
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let arguments = match func.get("arguments") {
+                    Some(Value::String(raw_args)) => {
+                        serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}))
+                    }
+                    Some(obj @ Value::Object(_)) => obj.clone(),
+                    _ => json!({}),
+                };
+                if !name.is_empty() {
+                    tool_calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+        }
+        let usage = parsed.get("usage").map(|u| TokenUsage {
+            input_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+            output_tokens: u
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        });
+        let stop_reason = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("stop")
+            .to_string();
+
+        Ok(ProviderTurn {
+            text,
+            tool_calls,
+            usage,
+            stop_reason,
+        })
+    }
+}
+
+pub fn build_cli_exec_args(
+    kind: ProviderKind,
+    model: &str,
+    thinking_level: Option<ThinkingLevel>,
+    approval_mode: ApprovalMode,
+    is_probe: bool,
+) -> AgentResult<Vec<String>> {
+    match kind {
+        ProviderKind::CodexCli => {
+            let mut args = vec![
+                "exec".to_string(),
+                "--ignore-user-config".to_string(),
+                "--skip-git-repo-check".to_string(),
+            ];
+            if is_probe {
+                args.extend([
+                    "--ephemeral".into(),
+                    "--sandbox".into(),
+                    "read-only".into(),
+                    "-c".into(),
+                    "approval_policy=\"never\"".into(),
+                ]);
+            } else {
+                match approval_mode {
+                    ApprovalMode::ReadOnly => {
+                        args.extend([
+                            "--sandbox".into(),
+                            "read-only".into(),
+                            "-c".into(),
+                            "approval_policy=\"never\"".into(),
+                        ]);
+                    }
+                    ApprovalMode::Ask => {
+                        args.extend([
+                            "--sandbox".into(),
+                            "workspace-write".into(),
+                            "-c".into(),
+                            "approval_policy=\"never\"".into(),
+                        ]);
+                    }
+                    ApprovalMode::Auto => {
+                        args.push("--approve-for-me".to_string());
+                    }
+                }
+            }
+            if let Some(effort) = thinking_level.and_then(ThinkingLevel::as_codex_effort) {
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort=\"{effort}\""));
+            }
+            args.push("--model".to_string());
+            args.push(model.to_string());
+            args.push("-".to_string());
+            Ok(args)
+        }
+        ProviderKind::ClaudeCli => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--model".to_string(),
+                model.to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--no-session-persistence".to_string(),
+            ];
+            if is_probe {
+                args.push("--tools".to_string());
+                args.push(String::new());
+            } else {
+                match approval_mode {
+                    ApprovalMode::ReadOnly => {
+                        args.extend([
+                            "--tools".into(),
+                            "Read,Glob,Grep".into(),
+                            "--permission-mode".into(),
+                            "plan".into(),
+                            "--permission-prompts".into(),
+                            "none".into(),
+                        ]);
+                    }
+                    ApprovalMode::Ask => {
+                        args.extend([
+                            "--tools".into(),
+                            "Read,Glob,Grep,Edit,Write".into(),
+                            "--permission-mode".into(),
+                            "acceptEdits".into(),
+                            "--permission-prompts".into(),
+                            "none".into(),
+                        ]);
+                    }
+                    ApprovalMode::Auto => {
+                        args.extend([
+                            "--tools".into(),
+                            "default".into(),
+                            "--permission-mode".into(),
+                            "auto".into(),
+                            "--permission-prompts".into(),
+                            "none".into(),
+                        ]);
+                    }
+                }
+            }
+            if let Some(effort) = thinking_level.and_then(ThinkingLevel::as_claude_effort) {
+                args.push("--effort".to_string());
+                args.push(effort.to_string());
+            }
+            Ok(args)
+        }
+        ProviderKind::OpenAi
+        | ProviderKind::Anthropic
+        | ProviderKind::Gemini
+        | ProviderKind::OpenRouter
+        | ProviderKind::Custom => Err(AgentError::NotConfigured(
+            "invalid subprocess provider kind".into(),
+        )),
+    }
+}
+
+#[must_use]
+pub fn format_command_preview(binary: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(binary.to_string());
+    for arg in args {
+        if arg.is_empty() {
+            parts.push("\"\"".to_string());
+        } else if arg.contains([' ', '"']) {
+            parts.push(format!("'{arg}'"));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    parts.join(" ")
+}
+
+#[must_use]
+pub fn resolve_executable_path(binary: &str) -> Option<PathBuf> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if trimmed.contains(['/', '\\']) {
+        return is_executable_file(direct)
+            .then(|| fs::canonicalize(direct).unwrap_or_else(|_| direct.to_path_buf()));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(trimmed))
+        .find(|candidate| is_executable_file(candidate))
+        .map(|found| fs::canonicalize(&found).unwrap_or(found))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct SubprocessCliProvider {
     kind: ProviderKind,
     binary: String,
     model: String,
+    thinking_level: Option<ThinkingLevel>,
+    approval_mode: ApprovalMode,
     codex_home_override: Option<PathBuf>,
 }
 
@@ -587,6 +1065,8 @@ impl SubprocessCliProvider {
             kind: ProviderKind::ClaudeCli,
             binary: "claude".into(),
             model,
+            thinking_level: None,
+            approval_mode: ApprovalMode::ReadOnly,
             codex_home_override: None,
         }
     }
@@ -597,6 +1077,8 @@ impl SubprocessCliProvider {
             kind: ProviderKind::CodexCli,
             binary: "codex".into(),
             model,
+            thinking_level: None,
+            approval_mode: ApprovalMode::ReadOnly,
             codex_home_override: None,
         }
     }
@@ -604,6 +1086,18 @@ impl SubprocessCliProvider {
     #[must_use]
     pub fn with_binary(mut self, binary: String) -> Self {
         self.binary = binary;
+        self
+    }
+
+    #[must_use]
+    pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = Some(level);
+        self
+    }
+
+    #[must_use]
+    pub fn with_approval_mode(mut self, mode: ApprovalMode) -> Self {
+        self.approval_mode = mode;
         self
     }
 
@@ -774,16 +1268,19 @@ fn build_unavailable_context_evidence(excluded_controls: &[String], issue: &str)
 #[async_trait]
 impl ModelProvider for SubprocessCliProvider {
     fn provider_name(&self) -> &str {
-        match self.kind {
-            ProviderKind::ClaudeCli => "claude_cli_v1",
-            ProviderKind::CodexCli => "codex_cli_v1",
-            ProviderKind::OpenAi => "openai_responses",
-            ProviderKind::Anthropic => "anthropic_messages",
-        }
+        self.kind.runtime_name()
     }
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
+    fn approval_mode(&self) -> Option<ApprovalMode> {
+        Some(self.approval_mode)
     }
 
     async fn generate_turn(
@@ -813,29 +1310,15 @@ impl ModelProvider for SubprocessCliProvider {
             }
         }
 
+        let args = build_cli_exec_args(
+            self.kind,
+            &self.model,
+            self.thinking_level,
+            self.approval_mode,
+            false,
+        )?;
         let mut cmd = Command::new(&self.binary);
-        match self.kind {
-            ProviderKind::ClaudeCli => {
-                cmd.args([
-                    "-p",
-                    "--model",
-                    &self.model,
-                    "--output-format",
-                    "text",
-                    "--no-session-persistence",
-                    "--tools",
-                    "",
-                ]);
-            }
-            ProviderKind::CodexCli => {
-                cmd.args(["exec", "--ignore-user-config", "--model", &self.model, "-"]);
-            }
-            ProviderKind::OpenAi | ProviderKind::Anthropic => {
-                return Err(AgentError::NotConfigured(
-                    "invalid subprocess provider kind".into(),
-                ));
-            }
-        }
+        cmd.args(&args);
         let output = run_subprocess_with_stdin(&self.binary, cmd, transcript.as_bytes()).await?;
 
         Ok(ProviderTurn {
@@ -1007,32 +1490,208 @@ impl ModelProvider for SubprocessCliProvider {
                     context_evidence: None,
                 })
             }
-            ProviderKind::OpenAi | ProviderKind::Anthropic => Err(AgentError::NotConfigured(
+            ProviderKind::OpenAi
+            | ProviderKind::Anthropic
+            | ProviderKind::Gemini
+            | ProviderKind::OpenRouter
+            | ProviderKind::Custom => Err(AgentError::NotConfigured(
                 "invalid subprocess provider kind".into(),
             )),
         }
     }
 }
 
+fn read_non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_provider_base_url_env(kind: ProviderKind) -> Option<String> {
+    let var = match kind {
+        ProviderKind::OpenAi => "EXACTORY_OPENAI_BASE_URL",
+        ProviderKind::Anthropic => "EXACTORY_ANTHROPIC_BASE_URL",
+        ProviderKind::Gemini => "EXACTORY_GEMINI_BASE_URL",
+        ProviderKind::OpenRouter => "EXACTORY_OPENROUTER_BASE_URL",
+        ProviderKind::Custom => "EXACTORY_CUSTOM_BASE_URL",
+        ProviderKind::ClaudeCli | ProviderKind::CodexCli => return None,
+    };
+    read_non_empty_env(var)
+}
+
+fn resolve_provider_model_env(kind: ProviderKind) -> Option<String> {
+    let var = match kind {
+        ProviderKind::OpenAi => "EXACTORY_OPENAI_MODEL",
+        ProviderKind::Anthropic => "EXACTORY_ANTHROPIC_MODEL",
+        ProviderKind::Gemini => "EXACTORY_GEMINI_MODEL",
+        ProviderKind::OpenRouter => "EXACTORY_OPENROUTER_MODEL",
+        ProviderKind::Custom => "EXACTORY_CUSTOM_MODEL",
+        ProviderKind::ClaudeCli => "EXACTORY_CLAUDE_CLI_MODEL",
+        ProviderKind::CodexCli => "EXACTORY_CODEX_CLI_MODEL",
+    };
+    read_non_empty_env(var)
+}
+
+pub fn resolve_provider_secret(
+    kind: ProviderKind,
+    vault_path: Option<&Path>,
+) -> AgentResult<(Option<SecretString>, SecretSource)> {
+    let Some(env_name) = kind.api_key_env_name() else {
+        return Ok((None, SecretSource::None));
+    };
+    let env_val = read_non_empty_env(env_name);
+    if let Some(path) = vault_path {
+        resolve_secret_with_source(env_name, env_val.as_deref(), path)
+            .map_err(|e| AgentError::NotConfigured(e.to_string()))
+    } else if let Some(val) = env_val {
+        Ok((Some(SecretString::new(val)), SecretSource::Environment))
+    } else {
+        Ok((None, SecretSource::None))
+    }
+}
+
+pub fn build_provider_from_settings(
+    resolved: &ResolvedAgentSettings,
+    vault_path: &Path,
+) -> AgentResult<(Box<dyn ModelProvider>, ProviderKind, SecretSource)> {
+    let kind = match resolved.provider {
+        Some(k) => k,
+        None => detect_available_provider(Some(vault_path), resolved.base_url.as_deref())
+            .ok_or_else(|| {
+                AgentError::NotConfigured(
+                    "no model provider configured; run `exactory setup`, store an API key, or pass --provider codex-cli / claude-cli".into(),
+                )
+            })?,
+    };
+    build_provider_instance(kind, Some(resolved), Some(vault_path))
+}
+
+fn detect_available_provider(
+    vault_path: Option<&Path>,
+    custom_base_url: Option<&str>,
+) -> Option<ProviderKind> {
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Gemini,
+        ProviderKind::OpenRouter,
+    ] {
+        if let Ok((Some(_), _)) = resolve_provider_secret(kind, vault_path) {
+            return Some(kind);
+        }
+    }
+    if custom_base_url.is_some() || resolve_provider_base_url_env(ProviderKind::Custom).is_some() {
+        return Some(ProviderKind::Custom);
+    }
+    if resolve_executable_path("codex").is_some() {
+        return Some(ProviderKind::CodexCli);
+    }
+    if resolve_executable_path("claude").is_some() {
+        return Some(ProviderKind::ClaudeCli);
+    }
+    None
+}
+
+fn build_provider_instance(
+    kind: ProviderKind,
+    resolved: Option<&ResolvedAgentSettings>,
+    vault_path: Option<&Path>,
+) -> AgentResult<(Box<dyn ModelProvider>, ProviderKind, SecretSource)> {
+    let model = resolved
+        .and_then(|r| r.model.clone())
+        .or_else(|| resolve_provider_model_env(kind))
+        .unwrap_or_else(|| kind.default_model().to_string());
+    let thinking = resolved.map(|r| r.thinking_level);
+    let approval = resolved.map_or(ApprovalMode::ReadOnly, |r| r.approval_mode);
+    let base_url = resolve_provider_base_url_env(kind)
+        .or_else(|| resolved.and_then(|r| r.base_url.clone()))
+        .or_else(|| kind.default_base_url().map(str::to_string));
+    let (secret, source) = resolve_provider_secret(kind, vault_path)?;
+
+    let provider: Box<dyn ModelProvider> = match kind {
+        ProviderKind::OpenAi => {
+            let key = secret.ok_or_else(|| {
+                AgentError::NotConfigured("OPENAI_API_KEY is required for openai provider".into())
+            })?;
+            let mut client = OpenAiProvider::build(
+                base_url.unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into()),
+                model,
+                key,
+            )?;
+            if let Some(level) = thinking {
+                client = client.with_thinking_level(level);
+            }
+            Box::new(client)
+        }
+        ProviderKind::Anthropic => {
+            let key = secret.ok_or_else(|| {
+                AgentError::NotConfigured(
+                    "ANTHROPIC_API_KEY is required for anthropic provider".into(),
+                )
+            })?;
+            let version = read_non_empty_env("EXACTORY_ANTHROPIC_VERSION")
+                .or_else(|| resolved.and_then(|r| r.api_version.clone()))
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_VERSION.into());
+            let mut client = AnthropicProvider::build(
+                base_url.unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.into()),
+                model,
+                version,
+                key,
+            )?;
+            if let Some(level) = thinking {
+                client = client.with_thinking_level(level);
+            }
+            Box::new(client)
+        }
+        ProviderKind::Gemini | ProviderKind::OpenRouter | ProviderKind::Custom => {
+            let url = base_url.ok_or_else(|| {
+                AgentError::NotConfigured(format!(
+                    "base_url is required for {} provider (set it via `exactory config provider set {} --base-url <url>`)",
+                    kind.as_str(),
+                    kind.as_str()
+                ))
+            })?;
+            let mut client = OpenAiCompatibleProvider::build(kind, url, model, secret)?;
+            if let Some(level) = thinking {
+                client = client.with_thinking_level(level);
+            }
+            Box::new(client)
+        }
+        ProviderKind::ClaudeCli => {
+            let mut cli = SubprocessCliProvider::new_claude(model).with_approval_mode(approval);
+            if let Some(bin) = resolved.and_then(|r| r.binary.clone()) {
+                cli = cli.with_binary(bin);
+            }
+            if let Some(level) = thinking {
+                cli = cli.with_thinking_level(level);
+            }
+            Box::new(cli)
+        }
+        ProviderKind::CodexCli => {
+            let mut cli = SubprocessCliProvider::new_codex(model).with_approval_mode(approval);
+            if let Some(bin) = resolved.and_then(|r| r.binary.clone()) {
+                cli = cli.with_binary(bin);
+            }
+            if let Some(level) = thinking {
+                cli = cli.with_thinking_level(level);
+            }
+            Box::new(cli)
+        }
+    };
+    Ok((provider, kind, source))
+}
+
 pub fn build_provider_from_env(
     requested_kind: Option<ProviderKind>,
     model_override: Option<&str>,
 ) -> AgentResult<Box<dyn ModelProvider>> {
-    let openai_key = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let anthropic_key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
     let kind = match requested_kind {
         Some(k) => k,
         None => {
-            if openai_key.is_some() {
+            if read_non_empty_env("OPENAI_API_KEY").is_some() {
                 ProviderKind::OpenAi
-            } else if anthropic_key.is_some() {
+            } else if read_non_empty_env("ANTHROPIC_API_KEY").is_some() {
                 ProviderKind::Anthropic
             } else {
                 return Err(AgentError::NotConfigured(
@@ -1042,70 +1701,16 @@ pub fn build_provider_from_env(
             }
         }
     };
-
-    match kind {
-        ProviderKind::OpenAi => {
-            let key = openai_key.ok_or_else(|| {
-                AgentError::NotConfigured("OPENAI_API_KEY is required for openai provider".into())
-            })?;
-            let base = std::env::var("EXACTORY_OPENAI_BASE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into());
-            let model = model_override
-                .map(str::to_string)
-                .or_else(|| {
-                    std::env::var("EXACTORY_OPENAI_MODEL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.into());
-            Ok(Box::new(OpenAiProvider::build(
-                base,
-                model,
-                SecretString::new(key),
-            )?))
-        }
-        ProviderKind::Anthropic => {
-            let key = anthropic_key.ok_or_else(|| {
-                AgentError::NotConfigured(
-                    "ANTHROPIC_API_KEY is required for anthropic provider".into(),
-                )
-            })?;
-            let base = std::env::var("EXACTORY_ANTHROPIC_BASE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.into());
-            let model = model_override
-                .map(str::to_string)
-                .or_else(|| {
-                    std::env::var("EXACTORY_ANTHROPIC_MODEL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.into());
-            let version = std::env::var("EXACTORY_ANTHROPIC_VERSION")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ANTHROPIC_VERSION.into());
-            Ok(Box::new(AnthropicProvider::build(
-                base,
-                model,
-                version,
-                SecretString::new(key),
-            )?))
-        }
-        ProviderKind::ClaudeCli => {
-            let model = model_override
-                .map(str::to_string)
-                .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.into());
-            Ok(Box::new(SubprocessCliProvider::new_claude(model)))
-        }
-        ProviderKind::CodexCli => {
-            let model = model_override
-                .map(str::to_string)
-                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.into());
-            Ok(Box::new(SubprocessCliProvider::new_codex(model)))
-        }
-    }
+    let stub = ResolvedAgentSettings {
+        agent_name: "default".into(),
+        provider: Some(kind),
+        model: model_override.map(str::to_string),
+        thinking_level: ThinkingLevel::Off,
+        approval_mode: ApprovalMode::ReadOnly,
+        base_url: None,
+        binary: None,
+        api_version: None,
+    };
+    let (provider, _, _) = build_provider_instance(kind, Some(&stub), None)?;
+    Ok(provider)
 }

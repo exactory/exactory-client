@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use exactory_core::assets::find_embedded_skill;
@@ -7,6 +8,7 @@ use exactory_core::fs_atomic::{read_regular_file, write_atomic_bytes};
 use exactory_core::gates::{
     GateDecision, ToolAction, evaluate_post_tool_hooks, evaluate_pre_tool_gate,
 };
+use exactory_core::settings::ApprovalMode;
 use serde_json::json;
 use tokio::process::Command;
 
@@ -23,10 +25,26 @@ pub struct ToolExecutionResult {
     pub denied_by_gate: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalReply {
+    AllowOnce,
+    AllowSessionAuto,
+    Deny,
+}
+
+pub type ApprovalCallback = Arc<dyn Fn(&ToolCall) -> ApprovalReply + Send + Sync>;
+
+#[must_use]
+pub fn is_mutating_tool(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file" | "run_command")
+}
+
+#[derive(Clone)]
 pub struct WorkspaceToolbox {
     pub cwd: PathBuf,
     pub max_output_bytes: usize,
+    pub approval_mode: ApprovalMode,
+    approver: Option<ApprovalCallback>,
 }
 
 impl WorkspaceToolbox {
@@ -35,7 +53,21 @@ impl WorkspaceToolbox {
         Self {
             cwd,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            approval_mode: ApprovalMode::Auto,
+            approver: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_approval_mode(mut self, mode: ApprovalMode) -> Self {
+        self.approval_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_approver(mut self, approver: ApprovalCallback) -> Self {
+        self.approver = Some(approver);
+        self
     }
 
     #[must_use]
@@ -116,7 +148,7 @@ impl WorkspaceToolbox {
         ]
     }
 
-    pub async fn execute_tool(&self, call: &ToolCall) -> ToolExecutionResult {
+    pub async fn execute_tool(&mut self, call: &ToolCall) -> ToolExecutionResult {
         let action = build_tool_action(call);
         if let GateDecision::Deny { rule, reason } = evaluate_pre_tool_gate(&self.cwd, &action) {
             return ToolExecutionResult {
@@ -124,6 +156,45 @@ impl WorkspaceToolbox {
                 is_error: true,
                 denied_by_gate: true,
             };
+        }
+
+        if is_mutating_tool(&call.name) {
+            match self.approval_mode {
+                ApprovalMode::ReadOnly => {
+                    return ToolExecutionResult {
+                        output: format!(
+                            "[approval denied: read-only mode] '{}' cannot edit files or run shell commands. Switch to /mode ask or /mode auto (or pass --approval auto).",
+                            call.name
+                        ),
+                        is_error: true,
+                        denied_by_gate: false,
+                    };
+                }
+                ApprovalMode::Ask => match self.approver.as_ref().map(|cb| cb(call)) {
+                    Some(ApprovalReply::AllowOnce) => {}
+                    Some(ApprovalReply::AllowSessionAuto) => {
+                        self.approval_mode = ApprovalMode::Auto;
+                    }
+                    Some(ApprovalReply::Deny) => {
+                        return ToolExecutionResult {
+                            output: format!("[approval denied by user] skipped '{}'.", call.name),
+                            is_error: true,
+                            denied_by_gate: false,
+                        };
+                    }
+                    None => {
+                        return ToolExecutionResult {
+                            output: format!(
+                                "[approval required] '{}' requires interactive approval or --approval auto.",
+                                call.name
+                            ),
+                            is_error: true,
+                            denied_by_gate: false,
+                        };
+                    }
+                },
+                ApprovalMode::Auto => {}
+            }
         }
 
         let mut result = match call.name.as_str() {

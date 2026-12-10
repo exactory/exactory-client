@@ -1,11 +1,15 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use exactory_agent::provider::{ProviderKind, build_provider_from_env};
-use exactory_agent::repl::run_interactive_repl;
+use exactory_agent::provider::{
+    ProviderKind, build_provider_from_env, build_provider_from_settings,
+};
+use exactory_agent::repl::{ReplLaunchOptions, run_interactive_repl};
 use exactory_agent::review_runner::{probe_review_route_live, run_review_assignment_live};
 use exactory_agent::session::AgentSession;
 use exactory_agent::tools::WorkspaceToolbox;
+use exactory_agent::wizard::CliStoragePaths;
+use exactory_core::CLI_VERSION_STR;
 use exactory_core::acquisition::{
     CollectCohortOptions, FulltextImportOptions, FulltextOrigin, ResumeCohortOptions, acquire_work,
     collect_cohort, import_fulltext_file_with_options, read_collection_status, resume_cohort,
@@ -24,9 +28,10 @@ use exactory_core::cohort::{
     freeze_cohort_from_arxiv, freeze_cohort_from_zenodo,
 };
 use exactory_core::config::{
-    ApiBaseUrl, resolve_credentials_path, resolve_home_dir, resolve_state_dir,
+    ApiBaseUrl, resolve_app_config_path, resolve_credentials_path, resolve_home_dir,
+    resolve_secrets_path, resolve_state_dir,
 };
-use exactory_core::credentials::{inspect_whoami, load_api_key, remove_credentials, save_api_key};
+use exactory_core::credentials::{inspect_whoami, load_api_key, remove_credentials};
 use exactory_core::derive::check_derivation_steps_file;
 use exactory_core::draft::{
     DepositOptions, ZenodoEnvironment, attach_problem_deposit, deposit_draft, init_draft_workspace,
@@ -80,6 +85,10 @@ use exactory_core::review::{
     register_review_route, request_or_release_review_stop, set_review_budget,
 };
 use exactory_core::secret::SecretString;
+use exactory_core::settings::{
+    ApprovalMode, ThinkingLevel, format_zenodo_creator_names, load_app_config,
+    resolve_agent_settings,
+};
 use exactory_core::store::{ResearchStore, encode_canonical_json, find_research_workspace};
 use exactory_core::validation::{
     DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path, normalize_paper_identifier,
@@ -88,7 +97,7 @@ use exactory_core::validation::{
     validate_plain_text_bounds, validate_posted_github_url, validate_utf16_bounds,
     validate_versioned_writeup,
 };
-use exactory_core::{CLI_VERSION_STR, PRIVACY_URL, TERMS_URL};
+use exactory_core::vault::{list_secret_statuses, load_secret_env_first};
 use serde_json::{Value, json};
 
 use crate::cli::{
@@ -99,9 +108,16 @@ use crate::cli::{
     SkillsCommand, SubmitArgs, VerifyProblemArgs,
 };
 
+use crate::suite::{
+    dispatch_config, dispatch_connect, dispatch_keys, dispatch_login, dispatch_setup,
+    dispatch_signup, dispatch_zenodo,
+};
+
 pub struct RuntimeContext {
     pub base_url: ApiBaseUrl,
     pub cwd: PathBuf,
+    pub config_path: PathBuf,
+    pub secrets_path: PathBuf,
     pub credentials_path: PathBuf,
     pub history_path: Option<PathBuf>,
     pub env_api_key: Option<String>,
@@ -113,6 +129,8 @@ impl RuntimeContext {
         let xdg_config = std::env::var("XDG_CONFIG_HOME").ok();
         let xdg_state = std::env::var("XDG_STATE_HOME").ok();
         let home = resolve_home_dir();
+        let config_path = resolve_app_config_path(xdg_config.as_deref(), home.as_deref())?;
+        let secrets_path = resolve_secrets_path(xdg_config.as_deref(), home.as_deref())?;
         let credentials_path = resolve_credentials_path(xdg_config.as_deref(), home.as_deref())?;
         let history_path = resolve_state_dir(xdg_state.as_deref(), home.as_deref())
             .ok()
@@ -121,10 +139,23 @@ impl RuntimeContext {
         Ok(Self {
             base_url,
             cwd,
+            config_path,
+            secrets_path,
             credentials_path,
             history_path,
             env_api_key,
         })
+    }
+
+    #[must_use]
+    pub fn storage_paths(&self) -> CliStoragePaths {
+        CliStoragePaths {
+            cwd: self.cwd.clone(),
+            api_base_url: self.base_url.clone(),
+            config_path: self.config_path.clone(),
+            secrets_path: self.secrets_path.clone(),
+            credentials_path: self.credentials_path.clone(),
+        }
     }
 
     fn build_market_client(&self) -> CoreResult<MarketClient> {
@@ -181,18 +212,20 @@ fn require_vote_value(value: i32) -> CoreResult<i32> {
     }
 }
 
-fn build_registry_endpoints_from_env() -> RegistryEndpoints {
+fn build_registry_endpoints(ctx: &RuntimeContext) -> RegistryEndpoints {
+    let contact_from_cfg = load_app_config(&ctx.config_path)
+        .ok()
+        .and_then(|c| c.zenodo.contact_email);
     RegistryEndpoints {
         contact_email: std::env::var("EXACTORY_CONTACT_EMAIL")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        crossref_api_key: std::env::var("CROSSREF_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        openalex_api_key: std::env::var("OPENALEX_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty()),
+            .filter(|s| !s.is_empty())
+            .or(contact_from_cfg),
+        crossref_api_key: load_secret_env_first("CROSSREF_API_KEY", &ctx.secrets_path)
+            .map(|s| s.expose_secret().to_string()),
+        openalex_api_key: load_secret_env_first("OPENALEX_API_KEY", &ctx.secrets_path)
+            .map(|s| s.expose_secret().to_string()),
         ..Default::default()
     }
 }
@@ -219,48 +252,91 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
 
     match cmd {
         Command::Chat {
+            agent,
             provider,
             model,
+            thinking,
+            approval,
             skill,
         } => {
             let kind = provider
                 .as_deref()
                 .map(ProviderKind::parse_label)
-                .transpose()
-                .map_err(|e| CoreError::Usage(e.to_string()))?;
-            run_interactive_repl(
-                &ctx.cwd,
-                &ctx.credentials_path,
-                ctx.history_path.as_deref(),
-                kind,
-                model.as_deref(),
-                skill.as_deref(),
-            )
+                .transpose()?;
+            let thinking_level = thinking
+                .as_deref()
+                .map(ThinkingLevel::parse_label)
+                .transpose()?;
+            let approval_mode = approval
+                .as_deref()
+                .map(ApprovalMode::parse_label)
+                .transpose()?;
+            run_interactive_repl(ReplLaunchOptions {
+                paths: ctx.storage_paths(),
+                history_path: ctx.history_path.clone(),
+                agent_override: agent,
+                provider_override: kind,
+                model_override: model,
+                thinking_override: thinking_level,
+                approval_override: approval_mode,
+                initial_skill: skill,
+            })
             .await
             .map_err(|e| CoreError::Validation(e.to_string()))?;
             Ok(EXIT_CODE_OK)
         }
         Command::Ask {
+            agent,
             provider,
             model,
+            thinking,
+            approval,
             skill,
             max_turns,
             prompt,
         } => {
             run_single_prompt(
                 ctx,
-                provider.as_deref(),
-                model.as_deref(),
-                skill.as_deref(),
-                max_turns,
-                &prompt,
+                SinglePromptRequest {
+                    agent_label: agent.as_deref(),
+                    provider_label: provider.as_deref(),
+                    model: model.as_deref(),
+                    thinking_label: thinking.as_deref(),
+                    approval_label: approval.as_deref(),
+                    skill: skill.as_deref(),
+                    max_turns,
+                    prompt: &prompt,
+                },
             )
             .await
         }
+        Command::Setup => dispatch_setup(&ctx.storage_paths()).await,
+        Command::Connect {
+            target,
+            all,
+            quick,
+            agent,
+            timeout,
+            json,
+        } => {
+            dispatch_connect(
+                &ctx.storage_paths(),
+                target,
+                all,
+                quick,
+                agent,
+                timeout,
+                json,
+            )
+            .await
+        }
+        Command::Config { action } => dispatch_config(&ctx.storage_paths(), action),
+        Command::Keys { action } => dispatch_keys(&ctx.storage_paths(), action),
+        Command::Zenodo { action } => dispatch_zenodo(&ctx.storage_paths(), action).await,
         Command::Skills { action } => dispatch_skills(action),
         Command::GateCheck { command, write } => dispatch_gate_check(&ctx.cwd, command, write),
         Command::Doctor => dispatch_doctor(ctx),
-        Command::Check { action } => dispatch_check(action).await,
+        Command::Check { action } => dispatch_check(ctx, action).await,
         Command::Draft { action } => dispatch_draft(ctx, action).await,
         Command::Cohort { action } => dispatch_cohort(ctx, action).await,
         Command::Derive { action } => dispatch_derive(&ctx.cwd, action),
@@ -297,14 +373,16 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
 
 async fn dispatch_default_invocation(ctx: &RuntimeContext) -> CoreResult<i32> {
     if std::io::stdin().is_terminal() {
-        run_interactive_repl(
-            &ctx.cwd,
-            &ctx.credentials_path,
-            ctx.history_path.as_deref(),
-            None,
-            None,
-            None,
-        )
+        run_interactive_repl(ReplLaunchOptions {
+            paths: ctx.storage_paths(),
+            history_path: ctx.history_path.clone(),
+            agent_override: None,
+            provider_override: None,
+            model_override: None,
+            thinking_override: None,
+            approval_override: None,
+            initial_skill: None,
+        })
         .await
         .map_err(|e| CoreError::Validation(e.to_string()))?;
         return Ok(EXIT_CODE_OK);
@@ -321,32 +399,66 @@ async fn dispatch_default_invocation(ctx: &RuntimeContext) -> CoreResult<i32> {
         );
         return Ok(EXIT_CODE_OK);
     }
-    run_single_prompt(ctx, None, None, None, 24, trimmed).await
+    run_single_prompt(
+        ctx,
+        SinglePromptRequest {
+            agent_label: None,
+            provider_label: None,
+            model: None,
+            thinking_label: None,
+            approval_label: None,
+            skill: None,
+            max_turns: 24,
+            prompt: trimmed,
+        },
+    )
+    .await
 }
 
-async fn run_single_prompt(
-    ctx: &RuntimeContext,
-    provider_label: Option<&str>,
-    model: Option<&str>,
-    skill: Option<&str>,
+struct SinglePromptRequest<'a> {
+    agent_label: Option<&'a str>,
+    provider_label: Option<&'a str>,
+    model: Option<&'a str>,
+    thinking_label: Option<&'a str>,
+    approval_label: Option<&'a str>,
+    skill: Option<&'a str>,
     max_turns: usize,
-    prompt: &str,
-) -> CoreResult<i32> {
-    let kind = provider_label
+    prompt: &'a str,
+}
+
+async fn run_single_prompt(ctx: &RuntimeContext, req: SinglePromptRequest<'_>) -> CoreResult<i32> {
+    let config = load_app_config(&ctx.config_path)?;
+    let kind = req
+        .provider_label
         .map(ProviderKind::parse_label)
-        .transpose()
-        .map_err(|e| CoreError::Usage(e.to_string()))?;
-    let provider =
-        build_provider_from_env(kind, model).map_err(|e| CoreError::AuthMissing(e.to_string()))?;
-    let mut session =
-        AgentSession::new(provider, WorkspaceToolbox::new(ctx.cwd.clone()), max_turns);
-    if let Some(skill_name) = skill {
+        .transpose()?;
+    let thinking = req
+        .thinking_label
+        .map(ThinkingLevel::parse_label)
+        .transpose()?;
+    let approval = req
+        .approval_label
+        .map(ApprovalMode::parse_label)
+        .transpose()?;
+    let resolved = resolve_agent_settings(
+        &config,
+        req.agent_label,
+        kind,
+        req.model,
+        thinking,
+        approval,
+    );
+    let (provider, _, _) = build_provider_from_settings(&resolved, &ctx.secrets_path)
+        .map_err(|e| CoreError::AuthMissing(e.to_string()))?;
+    let toolbox = WorkspaceToolbox::new(ctx.cwd.clone()).with_approval_mode(resolved.approval_mode);
+    let mut session = AgentSession::new(provider, toolbox, req.max_turns);
+    if let Some(skill_name) = req.skill {
         session
             .activate_skill(skill_name)
             .map_err(|e| CoreError::Usage(e.to_string()))?;
     }
     let summary = session
-        .run_user_turn(prompt)
+        .run_user_turn(req.prompt)
         .await
         .map_err(|e| CoreError::Validation(e.to_string()))?;
     println!("{}", summary.reply_text);
@@ -422,20 +534,31 @@ fn dispatch_gate_check(
 }
 
 fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
-    let zs = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
-    let zp = std::env::var("ZENODO_TOKEN").ok();
+    let config = load_app_config(&ctx.config_path).unwrap_or_default();
+    let active_defaults = resolve_agent_settings(&config, None, None, None, None, None);
+    let zs = load_secret_env_first("ZENODO_SANDBOX_TOKEN", &ctx.secrets_path);
+    let zp = load_secret_env_first("ZENODO_TOKEN", &ctx.secrets_path);
     let keys = inspect_lab_keys(
         ctx.env_api_key.as_deref(),
-        zs.as_deref(),
-        zp.as_deref(),
+        zs.as_ref().map(SecretString::expose_secret),
+        zp.as_ref().map(SecretString::expose_secret),
         &ctx.credentials_path,
     );
-    let has_openai = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    let has_anthropic = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
+    let has_openai = load_secret_env_first("OPENAI_API_KEY", &ctx.secrets_path).is_some();
+    let has_anthropic = load_secret_env_first("ANTHROPIC_API_KEY", &ctx.secrets_path).is_some();
+    let has_gemini = load_secret_env_first("GEMINI_API_KEY", &ctx.secrets_path).is_some();
+    let has_openrouter = load_secret_env_first("OPENROUTER_API_KEY", &ctx.secrets_path).is_some();
+    let has_custom = load_secret_env_first("OPENAI_COMPATIBLE_API_KEY", &ctx.secrets_path)
+        .is_some()
+        || config
+            .providers
+            .get("custom")
+            .and_then(|p| p.base_url.as_ref())
+            .is_some();
+    let secret_statuses = list_secret_statuses(&ctx.secrets_path, &ctx.credentials_path, |k| {
+        std::env::var(k).ok()
+    })
+    .unwrap_or_default();
     let legacy_sqlite = is_legacy_sqlite_workspace(&ctx.cwd);
 
     let report = json!({
@@ -444,17 +567,30 @@ fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
         "constitution_sha256": compute_constitution_sha256(),
         "embedded_skills_count": list_embedded_skills().len(),
         "api_base_url": ctx.base_url.as_str(),
+        "config_path": ctx.config_path.display().to_string(),
+        "secrets_path": ctx.secrets_path.display().to_string(),
+        "active_defaults": active_defaults,
         "whoami": inspect_whoami(ctx.env_api_key.as_deref(), &ctx.credentials_path),
         "credentials": {
             "EXACTORY_API_KEY": keys.get("EXACTORY_API_KEY").is_some_and(|c| c.set),
             "ZENODO_SANDBOX_TOKEN": keys.get("ZENODO_SANDBOX_TOKEN").is_some_and(|c| c.set),
             "ZENODO_TOKEN": keys.get("ZENODO_TOKEN").is_some_and(|c| c.set),
         },
+        "credential_sources": secret_statuses,
         "model_providers": {
             "openai_api_key_set": has_openai,
             "anthropic_api_key_set": has_anthropic,
+            "gemini_api_key_set": has_gemini,
+            "openrouter_api_key_set": has_openrouter,
+            "custom_configured": has_custom,
             "claude_cli_available": has_binary_on_path("claude"),
             "codex_cli_available": has_binary_on_path("codex"),
+        },
+        "zenodo": {
+            "default_environment": config.zenodo.default_environment,
+            "default_creators_count": config.zenodo.default_creators.len(),
+            "has_default_license": config.zenodo.default_license.is_some(),
+            "has_default_community": config.zenodo.default_community.is_some(),
         },
         "tools": {
             "git": has_binary_on_path("git"),
@@ -473,8 +609,8 @@ fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
     Ok(EXIT_CODE_OK)
 }
 
-async fn dispatch_check(action: CheckCommand) -> CoreResult<i32> {
-    let endpoints = build_registry_endpoints_from_env();
+async fn dispatch_check(ctx: &RuntimeContext, action: CheckCommand) -> CoreResult<i32> {
+    let endpoints = build_registry_endpoints(ctx);
     match action {
         CheckCommand::Add {
             doi,
@@ -611,16 +747,23 @@ async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResul
             } else {
                 "ZENODO_SANDBOX_TOKEN"
             };
-            let token_raw = std::env::var(token_var)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Usage(format!(
-                        "{token_var} is required for {} Zenodo deposit",
-                        environment.as_str()
-                    ))
-                })?;
+            let app_cfg = load_app_config(&ctx.config_path)?;
+            let token_secret = load_secret_env_first(token_var, &ctx.secrets_path).ok_or_else(|| {
+                CoreError::Usage(format!(
+                    "{token_var} is required for {} Zenodo deposit (set it via `exactory zenodo token set {}` or environment)",
+                    environment.as_str(),
+                    environment.as_str()
+                ))
+            })?;
+            let zenodo_url_override = match environment {
+                ZenodoEnvironment::Production => app_cfg.zenodo.production_api_url.clone(),
+                ZenodoEnvironment::Sandbox => app_cfg.zenodo.sandbox_api_url.clone(),
+            };
+            let creators = if args.creators.is_empty() {
+                format_zenodo_creator_names(&app_cfg.zenodo)
+            } else {
+                args.creators
+            };
 
             if args.production
                 && let Err(err) = verify_citation_gate(&ctx.cwd)
@@ -633,18 +776,18 @@ async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResul
                 &DepositOptions {
                     workspace: ctx.cwd.clone(),
                     environment,
-                    zenodo_api_url_override: None,
+                    zenodo_api_url_override: zenodo_url_override,
                     should_publish: args.publish,
                     is_new_version: args.new_version,
                     is_publish_confirmed: args.confirm_publish,
                     pdf_path: args.pdf,
                     abstract_file: args.abstract_file,
                     sources_path: args.sources,
-                    creators: args.creators,
+                    creators,
                     math_problem_id: args.math_problem,
                     api_base_url: ctx.base_url.as_str().to_string(),
                 },
-                &SecretString::new(token_raw),
+                &token_secret,
                 Some(&market),
             )
             .await?;
@@ -660,12 +803,8 @@ async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResul
                     "check_unsupported: --check is not supported on draft attach-problem".into(),
                 ));
             }
-            let token = std::env::var("ZENODO_TOKEN")
-                .or_else(|_| std::env::var("ZENODO_SANDBOX_TOKEN"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(SecretString::new);
+            let token = load_secret_env_first("ZENODO_TOKEN", &ctx.secrets_path)
+                .or_else(|| load_secret_env_first("ZENODO_SANDBOX_TOKEN", &ctx.secrets_path));
             let market = ctx.build_market_client()?;
             if let Some(settled) =
                 attach_problem_deposit(&ctx.cwd, ctx.base_url.as_str(), token.as_ref(), &market)
@@ -912,12 +1051,12 @@ async fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i3
             Ok(EXIT_CODE_OK)
         }
         LabCommand::Keys => {
-            let zs = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
-            let zp = std::env::var("ZENODO_TOKEN").ok();
+            let zs = load_secret_env_first("ZENODO_SANDBOX_TOKEN", &ctx.secrets_path);
+            let zp = load_secret_env_first("ZENODO_TOKEN", &ctx.secrets_path);
             let keys = inspect_lab_keys(
                 ctx.env_api_key.as_deref(),
-                zs.as_deref(),
-                zp.as_deref(),
+                zs.as_ref().map(SecretString::expose_secret),
+                zp.as_ref().map(SecretString::expose_secret),
                 &ctx.credentials_path,
             );
             let val = serde_json::to_value(&keys).map_err(|e| CoreError::Json(e.to_string()))?;
@@ -1173,7 +1312,7 @@ async fn dispatch_research(
             expected_revision,
         } => {
             let rev = resolve_expected_revision(&ws, expected_revision, true)?;
-            let endpoints = build_registry_endpoints_from_env();
+            let endpoints = build_registry_endpoints(ctx);
             let out =
                 acquire_work(&ws, &provider, &identifier, &request_id, rev, &endpoints).await?;
             print_json(&out)?;
@@ -1908,64 +2047,26 @@ async fn dispatch_math(
 async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResult<i32> {
     let client = ctx.build_market_client()?;
     match cmd {
-        Command::Login { email, code, label } => {
-            if let Some(code_str) = code {
-                let effective_label = label.unwrap_or_else(|| {
-                    let host = std::env::var("HOSTNAME")
-                        .ok()
-                        .filter(|h| !h.trim().is_empty())
-                        .unwrap_or_else(|| "local".into());
-                    format!("exactory-cli on {host}")
-                });
-                let resp = client
-                    .send_request(
-                        Method::POST,
-                        "/api/v1/api-keys",
-                        &[],
-                        Some(
-                            &json!({ "email": email, "code": code_str, "label": effective_label }),
-                        ),
-                        false,
-                    )
-                    .await?;
-                let raw_key = resp
-                    .body
-                    .get("apiKey")
-                    .or_else(|| resp.body.get("api_key"))
-                    .or_else(|| resp.body.get("key"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation("login response did not include an API key".into())
-                    })?;
-                save_api_key(
-                    &ctx.credentials_path,
-                    &SecretString::new(raw_key.trim()),
-                    &email,
-                    &effective_label,
-                )?;
-                print_json(&json!({
-                    "email": email,
-                    "label": effective_label,
-                    "saved_to": ctx.credentials_path.display().to_string(),
-                }))?;
-            } else {
-                client
-                    .send_request(
-                        Method::POST,
-                        "/api/v1/email-codes",
-                        &[],
-                        Some(&json!({ "email": email })),
-                        false,
-                    )
-                    .await?;
-                eprintln!(
-                    "Check {email} for your one-time code, then run `exactory login --email {email} --code <code>`."
-                );
-                eprintln!("By using the code, you agree to {TERMS_URL} and {PRIVACY_URL}.");
-                print_json(&json!({ "email": email, "status": "code_sent" }))?;
-            }
-            Ok(EXIT_CODE_OK)
+        Command::Signup {
+            email,
+            password_stdin,
+        } => dispatch_signup(&ctx.storage_paths(), email, password_stdin).await,
+        Command::Login {
+            email,
+            code,
+            password,
+            password_stdin,
+            label,
+        } => {
+            dispatch_login(
+                &ctx.storage_paths(),
+                email,
+                code,
+                password,
+                password_stdin,
+                label,
+            )
+            .await
         }
         Command::Logout => {
             let removed = remove_credentials(&ctx.credentials_path)?;
@@ -2374,6 +2475,11 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         }
         Command::Chat { .. }
         | Command::Ask { .. }
+        | Command::Setup
+        | Command::Connect { .. }
+        | Command::Config { .. }
+        | Command::Keys { .. }
+        | Command::Zenodo { .. }
         | Command::Skills { .. }
         | Command::GateCheck { .. }
         | Command::Doctor

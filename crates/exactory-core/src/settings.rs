@@ -1,0 +1,599 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::ApiBaseUrl;
+use crate::draft::ZenodoEnvironment;
+use crate::error::{CoreError, CoreResult};
+use crate::fs_atomic::{ensure_private_dir, read_regular_file_capped, write_atomic_bytes};
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_AGENT_NAME: &str = "default";
+pub const CANONICAL_AGENT_NAMES: &[&str] = &["default", "research", "math", "writer", "reviewer"];
+const MAX_CONFIG_FILE_BYTES: u64 = 512 * 1024;
+const MAX_AGENT_NAME_LEN: usize = 48;
+
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6-astra";
+pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_ANTHROPIC_VERSION: &str = "2026-10-21";
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-pro";
+pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-6-astra";
+pub const DEFAULT_CUSTOM_MODEL: &str = "default";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderId {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+    Custom,
+    ClaudeCli,
+    CodexCli,
+}
+
+impl ProviderId {
+    pub const ALL: &'static [Self] = &[
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenRouter,
+        Self::Custom,
+        Self::CodexCli,
+        Self::ClaudeCli,
+    ];
+
+    pub fn parse_label(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai"
+            | "open-ai"
+            | "openai_responses"
+            | "openai_responses_v1"
+            | "openai-responses" => Ok(Self::OpenAi),
+            "anthropic" | "claude" | "anthropic_messages" | "anthropic-messages" => {
+                Ok(Self::Anthropic)
+            }
+            "gemini" | "google" | "google-gemini" => Ok(Self::Gemini),
+            "openrouter" | "open-router" => Ok(Self::OpenRouter),
+            "custom" | "openai-compatible" | "openai_compatible" | "local" | "ollama" => {
+                Ok(Self::Custom)
+            }
+            "claude-cli" | "claude_cli" | "claude_cli_v1" => Ok(Self::ClaudeCli),
+            "codex-cli" | "codex_cli" | "codex_cli_v1" | "codex" => Ok(Self::CodexCli),
+            other => Err(CoreError::Usage(format!(
+                "unknown provider '{other}'; choose openai, anthropic, gemini, openrouter, custom, codex-cli, or claude-cli"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+            Self::Custom => "custom",
+            Self::ClaudeCli => "claude-cli",
+            Self::CodexCli => "codex-cli",
+        }
+    }
+
+    #[must_use]
+    pub const fn runtime_name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai_responses",
+            Self::Anthropic => "anthropic_messages",
+            Self::Gemini => "gemini_openai_compat",
+            Self::OpenRouter => "openrouter_openai_compat",
+            Self::Custom => "openai_compatible",
+            Self::ClaudeCli => "claude_cli_v1",
+            Self::CodexCli => "codex_cli_v1",
+        }
+    }
+
+    #[must_use]
+    pub const fn api_key_env_name(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::Gemini => Some("GEMINI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::Custom => Some("OPENAI_COMPATIBLE_API_KEY"),
+            Self::ClaudeCli | Self::CodexCli => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some(DEFAULT_OPENAI_BASE_URL),
+            Self::Anthropic => Some(DEFAULT_ANTHROPIC_BASE_URL),
+            Self::Gemini => Some(DEFAULT_GEMINI_BASE_URL),
+            Self::OpenRouter => Some(DEFAULT_OPENROUTER_BASE_URL),
+            Self::Custom | Self::ClaudeCli | Self::CodexCli => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::CodexCli => DEFAULT_OPENAI_MODEL,
+            Self::Anthropic | Self::ClaudeCli => DEFAULT_ANTHROPIC_MODEL,
+            Self::Gemini => DEFAULT_GEMINI_MODEL,
+            Self::OpenRouter => DEFAULT_OPENROUTER_MODEL,
+            Self::Custom => DEFAULT_CUSTOM_MODEL,
+        }
+    }
+
+    #[must_use]
+    pub const fn suggested_models(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &["gpt-6-astra", "gpt-6.1-sol", "o3", "gpt-4.1"],
+            Self::Anthropic => &[
+                "claude-opus-5-5",
+                "claude-sonnet-4-5",
+                "claude-opus-4-1",
+                "claude-haiku-4-5",
+            ],
+            Self::Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
+            Self::OpenRouter => &[
+                "openai/gpt-6-astra",
+                "anthropic/claude-opus-5-5",
+                "google/gemini-2.5-pro",
+            ],
+            Self::Custom => &["default", "llama3.3", "qwen2.5:32b"],
+            Self::CodexCli => &["gpt-6-astra", "gpt-6.1-sol", "o3"],
+            Self::ClaudeCli => &["claude-opus-5-5", "claude-sonnet-4-5", "opus", "sonnet"],
+        }
+    }
+
+    #[must_use]
+    pub const fn default_binary(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCli => Some("claude"),
+            Self::CodexCli => Some("codex"),
+            Self::OpenAi | Self::Anthropic | Self::Gemini | Self::OpenRouter | Self::Custom => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_cli_exec(self) -> bool {
+        matches!(self, Self::ClaudeCli | Self::CodexCli)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    pub const ALL: &'static [Self] = &[
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    pub fn parse_label(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Ok(Self::Off),
+            "minimal" | "min" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" | "extra-high" | "extra_high" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            other => Err(CoreError::Usage(format!(
+                "unknown thinking level '{other}'; choose off, minimal, low, medium, high, xhigh, or max"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_openai_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Xhigh | Self::Max => Some("xhigh"),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_openai_compat_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High | Self::Xhigh | Self::Max => Some("high"),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_codex_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Xhigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_claude_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Minimal | Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Xhigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_anthropic_budget_tokens(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Minimal => Some(1_024),
+            Self::Low => Some(2_048),
+            Self::Medium => Some(8_192),
+            Self::High => Some(16_384),
+            Self::Xhigh => Some(24_576),
+            Self::Max => Some(32_768),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalMode {
+    ReadOnly,
+    #[default]
+    Ask,
+    Auto,
+}
+
+impl ApprovalMode {
+    pub const ALL: &'static [Self] = &[Self::ReadOnly, Self::Ask, Self::Auto];
+
+    pub fn parse_label(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "read_only" | "ro" => Ok(Self::ReadOnly),
+            "ask" | "confirm" | "manual" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            other => Err(CoreError::Usage(format!(
+                "unknown approval mode '{other}'; choose read-only, ask, or auto"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read files and list folders only; block edits and shell commands",
+            Self::Ask => "Prompt before every file write, edit, and shell command",
+            Self::Auto => {
+                "Run normal file edits and shell commands automatically (safety gates stay active)"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZenodoCreator {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affiliation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orcid: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZenodoSettings {
+    #[serde(default)]
+    pub default_environment: ZenodoEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_creators: Vec<ZenodoCreator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_community: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_upload_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_access_right: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orcid_id: Option<String>,
+}
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+fn default_agent_field() -> String {
+    DEFAULT_AGENT_NAME.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<ProviderId>,
+    #[serde(default = "default_agent_field")]
+    pub default_agent: String,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentProfile>,
+    #[serde(default)]
+    pub zenodo: ZenodoSettings,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_SCHEMA_VERSION,
+            api_base_url: None,
+            default_provider: None,
+            default_agent: DEFAULT_AGENT_NAME.to_string(),
+            approval_mode: ApprovalMode::Ask,
+            providers: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            zenodo: ZenodoSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedAgentSettings {
+    pub agent_name: String,
+    pub provider: Option<ProviderId>,
+    pub model: Option<String>,
+    pub thinking_level: ThinkingLevel,
+    pub approval_mode: ApprovalMode,
+    pub base_url: Option<String>,
+    pub binary: Option<String>,
+    pub api_version: Option<String>,
+}
+
+pub fn validate_agent_name(raw: &str) -> CoreResult<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > MAX_AGENT_NAME_LEN {
+        return Err(CoreError::Usage(format!(
+            "agent name must be 1..={MAX_AGENT_NAME_LEN} lowercase ASCII letters, digits, hyphens, or underscores"
+        )));
+    }
+    let is_valid = normalized.bytes().enumerate().all(|(idx, b)| match b {
+        b'a'..=b'z' | b'0'..=b'9' => true,
+        b'-' | b'_' => idx > 0,
+        _ => false,
+    });
+    if !is_valid {
+        return Err(CoreError::Usage(format!(
+            "invalid agent name '{raw}'; start with a letter or digit and use only a-z, 0-9, '-', or '_'"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn validate_optional_url(label: &str, value: Option<&str>) -> CoreResult<()> {
+    if let Some(raw) = value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            ApiBaseUrl::parse(trimmed)
+                .map_err(|_| CoreError::Usage(format!("invalid URL for {label}: {trimmed}")))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_app_config(config: &AppConfig) -> CoreResult<()> {
+    if config.version != CONFIG_SCHEMA_VERSION {
+        return Err(CoreError::Validation(format!(
+            "unsupported config schema version {}; expected {CONFIG_SCHEMA_VERSION}",
+            config.version
+        )));
+    }
+    validate_agent_name(&config.default_agent)?;
+    validate_optional_url("api_base_url", config.api_base_url.as_deref())?;
+    validate_optional_url(
+        "zenodo.sandbox_api_url",
+        config.zenodo.sandbox_api_url.as_deref(),
+    )?;
+    validate_optional_url(
+        "zenodo.production_api_url",
+        config.zenodo.production_api_url.as_deref(),
+    )?;
+    for (provider_key, entry) in &config.providers {
+        ProviderId::parse_label(provider_key)?;
+        validate_optional_url(
+            &format!("providers.{provider_key}.base_url"),
+            entry.base_url.as_deref(),
+        )?;
+    }
+    for agent_name in config.agents.keys() {
+        validate_agent_name(agent_name)?;
+    }
+    Ok(())
+}
+
+pub fn load_app_config(path: &Path) -> CoreResult<AppConfig> {
+    let bytes = match read_regular_file_capped(path, MAX_CONFIG_FILE_BYTES) {
+        Ok(data) => data,
+        Err(CoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(AppConfig::default());
+        }
+        Err(err) => return Err(err),
+    };
+    let config: AppConfig = serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::Json(format!("failed to parse {}: {e}", path.display())))?;
+    validate_app_config(&config)?;
+    Ok(config)
+}
+
+pub fn save_app_config(path: &Path, config: &AppConfig) -> CoreResult<()> {
+    validate_app_config(config)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent)?;
+    }
+    let mut rendered = serde_json::to_string_pretty(config)
+        .map_err(|e| CoreError::Json(format!("failed to serialize config: {e}")))?;
+    rendered.push('\n');
+    write_atomic_bytes(path, rendered.as_bytes(), true)
+}
+
+#[must_use]
+pub fn resolve_agent_settings(
+    config: &AppConfig,
+    agent_override: Option<&str>,
+    provider_override: Option<ProviderId>,
+    model_override: Option<&str>,
+    thinking_override: Option<ThinkingLevel>,
+    approval_override: Option<ApprovalMode>,
+) -> ResolvedAgentSettings {
+    let agent_name = agent_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config.default_agent.clone());
+    let profile = config.agents.get(&agent_name);
+    let provider = provider_override
+        .or_else(|| profile.and_then(|p| p.provider))
+        .or(config.default_provider);
+    let provider_cfg = provider.and_then(|p| config.providers.get(p.as_str()));
+
+    let model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| profile.and_then(|p| p.model.clone()))
+        .or_else(|| provider_cfg.and_then(|p| p.default_model.clone()));
+    let thinking_level = thinking_override
+        .or_else(|| profile.and_then(|p| p.thinking_level))
+        .or_else(|| provider_cfg.and_then(|p| p.thinking_level))
+        .unwrap_or_default();
+    let approval_mode = approval_override
+        .or_else(|| profile.and_then(|p| p.approval_mode))
+        .unwrap_or(config.approval_mode);
+
+    ResolvedAgentSettings {
+        agent_name,
+        provider,
+        model,
+        thinking_level,
+        approval_mode,
+        base_url: provider_cfg.and_then(|p| p.base_url.clone()),
+        binary: provider_cfg.and_then(|p| p.binary.clone()),
+        api_version: provider_cfg.and_then(|p| p.api_version.clone()),
+    }
+}
+
+#[must_use]
+pub fn format_zenodo_creator_names(settings: &ZenodoSettings) -> Vec<String> {
+    settings
+        .default_creators
+        .iter()
+        .map(|c| c.name.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+#[must_use]
+pub fn describe_agent_role(agent_name: &str) -> &'static str {
+    match agent_name {
+        "default" => "General interactive workspace session",
+        "research" => "Study orchestration, cohorts, and literature review",
+        "math" => "Math solver attacks and open-problem conjecturing",
+        "writer" => "Paper drafting, citation checks, and Zenodo deposit",
+        "reviewer" => "Independent evaluation and paper verification",
+        _ => "Custom user-defined agent profile",
+    }
+}

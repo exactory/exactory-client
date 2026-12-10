@@ -1,9 +1,17 @@
 use std::fmt;
 
+use zeroize::Zeroize;
+
 const REDACTED_MARKER: &str = "[REDACTED]";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl SecretString {
     #[must_use]
