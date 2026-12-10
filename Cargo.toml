@@ -30,6 +30,8 @@ assert_cmd = "2.2.2"
 async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+console = "0.16.8"
+dialoguer = { version = "0.12.1", default-features = false, features = ["password"] }
 hex = "0.4.3"
 libm = "0.2.16"
 md-5 = "0.11.0"
@@ -50,6 +52,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-normalization = "0.1.26"
 url = "2.5.9"
 wiremock = "0.6.5"
+zeroize = "1.9.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [profile.release]

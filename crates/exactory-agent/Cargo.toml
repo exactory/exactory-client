@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+console.workspace = true
+dialoguer.workspace = true
 exactory-core = { path = "../exactory-core" }
 reqwest.workspace = true
 rustyline.workspace = true
@@ -21,6 +23,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true

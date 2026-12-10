@@ -24,8 +24,10 @@ pub mod problem;
 pub mod research;
 pub mod review;
 pub mod secret;
+pub mod settings;
 pub mod store;
 pub mod validation;
+pub mod vault;
 
 pub const CLI_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_API_BASE_URL: &str = "https://www.exactory.ai";

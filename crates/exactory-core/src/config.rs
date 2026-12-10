@@ -86,12 +86,33 @@ pub fn has_matching_origin(left: &Url, right: &Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
-pub fn resolve_credentials_path(
+pub fn resolve_config_dir(
     xdg_config_home: Option<&str>,
     home_dir: Option<&Path>,
 ) -> CoreResult<PathBuf> {
     let config_root = resolve_xdg_root(xdg_config_home, home_dir, ".config")?;
-    Ok(config_root.join("exactory").join("credentials.json"))
+    Ok(config_root.join("exactory"))
+}
+
+pub fn resolve_credentials_path(
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&Path>,
+) -> CoreResult<PathBuf> {
+    Ok(resolve_config_dir(xdg_config_home, home_dir)?.join("credentials.json"))
+}
+
+pub fn resolve_app_config_path(
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&Path>,
+) -> CoreResult<PathBuf> {
+    Ok(resolve_config_dir(xdg_config_home, home_dir)?.join("config.json"))
+}
+
+pub fn resolve_secrets_path(
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&Path>,
+) -> CoreResult<PathBuf> {
+    Ok(resolve_config_dir(xdg_config_home, home_dir)?.join("secrets.json"))
 }
 
 pub fn resolve_state_dir(

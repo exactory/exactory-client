@@ -1,57 +1,383 @@
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use exactory_core::CLI_VERSION_STR;
-use exactory_core::assets::{
-    compute_constitution_sha256, extract_skill_description, list_embedded_skills,
-};
-use exactory_core::credentials::inspect_whoami;
+use console::Style;
+use exactory_core::assets::{extract_skill_description, list_embedded_skills};
+use exactory_core::credentials::{WhoamiStatus, inspect_whoami, remove_credentials};
+use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
-use exactory_core::lab::inspect_lab_keys;
-use rustyline::DefaultEditor;
+use exactory_core::settings::{
+    AppConfig, ApprovalMode, ProviderId, ThinkingLevel, load_app_config, resolve_agent_settings,
+    validate_agent_name,
+};
+use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
+use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::validate::Validator;
+use rustyline::{Context, Editor, Helper};
 
-use crate::provider::{ProviderKind, build_provider_from_env};
+use crate::probe::{
+    DEFAULT_PROBE_TIMEOUT_SECS, ProbeStatus, ProbeTarget, inspect_quick_status, run_live_probe,
+};
+use crate::provider::{
+    ProviderKind, build_cli_exec_args, build_provider_from_settings, format_command_preview,
+};
 use crate::session::AgentSession;
-use crate::tools::WorkspaceToolbox;
+use crate::tools::{ApprovalReply, WorkspaceToolbox};
+use crate::ui::{
+    BannerState, format_approval_badge, prompt_cli_exec_approval, prompt_terminal_approval,
+    render_agents_table, render_help_text, render_probe_table, render_secrets_table,
+    render_startup_banner, render_zenodo_summary, shorten_home_path,
+};
+use crate::wizard::{
+    CliStoragePaths, format_agent_list_names, pick_approval_interactive, pick_model_interactive,
+    pick_provider_interactive, pick_thinking_interactive, prompt_masked_secret,
+    remove_named_secret, run_agent_config_interactive, run_exactory_auth_menu,
+    run_exactory_code_exchange, run_exactory_code_request, run_exactory_password_login,
+    run_exactory_password_signup, run_secret_set_interactive, run_setup_wizard,
+    run_zenodo_setup_interactive,
+};
 use crate::{AgentError, AgentResult};
 
 const DEFAULT_MAX_TURNS_COUNT: usize = 24;
 
-pub async fn run_interactive_repl(
-    cwd: &Path,
-    credentials_path: &Path,
-    history_path: Option<&Path>,
-    provider_kind: Option<ProviderKind>,
-    model_override: Option<&str>,
-    initial_skill: Option<&str>,
-) -> AgentResult<()> {
-    let mut session = match build_provider_from_env(provider_kind, model_override) {
-        Ok(provider) => Some(AgentSession::new(
-            provider,
-            WorkspaceToolbox::new(cwd.to_path_buf()),
-            DEFAULT_MAX_TURNS_COUNT,
-        )),
-        Err(_) => None,
-    };
+const SLASH_COMMANDS: &[&str] = &[
+    "/agent",
+    "/auto",
+    "/clear",
+    "/config",
+    "/connect",
+    "/exactory",
+    "/exit",
+    "/gates",
+    "/help",
+    "/keys",
+    "/mode",
+    "/model",
+    "/provider",
+    "/quit",
+    "/setup",
+    "/skill",
+    "/skills",
+    "/status",
+    "/thinking",
+    "/zenodo",
+];
 
-    if let (Some(skill_name), Some(sess)) = (initial_skill, session.as_mut()) {
-        sess.activate_skill(skill_name)?;
+#[derive(Debug, Clone)]
+pub struct ReplLaunchOptions {
+    pub paths: CliStoragePaths,
+    pub history_path: Option<PathBuf>,
+    pub agent_override: Option<String>,
+    pub provider_override: Option<ProviderKind>,
+    pub model_override: Option<String>,
+    pub thinking_override: Option<ThinkingLevel>,
+    pub approval_override: Option<ApprovalMode>,
+    pub initial_skill: Option<String>,
+}
+
+struct ReplHelper {
+    skill_names: Vec<String>,
+    agent_names: Vec<String>,
+    model_names: Vec<String>,
+}
+
+impl ReplHelper {
+    fn build(config: &AppConfig, active_provider: Option<ProviderId>) -> Self {
+        let skill_names = list_embedded_skills()
+            .iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        let agent_names = format_agent_list_names(config);
+        let model_names = active_provider
+            .map(|p| {
+                p.suggested_models()
+                    .iter()
+                    .map(|m| (*m).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            skill_names,
+            agent_names,
+            model_names,
+        }
     }
 
-    print_banner(cwd, credentials_path, session.as_ref());
+    fn compute_candidates(&self, line: &str) -> (usize, Vec<String>) {
+        if !line.starts_with('/') {
+            return (0, Vec::new());
+        }
+        let Some((cmd, rest)) = line.split_once(char::is_whitespace) else {
+            let matches = SLASH_COMMANDS
+                .iter()
+                .filter(|c| c.starts_with(line))
+                .map(|c| (*c).to_string())
+                .collect();
+            return (0, matches);
+        };
+        let trimmed_start = line.len() - rest.trim_start().len();
+        let prefix = rest.trim_start();
+        if prefix.contains(char::is_whitespace) {
+            return (trimmed_start, Vec::new());
+        }
+        let pool: Vec<&str> = match cmd {
+            "/provider" => ProviderId::ALL.iter().map(|p| p.as_str()).collect(),
+            "/thinking" => ThinkingLevel::ALL.iter().map(|t| t.as_str()).collect(),
+            "/mode" => ApprovalMode::ALL.iter().map(|m| m.as_str()).collect(),
+            "/skill" => self.skill_names.iter().map(String::as_str).collect(),
+            "/model" => self.model_names.iter().map(String::as_str).collect(),
+            "/agent" => {
+                let mut v = vec!["list", "set"];
+                v.extend(self.agent_names.iter().map(String::as_str));
+                v
+            }
+            "/connect" => vec![
+                "all",
+                "--quick",
+                "exactory",
+                "openai",
+                "anthropic",
+                "gemini",
+                "openrouter",
+                "custom",
+                "codex-cli",
+                "claude-cli",
+                "zenodo-sandbox",
+                "zenodo-production",
+            ],
+            "/keys" => vec!["list", "set", "remove"],
+            "/exactory" => vec!["status", "login", "signup", "code", "logout"],
+            "/zenodo" => vec!["status", "setup", "verify"],
+            "/config" => vec!["show", "path"],
+            _ => Vec::new(),
+        };
+        let matches = pool
+            .into_iter()
+            .filter(|item| item.starts_with(prefix))
+            .map(str::to_string)
+            .collect();
+        (trimmed_start, matches)
+    }
+}
 
-    let mut editor = DefaultEditor::new()
+impl Helper for ReplHelper {}
+impl Validator for ReplHelper {}
+impl Highlighter for ReplHelper {}
+
+impl Completer for ReplHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let slice = &line[..pos];
+        let (start, matches) = self.compute_candidates(slice);
+        let pairs = matches
+            .into_iter()
+            .map(|m| Pair {
+                display: m.clone(),
+                replacement: m,
+            })
+            .collect();
+        Ok((start, pairs))
+    }
+}
+
+impl Hinter for ReplHelper {
+    type Hint = String;
+
+    fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<String> {
+        if pos < line.len() || !line.starts_with('/') {
+            return None;
+        }
+        let (start, matches) = self.compute_candidates(line);
+        let typed = &line[start..];
+        let first = matches.first()?;
+        first
+            .strip_prefix(typed)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+}
+
+struct InteractiveState {
+    paths: CliStoragePaths,
+    config: AppConfig,
+    active_agent: String,
+    provider_override: Option<ProviderId>,
+    model_override: Option<String>,
+    thinking_override: Option<ThinkingLevel>,
+    approval_mode: ApprovalMode,
+    active_provider: Option<ProviderId>,
+    active_model: Option<String>,
+    active_binary: Option<String>,
+    active_source: SecretSource,
+    active_thinking: ThinkingLevel,
+    session: Option<AgentSession>,
+}
+
+impl InteractiveState {
+    fn initialize(opts: &ReplLaunchOptions) -> AgentResult<Self> {
+        let config = load_app_config(&opts.paths.config_path).unwrap_or_default();
+        let resolved = resolve_agent_settings(
+            &config,
+            opts.agent_override.as_deref(),
+            opts.provider_override,
+            opts.model_override.as_deref(),
+            opts.thinking_override,
+            opts.approval_override,
+        );
+        let mut state = Self {
+            paths: opts.paths.clone(),
+            config,
+            active_agent: resolved.agent_name,
+            provider_override: opts.provider_override,
+            model_override: opts.model_override.clone(),
+            thinking_override: opts.thinking_override,
+            approval_mode: resolved.approval_mode,
+            active_provider: None,
+            active_model: None,
+            active_binary: None,
+            active_source: SecretSource::None,
+            active_thinking: resolved.thinking_level,
+            session: None,
+        };
+        state.rebuild_session();
+        if let (Some(skill), Some(sess)) = (opts.initial_skill.as_deref(), state.session.as_mut()) {
+            sess.activate_skill(skill)?;
+        }
+        Ok(state)
+    }
+
+    fn reload_config(&mut self, reset_overrides: bool) {
+        self.config = load_app_config(&self.paths.config_path).unwrap_or_default();
+        if reset_overrides {
+            self.provider_override = None;
+            self.model_override = None;
+            self.thinking_override = None;
+            let resolved = resolve_agent_settings(
+                &self.config,
+                Some(&self.active_agent),
+                None,
+                None,
+                None,
+                None,
+            );
+            self.approval_mode = resolved.approval_mode;
+        }
+        self.rebuild_session();
+    }
+
+    fn rebuild_session(&mut self) {
+        let prev_history = self
+            .session
+            .as_ref()
+            .map(|s| s.history.clone())
+            .unwrap_or_default();
+        let prev_skill = self.session.as_ref().and_then(|s| s.active_skill.clone());
+        let prev_usage = self
+            .session
+            .as_ref()
+            .map(|s| s.total_usage)
+            .unwrap_or_default();
+
+        let resolved = resolve_agent_settings(
+            &self.config,
+            Some(&self.active_agent),
+            self.provider_override,
+            self.model_override.as_deref(),
+            self.thinking_override,
+            Some(self.approval_mode),
+        );
+        self.active_thinking = resolved.thinking_level;
+        self.active_binary = resolved.binary.clone();
+
+        match build_provider_from_settings(&resolved, &self.paths.secrets_path) {
+            Ok((provider, kind, source)) => {
+                let model = provider.model_name().to_string();
+                let toolbox = WorkspaceToolbox::new(self.paths.cwd.clone())
+                    .with_approval_mode(self.approval_mode)
+                    .with_approver(Arc::new(prompt_terminal_approval));
+                let mut sess = AgentSession::new(provider, toolbox, DEFAULT_MAX_TURNS_COUNT);
+                sess.history = prev_history;
+                sess.active_skill = prev_skill;
+                sess.total_usage = prev_usage;
+                self.active_provider = Some(kind);
+                self.active_model = Some(model);
+                self.active_source = source;
+                self.session = Some(sess);
+            }
+            Err(_) => {
+                self.active_provider = None;
+                self.active_model = None;
+                self.active_source = SecretSource::None;
+                self.session = None;
+            }
+        }
+    }
+
+    fn print_banner(&self) {
+        let skill = self
+            .session
+            .as_ref()
+            .and_then(|s| s.active_skill.as_deref());
+        let banner = BannerState {
+            cwd: &self.paths.cwd,
+            api_base_url: &self.paths.api_base_url,
+            config: &self.config,
+            credentials_path: &self.paths.credentials_path,
+            secrets_path: &self.paths.secrets_path,
+            active_agent: &self.active_agent,
+            active_provider: self.active_provider,
+            active_model: self.active_model.as_deref(),
+            active_source: self.active_source,
+            thinking_level: self.active_thinking,
+            approval_mode: self.approval_mode,
+            active_skill: skill,
+        };
+        print!("{}", render_startup_banner(&banner));
+    }
+
+    fn format_prompt(&self) -> String {
+        let mode_tag = match self.approval_mode {
+            ApprovalMode::ReadOnly => "ro",
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Auto => "auto",
+        };
+        let skill_part = self
+            .session
+            .as_ref()
+            .and_then(|s| s.active_skill.as_deref())
+            .map(|s| format!(":{s}"))
+            .unwrap_or_default();
+        format!("exactory[{}{skill_part}|{mode_tag}]> ", self.active_agent)
+    }
+}
+
+pub async fn run_interactive_repl(opts: ReplLaunchOptions) -> AgentResult<()> {
+    let mut state = InteractiveState::initialize(&opts)?;
+    state.print_banner();
+
+    let mut editor: Editor<ReplHelper, rustyline::history::DefaultHistory> = Editor::new()
         .map_err(|e| AgentError::Io(format!("failed to initialize terminal editor: {e}")))?;
-    if let Some(hp) = history_path {
+    editor.set_helper(Some(ReplHelper::build(
+        &state.config,
+        state.active_provider,
+    )));
+    if let Some(ref hp) = opts.history_path {
         let _ = editor.load_history(hp);
     }
 
     loop {
-        let prompt_label = match session.as_ref().and_then(|s| s.active_skill.as_deref()) {
-            Some(skill) => format!("exactory[{skill}]> "),
-            None => "exactory> ".into(),
-        };
-        match editor.readline(&prompt_label) {
+        let prompt = state.format_prompt();
+        match editor.readline(&prompt) {
             Ok(raw_line) => {
                 let line = raw_line.trim();
                 if line.is_empty() {
@@ -59,34 +385,90 @@ pub async fn run_interactive_repl(
                 }
                 let _ = editor.add_history_entry(line);
                 if line.starts_with('/') {
-                    if handle_slash_command(line, cwd, credentials_path, &mut session) {
+                    let should_exit = handle_slash_command(line, &mut state).await;
+                    editor.set_helper(Some(ReplHelper::build(
+                        &state.config,
+                        state.active_provider,
+                    )));
+                    if should_exit {
                         break;
                     }
                     continue;
                 }
 
-                let Some(sess) = session.as_mut() else {
+                if let (Some(kind), Some(model)) =
+                    (state.active_provider, state.active_model.as_deref())
+                    && kind.is_cli_exec()
+                {
+                    let binary = state
+                        .active_binary
+                        .as_deref()
+                        .or_else(|| kind.default_binary())
+                        .unwrap_or(kind.as_str());
+                    if let Ok(args) = build_cli_exec_args(
+                        kind,
+                        model,
+                        Some(state.active_thinking),
+                        state.approval_mode,
+                        false,
+                    ) {
+                        let preview = format_command_preview(binary, &args);
+                        if state.approval_mode == ApprovalMode::Ask {
+                            match prompt_cli_exec_approval(&preview) {
+                                ApprovalReply::AllowOnce => {}
+                                ApprovalReply::AllowSessionAuto => {
+                                    state.approval_mode = ApprovalMode::Auto;
+                                    state.rebuild_session();
+                                    println!(
+                                        "  approval mode switched to {}",
+                                        format_approval_badge(state.approval_mode)
+                                    );
+                                }
+                                ApprovalReply::Deny => {
+                                    println!("  cancelled.");
+                                    continue;
+                                }
+                            }
+                        } else {
+                            println!(
+                                "  {}",
+                                Style::new().dim().apply_to(format!("via: {preview}"))
+                            );
+                        }
+                    }
+                }
+
+                let Some(sess) = state.session.as_mut() else {
                     println!(
-                        "No model provider configured. Set OPENAI_API_KEY or ANTHROPIC_API_KEY, or restart with --provider claude-cli / codex-cli."
+                        "  No model provider configured. Run /setup to configure API keys or pick codex-cli / claude-cli."
                     );
                     continue;
                 };
 
                 match sess.run_user_turn(line).await {
                     Ok(summary) => {
+                        state.approval_mode = sess.toolbox.approval_mode;
                         println!("\n{}\n", summary.reply_text);
-                        if summary.tool_calls_executed > 0 {
+                        if summary.tool_calls_executed > 0
+                            || summary.total_usage.input_tokens > 0
+                            || summary.total_usage.output_tokens > 0
+                        {
                             println!(
-                                "[turns={} tools={} denied={} tokens={}/{}]",
-                                summary.turns_used,
-                                summary.tool_calls_executed,
-                                summary.denied_tool_calls,
-                                summary.total_usage.input_tokens,
-                                summary.total_usage.output_tokens
+                                "  {}\n",
+                                Style::new().dim().apply_to(format!(
+                                    "[turns={} tools={} denied={} tokens={}/{}]",
+                                    summary.turns_used,
+                                    summary.tool_calls_executed,
+                                    summary.denied_tool_calls,
+                                    summary.total_usage.input_tokens,
+                                    summary.total_usage.output_tokens
+                                ))
                             );
                         }
                     }
-                    Err(err) => eprintln!("error: {err}"),
+                    Err(err) => {
+                        eprintln!("  {} {err}", Style::new().red().bold().apply_to("error:"))
+                    }
                 }
             }
             Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
@@ -97,7 +479,7 @@ pub async fn run_interactive_repl(
         }
     }
 
-    if let Some(hp) = history_path {
+    if let Some(ref hp) = opts.history_path {
         if let Some(parent) = hp.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -106,123 +488,542 @@ pub async fn run_interactive_repl(
     Ok(())
 }
 
-fn print_banner(cwd: &Path, credentials_path: &Path, session: Option<&AgentSession>) {
-    let sha = compute_constitution_sha256();
-    let short_sha = &sha[..12.min(sha.len())];
-    let env_key = std::env::var("EXACTORY_API_KEY").ok();
-    let who = inspect_whoami(env_key.as_deref(), credentials_path);
-    println!("exactory v{CLI_VERSION_STR} (standalone Rust CLI, constitution sha256:{short_sha})");
-    println!("workspace: {}", cwd.display());
-    match session {
-        Some(s) => println!(
-            "model: {} / {}  |  exactory auth: {:?}",
-            s.provider.provider_name(),
-            s.provider.model_name(),
-            who
-        ),
-        None => println!(
-            "model: unconfigured (set OPENAI_API_KEY or ANTHROPIC_API_KEY, or pass --provider claude-cli)  |  exactory auth: {:?}",
-            who
-        ),
-    }
-    println!("Type /help for commands, /skills for embedded workflows, or /exit to quit.\n");
-}
-
-fn handle_slash_command(
-    line: &str,
-    cwd: &Path,
-    credentials_path: &Path,
-    session: &mut Option<AgentSession>,
-) -> bool {
+async fn handle_slash_command(line: &str, state: &mut InteractiveState) -> bool {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let rest = parts.next().map(str::trim).unwrap_or("");
 
     match cmd {
         "/exit" | "/quit" => return true,
-        "/help" => {
-            println!("Slash commands:");
-            println!("  /skills           List all 17 embedded Exactory workflow skills");
-            println!("  /skill <name>     Activate a workflow skill for this session");
-            println!("  /keys             Show credential presence (never prints values)");
-            println!("  /status           Show active provider, model, skill, and token totals");
-            println!(
-                "  /gates <command>  Test a shell command against in-process fail-closed gates"
-            );
-            println!("  /clear            Clear conversation history");
-            println!("  /exit             Quit interactive session");
+        "/help" => println!("{}", render_help_text()),
+        "/setup" => {
+            if let Err(err) = run_setup_wizard(&state.paths).await {
+                print_err(&err);
+            } else {
+                state.reload_config(true);
+                state.print_banner();
+            }
+        }
+        "/connect" => handle_connect_slash(rest, state).await,
+        "/keys" => handle_keys_slash(rest, state),
+        "/provider" => handle_provider_slash(rest, state),
+        "/model" => handle_model_slash(rest, state),
+        "/thinking" => handle_thinking_slash(rest, state),
+        "/agent" => handle_agent_slash(rest, state),
+        "/mode" => handle_mode_slash(rest, state),
+        "/auto" => {
+            let next = if state.approval_mode == ApprovalMode::Auto {
+                ApprovalMode::Ask
+            } else {
+                ApprovalMode::Auto
+            };
+            state.approval_mode = next;
+            state.rebuild_session();
+            println!("  approval mode: {}", format_approval_badge(next));
+        }
+        "/exactory" => handle_exactory_slash(rest, state).await,
+        "/zenodo" => handle_zenodo_slash(rest, state).await,
+        "/config" => {
+            if rest == "path" {
+                println!("  config:      {}", state.paths.config_path.display());
+                println!("  secrets:     {}", state.paths.secrets_path.display());
+                println!("  credentials: {}", state.paths.credentials_path.display());
+            } else if let Ok(rendered) = serde_json::to_string_pretty(&state.config) {
+                println!("{rendered}");
+            }
         }
         "/skills" => {
             for skill in list_embedded_skills() {
                 println!(
-                    "  {:<25} ({:>6} B)  {}",
+                    "  {:<25} {:>7} B  {}",
                     skill.name,
                     skill.content.len(),
-                    extract_skill_description(skill)
+                    Style::new()
+                        .dim()
+                        .apply_to(extract_skill_description(skill))
                 );
             }
         }
         "/skill" => {
             if rest.is_empty() {
-                println!("Usage: /skill <name>");
-            } else if let Some(sess) = session.as_mut() {
+                println!("  Usage: /skill <name>");
+            } else if let Some(sess) = state.session.as_mut() {
                 match sess.activate_skill(rest) {
-                    Ok(bytes) => println!("Activated skill '{rest}' ({bytes} bytes embedded)."),
-                    Err(e) => eprintln!("error: {e}"),
+                    Ok(bytes) => println!("  Activated skill '{rest}' ({bytes} bytes embedded)."),
+                    Err(err) => print_err(&err),
                 }
             } else {
-                println!("Configure a model provider first to activate a skill in chat.");
+                println!("  Configure a model provider first (/setup).");
             }
         }
-        "/keys" => {
-            let ex = std::env::var("EXACTORY_API_KEY").ok();
-            let zs = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
-            let zp = std::env::var("ZENODO_TOKEN").ok();
-            let map = inspect_lab_keys(
-                ex.as_deref(),
-                zs.as_deref(),
-                zp.as_deref(),
-                credentials_path,
-            );
-            if let Ok(rendered) = serde_json::to_string_pretty(&map) {
-                println!("{rendered}");
+        "/status" => {
+            state.print_banner();
+            if let Some(ref sess) = state.session {
+                println!(
+                    "  messages={}  tokens_in={}  tokens_out={}\n",
+                    sess.history.len(),
+                    sess.total_usage.input_tokens,
+                    sess.total_usage.output_tokens,
+                );
             }
         }
-        "/status" => match session.as_ref() {
-            Some(s) => println!(
-                "provider={} model={} skill={} messages={} tokens={}/{}",
-                s.provider.provider_name(),
-                s.provider.model_name(),
-                s.active_skill.as_deref().unwrap_or("none"),
-                s.history.len(),
-                s.total_usage.input_tokens,
-                s.total_usage.output_tokens,
-            ),
-            None => println!("provider=unconfigured"),
-        },
         "/gates" => {
             if rest.is_empty() {
-                println!("Usage: /gates <shell command>");
+                println!("  Usage: /gates <shell command>");
             } else {
                 let decision = evaluate_pre_tool_gate(
-                    cwd,
+                    &state.paths.cwd,
                     &ToolAction::RunCommand {
                         command: rest.to_string(),
                     },
                 );
                 match decision {
-                    GateDecision::Allow => println!("ALLOW"),
-                    GateDecision::Deny { rule, reason } => println!("DENY [{rule}]: {reason}"),
+                    GateDecision::Allow => {
+                        println!("  {}", Style::new().green().bold().apply_to("ALLOW"));
+                    }
+                    GateDecision::Deny { rule, reason } => {
+                        println!(
+                            "  {} [{rule}]: {reason}",
+                            Style::new().red().bold().apply_to("DENY")
+                        );
+                    }
                 }
             }
         }
         "/clear" => {
-            if let Some(sess) = session.as_mut() {
+            if let Some(sess) = state.session.as_mut() {
                 sess.clear_history();
-                println!("Conversation history cleared.");
+                println!("  Conversation history cleared.");
             }
         }
-        other => println!("Unknown command '{other}'. Type /help."),
+        other => println!("  Unknown command '{other}'. Type /help."),
     }
     false
+}
+
+async fn handle_connect_slash(rest: &str, state: &InteractiveState) {
+    let timeout = Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS);
+    let reports = if rest.is_empty() || rest == "--quick" || rest == "quick" {
+        ProbeTarget::all_targets()
+            .into_iter()
+            .map(|t| {
+                inspect_quick_status(
+                    t,
+                    &state.config,
+                    &state.paths.credentials_path,
+                    &state.paths.secrets_path,
+                    &state.paths.api_base_url,
+                )
+            })
+            .collect()
+    } else if rest == "all" || rest == "--all" {
+        let mut out = Vec::new();
+        for target in ProbeTarget::all_targets() {
+            let quick = inspect_quick_status(
+                target,
+                &state.config,
+                &state.paths.credentials_path,
+                &state.paths.secrets_path,
+                &state.paths.api_base_url,
+            );
+            if quick.status == ProbeStatus::Configured {
+                println!("  probing {}...", target.as_str());
+                out.push(
+                    run_live_probe(
+                        target,
+                        &state.config,
+                        Some(&state.active_agent),
+                        &state.paths.credentials_path,
+                        &state.paths.secrets_path,
+                        &state.paths.api_base_url,
+                        timeout,
+                    )
+                    .await,
+                );
+            } else {
+                out.push(quick);
+            }
+        }
+        out
+    } else if rest == "zenodo" {
+        let mut out = Vec::new();
+        for env in [ZenodoEnvironment::Sandbox, ZenodoEnvironment::Production] {
+            let t = ProbeTarget::Zenodo(env);
+            println!("  probing {}...", t.as_str());
+            out.push(
+                run_live_probe(
+                    t,
+                    &state.config,
+                    Some(&state.active_agent),
+                    &state.paths.credentials_path,
+                    &state.paths.secrets_path,
+                    &state.paths.api_base_url,
+                    timeout,
+                )
+                .await,
+            );
+        }
+        out
+    } else {
+        match ProbeTarget::parse_label(rest) {
+            Ok(target) => {
+                println!("  probing {}...", target.as_str());
+                vec![
+                    run_live_probe(
+                        target,
+                        &state.config,
+                        Some(&state.active_agent),
+                        &state.paths.credentials_path,
+                        &state.paths.secrets_path,
+                        &state.paths.api_base_url,
+                        timeout,
+                    )
+                    .await,
+                ]
+            }
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    };
+    println!("\n{}", render_probe_table(&reports));
+    if rest.is_empty() {
+        println!(
+            "  {}\n",
+            Style::new()
+                .dim()
+                .apply_to("Run `/connect <target>` (e.g. `/connect codex-cli`) or `/connect all` for live checks.")
+        );
+    }
+}
+
+fn handle_keys_slash(rest: &str, state: &mut InteractiveState) {
+    let mut parts = rest.split_whitespace();
+    match parts.next() {
+        None | Some("list") => {
+            match list_secret_statuses(
+                &state.paths.secrets_path,
+                &state.paths.credentials_path,
+                |k| std::env::var(k).ok(),
+            ) {
+                Ok(statuses) => println!(
+                    "\n{}",
+                    render_secrets_table(
+                        &statuses,
+                        &state.paths.secrets_path,
+                        &state.paths.credentials_path,
+                    )
+                ),
+                Err(err) => print_err(&err),
+            }
+        }
+        Some("set") => {
+            let key_arg = parts.next();
+            if parts.next().is_some() {
+                println!(
+                    "  Do not pass secret values inline. Run `/keys set <KEY>` to enter it masked."
+                );
+                return;
+            }
+            match run_secret_set_interactive(&state.paths, key_arg) {
+                Ok(Some(saved)) => {
+                    state.rebuild_session();
+                    println!("  ok: saved {saved} (mode 0600).");
+                }
+                Ok(None) => println!("  cancelled."),
+                Err(err) => print_err(&err),
+            }
+        }
+        Some("remove" | "rm" | "delete") => {
+            let Some(key_arg) = parts.next() else {
+                println!("  Usage: /keys remove <KEY>");
+                return;
+            };
+            match remove_named_secret(&state.paths, key_arg) {
+                Ok((key, true)) => {
+                    state.rebuild_session();
+                    println!("  ok: removed {key}.");
+                }
+                Ok((key, false)) => println!("  {key} was not stored locally."),
+                Err(err) => print_err(&err),
+            }
+        }
+        _ => println!("  Usage: /keys [list | set [KEY] | remove <KEY>]"),
+    }
+}
+
+fn handle_provider_slash(rest: &str, state: &mut InteractiveState) {
+    let chosen = if rest.is_empty() {
+        match pick_provider_interactive(state.active_provider) {
+            Ok(Some(k)) => k,
+            Ok(None) => return,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    } else {
+        match ProviderId::parse_label(rest) {
+            Ok(k) => k,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    };
+    state.provider_override = Some(chosen);
+    state.model_override = None;
+    state.rebuild_session();
+    match &state.active_model {
+        Some(model) => println!(
+            "  active provider: {} · {} (thinking: {})",
+            chosen.as_str(),
+            model,
+            state.active_thinking.as_str()
+        ),
+        None => println!(
+            "  selected {}, but it is not ready yet. Run `/keys set {}` or `/setup`.",
+            chosen.as_str(),
+            chosen.as_str()
+        ),
+    }
+}
+
+fn handle_model_slash(rest: &str, state: &mut InteractiveState) {
+    let Some(kind) = state.active_provider.or(state.provider_override) else {
+        println!("  Select a provider first with /provider or /setup.");
+        return;
+    };
+    let chosen = if rest.is_empty() {
+        match pick_model_interactive(kind, state.active_model.as_deref()) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    } else {
+        rest.to_string()
+    };
+    state.model_override = Some(chosen.clone());
+    state.rebuild_session();
+    println!("  active model: {} · {chosen}", kind.as_str());
+}
+
+fn handle_thinking_slash(rest: &str, state: &mut InteractiveState) {
+    let chosen = if rest.is_empty() {
+        match pick_thinking_interactive(state.active_thinking) {
+            Ok(Some(level)) => level,
+            Ok(None) => return,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    } else {
+        match ThinkingLevel::parse_label(rest) {
+            Ok(level) => level,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    };
+    state.thinking_override = Some(chosen);
+    state.rebuild_session();
+    println!("  thinking level: {}", chosen.as_str());
+}
+
+fn handle_mode_slash(rest: &str, state: &mut InteractiveState) {
+    let chosen = if rest.is_empty() {
+        match pick_approval_interactive(state.approval_mode) {
+            Ok(Some(mode)) => mode,
+            Ok(None) => return,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    } else {
+        match ApprovalMode::parse_label(rest) {
+            Ok(mode) => mode,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    };
+    state.approval_mode = chosen;
+    state.rebuild_session();
+    println!("  approval mode: {}", format_approval_badge(chosen));
+}
+
+fn handle_agent_slash(rest: &str, state: &mut InteractiveState) {
+    let mut parts = rest.split_whitespace();
+    match parts.next() {
+        None | Some("list") => {
+            println!(
+                "\n{}",
+                render_agents_table(&state.config, &state.active_agent)
+            );
+        }
+        Some("set" | "edit" | "config") => {
+            let target = parts.next();
+            match run_agent_config_interactive(&state.paths, target) {
+                Ok(Some(saved_agent)) => {
+                    state.active_agent = saved_agent;
+                    state.reload_config(true);
+                }
+                Ok(None) => println!("  cancelled."),
+                Err(err) => print_err(&err),
+            }
+        }
+        Some(name) => match validate_agent_name(name) {
+            Ok(clean) => {
+                state.active_agent = clean.clone();
+                state.reload_config(true);
+                println!(
+                    "  active agent: {clean} ({} / {} · thinking:{} · approval:{})",
+                    state
+                        .active_provider
+                        .map_or("unconfigured", ProviderId::as_str),
+                    state.active_model.as_deref().unwrap_or("-"),
+                    state.active_thinking.as_str(),
+                    state.approval_mode.as_str()
+                );
+            }
+            Err(err) => print_err(&err),
+        },
+    }
+}
+
+async fn handle_exactory_slash(rest: &str, state: &InteractiveState) {
+    let mut parts = rest.split_whitespace();
+    match parts.next() {
+        None => {
+            if let Err(err) = run_exactory_auth_menu(&state.paths).await {
+                print_err(&err);
+            }
+        }
+        Some("status") => {
+            let env_key = std::env::var("EXACTORY_API_KEY").ok();
+            match inspect_whoami(env_key.as_deref(), &state.paths.credentials_path) {
+                WhoamiStatus::Environment => {
+                    println!(
+                        "  source: environment ({})",
+                        state.paths.api_base_url.as_str()
+                    );
+                }
+                WhoamiStatus::File { path, email, label } => {
+                    println!("  source: file ({email}, label: {label}, path: {path})");
+                }
+                WhoamiStatus::None => {
+                    println!("  not signed in. Run `/exactory` to register or log in.")
+                }
+            }
+        }
+        Some("signup") => {
+            let Some(email) = parts.next() else {
+                if let Err(err) = run_exactory_auth_menu(&state.paths).await {
+                    print_err(&err);
+                }
+                return;
+            };
+            match prompt_masked_secret("Password (12 to 72 characters)", true) {
+                Ok(pw) => match run_exactory_password_signup(&state.paths, email, &pw).await {
+                    Ok(()) => println!("  ok: confirmation email sent to {email}."),
+                    Err(err) => print_err(&err),
+                },
+                Err(err) => print_err(&err),
+            }
+        }
+        Some("login") => {
+            let Some(email) = parts.next() else {
+                if let Err(err) = run_exactory_auth_menu(&state.paths).await {
+                    print_err(&err);
+                }
+                return;
+            };
+            match prompt_masked_secret("Password", false) {
+                Ok(pw) => match run_exactory_password_login(&state.paths, email, &pw, None).await {
+                    Ok((label, path)) => println!(
+                        "  ok: saved API key '{label}' to {} (mode 0600).",
+                        shorten_home_path(&path)
+                    ),
+                    Err(err) => print_err(&err),
+                },
+                Err(err) => print_err(&err),
+            }
+        }
+        Some("code") => {
+            let Some(email) = parts.next() else {
+                println!("  Usage: /exactory code <email> [one-time-code]");
+                return;
+            };
+            if let Some(code) = parts.next() {
+                match run_exactory_code_exchange(&state.paths, email, code, None).await {
+                    Ok((label, path)) => println!(
+                        "  ok: saved API key '{label}' to {} (mode 0600).",
+                        shorten_home_path(&path)
+                    ),
+                    Err(err) => print_err(&err),
+                }
+            } else {
+                match run_exactory_code_request(&state.paths, email).await {
+                    Ok(()) => println!(
+                        "  ok: one-time code sent to {email}. Run `/exactory code {email} <code>`."
+                    ),
+                    Err(err) => print_err(&err),
+                }
+            }
+        }
+        Some("logout") => match remove_credentials(&state.paths.credentials_path) {
+            Ok(Some(path)) => println!("  ok: removed {path}."),
+            Ok(None) => println!("  no saved credentials file found."),
+            Err(err) => print_err(&err),
+        },
+        _ => println!(
+            "  Usage: /exactory [status | signup <email> | login <email> | code <email> [code] | logout]"
+        ),
+    }
+}
+
+async fn handle_zenodo_slash(rest: &str, state: &mut InteractiveState) {
+    match rest {
+        "" | "status" => {
+            let sbx_env = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
+            let prod_env = std::env::var("ZENODO_TOKEN").ok();
+            let sbx_src = resolve_secret_with_source(
+                "ZENODO_SANDBOX_TOKEN",
+                sbx_env.as_deref(),
+                &state.paths.secrets_path,
+            )
+            .map_or(SecretSource::None, |(_, s)| s);
+            let prod_src = resolve_secret_with_source(
+                "ZENODO_TOKEN",
+                prod_env.as_deref(),
+                &state.paths.secrets_path,
+            )
+            .map_or(SecretSource::None, |(_, s)| s);
+            println!(
+                "\n{}",
+                render_zenodo_summary(&state.config.zenodo, sbx_src, prod_src)
+            );
+        }
+        "setup" | "config" | "token" => {
+            if let Err(err) = run_zenodo_setup_interactive(&state.paths) {
+                print_err(&err);
+            } else {
+                state.reload_config(false);
+            }
+        }
+        "verify" | "test" | "connect" => handle_connect_slash("zenodo", state).await,
+        _ => println!("  Usage: /zenodo [status | setup | verify]"),
+    }
+}
+
+fn print_err(err: &impl std::fmt::Display) {
+    eprintln!("  {} {err}", Style::new().red().bold().apply_to("error:"));
 }

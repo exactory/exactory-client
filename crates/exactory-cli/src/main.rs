@@ -2,6 +2,7 @@
 
 mod cli;
 mod dispatch;
+mod suite;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -10,9 +11,10 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Parser;
 use exactory_core::DEFAULT_API_BASE_URL;
-use exactory_core::config::ApiBaseUrl;
+use exactory_core::config::{ApiBaseUrl, resolve_app_config_path, resolve_home_dir};
 use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
 use exactory_core::plugin::{execute_plugin_hook, format_stdin_read_error, generate_plugin_files};
+use exactory_core::settings::load_app_config;
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 
@@ -346,8 +348,18 @@ fn init_tracing(verbose: bool) {
 }
 
 async fn run_cli(parsed: Cli) -> Result<i32> {
-    let raw_api_url =
-        std::env::var("EXACTORY_API_URL").unwrap_or_else(|_| DEFAULT_API_BASE_URL.to_string());
+    let raw_api_url = match std::env::var("EXACTORY_API_URL") {
+        Ok(val) => val,
+        Err(_) => {
+            let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+            let home = resolve_home_dir();
+            resolve_app_config_path(xdg.as_deref(), home.as_deref())
+                .ok()
+                .and_then(|p| load_app_config(&p).ok())
+                .and_then(|c| c.api_base_url)
+                .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string())
+        }
+    };
     let base_url = ApiBaseUrl::parse(&raw_api_url)?;
     debug!(api_base_url = %base_url.as_str(), "validated EXACTORY_API_URL");
     let ctx = RuntimeContext::build(base_url)?;

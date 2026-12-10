@@ -22,6 +22,32 @@ use crate::validation::{build_api_path, encode_uri_component};
 
 const MARKET_TIMEOUT_SECS: u64 = 30;
 const MAX_PUBLIC_MATH_PAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const AUTH_EMAIL_CODES_PATH: &str = "/api/v1/email-codes";
+pub const AUTH_EMAIL_CODE_KEYS_PATH: &str = "/api/v1/api-keys";
+pub const AUTH_PASSWORD_SIGNUP_PATH: &str = "/api/v1/auth/signup";
+pub const AUTH_PASSWORD_KEYS_PATH: &str = "/api/v1/auth/api-keys";
+
+#[must_use]
+pub fn build_default_key_label() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "local".into());
+    format!("exactory-cli on {host}")
+}
+
+pub fn extract_issued_api_key(body: &Value) -> CoreResult<SecretString> {
+    let raw_key = body
+        .get("apiKey")
+        .or_else(|| body.get("api_key"))
+        .or_else(|| body.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::Validation("login response did not include an API key".into()))?;
+    Ok(SecretString::new(raw_key))
+}
+
 const AUTH_MISSING_ERR_MSG: &str = "EXACTORY_API_KEY is not set and no credentials file was found. Run `exactory login --email <your email>` or set EXACTORY_API_KEY.";
 
 #[derive(Debug, Clone)]
@@ -78,7 +104,13 @@ impl MarketClient {
         requires_auth: bool,
     ) -> CoreResult<MarketResponse> {
         let is_read = method == Method::GET || method == Method::HEAD;
-        let is_login_endpoint = api_path == "/api/v1/email-codes" || api_path == "/api/v1/api-keys";
+        let is_login_endpoint = matches!(
+            api_path,
+            AUTH_EMAIL_CODES_PATH
+                | AUTH_EMAIL_CODE_KEYS_PATH
+                | AUTH_PASSWORD_SIGNUP_PATH
+                | AUTH_PASSWORD_KEYS_PATH
+        );
         let is_preflight_endpoint =
             method == Method::POST && api_path == "/api/v1/math-problems/preflight";
         if !is_read && !is_login_endpoint && !is_preflight_endpoint {

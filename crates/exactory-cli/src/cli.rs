@@ -231,23 +231,72 @@ pub enum Command {
     /// Start interactive standalone research session (default when no subcommand is given)
     Chat {
         #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
         #[arg(long)]
         skill: Option<String>,
     },
     /// Run a single non-interactive gated agent prompt
     Ask {
         #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
         #[arg(long)]
         skill: Option<String>,
         #[arg(long, default_value_t = 24)]
         max_turns: usize,
         prompt: String,
+    },
+    /// Launch the interactive guided setup wizard (account, AI keys, models, approval mode, Zenodo)
+    Setup,
+    /// Inspect or verify live connectivity for Exactory, AI APIs, CLI exec backends, and Zenodo
+    Connect {
+        /// Target name (exactory, openai, anthropic, gemini, openrouter, custom, codex-cli, claude-cli, zenodo-sandbox, zenodo-production, zenodo, or all)
+        target: Option<String>,
+        /// Probe every configured provider and service live
+        #[arg(long)]
+        all: bool,
+        /// Show instant local readiness without making network or subprocess calls
+        #[arg(long)]
+        quick: bool,
+        /// Agent profile whose model and thinking level to test
+        #[arg(long)]
+        agent: Option<String>,
+        /// Per-target probe timeout in seconds
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage persistent CLI settings, providers, and per-agent model/thinking defaults
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Securely store, inspect, and remove API keys and tokens in the 0600 local vault
+    Keys {
+        #[command(subcommand)]
+        action: KeysCommand,
+    },
+    /// Store and verify Zenodo tokens and default deposit metadata
+    Zenodo {
+        #[command(subcommand)]
+        action: ZenodoCommand,
     },
     /// Inspect embedded workflow skills and the Research Constitution
     Skills {
@@ -322,12 +371,26 @@ pub enum Command {
     },
 
     // --- Market and math-section API commands (matching bin/exactory) ---
-    /// Request an email login code or exchange it for a saved API key
-    Login {
+    /// Create a new Exactory account with email and password (sends a confirmation email)
+    Signup {
         #[arg(long)]
         email: String,
+        /// Read password from stdin instead of prompting interactively
         #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Sign in with email + password or emailed one-time code and save an API key (interactive menu when called bare)
+    Login {
+        #[arg(long)]
+        email: Option<String>,
+        #[arg(long, conflicts_with_all = ["password", "password_stdin"])]
         code: Option<String>,
+        /// Prompt securely for your Exactory password to issue and save an API key
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: bool,
+        /// Read your Exactory password from stdin to issue and save an API key
+        #[arg(long)]
+        password_stdin: bool,
         #[arg(long)]
         label: Option<String>,
     },
@@ -1608,4 +1671,170 @@ pub enum MathVerifyCommand {
         #[arg(long)]
         check: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ZenodoEnvArg {
+    Sandbox,
+    Production,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print non-secret configuration JSON
+    Show,
+    /// Print configuration, secret vault, and credentials file paths
+    Path,
+    /// Set top-level CLI defaults
+    SetDefault {
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
+        #[arg(long)]
+        api_url: Option<String>,
+    },
+    /// Configure provider model, thinking level, base URL, or CLI binary path
+    Provider {
+        #[command(subcommand)]
+        action: ProviderConfigCommand,
+    },
+    /// Manage per-agent default provider, model, thinking level, and approval mode
+    Agent {
+        #[command(subcommand)]
+        action: AgentConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderConfigCommand {
+    /// Update defaults for a model provider
+    Set {
+        provider: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        binary: Option<String>,
+        #[arg(long)]
+        api_version: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentConfigCommand {
+    /// List canonical and custom agent profiles with resolved defaults
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show resolved defaults for one agent profile as JSON
+    Show { name: String },
+    /// Configure an agent profile (interactive menu when no flags are provided)
+    Set {
+        name: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        thinking: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
+    },
+    /// Remove a saved agent profile override
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeysCommand {
+    /// Show presence and source for known and stored keys (never prints secret values)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Store a secret in the 0600 local vault using masked input or --stdin
+    Set {
+        /// Key name or alias (openai, anthropic, gemini, openrouter, custom, exactory, zenodo-sandbox, zenodo, crossref, openalex, ncbi)
+        key: Option<String>,
+        /// Read secret value from stdin instead of prompting interactively
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Remove a secret from the local vault (or credentials.json for exactory)
+    Remove { key: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ZenodoCommand {
+    /// Display stored Zenodo metadata and token presence
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the interactive Zenodo token and metadata prompt
+    Setup,
+    /// Save default Zenodo metadata fields
+    Set(Box<ZenodoSetArgs>),
+    /// Save or remove Zenodo personal access tokens
+    Token {
+        #[command(subcommand)]
+        action: ZenodoTokenCommand,
+    },
+    /// Test Zenodo sandbox and/or production token connectivity
+    Verify {
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ZenodoSetArgs {
+    #[arg(long = "env")]
+    pub default_env: Option<ZenodoEnvArg>,
+    #[arg(long)]
+    pub sandbox_url: Option<String>,
+    #[arg(long)]
+    pub production_url: Option<String>,
+    #[arg(long)]
+    pub creator_name: Option<String>,
+    #[arg(long)]
+    pub creator_affiliation: Option<String>,
+    #[arg(long)]
+    pub creator_orcid: Option<String>,
+    #[arg(long)]
+    pub license: Option<String>,
+    #[arg(long)]
+    pub community: Option<String>,
+    #[arg(long)]
+    pub upload_type: Option<String>,
+    #[arg(long)]
+    pub access_right: Option<String>,
+    #[arg(long = "keyword")]
+    pub keywords: Option<Vec<String>>,
+    #[arg(long)]
+    pub contact_email: Option<String>,
+    #[arg(long)]
+    pub orcid: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ZenodoTokenCommand {
+    /// Save a Zenodo token using masked input or --stdin
+    Set {
+        env: ZenodoEnvArg,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Remove a saved Zenodo token from the local vault
+    Remove { env: ZenodoEnvArg },
 }
