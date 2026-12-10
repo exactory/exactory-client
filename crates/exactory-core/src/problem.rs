@@ -64,6 +64,9 @@ const CLAIM_STANDINGS: &[&str] = &[
 ];
 const FORM_DISPOSITIONS: &[&str] = &["open", "superseded", "taken_up_as_candidate", "set_aside"];
 const ADMISSIBLE_EVIDENCE_KINDS: &[&str] = &["reading", "computation", "result"];
+const READING_ID_FIELDS: &[&str] = &["reading_id", "id"];
+const COMPUTATION_ID_FIELDS: &[&str] = &["computation_id", "run_id", "id", "digest"];
+const RESULT_ID_FIELDS: &[&str] = &["result_id", "acceptance_id", "id", "digest"];
 const REQUIRED_ACCOUNT_SECTIONS: &[&str] = &[
     "answer",
     "answer_evidence",
@@ -193,6 +196,112 @@ fn resolve_source_artifact(src: &Value) -> Option<&Value> {
 
 fn is_problem_review_v6(meta: &Value) -> bool {
     meta.get("review_protocol").and_then(Value::as_str) == Some(PROBLEM_REVIEW_PROTOCOL_V6)
+}
+
+fn has_any_non_empty_str_field(obj: &Map<String, Value>, fields: &[&str]) -> bool {
+    fields.iter().any(|field| {
+        obj.get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn validate_admissible_evidence_entry(
+    obj: &Map<String, Value>,
+    kind: &str,
+    idx: usize,
+) -> CoreResult<()> {
+    let required_any = match kind {
+        "reading" => READING_ID_FIELDS,
+        "computation" => COMPUTATION_ID_FIELDS,
+        "result" => RESULT_ID_FIELDS,
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "evidence.shape: unsupported admissible evidence kind '{kind}' at index {idx}"
+            )));
+        }
+    };
+    if !has_any_non_empty_str_field(obj, required_any) {
+        return Err(CoreError::Validation(format!(
+            "evidence.shape: evidence[{idx}] with kind '{kind}' requires one of: {}",
+            required_any.join(", ")
+        )));
+    }
+    if let Some(version_val) = obj.get("version_id").filter(|v| !v.is_null())
+        && version_val.as_str().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence.shape: evidence[{idx}].version_id must be a non-empty string when provided"
+        )));
+    }
+    if let Some(digest_val) = obj.get("digest").filter(|v| !v.is_null()) {
+        let digest = digest_val.as_str().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence.shape: evidence[{idx}].digest must be a SHA-256 hex string"
+            ))
+        })?;
+        validate_sha256_hex(digest)?;
+    }
+    Ok(())
+}
+
+fn validate_problem_evidence_entries(entries: &[Value]) -> CoreResult<()> {
+    for (idx, item) in entries.iter().enumerate() {
+        let obj = require_obj(item, &format!("evidence[{idx}]"))?;
+        if let Some(kind) = obj.get("kind").and_then(Value::as_str)
+            && ADMISSIBLE_EVIDENCE_KINDS.contains(&kind)
+        {
+            validate_admissible_evidence_entry(obj, kind, idx)?;
+            continue;
+        }
+        validate_evidence_entries(std::slice::from_ref(item)).map_err(|err| {
+            CoreError::Validation(format!(
+                "{err} (problem evidence also accepts 'reading', 'computation', or 'result' entries; item index {idx})"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn is_admissible_evidence_entry(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    match obj.get("kind").and_then(Value::as_str) {
+        Some(kind) if ADMISSIBLE_EVIDENCE_KINDS.contains(&kind) => {
+            validate_admissible_evidence_entry(obj, kind, 0).is_ok()
+        }
+        Some("record") => {
+            obj.get("record_kind")
+                .and_then(Value::as_str)
+                .is_some_and(|rk| ADMISSIBLE_EVIDENCE_KINDS.contains(&rk))
+                && validate_evidence_entries(std::slice::from_ref(entry)).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn resolve_relation_kind<'a>(obj: &'a Map<String, Value>) -> CoreResult<&'a str> {
+    let has_relation = obj.get("relation").is_some_and(|v| !v.is_null());
+    let has_kind = obj.get("kind").is_some_and(|v| !v.is_null());
+    match (has_relation, has_kind) {
+        (true, true) => {
+            let rel = require_enum(obj, "relation", RELATION_KINDS)?;
+            let kind = require_enum(obj, "kind", RELATION_KINDS)?;
+            if rel != kind {
+                return Err(CoreError::Validation(format!(
+                    "conflicting accounts.relations[] fields: relation '{rel}' differs from kind '{kind}'"
+                )));
+            }
+            Ok(rel)
+        }
+        (true, false) => require_enum(obj, "relation", RELATION_KINDS),
+        (false, true) => require_enum(obj, "kind", RELATION_KINDS),
+        (false, false) => Err(CoreError::Validation(
+            "missing or empty string field 'relation' (or legacy 'kind') on accounts.relations[]"
+                .into(),
+        )),
+    }
 }
 
 fn has_non_empty_field(obj: &Map<String, Value>, field: &str) -> bool {
@@ -560,10 +669,23 @@ pub fn compute_statement_digest(statement_record: &Value) -> CoreResult<String> 
     let obj = require_obj(statement_record, "problem_statement")?;
     let stmt = require_str(obj, "statement")?;
     let crit = require_str(obj, "resolution_criteria")?;
-    compute_canonical_digest(&json!({
-        "statement": stmt,
-        "resolution_criteria": crit,
-    }))
+    let mut payload = Map::new();
+    payload.insert("statement".into(), Value::String(stmt.to_string()));
+    if let Some(details) = obj
+        .get("statement_details")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        payload.insert(
+            "statement_details".into(),
+            Value::String(details.to_string()),
+        );
+    }
+    payload.insert(
+        "resolution_criteria".into(),
+        Value::String(crit.to_string()),
+    );
+    compute_canonical_digest(&Value::Object(payload))
 }
 
 fn find_current_candidates_in_source(src: &RecordSource<'_>) -> BTreeMap<String, Value> {
@@ -734,19 +856,20 @@ pub fn init_problem_workspace(
                     "invalid review_protocol '{proto}' (expected {PROBLEM_REVIEW_PROTOCOL} or {PROBLEM_REVIEW_PROTOCOL_V6})"
                 )));
             }
-            Some(proto.to_string())
+            proto.to_string()
         }
-        None => None,
+        None => PROBLEM_REVIEW_PROTOCOL_V6.to_string(),
     };
 
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let mut meta = json!({
+    let meta = json!({
         "slug": slug,
         "area": area,
         "field": field,
         "authors": authors,
         "version": 1,
         "orchestration": "problem_creation",
+        "review_protocol": review_protocol,
         "created": now,
         "updated": now,
         "research": {
@@ -754,9 +877,6 @@ pub fn init_problem_workspace(
             "target": null,
         },
     });
-    if let (Some(proto), Some(map)) = (review_protocol, meta.as_object_mut()) {
-        map.insert("review_protocol".into(), Value::String(proto));
-    }
     let store = ResearchStore::open(workspace, true)?;
     store.mutate(
         "problem.initialize",
@@ -929,11 +1049,7 @@ pub fn record_form_outcome(
             .get("evidence")
             .and_then(Value::as_array)
             .ok_or_else(|| CoreError::Validation("field 'evidence' must be an array".into()))?;
-        let has_admissible = evidence.iter().any(|e| {
-            e.get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| ADMISSIBLE_EVIDENCE_KINDS.contains(&k))
-        });
+        let has_admissible = evidence.iter().any(is_admissible_evidence_entry);
         if matches!(standing, "refuted" | "supported") && evidence.is_empty() {
             return Err(CoreError::Validation(format!(
                 "standing '{standing}' requires at least one evidence item"
@@ -1010,7 +1126,7 @@ pub fn record_problem_candidate(
         )));
     }
     if let Some(ev) = source.get("evidence").and_then(Value::as_array) {
-        validate_evidence_entries(ev)?;
+        validate_problem_evidence_entries(ev)?;
     }
     let disp = require_obj(
         obj.get("disposition")
@@ -1706,11 +1822,32 @@ pub fn record_problem_statement(
     let title = validate_plain_text_bounds("title", require_str(obj, "title")?, 8, 200, true)?;
     let area = require_str(obj, "area")?.to_string();
     validate_math_area_prefix(&area)?;
-    let (body, details) = split_math_statement(require_str(obj, "statement")?)?;
-    let body_checked = validate_plain_text_bounds("statement", &body, 50, 20_000, true)?;
-    if let Some(ref det) = details {
-        let _ = validate_plain_text_bounds("statement_details", det, 1, 20_000, true)?;
-    }
+    let (body, details_from_sep) = split_math_statement(require_str(obj, "statement")?)?;
+    let explicit_details = match obj.get("statement_details").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let raw = val.as_str().ok_or_else(|| {
+                CoreError::Validation("field 'statement_details' must be a string".into())
+            })?;
+            Some(validate_plain_text_bounds(
+                "statement_details",
+                raw,
+                1,
+                20_000,
+                true,
+            )?)
+        }
+        None => None,
+    };
+    let details_checked = match (details_from_sep, explicit_details) {
+        (Some(_), Some(_)) => {
+            return Err(CoreError::Validation(
+                "provide statement details either after '---' in 'statement' or in 'statement_details', not both"
+                    .into(),
+            ));
+        }
+        (Some(det), None) | (None, Some(det)) => Some(det),
+        (None, None) => None,
+    };
     let criteria = validate_plain_text_bounds(
         "resolution_criteria",
         require_str(obj, "resolution_criteria")?,
@@ -1721,7 +1858,12 @@ pub fn record_problem_statement(
 
     let mut rec = obj.clone();
     rec.insert("title".into(), Value::String(title));
-    rec.insert("statement".into(), Value::String(body_checked));
+    rec.insert("statement".into(), Value::String(body));
+    if let Some(det) = details_checked {
+        rec.insert("statement_details".into(), Value::String(det));
+    } else {
+        rec.remove("statement_details");
+    }
     rec.insert("resolution_criteria".into(), Value::String(criteria));
     if !rec.contains_key("neighbours") {
         rec.insert("neighbours".into(), json!([]));
@@ -2063,6 +2205,7 @@ fn validate_accounts_v2(
 
     let mut all_ids = BTreeSet::new();
     let mut expected_rel_ids = BTreeSet::new();
+    let mut admissible_entry_ids = BTreeSet::new();
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (sec_name, sec_val) in accounts {
         let Some(arr) = sec_val.as_array() else {
@@ -2078,8 +2221,15 @@ fn validate_accounts_v2(
                         "problem_account_id_conflict: invalid or duplicate account entry id '{eid}'"
                     )));
                 }
+                if iobj
+                    .get("evidence")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ev| !ev.is_empty() && ev.iter().all(is_admissible_evidence_entry))
+                {
+                    admissible_entry_ids.insert(eid.to_string());
+                }
                 if sec_name == "relations" {
-                    let _ = require_enum(iobj, "kind", RELATION_KINDS)?;
+                    let _ = resolve_relation_kind(iobj)?;
                     let standing = require_enum(iobj, "standing", &["established", "expected"])?;
                     if standing == "expected" {
                         expected_rel_ids.insert(eid.to_string());
@@ -2141,20 +2291,26 @@ fn validate_accounts_v2(
             })?;
         for rep in replacements {
             let robj = require_obj(rep, "replacement[]")?;
-            let ok = robj
-                .get("evidence")
-                .and_then(Value::as_array)
-                .is_some_and(|ev| {
-                    !ev.is_empty()
-                        && ev.iter().all(|e| {
-                            e.get("kind")
-                                .and_then(Value::as_str)
-                                .is_some_and(|k| ADMISSIBLE_EVIDENCE_KINDS.contains(&k))
-                        })
-                });
-            if !ok {
+            let has_inline_evidence = match robj.get("evidence").filter(|v| !v.is_null()) {
+                Some(ev_val) => ev_val.as_array().is_some_and(|ev| {
+                    !ev.is_empty() && ev.iter().all(is_admissible_evidence_entry)
+                }),
+                None => false,
+            };
+            let has_cited_evidence = robj.get("evidence").is_none_or(Value::is_null)
+                && robj
+                    .get("evidence_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| {
+                        !ids.is_empty()
+                            && ids.iter().all(|id| {
+                                id.as_str()
+                                    .is_some_and(|s| admissible_entry_ids.contains(s))
+                            })
+                    });
+            if !has_inline_evidence && !has_cited_evidence {
                 return Err(CoreError::Validation(
-                    "replacement evidence must consist strictly of admissible entries (reading, computation, result)".into(),
+                    "replacement requires non-empty admissible 'evidence' (reading, computation, result, or matching record ref) or 'evidence_ids' referencing admissible account entries".into(),
                 ));
             }
         }
@@ -2398,7 +2554,7 @@ pub fn record_problem_assessment(
             .get("evidence")
             .and_then(Value::as_array)
             .ok_or_else(|| CoreError::Validation(format!("items.{key}.evidence must be array")))?;
-        validate_evidence_entries(ev)?;
+        validate_problem_evidence_entries(ev)?;
     }
     let primary = require_obj(
         obj.get("primary")
@@ -2439,18 +2595,7 @@ pub fn record_problem_assessment(
 }
 
 fn find_latest_openness(snap: &StoreSnapshot) -> Option<&Value> {
-    snap.events
-        .iter()
-        .flat_map(|e| e.changes.iter())
-        .filter(|c| c.kind == "problem_openness")
-        .map(|c| &c.value)
-        .next_back()
-        .or_else(|| {
-            snap.records
-                .get("problem_openness")
-                .and_then(|m| m.values().last())
-                .map(|r| &r.value)
-        })
+    snap.find_latest_record("problem_openness")
 }
 
 fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
@@ -2952,7 +3097,7 @@ pub fn record_problem_post_fact(
         "bears_on",
     )?;
     if let Some(src) = obj.get("source") {
-        validate_evidence_entries(std::slice::from_ref(src))?;
+        validate_problem_evidence_entries(std::slice::from_ref(src))?;
     } else {
         return Err(CoreError::Validation("missing 'source'".into()));
     }
@@ -3122,18 +3267,7 @@ pub(crate) fn find_authoritative_problem_post(snap: &StoreSnapshot) -> Option<&V
         let stmt_digest = compute_statement_digest(&stmt).ok()?;
         return find_post_for_statement(snap, &stmt_digest);
     }
-    snap.events
-        .iter()
-        .flat_map(|e| e.changes.iter())
-        .filter(|c| c.kind == "problem_post")
-        .map(|c| &c.value)
-        .next_back()
-        .or_else(|| {
-            snap.records
-                .get("problem_post")
-                .and_then(|m| m.values().last())
-                .map(|r| &r.value)
-        })
+    snap.find_latest_record("problem_post")
 }
 
 pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot) -> Value {
@@ -3758,7 +3892,7 @@ pub fn export_problem_bundle_with_kind(
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
     let readiness = compute_problem_post_readiness_from_snapshot(&snap);
-    let value_rec = snap.list_kind("problem_value").into_values().last();
+    let value_rec = snap.find_latest_record("problem_value").cloned();
     let stmt_digest = compute_statement_digest(&stmt)?;
 
     let stmt_bytes = encode_canonical_json(&stmt)?.into_bytes();

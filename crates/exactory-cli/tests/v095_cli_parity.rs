@@ -59,7 +59,11 @@ async fn doctor_check_auth_reports_non_secret_provider_diagnostics() -> Result<(
         .env("PATH", dir.path())
         .args(["doctor", "--check-auth"])
         .output()?;
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout)?;
     assert!(!stdout.contains("sk-test-secret-openai-value"));
     assert!(!stdout.contains("sk-ant-secret-anthropic-value"));
@@ -89,7 +93,11 @@ fn research_example_and_multicall_aliases_work() -> Result<(), Box<dyn Error>> {
     let direct = make_exactory_cmd()?
         .args(["research", "example", "problem-statement"])
         .output()?;
-    assert!(direct.status.success(), "stderr: {}", String::from_utf8_lossy(&direct.stderr));
+    assert!(
+        direct.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
     let direct_json: Value = serde_json::from_slice(&direct.stdout)?;
     assert!(direct_json.is_object());
 
@@ -127,8 +135,28 @@ fn research_example_and_multicall_aliases_work() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    let ws = tempdir()?;
+    let _ = init_problem_workspace(
+        ws.path(),
+        json!({
+            "slug": "probe-live-test",
+            "area": "math.NT",
+            "field": "number theory",
+            "authors": ["author-1"]
+        }),
+        0,
+        "req-init",
+    )?;
     let probe_live = make_exactory_cmd()?
-        .args(["review", "probe", "--live", "--request-id", "req-p1"])
+        .args([
+            "review",
+            "--workspace",
+            &ws.path().display().to_string(),
+            "probe",
+            "--live",
+            "--request-id",
+            "req-p1",
+        ])
         .output()?;
     let probe_stderr = String::from_utf8_lossy(&probe_live.stderr);
     assert!(
@@ -174,7 +202,7 @@ fn openness_export_preview_renders_packet_without_assignment_or_cas_write()
             "profile": "research",
             "purpose": "direct",
             "question": "Has collapse been settled?",
-            "queries": ["residual Fuglede-Kadison collapse"],
+            "queries": ["Does every finite-index normal subgroup sequence satisfy the sharp residual Fuglede-Kadison collapse property?"],
             "responses": [],
             "captured_at": "2026-12-09T18:00:00Z",
             "found_work_ids": [],
@@ -193,7 +221,10 @@ fn openness_export_preview_renders_packet_without_assignment_or_cas_write()
         &spec_path,
         serde_json::to_string(&json!({
             "minimum": {
-                "searches": [{"formulation": "Exact claim", "search_id": "s-1"}]
+                "searches": [{
+                    "formulation": "Does every finite-index normal subgroup sequence satisfy the sharp residual Fuglede-Kadison collapse property?",
+                    "search_id": "s-1"
+                }]
             }
         }))?,
     )?;
@@ -215,7 +246,11 @@ fn openness_export_preview_renders_packet_without_assignment_or_cas_write()
             "--preview",
         ])
         .output()?;
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(parsed["preview"], json!(true));
     assert!(parsed["packet"]["assignment_id"].is_null());

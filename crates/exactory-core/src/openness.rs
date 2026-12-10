@@ -1317,12 +1317,40 @@ pub fn export_openness_packet(
     destination: Option<&Path>,
     accept_gaps: bool,
 ) -> CoreResult<Value> {
+    export_openness_packet_with_options(workspace, spec, destination, accept_gaps, false)
+}
+
+pub fn export_openness_packet_with_options(
+    workspace: &Path,
+    spec: Value,
+    destination: Option<&Path>,
+    accept_gaps: bool,
+    preview: bool,
+) -> CoreResult<Value> {
     let obj = require_obj(&spec, "openness export spec")?;
-    let assignment_id = require_str(obj, "assignment_id")?.to_string();
-    let reviewer_id = require_str(obj, "reviewer_id")?.to_string();
+    let assignment_id = if preview {
+        obj.get("assignment_id")
+            .filter(|v| !v.is_null())
+            .map(|_| require_str(obj, "assignment_id").map(str::to_string))
+            .transpose()?
+    } else {
+        Some(require_str(obj, "assignment_id")?.to_string())
+    };
+    let reviewer_id = if preview {
+        obj.get("reviewer_id")
+            .filter(|v| !v.is_null())
+            .map(|_| require_str(obj, "reviewer_id").map(str::to_string))
+            .transpose()?
+    } else {
+        Some(require_str(obj, "reviewer_id")?.to_string())
+    };
     let min_spec = require_obj(
-        obj.get("minimum")
-            .ok_or_else(|| CoreError::Validation("spec missing 'minimum' object".into()))?,
+        obj.get("minimum").ok_or_else(|| {
+            CoreError::Validation(
+                "spec missing 'minimum' object (expected {\"minimum\": {\"searches\": [{\"formulation\": \"...\", \"search_id\": \"...\"}]}}; run `exactory research example problem-openness-export`)"
+                    .into(),
+            )
+        })?,
         "spec.minimum",
     )?;
 
@@ -1529,7 +1557,7 @@ pub fn export_openness_packet(
     }
     let url_only_work_ids: Vec<String> = url_only_ids.into_iter().collect();
 
-    let packet = json!({
+    let mut packet = json!({
         "kind": "result",
         "protocol": "exactory-openness-reading-v7",
         "assignment_id": assignment_id,
@@ -1549,10 +1577,19 @@ pub fn export_openness_packet(
             },
         },
     });
+    if preview && let Some(map) = packet.as_object_mut() {
+        map.insert("preview".into(), Value::Bool(true));
+    }
     let encoded = encode_canonical_json(&packet)?;
-    let artifact = store
-        .build_artifact_store()
-        .put_bytes(encoded.as_bytes(), "application/json")?;
+    let artifact = if preview {
+        None
+    } else {
+        Some(
+            store
+                .build_artifact_store()
+                .put_bytes(encoded.as_bytes(), "application/json")?,
+        )
+    };
 
     if let Some(dest) = destination {
         fs::create_dir_all(dest).map_err(|e| CoreError::format_io(dest, e))?;
@@ -1569,12 +1606,22 @@ pub fn export_openness_packet(
         write_atomic_bytes(&dest.join("forecast.json"), fc_pretty.as_bytes(), false)?;
     }
 
-    Ok(json!({
-        "artifact": artifact,
-        "packet": packet,
-        "minimum_gaps": gaps,
-        "forecast": forecast,
-    }))
+    if let Some(art) = artifact {
+        Ok(json!({
+            "artifact": art,
+            "packet": packet,
+            "minimum_gaps": gaps,
+            "forecast": forecast,
+        }))
+    } else {
+        Ok(json!({
+            "preview": true,
+            "packet_digest": crate::fs_atomic::compute_sha256_hex(encoded.as_bytes()),
+            "packet": packet,
+            "minimum_gaps": gaps,
+            "forecast": forecast,
+        }))
+    }
 }
 
 fn is_first_question_reported(first_question: Option<&Value>) -> bool {
@@ -1877,11 +1924,7 @@ pub fn assess_openness(snapshot: &StoreSnapshot) -> Vec<Value> {
     let Some(statement) = find_current_statement(snapshot) else {
         return vec![json!({"code": "problem_statement_missing"})];
     };
-    let latest = snapshot
-        .records
-        .get("problem_openness")
-        .and_then(|m| m.values().last())
-        .map(|s| &s.value);
+    let latest = snapshot.find_latest_record("problem_openness");
     let Some(finding) = latest else {
         return vec![json!({"code": "problem_openness_missing"})];
     };

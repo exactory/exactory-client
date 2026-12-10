@@ -262,7 +262,11 @@ pub enum Command {
         write: Option<PathBuf>,
     },
     /// Report CLI environment, credentials presence, model readiness, and workspace state
-    Doctor,
+    Doctor {
+        /// Probe configured API endpoints and CLI auth status without printing secrets
+        #[arg(long)]
+        check_auth: bool,
+    },
 
     // --- Unified local tools ---
     /// Deterministic citation integrity checks (add, lookup, gate)
@@ -914,13 +918,21 @@ pub enum ResearchCommand {
     },
     /// Render final/ and intermediate/ views and write .exactory/output-views.json
     Export,
+    /// Print an example JSON payload for a research, problem, or review operation
+    Example {
+        /// Operation name (for example problem-statement or review-route)
+        operation: Option<String>,
+        /// List every available operation example name
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 pub struct ReviewProbeArgs {
     #[arg(long)]
     pub file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, alias = "live")]
     pub execute: bool,
     #[arg(long)]
     pub route_id: Option<String>,
@@ -940,7 +952,7 @@ pub struct ReviewProbeArgs {
 pub struct ReviewRunArgs {
     #[arg(long)]
     pub file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, alias = "live")]
     pub execute: bool,
     #[arg(long)]
     pub assignment_id: Option<String>,
@@ -1082,6 +1094,9 @@ pub enum ProblemCommand {
         destination: Option<PathBuf>,
         #[arg(long)]
         accept_gaps: bool,
+        /// Render the schema-2 openness packet without assignment_id or writing CAS artifacts
+        #[arg(long)]
+        preview: bool,
     },
     /// Record a v2 structured problem value case (accounts_version = 2)
     Value {

@@ -1,7 +1,7 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use exactory_agent::provider::{ProviderKind, build_provider_from_env};
+use exactory_agent::provider::{ProviderKind, build_provider_from_env, probe_model_providers_auth};
 use exactory_agent::repl::run_interactive_repl;
 use exactory_agent::review_runner::{probe_review_route_live, run_review_assignment_live};
 use exactory_agent::session::AgentSession;
@@ -12,7 +12,8 @@ use exactory_core::acquisition::{
 };
 use exactory_core::assets::{
     compute_constitution_sha256, extract_skill_description, find_embedded_skill,
-    get_constitution_text, list_embedded_skills,
+    get_constitution_text, list_embedded_skills, list_research_cli_examples,
+    lookup_research_cli_example,
 };
 use exactory_core::check::{
     AddOptions, AddTarget, LookupOptions, LookupSource, RegistryEndpoints, add_citation,
@@ -55,7 +56,7 @@ use exactory_core::math_search::{
     finish_attack, init_attack, manage_attack_task, mark_strategy_failed, plan_attack, rank_attack,
     stall_attack, verify_attack_step,
 };
-use exactory_core::openness::{export_openness_packet, record_problem_openness};
+use exactory_core::openness::{export_openness_packet_with_options, record_problem_openness};
 use exactory_core::package::build_deposit_package;
 use exactory_core::problem::{
     add_problem_area, assess_problem_post_readiness, carry_problem_objections,
@@ -259,7 +260,7 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         }
         Command::Skills { action } => dispatch_skills(action),
         Command::GateCheck { command, write } => dispatch_gate_check(&ctx.cwd, command, write),
-        Command::Doctor => dispatch_doctor(ctx),
+        Command::Doctor { check_auth } => dispatch_doctor(ctx, check_auth).await,
         Command::Check { action } => dispatch_check(action).await,
         Command::Draft { action } => dispatch_draft(ctx, action).await,
         Command::Cohort { action } => dispatch_cohort(ctx, action).await,
@@ -421,7 +422,7 @@ fn dispatch_gate_check(
     }
 }
 
-fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
+async fn dispatch_doctor(ctx: &RuntimeContext, check_auth: bool) -> CoreResult<i32> {
     let zs = std::env::var("ZENODO_SANDBOX_TOKEN").ok();
     let zp = std::env::var("ZENODO_TOKEN").ok();
     let keys = inspect_lab_keys(
@@ -436,7 +437,31 @@ fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
     let has_anthropic = std::env::var("ANTHROPIC_API_KEY")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
+    let has_claude_cli = has_binary_on_path("claude");
+    let has_codex_cli = has_binary_on_path("codex");
     let legacy_sqlite = is_legacy_sqlite_workspace(&ctx.cwd);
+    let mut model_providers = json!({
+        "openai_api_key_set": has_openai,
+        "anthropic_api_key_set": has_anthropic,
+        "claude_cli_available": has_claude_cli,
+        "codex_cli_available": has_codex_cli,
+        "auth_checked": check_auth,
+        "check_mode": if check_auth { "live_auth_probe" } else { "presence_only" },
+    });
+    if let Some(map) = model_providers.as_object_mut() {
+        if check_auth {
+            let checks = probe_model_providers_auth(has_codex_cli, has_claude_cli).await;
+            map.insert("auth_checks".into(), checks);
+        } else {
+            map.insert(
+                "note".into(),
+                Value::String(
+                    "Environment variables and CLI binary presence do not verify authentication or quota; rerun with --check-auth for non-secret live checks."
+                        .into(),
+                ),
+            );
+        }
+    }
 
     let report = json!({
         "version": CLI_VERSION_STR,
@@ -450,12 +475,7 @@ fn dispatch_doctor(ctx: &RuntimeContext) -> CoreResult<i32> {
             "ZENODO_SANDBOX_TOKEN": keys.get("ZENODO_SANDBOX_TOKEN").is_some_and(|c| c.set),
             "ZENODO_TOKEN": keys.get("ZENODO_TOKEN").is_some_and(|c| c.set),
         },
-        "model_providers": {
-            "openai_api_key_set": has_openai,
-            "anthropic_api_key_set": has_anthropic,
-            "claude_cli_available": has_binary_on_path("claude"),
-            "codex_cli_available": has_binary_on_path("codex"),
-        },
+        "model_providers": model_providers,
         "tools": {
             "git": has_binary_on_path("git"),
             "pdflatex": has_binary_on_path("pdflatex"),
@@ -1101,9 +1121,29 @@ async fn dispatch_research(
         return Ok(EXIT_CODE_OK);
     }
 
+    if let ResearchCommand::Example { operation, list } = action {
+        if list {
+            print_json(&json!({ "operations": list_research_cli_examples()? }))?;
+            return Ok(EXIT_CODE_OK);
+        }
+        let op = operation.ok_or_else(|| {
+            CoreError::Usage(
+                "pass an operation name or --list (for example `exactory research example problem-statement`)"
+                    .into(),
+            )
+        })?;
+        let example = lookup_research_cli_example(&op)?.ok_or_else(|| {
+            CoreError::Usage(format!(
+                "unknown research example operation '{op}' (run `exactory research example --list`)"
+            ))
+        })?;
+        print_json(&example)?;
+        return Ok(EXIT_CODE_OK);
+    }
+
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
     match action {
-        ResearchCommand::Init { .. } => Ok(EXIT_CODE_OK),
+        ResearchCommand::Init { .. } | ResearchCommand::Example { .. } => Ok(EXIT_CODE_OK),
         ResearchCommand::Status { summary } => {
             let full = compute_workspace_status(&ws)?;
             if summary {
@@ -1682,13 +1722,15 @@ fn dispatch_problem(
             spec,
             destination,
             accept_gaps,
+            preview,
         } => {
             let spec_val = read_json_payload_file(&spec)?;
-            print_json(&export_openness_packet(
+            print_json(&export_openness_packet_with_options(
                 &ws,
                 spec_val,
                 destination.as_deref(),
                 accept_gaps,
+                preview,
             )?)?;
             Ok(EXIT_CODE_OK)
         }
@@ -2376,7 +2418,7 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         | Command::Ask { .. }
         | Command::Skills { .. }
         | Command::GateCheck { .. }
-        | Command::Doctor
+        | Command::Doctor { .. }
         | Command::Check { .. }
         | Command::Draft { .. }
         | Command::Cohort { .. }

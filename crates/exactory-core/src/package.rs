@@ -173,10 +173,9 @@ fn resolve_target_bundle(
             }
         }
     } else {
-        let selections = snap.list_kind("bundle_selection");
-        let active = selections
-            .get("active")
-            .or_else(|| selections.values().last())
+        let active = snap
+            .get_record("bundle_selection", "active")
+            .or_else(|| snap.find_latest_record("bundle_selection"))
             .ok_or_else(|| {
                 CoreError::Validation(
                     "bundle_selection_missing: no bundle_selection record exists (pass --bundle)"

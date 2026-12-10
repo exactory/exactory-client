@@ -17,6 +17,16 @@ pub enum AgentError {
     #[error("provider HTTP {status}: {message}")]
     ProviderHttp { status: u16, message: String },
 
+    #[error(
+        "{binary} failed with exit code {}: {message}",
+        exit_code.map_or_else(|| "unknown".to_string(), |code| code.to_string())
+    )]
+    SubprocessFailed {
+        binary: String,
+        exit_code: Option<i32>,
+        message: String,
+    },
+
     #[error("provider network error: {0}")]
     Network(String),
 

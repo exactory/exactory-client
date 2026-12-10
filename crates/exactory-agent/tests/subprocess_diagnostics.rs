@@ -8,7 +8,11 @@ mod unix_tests {
     use exactory_agent::provider::{ModelProvider, SubprocessCliProvider};
     use tempfile::tempdir;
 
-    fn write_executable_script(dir: &Path, name: &str, body: &str) -> Result<String, Box<dyn Error>> {
+    fn write_executable_script(
+        dir: &Path,
+        name: &str,
+        body: &str,
+    ) -> Result<String, Box<dyn Error>> {
         let script_path = dir.join(name);
         fs::write(&script_path, format!("#!/bin/sh\n{body}\n"))?;
         let mut perms = fs::metadata(&script_path)?.permissions();
@@ -26,7 +30,7 @@ mod unix_tests {
             "fake-codex",
             concat!(
                 "cat >/dev/null\n",
-                "printf 'WARNING: This thread is configured to ask a human for approval. %0400d\\n' 0 >&2\n",
+                "printf 'WARNING: This thread is configured to ask a human for approval. %03000d\\n' 0 >&2\n",
                 "echo \"ERROR: You've hit your usage limit. Try again later.\" >&2\n",
                 "exit 1"
             ),
@@ -45,8 +49,8 @@ mod unix_tests {
     }
 
     #[tokio::test]
-    async fn claude_cli_failure_captures_stdout_when_stderr_is_empty()
-    -> Result<(), Box<dyn Error>> {
+    async fn claude_cli_failure_captures_stdout_when_stderr_is_empty() -> Result<(), Box<dyn Error>>
+    {
         let dir = tempdir()?;
         let script = write_executable_script(
             dir.path(),
@@ -89,7 +93,10 @@ mod unix_tests {
             .err()
             .ok_or("expected auth failure")?;
         let rendered = err.to_string();
-        assert!(!rendered.contains("sk-proj-supersecretvalue999"), "got: {rendered}");
+        assert!(
+            !rendered.contains("sk-proj-supersecretvalue999"),
+            "got: {rendered}"
+        );
         assert!(!rendered.contains("exk_live_abc123456"), "got: {rendered}");
         Ok(())
     }

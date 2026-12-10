@@ -109,6 +109,12 @@ fn make_value_payload(id: &str, statement_id: &str, relation_field: &str) -> Val
                 "text": "Existing results settle only strictly faster growth regimes and leave the critical boundary exponent unresolved for infinite families.",
                 "evidence": [{"kind": "account", "id": "use-1"}]
             }
+        ],
+        "changes_if_resolved": [
+            {
+                "text": "A proof establishes the sharp irrationality threshold across every admissible growth rate, while a counterexample locates the exact failure regime.",
+                "evidence": [{"kind": "account", "id": "use-1"}]
+            }
         ]
     })
 }
@@ -134,7 +140,8 @@ fn record_problem_statement_preserves_statement_details_in_record_digest_and_exp
     let ws = tempdir()?;
     let rev = init_default_problem(ws.path())?;
     let box_text = "Does every strictly increasing sequence of positive integers with bounded ratio satisfy the sharp square-root irrationality inequality?";
-    let details_text = "Definitions: here the ratio bound means a_{n+1} / a_n <= 2 for every n >= 1.";
+    let details_text =
+        "Definitions: here the ratio bound means a_{n+1} / a_n <= 2 for every n >= 1.";
     let combined = format!("{box_text}\n\n---\n\n{details_text}");
 
     let rcpt = record_problem_statement(
@@ -163,8 +170,13 @@ fn record_problem_statement_preserves_statement_details_in_record_digest_and_exp
     );
 
     let export_rcpt = export_problem_bundle_with_kind(ws.path(), None, "problem-override")?;
-    let dest = Path::new(export_rcpt["destination"].as_str().ok_or("no destination")?);
-    let exported_stmt: Value = serde_json::from_str(&fs::read_to_string(dest.join("statement.json"))?)?;
+    let dest = Path::new(
+        export_rcpt["destination"]
+            .as_str()
+            .ok_or("no destination")?,
+    );
+    let exported_stmt: Value =
+        serde_json::from_str(&fs::read_to_string(dest.join("statement.json"))?)?;
     assert_eq!(exported_stmt["statement_details"], details_text);
     assert_eq!(
         export_rcpt["manifest"]["statement_digest"],
@@ -462,8 +474,8 @@ async fn acquire_work_fails_on_non_2xx_without_mutating_store() -> Result<(), Bo
 }
 
 #[test]
-fn init_problem_workspace_defaults_to_v6_and_slate_strips_self_grades()
--> Result<(), Box<dyn Error>> {
+fn init_problem_workspace_defaults_to_v6_and_slate_strips_self_grades() -> Result<(), Box<dyn Error>>
+{
     let ws = tempdir()?;
     let rev = init_default_problem(ws.path())?;
     let bar_pkt = build_strategy_packet(ws.path(), Some("problem"), "bar", "bar-rev-1", json!({}))?;
@@ -507,12 +519,23 @@ fn init_problem_workspace_defaults_to_v6_and_slate_strips_self_grades()
         "req-cand-1",
     )?;
 
-    let slate_pkt =
-        build_strategy_packet(ws.path(), Some("problem"), "slate", "slate-rev-1", json!({}))?;
+    let slate_pkt = build_strategy_packet(
+        ws.path(),
+        Some("problem"),
+        "slate",
+        "slate-rev-1",
+        json!({}),
+    )?;
     let cand_obj = slate_pkt["candidates"][0]
         .as_object()
         .ok_or("expected candidate object in slate packet")?;
-    for forbidden in ["notes", "disposition", "potential", "readiness", "expected_tie"] {
+    for forbidden in [
+        "notes",
+        "disposition",
+        "potential",
+        "readiness",
+        "expected_tie",
+    ] {
         assert!(
             !cand_obj.contains_key(forbidden),
             "blind slate candidate leaked '{forbidden}': {cand_obj:?}"
@@ -532,8 +555,13 @@ fn init_problem_workspace_defaults_to_v6_and_slate_strips_self_grades()
         0,
         "req-init-v5",
     )?;
-    let legacy_bar =
-        build_strategy_packet(legacy_ws.path(), Some("problem"), "bar", "bar-rev-1", json!({}))?;
+    let legacy_bar = build_strategy_packet(
+        legacy_ws.path(),
+        Some("problem"),
+        "bar",
+        "bar-rev-1",
+        json!({}),
+    )?;
     assert_eq!(legacy_bar["protocol"], PROBLEM_REVIEW_PROTOCOL);
     Ok(())
 }
@@ -589,7 +617,19 @@ fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<()
 
     let mut items = serde_json::Map::new();
     for key in [
-        "B1", "B2", "B3", "B4", "C1", "C2", "C3", "C4", "C5", "D1", "D2", "E1", "E2",
+        "A1",
+        "A2",
+        "A3",
+        "A4",
+        "A5",
+        "A6",
+        "A7",
+        "B1",
+        "B2",
+        "priority",
+        "attempt",
+        "accessibility",
+        "calibration",
     ] {
         items.insert(
             key.into(),
@@ -605,13 +645,18 @@ fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<()
             "id": "assess-1",
             "statement_id": "stmt-1",
             "grades": {
-                "significance": {"B1": 2, "B2": 1, "B3": 0, "B4": 0},
-                "novelty": {"C1": 2, "C2": 2, "C3": 2, "C4": 2, "C5": 2},
-                "clarity": {"D1": 2, "D2": 2},
-                "traction": {"E1": 2, "E2": 2}
+                "admission": {
+                    "A1": "pass", "A2": "pass", "A3": "pass", "A4": "pass",
+                    "A5": "pass", "A6": "pass", "A7": "pass"
+                },
+                "significance": {"B1": 2, "B2": 1},
+                "priority": 2,
+                "attempt": "pass",
+                "accessibility": "E-F",
+                "calibration": "pass"
             },
             "items": Value::Object(items),
-            "primary": {"ground": "B1", "criterion": "C1"}
+            "primary": {"ground": "B1", "criterion": "V1"}
         }),
         rev,
         "req-assess",
@@ -639,7 +684,11 @@ fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<()
     rev = extract_revision(&v10_rcpt)?;
 
     let export_rcpt = export_problem_bundle_with_kind(ws.path(), None, "problem-override")?;
-    let dest = Path::new(export_rcpt["destination"].as_str().ok_or("no destination")?);
+    let dest = Path::new(
+        export_rcpt["destination"]
+            .as_str()
+            .ok_or("no destination")?,
+    );
     let exported_val: Value = serde_json::from_str(&fs::read_to_string(dest.join("value.json"))?)?;
     assert_eq!(
         exported_val["id"], "val-10",
@@ -650,11 +699,15 @@ fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<()
         ws.path(),
         json!({
             "id": "post-1",
+            "problem_id": "00000000-0000-0000-0000-000000000001",
             "statement_id": "stmt-1",
+            "statement_digest": stmt_rcpt["result"]["statement_digest"],
+            "export_digest": export_rcpt["export_digest"],
             "export_directory": dest.display().to_string(),
             "url": "https://www.exactory.ai/math/00000000-0000-0000-0000-000000000001",
             "posted_at": "2026-12-09T19:00:00Z",
-            "reason": "owner override test"
+            "reason": "owner override test",
+            "evidence": []
         }),
         rev,
         "req-post-1",
@@ -704,7 +757,11 @@ fn check_math_page_css_warnings_describe_offline_skip_without_false_hiding_claim
     });
     let html = r#"<!doctype html><html><head><link rel="stylesheet" href="/_next/static/a.css"><style>@layer base { body { color: black; } }</style></head><body><article data-math-problem-id="p1" data-math-renderer='{"katex_version":"0.18.4","options":{"maxSize":10,"throwOnError":false,"trust":false},"tokenizer":"exactory-math-text-v1"}'><h1>Sample Problem</h1><div data-math-field="statement">Let x &gt; 0.</div><div data-math-field="motivation">M</div><div data-math-field="currentState">C</div><div data-math-field="resolutionCriteria">R</div></article></body></html>"#;
     let check = check_math_page(html, "p1", &receipt)?;
-    assert!(check.errors.is_empty(), "unexpected errors: {:?}", check.errors);
+    assert!(
+        check.errors.is_empty(),
+        "unexpected errors: {:?}",
+        check.errors
+    );
     assert_eq!(check.css_warnings.len(), 2);
     assert!(
         check.css_warnings[0].contains("skipped")
