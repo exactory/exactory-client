@@ -300,4 +300,18 @@ mod tests {
         assert!(write_atomic_bytes(&link_sub.join("file.txt"), b"hack", true).is_err());
         Ok(())
     }
+
+    #[test]
+    fn writes_atomic_executable_file_with_0755_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let bin_path = dir.path().join("exactory");
+        write_atomic_executable_bytes(&bin_path, b"#!/bin/sh\necho ok\n")?;
+        assert_eq!(read_regular_file(&bin_path)?, b"#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&bin_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        Ok(())
+    }
 }

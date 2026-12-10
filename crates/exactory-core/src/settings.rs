@@ -964,3 +964,37 @@ pub fn describe_agent_role(agent_name: &str) -> &'static str {
         _ => "Custom user-defined agent profile",
     }
 }
+
+#[cfg(test)]
+mod update_mode_tests {
+    use super::*;
+
+    #[test]
+    fn parses_update_mode_labels_and_defaults_missing_config_field_to_auto() -> CoreResult<()> {
+        assert_eq!(UpdateMode::default(), UpdateMode::Auto);
+        assert_eq!(UpdateMode::parse_label("auto")?, UpdateMode::Auto);
+        assert_eq!(UpdateMode::parse_label("ask")?, UpdateMode::Ask);
+        assert_eq!(UpdateMode::parse_label("prompt")?, UpdateMode::Ask);
+        assert_eq!(UpdateMode::parse_label("CONFIRM")?, UpdateMode::Ask);
+        assert_eq!(UpdateMode::parse_label("off")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::parse_label("disabled")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::parse_label("none")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::parse_label("manual")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::Auto.as_str(), "auto");
+        assert_eq!(UpdateMode::Ask.as_str(), "ask");
+        assert_eq!(UpdateMode::Off.as_str(), "off");
+        assert!(UpdateMode::parse_label("weekly").is_err());
+
+        let legacy_json = r#"{"version":1,"default_agent":"default","approval_mode":"ask"}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json)
+            .map_err(|e| CoreError::Json(e.to_string()))?;
+        assert_eq!(parsed.version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(parsed.update_mode, UpdateMode::Auto);
+        assert_eq!(AppConfig::default().update_mode, UpdateMode::Auto);
+
+        let serialized =
+            serde_json::to_value(&parsed).map_err(|e| CoreError::Json(e.to_string()))?;
+        assert_eq!(serialized.get("update_mode").and_then(|v| v.as_str()), Some("auto"));
+        Ok(())
+    }
+}
