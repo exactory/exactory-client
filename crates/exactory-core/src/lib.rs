@@ -26,6 +26,7 @@ pub mod review;
 pub mod secret;
 pub mod settings;
 pub mod store;
+pub mod update;
 pub mod validation;
 pub mod vault;
 
