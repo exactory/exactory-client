@@ -6,20 +6,43 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
-use crate::problem::{compute_statement_digest, find_current_statement};
+use crate::problem::{compute_statement_digest, find_current_statement, has_problem_workspace};
 use crate::review::{
     assess_assignment_state, collect_refusal_trace_for_assignments, persist_auto_refusal,
     put_immutable_record,
 };
 use crate::store::{
-    ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
-    validate_sha256_hex,
+    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, compute_canonical_digest,
+    encode_canonical_json, validate_sha256_hex,
 };
 use crate::validation::match_normalized_excerpt;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomainOpennessProfile {
+    pub profile_id: &'static str,
+    pub required_sources: &'static [&'static str],
+    pub required_any_of_sources: &'static [&'static str],
+    pub deferrable_beta_sources: &'static [&'static str],
+}
+
+pub const DOMAIN_OPENNESS_PROFILES: &[DomainOpennessProfile] = &[DomainOpennessProfile {
+    profile_id: "mathematics",
+    required_sources: &["arxiv", "hexagon"],
+    required_any_of_sources: &["openalex", "zbmath"],
+    deferrable_beta_sources: &["hexagon"],
+}];
+pub const BETA_VENUE_DEFERRAL_REASON_KIND: &str = "beta_venue_unavailable";
+pub const BETA_VENUE_DEFERRED_TAG: &str = "beta_venue_deferred";
+pub const BETA_VENUE_RECHECK_OBLIGATION: &str = "openness_beta_venue_recheck_required";
 pub const OPENNESS_OUTCOMES: &[&str] = &["supported_open", "already_solved", "unresolved"];
 pub const COVERAGE_KINDS: &[&str] = &["complete", "top_k", "bounded_unordered"];
 pub const GAP_BASIS_PROTOCOL: &str = "exactory-openness-gap-basis-v1";
+const OPENNESS_MINIMUM_SCHEMA_V2_VERSION: u64 = 2;
+const OPENNESS_MINIMUM_SCHEMA_V3_VERSION: u64 = 3;
+const MATHEMATICS_PROFILE_ID: &str = "mathematics";
+const FAILED_HTTP_STATUS_MIN_CODE: u64 = 400;
+const DEFERRAL_TARGET_FIELD_NAMES: &[&str] = &["source", "registry", "work_id", "version_id"];
+const DEFERRAL_PREFIX_TARGET_FIELD_NAMES: &[&str] = &["work_id", "version_id"];
 const GAP_FIELDS_OPTIONAL_STRINGS: &[&str] = &["term", "work_id", "reason", "description"];
 const GAP_BASIS_QUOTE_KEYS: &[&str] = &["unit", "text", "handle", "start", "end", "sha256", "kind"];
 const GAP_BASIS_METADATA_KEYS: &[&str] = &[
@@ -736,13 +759,450 @@ fn find_reassessment<'a>(
     None
 }
 
-pub fn validate_openness_minimum(minimum: &Value) -> CoreResult<()> {
+#[must_use]
+pub fn find_domain_openness_profile(profile_id: &str) -> Option<&'static DomainOpennessProfile> {
+    let trimmed = profile_id.trim();
+    DOMAIN_OPENNESS_PROFILES
+        .iter()
+        .find(|profile| profile.profile_id.eq_ignore_ascii_case(trimmed))
+}
+
+fn parse_openness_schema_version(obj: &Map<String, Value>) -> CoreResult<u64> {
+    match obj.get("schema_version").and_then(Value::as_u64) {
+        Some(OPENNESS_MINIMUM_SCHEMA_V2_VERSION) => Ok(OPENNESS_MINIMUM_SCHEMA_V2_VERSION),
+        Some(OPENNESS_MINIMUM_SCHEMA_V3_VERSION) => Ok(OPENNESS_MINIMUM_SCHEMA_V3_VERSION),
+        _ => Err(CoreError::Validation(
+            "openness_minimum.schema_version must equal 2 or 3".into(),
+        )),
+    }
+}
+
+fn is_schema_v3_minimum(minimum: &Value) -> bool {
+    minimum.get("schema_version").and_then(Value::as_u64)
+        == Some(OPENNESS_MINIMUM_SCHEMA_V3_VERSION)
+}
+
+fn parse_domain_profiles(
+    obj: &Map<String, Value>,
+) -> CoreResult<Vec<&'static DomainOpennessProfile>> {
+    let entries = obj
+        .get("domain_profiles")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "openness_minimum.domain_profiles must be a non-empty array".into(),
+            )
+        })?;
+    let mut seen = BTreeSet::new();
+    let mut profiles = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let raw = entry.as_str().ok_or_else(|| {
+            CoreError::Validation("openness_minimum.domain_profiles entries must be strings".into())
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || raw != trimmed || trimmed != trimmed.to_ascii_lowercase() {
+            return Err(CoreError::Validation(format!(
+                "openness_minimum.domain_profiles entry '{raw}' must be a non-empty trimmed lowercase string"
+            )));
+        }
+        let profile = find_domain_openness_profile(trimmed).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "openness_minimum.domain_profiles contains unknown profile '{trimmed}'"
+            ))
+        })?;
+        if !seen.insert(profile.profile_id) {
+            return Err(CoreError::Validation(format!(
+                "openness_minimum.domain_profiles contains duplicate profile '{}'",
+                profile.profile_id
+            )));
+        }
+        profiles.push(profile);
+    }
+    Ok(profiles)
+}
+
+fn parse_minimum_domain_profiles(
+    obj: &Map<String, Value>,
+) -> CoreResult<Option<Vec<&'static DomainOpennessProfile>>> {
+    if parse_openness_schema_version(obj)? == OPENNESS_MINIMUM_SCHEMA_V2_VERSION {
+        if obj.get("domain_profiles").is_some_and(|val| !val.is_null()) {
+            return Err(CoreError::Validation(
+                "openness_minimum.domain_profiles is only allowed when schema_version is 3".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(parse_domain_profiles(obj)?))
+}
+
+fn resolve_effective_openness_minimum<'a>(
+    packet_minimum: Option<&'a Value>,
+    finding: &'a Value,
+) -> Option<&'a Value> {
+    packet_minimum
+        .filter(|val| val.is_object())
+        .or_else(|| finding.get("minimum").filter(|val| val.is_object()))
+}
+
+struct ProfileCoverageOutcome {
+    missing_messages: Vec<String>,
+    missing_gaps: Vec<Value>,
+    beta_venue_deferrals: Vec<Value>,
+}
+
+fn collect_covered_search_sources(minimum: &Value, snapshot: &StoreSnapshot) -> BTreeSet<String> {
+    let searches_by_digest = index_searches_by_digest(snapshot);
+    let mut covered = BTreeSet::new();
+    let Some(items) = minimum.get("searches").and_then(Value::as_array) else {
+        return covered;
+    };
+    for item in items {
+        let Some(digest) = item.get("search_digest").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(search) = searches_by_digest.get(digest) else {
+            continue;
+        };
+        let is_failed = search
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.trim().eq_ignore_ascii_case("failed"));
+        let has_coverage = search
+            .get("coverage")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty());
+        let (missing, invalid) = has_valid_coverage(search);
+        if is_failed || !has_coverage || !missing.is_empty() || !invalid.is_empty() {
+            continue;
+        }
+        if let Some(source_name) = search
+            .get("registry")
+            .filter(|val| !val.is_null())
+            .or_else(|| search.get("source").filter(|val| !val.is_null()))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(str::to_ascii_lowercase)
+        {
+            covered.insert(source_name);
+        }
+    }
+    covered
+}
+
+fn has_backed_deferral_receipt(
+    snapshot: &StoreSnapshot,
+    record: &Value,
+    required_source: &str,
+) -> bool {
+    let mut source_ids = Vec::new();
+    if let Some(single) = record
+        .get("source_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+    {
+        source_ids.push(single);
+    }
+    if let Some(many) = record.get("source_ids").and_then(Value::as_array) {
+        for entry in many {
+            if let Some(id) = entry.as_str().map(str::trim).filter(|val| !val.is_empty()) {
+                source_ids.push(id);
+            }
+        }
+    }
+    source_ids.iter().any(|source_id| {
+        let Some(src) = snapshot.get_record("source", source_id) else {
+            return false;
+        };
+        let has_matching_provider = src
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|provider| {
+                !provider.is_empty() && provider.eq_ignore_ascii_case(required_source)
+            });
+        if !has_matching_provider {
+            return false;
+        }
+        let has_failed_status = src
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.trim().eq_ignore_ascii_case("failed"));
+        let has_error_http = src
+            .get("http_status")
+            .and_then(Value::as_u64)
+            .is_some_and(|code| code >= FAILED_HTTP_STATUS_MIN_CODE);
+        has_failed_status || has_error_http
+    })
+}
+
+fn find_backed_beta_venue_deferral(
+    snapshot: &StoreSnapshot,
+    required_source: &str,
+) -> Option<String> {
+    let deferrals = snapshot.records.get("source_deferral")?;
+    let prefix = format!("{required_source}:");
+    for (key, stored) in deferrals {
+        let record = &stored.value;
+        let is_active = record.get("status").and_then(Value::as_str) == Some("active");
+        let is_beta_reason = record
+            .get("reason_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim() == BETA_VENUE_DEFERRAL_REASON_KIND);
+        let mut has_populated_target = false;
+        let mut all_targets_match = true;
+        for field in DEFERRAL_TARGET_FIELD_NAMES {
+            let Some(raw_val) = record.get(*field).filter(|val| !val.is_null()) else {
+                continue;
+            };
+            has_populated_target = true;
+            let matches_field = raw_val.as_str().map(str::trim).is_some_and(|val| {
+                if val.eq_ignore_ascii_case(required_source) {
+                    return true;
+                }
+                DEFERRAL_PREFIX_TARGET_FIELD_NAMES.contains(field)
+                    && val
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+                    && val
+                        .get(prefix.len()..)
+                        .is_some_and(|tail| !tail.trim().is_empty())
+            });
+            if !matches_field {
+                all_targets_match = false;
+                break;
+            }
+        }
+        if !is_active
+            || !is_beta_reason
+            || !has_populated_target
+            || !all_targets_match
+            || !has_backed_deferral_receipt(snapshot, record, required_source)
+        {
+            continue;
+        }
+        let deferral_id = record
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .unwrap_or(key.as_str());
+        return Some(deferral_id.to_string());
+    }
+    None
+}
+
+fn build_recheck_obligations(deferrals: &[Value]) -> Vec<Value> {
+    deferrals
+        .iter()
+        .map(|entry| {
+            json!({
+                "code": BETA_VENUE_RECHECK_OBLIGATION,
+                "source": entry.get("source").cloned().unwrap_or(Value::Null),
+                "deferral_id": entry.get("deferral_id").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect()
+}
+
+fn insert_beta_venue_deferral_fields(target: &mut Map<String, Value>, deferrals: Vec<Value>) {
+    if deferrals.is_empty() {
+        return;
+    }
+    let recheck_obligations = build_recheck_obligations(&deferrals);
+    target.insert("beta_venue_deferred".into(), Value::Bool(true));
+    target.insert("beta_venue_deferrals".into(), Value::Array(deferrals));
+    target.insert("deferral_tags".into(), json!([BETA_VENUE_DEFERRED_TAG]));
+    target.insert(
+        "recheck_obligations".into(),
+        Value::Array(recheck_obligations),
+    );
+}
+
+fn append_recheck_obligations(obligations: &mut Vec<Value>, deferrals: &[Value]) {
+    for mut item in build_recheck_obligations(deferrals) {
+        if let Some(map) = item.as_object_mut() {
+            map.insert("beta_venue_deferred".into(), Value::Bool(true));
+            map.insert("tags".into(), json!([BETA_VENUE_DEFERRED_TAG]));
+        }
+        obligations.push(item);
+    }
+}
+
+fn evaluate_domain_profiles(
+    minimum: &Value,
+    statement: &str,
+    snapshot: &StoreSnapshot,
+) -> CoreResult<ProfileCoverageOutcome> {
     let obj = require_obj(minimum, "openness_minimum")?;
-    if obj.get("schema_version").and_then(Value::as_u64) != Some(2) {
+    let Some(profiles) = parse_minimum_domain_profiles(obj)? else {
+        return Ok(ProfileCoverageOutcome {
+            missing_messages: Vec::new(),
+            missing_gaps: Vec::new(),
+            beta_venue_deferrals: Vec::new(),
+        });
+    };
+    if has_problem_workspace(snapshot)
+        && !profiles
+            .iter()
+            .any(|profile| profile.profile_id == MATHEMATICS_PROFILE_ID)
+    {
         return Err(CoreError::Validation(
-            "openness_minimum.schema_version must equal 2".into(),
+            "openness_mathematics_profile_required: problem workspace openness_minimum requires domain profile 'mathematics'"
+                .into(),
         ));
     }
+    let covered_sources = collect_covered_search_sources(minimum, snapshot);
+    let both_outcomes = ["supported_open", "already_solved"];
+    let mut missing_messages = Vec::new();
+    let mut missing_gaps = Vec::new();
+    let mut beta_venue_deferrals = Vec::new();
+    let mut seen_deferred: BTreeSet<&'static str> = BTreeSet::new();
+
+    for profile in profiles {
+        for req_src in profile.required_sources {
+            if !covered_sources.contains(*req_src) {
+                let is_deferrable = profile.deferrable_beta_sources.contains(req_src);
+                if is_deferrable
+                    && let Some(deferral_id) = find_backed_beta_venue_deferral(snapshot, req_src)
+                {
+                    if seen_deferred.insert(*req_src) {
+                        beta_venue_deferrals.push(json!({
+                            "source": *req_src,
+                            "deferral_id": deferral_id,
+                            "reason_kind": BETA_VENUE_DEFERRAL_REASON_KIND,
+                            "tag": BETA_VENUE_DEFERRED_TAG,
+                            "obligation": BETA_VENUE_RECHECK_OBLIGATION,
+                        }));
+                    }
+                } else {
+                    let message = format!(
+                        "openness_profile_source_missing: profile '{}' requires valid-coverage search on '{req_src}'",
+                        profile.profile_id
+                    );
+                    missing_messages.push(message.clone());
+                    missing_gaps.push(json!({
+                        "condition": "profile_required_source_missing",
+                        "code": "openness_profile_source_missing",
+                        "outcomes": both_outcomes,
+                        "formulation": statement,
+                        "search_id": Value::Null,
+                        "search_digest": Value::Null,
+                        "profile_id": profile.profile_id,
+                        "source": *req_src,
+                        "deferrable_beta": is_deferrable,
+                        "reason": message,
+                    }));
+                }
+            }
+        }
+        if !profile.required_any_of_sources.is_empty()
+            && !profile
+                .required_any_of_sources
+                .iter()
+                .any(|src| covered_sources.contains(*src))
+        {
+            let expected = profile.required_any_of_sources.join(", ");
+            let message = format!(
+                "openness_profile_source_missing: profile '{}' requires valid-coverage search on at least one of: {expected}",
+                profile.profile_id
+            );
+            missing_messages.push(message.clone());
+            missing_gaps.push(json!({
+                "condition": "profile_any_of_source_missing",
+                "code": "openness_profile_source_missing",
+                "outcomes": both_outcomes,
+                "formulation": statement,
+                "search_id": Value::Null,
+                "search_digest": Value::Null,
+                "profile_id": profile.profile_id,
+                "required_any_of_sources": profile.required_any_of_sources,
+                "reason": message,
+            }));
+        }
+    }
+
+    Ok(ProfileCoverageOutcome {
+        missing_messages,
+        missing_gaps,
+        beta_venue_deferrals,
+    })
+}
+
+pub(crate) fn collect_beta_venue_deferrals(
+    snap: &StoreSnapshot,
+    minimum: &Value,
+    _artifacts: &ArtifactStore,
+) -> CoreResult<Vec<Value>> {
+    let statement = minimum
+        .get("statement")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let outcome = evaluate_domain_profiles(minimum, statement, snap)?;
+    Ok(outcome.beta_venue_deferrals)
+}
+
+pub(crate) fn is_latest_openness_beta_venue_deferred(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+) -> CoreResult<(bool, Vec<Value>)> {
+    let Some(statement) = find_current_statement(snap) else {
+        return Ok((false, Vec::new()));
+    };
+    let Some(finding) = snap.find_latest_record("problem_openness") else {
+        return Ok((false, Vec::new()));
+    };
+    let stmt_digest = compute_statement_digest(&statement)?;
+    if finding.get("statement_digest").and_then(Value::as_str) != Some(stmt_digest.as_str()) {
+        return Ok((false, Vec::new()));
+    }
+    if finding.get("outcome").and_then(Value::as_str) == Some("already_solved") {
+        return Ok((false, Vec::new()));
+    }
+    if let Some(persisted) = finding
+        .get("beta_venue_deferrals")
+        .and_then(Value::as_array)
+        .filter(|entries| !entries.is_empty())
+    {
+        return Ok((true, persisted.clone()));
+    }
+    let packet_minimum = if let Some(assignment_id) =
+        finding.get("assignment_id").and_then(Value::as_str)
+        && let Some(packet_ref_val) = snap
+            .get_record("review_assignment", assignment_id)
+            .and_then(|asg| asg.get("context"))
+            .and_then(|ctx| ctx.get("native_packet"))
+    {
+        let packet_ref: ArtifactRef =
+            serde_json::from_value(packet_ref_val.clone()).map_err(|e| {
+                CoreError::Validation(format!("invalid native_packet ArtifactRef: {e}"))
+            })?;
+        let packet: Value = serde_json::from_slice(&artifacts.read_verified(&packet_ref)?)
+            .map_err(|e| CoreError::Json(format!("invalid native_packet JSON: {e}")))?;
+        packet
+            .pointer("/scientific_context/openness_minimum")
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(min) = resolve_effective_openness_minimum(packet_minimum.as_ref(), finding)
+        && is_schema_v3_minimum(min)
+    {
+        let deferrals = collect_beta_venue_deferrals(snap, min, artifacts)?;
+        if !deferrals.is_empty() {
+            return Ok((true, deferrals));
+        }
+    }
+    let has_deferred_flag =
+        finding.get("beta_venue_deferred").and_then(Value::as_bool) == Some(true);
+    Ok((has_deferred_flag, Vec::new()))
+}
+
+pub fn validate_openness_minimum(minimum: &Value) -> CoreResult<()> {
+    let obj = require_obj(minimum, "openness_minimum")?;
+    let _ = parse_minimum_domain_profiles(obj)?;
     let statement = require_str(obj, "statement")?;
     let neighbours = obj
         .get("neighbours")
@@ -877,7 +1337,7 @@ fn validate_minimum_bindings_inner(
     statement: &str,
     snapshot: &StoreSnapshot,
     allow_unsearched: bool,
-) -> CoreResult<Vec<String>> {
+) -> CoreResult<(Vec<String>, Vec<Value>)> {
     validate_openness_minimum(minimum)?;
     if minimum.get("statement").and_then(Value::as_str) != Some(statement) {
         return Err(CoreError::Validation(
@@ -934,7 +1394,11 @@ fn validate_minimum_bindings_inner(
             "openness_search_missing: unsearched formulations: {unsearched:?}"
         )));
     }
-    Ok(unsearched)
+    let profile_outcome = evaluate_domain_profiles(minimum, statement, snapshot)?;
+    if !allow_unsearched && let Some(first_err) = profile_outcome.missing_messages.first() {
+        return Err(CoreError::Validation(first_err.clone()));
+    }
+    Ok((unsearched, profile_outcome.missing_gaps))
 }
 
 fn push_gap(
@@ -974,7 +1438,7 @@ fn list_minimum_gaps_inner(
     snapshot: &StoreSnapshot,
     allow_unsearched: bool,
 ) -> CoreResult<Vec<Value>> {
-    let unsearched =
+    let (unsearched, profile_gaps) =
         validate_minimum_bindings_inner(minimum, statement, snapshot, allow_unsearched)?;
     let searches_by_digest = index_searches_by_digest(snapshot);
     let mut selected: Vec<(String, String, &Value)> = Vec::new();
@@ -1009,6 +1473,7 @@ fn list_minimum_gaps_inner(
             None,
         );
     }
+    gaps.extend(profile_gaps);
     let mut required: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut duplicates: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
 
@@ -1264,12 +1729,12 @@ fn audit_openness_minimum(
 ) -> CoreResult<()> {
     let minimum = finding.get("minimum").ok_or_else(|| {
         CoreError::Validation(
-            "openness_minimum_required: resolved openness requires its pinned schema-2 minimum"
+            "openness_minimum_required: resolved openness requires its pinned schema-2 or schema-3 minimum"
                 .into(),
         )
     })?;
     let outcome = finding.get("outcome").and_then(Value::as_str).unwrap_or("");
-    let gaps = list_minimum_gaps(minimum, statement, snapshot)?;
+    let gaps = list_minimum_gaps_inner(minimum, statement, snapshot, false)?;
     let bound: BTreeSet<String> = finding
         .get("evidence")
         .and_then(Value::as_array)
@@ -1336,6 +1801,20 @@ fn audit_openness_minimum(
                 .unwrap_or("unknown");
             return Err(CoreError::Validation(format!(
                 "{code}: condition '{cond}' blocks openness outcome '{outcome}'"
+            )));
+        }
+    }
+    if outcome == "supported_open" {
+        let beta_deferrals =
+            evaluate_domain_profiles(minimum, statement, snapshot)?.beta_venue_deferrals;
+        if !beta_deferrals.is_empty() {
+            let deferred_sources = beta_deferrals
+                .iter()
+                .filter_map(|entry| entry.get("source").and_then(Value::as_str))
+                .collect::<Vec<&str>>()
+                .join(", ");
+            return Err(CoreError::Validation(format!(
+                "openness_beta_venue_deferred: cannot clear supported_open while beta venue '{deferred_sources}' is deferred; record status 'unresolved' or use override export"
             )));
         }
     }
@@ -1516,8 +1995,13 @@ pub fn export_openness_packet_with_options(
             .unwrap_or_default()
     };
 
-    let minimum = json!({
-        "schema_version": 2,
+    let schema_version_val = min_spec
+        .get("schema_version")
+        .filter(|val| !val.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!(OPENNESS_MINIMUM_SCHEMA_V2_VERSION));
+    let mut minimum = json!({
+        "schema_version": schema_version_val,
         "statement": statement,
         "neighbours": neighbours,
         "searches": bound_searches,
@@ -1528,9 +2012,16 @@ pub fn export_openness_packet_with_options(
         "supporting_reading_digests": supporting_digests,
         "results": min_spec.get("results").cloned().unwrap_or_else(|| json!([])),
     });
+    if let Some(domain_profiles) = min_spec.get("domain_profiles").filter(|val| !val.is_null())
+        && let Some(min_map) = minimum.as_object_mut()
+    {
+        min_map.insert("domain_profiles".into(), domain_profiles.clone());
+    }
 
+    let artifacts = store.build_artifact_store();
     let gaps = list_minimum_gaps_inner(&minimum, &statement, &snap, preview && accept_gaps)?;
-    let forecast = forecast_openness_outcomes(&gaps);
+    let beta_venue_deferrals = collect_beta_venue_deferrals(&snap, &minimum, &artifacts)?;
+    let mut forecast = forecast_openness_outcomes(&gaps);
     if !accept_gaps
         && forecast["supported_open"] == "blocked"
         && forecast["already_solved"] == "blocked"
@@ -1539,6 +2030,11 @@ pub fn export_openness_packet_with_options(
             "openness_minimum_blocked: both resolved outcomes are blocked by {} gap(s) (pass --accept-gaps to export anyway)",
             gaps.len()
         )));
+    }
+    if !beta_venue_deferrals.is_empty()
+        && let Some(forecast_map) = forecast.as_object_mut()
+    {
+        forecast_map.insert("supported_open".into(), json!("blocked"));
     }
 
     let shared_search_evidence: Vec<Value> = shared_groups
@@ -1608,6 +2104,12 @@ pub fn export_openness_packet_with_options(
             },
         },
     });
+    if let Some(sci_map) = packet
+        .get_mut("scientific_context")
+        .and_then(Value::as_object_mut)
+    {
+        insert_beta_venue_deferral_fields(sci_map, beta_venue_deferrals);
+    }
     if preview && let Some(map) = packet.as_object_mut() {
         map.insert("preview".into(), Value::Bool(true));
     }
@@ -1615,11 +2117,7 @@ pub fn export_openness_packet_with_options(
     let artifact = if preview {
         None
     } else {
-        Some(
-            store
-                .build_artifact_store()
-                .put_bytes(encoded.as_bytes(), "application/json")?,
-        )
+        Some(artifacts.put_bytes(encoded.as_bytes(), "application/json")?)
     };
 
     if let Some(dest) = destination {
@@ -1914,6 +2412,16 @@ pub fn record_problem_openness(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let effective_minimum = resolve_effective_openness_minimum(
+                packet.pointer("/scientific_context/openness_minimum"),
+                &finding,
+            );
+            let beta_venue_deferrals = match effective_minimum {
+                Some(min) if is_schema_v3_minimum(min) => {
+                    collect_beta_venue_deferrals(&snap, min, &artifacts)?
+                }
+                _ => Vec::new(),
+            };
             let mut rec = finding.as_object().cloned().unwrap_or_default();
             rec.insert("id".into(), Value::String(assignment_id.to_string()));
             rec.insert(
@@ -1922,6 +2430,7 @@ pub fn record_problem_openness(
             );
             rec.insert("statement_id".into(), Value::String(stmt_id));
             rec.insert("refused_attempts".into(), Value::Array(refused_attempts));
+            insert_beta_venue_deferral_fields(&mut rec, beta_venue_deferrals);
             if first_question_withdrawn {
                 rec.insert("first_question_withdrawn".into(), Value::Bool(true));
             }
@@ -1965,9 +2474,39 @@ pub fn assess_openness(snapshot: &StoreSnapshot) -> Vec<Value> {
     if finding.get("statement_digest").and_then(Value::as_str) != Some(stmt_digest.as_str()) {
         return vec![json!({"code": "problem_openness_stale"})];
     }
-    match finding.get("outcome").and_then(Value::as_str) {
+    let outcome = finding.get("outcome").and_then(Value::as_str);
+    let mut obligations = match outcome {
         Some("supported_open") => Vec::new(),
         Some("already_solved") => vec![json!({"code": "problem_openness_already_solved"})],
         _ => vec![json!({"code": "problem_openness_unresolved"})],
+    };
+    if outcome != Some("already_solved") {
+        if let Some(deferrals) = finding
+            .get("beta_venue_deferrals")
+            .and_then(Value::as_array)
+            .filter(|entries| !entries.is_empty())
+        {
+            append_recheck_obligations(&mut obligations, deferrals);
+        } else if finding.get("beta_venue_deferred").and_then(Value::as_bool) == Some(true) {
+            obligations.push(json!({
+                "code": BETA_VENUE_RECHECK_OBLIGATION,
+                "beta_venue_deferred": true,
+                "tags": [BETA_VENUE_DEFERRED_TAG],
+            }));
+        } else if let Some(min) = finding.get("minimum")
+            && is_schema_v3_minimum(min)
+            && let Ok(profile_outcome) = evaluate_domain_profiles(
+                min,
+                statement
+                    .get("statement")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                snapshot,
+            )
+            && !profile_outcome.beta_venue_deferrals.is_empty()
+        {
+            append_recheck_obligations(&mut obligations, &profile_outcome.beta_venue_deferrals);
+        }
     }
+    obligations
 }

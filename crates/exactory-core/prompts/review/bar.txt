@@ -10,4 +10,5 @@ Output requirements:
 - Keep `bar_ids` empty.
 - Set `value.objective_adequacy` and `value.method_adequacy` to `"not_assessed"`.
 - Set `value.assurances` to an empty array (`[]`).
+- Under `exactory-problem-review-v7`, include a non-empty `value.area_sparsity_baseline` string describing the area's qualitative baseline supply of hard open questions.
 - Return concise JSON matching the packet contract.

@@ -11,4 +11,5 @@ Evaluate the proposed problem against the delivered bar standards and evidence:
 
 Output requirements:
 - Include the complete top-level `grades` object and the complete set of problem check assurances required by the packet.
+- Under `exactory-problem-review-v7`, include check `"problem_auxiliary_claims"`, descriptive non-blocking integer `grades.naturalness` (`0` to `3`), and descriptive non-blocking `value.community_size` (`{ "band": ..., "basis": ... }`).
 - Return concise JSON matching the packet contract.

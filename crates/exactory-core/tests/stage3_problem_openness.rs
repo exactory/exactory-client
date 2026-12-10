@@ -304,7 +304,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
     let foreign = tempdir()?;
     let mut frev = rev_of(&init_problem_workspace(
         foreign.path(),
-        json!({"slug": "prior-ws", "area": "math.CO", "field": "combinatorics", "authors": ["author-1"]}),
+        json!({"slug": "prior-ws", "area": "math.CO", "field": "combinatorics", "authors": ["author-1"], "review_protocol": PROBLEM_REVIEW_PROTOCOL}),
         0,
         "f-init",
     )?)?;

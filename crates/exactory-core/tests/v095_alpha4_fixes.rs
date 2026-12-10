@@ -41,7 +41,8 @@ fn extract_rev(receipt: &Value) -> Result<u64, Box<dyn Error>> {
 #[test]
 fn research_and_problem_examples_pass_live_v6_validators() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
-    let init_payload = load_example("problem-init")?;
+    let mut init_payload = load_example("problem-init")?;
+    init_payload["review_protocol"] = json!("exactory-problem-review-v6");
     let mut rev = extract_rev(&init_problem_workspace(
         ws.path(),
         init_payload,
@@ -275,7 +276,8 @@ fn invalid_disposition_and_replacement_evidence_errors_list_accepted_values_and_
             "slug": "enum-errors",
             "area": "math.CO",
             "field": "combinatorics",
-            "authors": ["author-1"]
+            "authors": ["author-1"],
+            "review_protocol": "exactory-problem-review-v6"
         }),
         0,
         "req-init",
@@ -566,7 +568,8 @@ fn post_external_rejects_ambiguous_matching_exports_when_digest_omitted()
             "slug": "ambiguous-export",
             "area": "math.CO",
             "field": "combinatorics",
-            "authors": ["author-1"]
+            "authors": ["author-1"],
+            "review_protocol": "exactory-problem-review-v6"
         }),
         0,
         "req-init",
@@ -699,12 +702,9 @@ fn run_workspace_search_command(
 fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
     let root = ws.path();
-    let mut rev = extract_rev(&init_problem_workspace(
-        root,
-        load_example("problem-init")?,
-        0,
-        "req-init",
-    )?)?;
+    let mut init_payload = load_example("problem-init")?;
+    init_payload["review_protocol"] = json!("exactory-problem-review-v6");
+    let mut rev = extract_rev(&init_problem_workspace(root, init_payload, 0, "req-init")?)?;
 
     for (file_name, identifier, req_id) in [
         ("paper.txt", "arxiv:2501.00001v1", "req-ft-dup"),

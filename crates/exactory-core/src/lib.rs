@@ -21,6 +21,7 @@ pub mod openness;
 pub mod package;
 pub mod plugin;
 pub mod problem;
+pub mod problem_v7;
 pub mod research;
 pub mod review;
 pub mod secret;

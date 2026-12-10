@@ -925,6 +925,47 @@ pub struct ResearchImportFulltextArgs {
     pub visual_inspection_required: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct ResearchQueryArgs {
+    /// Registered scholarly source ID supporting live queries (for example hexagon)
+    #[arg(long)]
+    pub provider: String,
+    /// Provider query endpoint (for example works or atom)
+    #[arg(long, default_value = "works")]
+    pub endpoint: String,
+    #[arg(long)]
+    pub q: Option<String>,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long)]
+    pub author: Option<String>,
+    #[arg(long = "abstract")]
+    pub r#abstract: Option<String>,
+    #[arg(long)]
+    pub sponsor: Option<String>,
+    #[arg(long)]
+    pub identifier: Option<String>,
+    #[arg(long)]
+    pub tool: Option<String>,
+    #[arg(long)]
+    pub msc: Option<String>,
+    #[arg(long)]
+    pub limit: Option<u32>,
+    #[arg(long)]
+    pub cursor: Option<String>,
+    /// Optional literature_search record identifier (defaults to request_id)
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Optional search question recorded on the captured literature_search entry
+    #[arg(long)]
+    pub question: Option<String>,
+    /// Optional idempotency request identifier (generated from provider and timestamp when omitted)
+    #[arg(long)]
+    pub request_id: Option<String>,
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ResearchCommand {
     /// Initialize a v2 append-only research store (.exactory/store-v2.json)
@@ -973,6 +1014,8 @@ pub enum ResearchCommand {
         #[arg(long)]
         expected_revision: Option<u64>,
     },
+    /// Execute a live paced scholarly source query, archive raw bytes in CAS, and record a cli_captured literature_search
+    Query(Box<ResearchQueryArgs>),
     /// Import a local supplied fulltext PDF or text file with provenance
     ImportFulltext(Box<ResearchImportFulltextArgs>),
     /// Record a literature search JSON file
@@ -1244,6 +1287,21 @@ pub enum ProblemCommand {
         #[arg(long, default_value = "problem")]
         kind: String,
     },
+    /// Stage a post-review public-claim-links.json sidecar with local SHA-256 digests
+    StageClaimLinks {
+        /// Export directory emitted by exactory problem export
+        #[arg(long)]
+        export_dir: PathBuf,
+        /// JSON file containing claim link input entries
+        #[arg(long)]
+        links_file: PathBuf,
+        /// Output sidecar path (defaults to <export-dir>/public-claim-links.json)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Verify linked_github local file bytes match raw.githubusercontent.com at the pinned commit
+        #[arg(long)]
+        verify_remote_raw: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1409,6 +1467,9 @@ pub struct PostProblemArgs {
     pub github_links: Vec<String>,
     #[arg(long = "proof-github-link", num_args = 2, value_names = ["URL", "LABEL"])]
     pub proof_github_links: Vec<String>,
+    /// Path to a staged public-claim-links.json sidecar verified against posted GitHub links
+    #[arg(long)]
+    pub claim_links: Option<PathBuf>,
     /// Path for a new durable submission receipt (defaults to XDG state directory)
     #[arg(long)]
     pub receipt_file: Option<PathBuf>,
