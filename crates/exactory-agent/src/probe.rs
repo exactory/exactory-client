@@ -23,8 +23,8 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::provider::{
-    build_cli_exec_args, format_command_preview, is_loopback_base_url, resolve_executable_path,
-    resolve_provider_secret,
+    build_cli_exec_args, format_command_preview, is_loopback_base_url, redact_inline_secrets,
+    resolve_executable_path, resolve_provider_secret,
 };
 use crate::{AgentError, AgentResult};
 
@@ -186,8 +186,9 @@ fn redact_secret_text(raw: &str, secret: Option<&SecretString>) -> String {
         Some(needle) if !needle.is_empty() => raw.replace(needle, "[REDACTED]"),
         _ => raw.to_string(),
     };
+    let scrubbed = redact_inline_secrets(&cleaned);
     truncate_error_body(
-        &cleaned.split_whitespace().collect::<Vec<_>>().join(" "),
+        &scrubbed.split_whitespace().collect::<Vec<_>>().join(" "),
         MAX_DETAIL_CHARS,
     )
 }

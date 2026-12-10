@@ -1862,7 +1862,9 @@ fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
             .get("bibliography")
             .and_then(Value::as_object)
             .ok_or_else(|| {
-                CoreError::Usage(format!("refs[{idx}] must contain a 'bibliography' object"))
+                CoreError::Usage(format!(
+                    "refs[{idx}] must contain a 'bibliography' object (expected JSON array of {{\"bibliography\": {{\"title\": \"...\", \"authors\": [...], \"doi\": \"...\", \"arxivId\": \"...\"}}}})"
+                ))
             })?;
         let mut fields = BTreeMap::new();
         for (src, dst) in [

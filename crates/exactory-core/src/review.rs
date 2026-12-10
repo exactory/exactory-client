@@ -111,6 +111,8 @@ const SLATE_BLINDED_CANDIDATE_FIELDS: &[&str] = &[
     "potential",
     "readiness",
     "expected_tie",
+    "nearest_statements",
+    "source",
 ];
 
 pub(crate) fn put_immutable_record(
@@ -941,7 +943,21 @@ pub fn record_route_probe(
                 .entry("status".to_string())
                 .or_insert_with(|| Value::String(status.to_string()));
             probe_rec.insert("route_digest".into(), Value::String(route_digest.clone()));
-            probe_rec.insert("request_digest".into(), Value::String(request_digest));
+            let request_obj = obj.get("request");
+            let inv_provider = request_obj
+                .and_then(|r| r.get("provider"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| route_adapter.clone());
+            let inv_model = request_obj
+                .and_then(|r| r.get("model"))
+                .and_then(Value::as_str)
+                .or_else(|| route.get("model").and_then(Value::as_str))
+                .map(str::to_string);
+            probe_rec.insert(
+                "request_digest".into(),
+                Value::String(request_digest.clone()),
+            );
             probe_rec.insert("origin".into(), Value::String("instrumented".into()));
             probe_rec.insert(
                 "runtime_version".into(),
@@ -973,6 +989,9 @@ pub fn record_route_probe(
                 "id": id,
                 "route_id": route_id,
                 "route_digest": route_digest,
+                "provider": inv_provider,
+                "model": inv_model,
+                "request_digest": request_digest,
                 "origin": "instrumented",
                 "recorded_revision": rev,
             });

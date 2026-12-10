@@ -9,6 +9,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::acquisition::extract_normalized_doi;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
     compute_file_hashes, compute_sha256_hex, ensure_private_dir, read_regular_file_capped,
@@ -26,7 +27,8 @@ use crate::store::{
     encode_canonical_json, validate_sha256_hex,
 };
 use crate::validation::{
-    DEFAULT_JSON_MAX_DEPTH, parse_strict_json, split_math_statement, validate_plain_text_bounds,
+    DEFAULT_JSON_MAX_DEPTH, count_utf16_units, normalize_citation_locator, parse_strict_json,
+    split_math_statement, validate_plain_text_bounds,
 };
 
 pub const PROBLEM_CHECKS: &[&str] = &[
@@ -206,6 +208,23 @@ fn has_any_non_empty_str_field(obj: &Map<String, Value>, fields: &[&str]) -> boo
     })
 }
 
+fn validate_optional_evidence_artifact(
+    obj: &Map<String, Value>,
+    kind: &str,
+    idx: usize,
+) -> CoreResult<bool> {
+    let Some(art_val) = obj.get("artifact").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let aref: ArtifactRef = serde_json::from_value(art_val.clone()).map_err(|e| {
+        CoreError::Validation(format!(
+            "evidence.shape: evidence[{idx}] with kind '{kind}' has invalid artifact: {e}"
+        ))
+    })?;
+    validate_sha256_hex(&aref.sha256)?;
+    Ok(true)
+}
+
 fn validate_admissible_evidence_entry(
     obj: &Map<String, Value>,
     kind: &str,
@@ -221,9 +240,19 @@ fn validate_admissible_evidence_entry(
             )));
         }
     };
-    if !has_any_non_empty_str_field(obj, required_any) {
+    let has_valid_artifact = if matches!(kind, "computation" | "result") {
+        validate_optional_evidence_artifact(obj, kind, idx)?
+    } else {
+        false
+    };
+    if !has_any_non_empty_str_field(obj, required_any) && !has_valid_artifact {
+        let artifact_hint = if matches!(kind, "computation" | "result") {
+            ", or a valid 4-field 'artifact' object"
+        } else {
+            ""
+        };
         return Err(CoreError::Validation(format!(
-            "evidence.shape: evidence[{idx}] with kind '{kind}' requires one of: {}",
+            "evidence.shape: evidence[{idx}] with kind '{kind}' requires one of: {}{artifact_hint}",
             required_any.join(", ")
         )));
     }
@@ -263,22 +292,39 @@ fn validate_problem_evidence_entries(entries: &[Value]) -> CoreResult<()> {
     Ok(())
 }
 
-fn is_admissible_evidence_entry(entry: &Value) -> bool {
+fn explain_inadmissible_evidence_entry(entry: &Value, idx: usize) -> Option<String> {
     let Some(obj) = entry.as_object() else {
-        return false;
+        return Some("entry must be a JSON object".into());
     };
     match obj.get("kind").and_then(Value::as_str) {
         Some(kind) if ADMISSIBLE_EVIDENCE_KINDS.contains(&kind) => {
-            validate_admissible_evidence_entry(obj, kind, 0).is_ok()
+            validate_admissible_evidence_entry(obj, kind, idx)
+                .err()
+                .map(|e| e.to_string())
         }
         Some("record") => {
-            obj.get("record_kind")
-                .and_then(Value::as_str)
-                .is_some_and(|rk| ADMISSIBLE_EVIDENCE_KINDS.contains(&rk))
-                && validate_evidence_entries(std::slice::from_ref(entry)).is_ok()
+            let record_kind = obj.get("record_kind").and_then(Value::as_str).unwrap_or("");
+            if !ADMISSIBLE_EVIDENCE_KINDS.contains(&record_kind) {
+                return Some(format!(
+                    "kind 'record' requires record_kind in [{}] (got '{record_kind}')",
+                    ADMISSIBLE_EVIDENCE_KINDS.join(", ")
+                ));
+            }
+            validate_evidence_entries(std::slice::from_ref(entry))
+                .err()
+                .map(|e| e.to_string())
         }
-        _ => false,
+        Some(other) => Some(format!(
+            "kind '{other}' is not admissible (expected reading, computation, result, or record with matching record_kind)"
+        )),
+        None => Some(
+            "missing string field 'kind' (expected reading, computation, result, or record)".into(),
+        ),
     }
+}
+
+fn is_admissible_evidence_entry(entry: &Value) -> bool {
+    explain_inadmissible_evidence_entry(entry, 0).is_none()
 }
 
 fn resolve_relation_kind(obj: &Map<String, Value>) -> CoreResult<&str> {
@@ -1022,7 +1068,7 @@ pub fn record_form_outcome(
 ) -> CoreResult<Value> {
     let obj = require_obj(&payload, "form outcome payload")?;
     let id = require_str(obj, "id")?.to_string();
-    let _form_id = require_str(obj, "form_id")?;
+    let form_id = require_str(obj, "form_id")?.to_string();
     let target = require_obj(
         obj.get("target")
             .ok_or_else(|| CoreError::Validation("form outcome missing 'target'".into()))?,
@@ -1032,11 +1078,13 @@ pub fn record_form_outcome(
         target,
         "kind",
         &["form", "expected_relation", "planned_check"],
-    )?;
-    let _ = require_str(target, "id")?;
+    )?
+    .to_string();
+    let target_id = require_str(target, "id")?.to_string();
     let _ = require_str(obj, "reason")?;
 
     let mut rec = obj.clone();
+    let mut required_candidate_id: Option<String> = None;
     if target_kind == "form" {
         let standing = require_enum(obj, "standing", CLAIM_STANDINGS)?;
         let disp = require_enum(obj, "disposition", FORM_DISPOSITIONS)?;
@@ -1078,13 +1126,7 @@ pub fn record_form_outcome(
             rec.insert("refutation_basis".into(), Value::String(basis.into()));
         }
         if disp == "taken_up_as_candidate" {
-            let cid = require_str(obj, "candidate_id")?;
-            let snap = ResearchStore::open(workspace, false)?.load_snapshot()?;
-            if snap.get_record("problem_candidate", cid).is_none() {
-                return Err(CoreError::Validation(format!(
-                    "disposition 'taken_up_as_candidate' references unknown candidate '{cid}'"
-                )));
-            }
+            required_candidate_id = Some(require_str(obj, "candidate_id")?.to_string());
         }
     }
 
@@ -1098,6 +1140,31 @@ pub fn record_form_outcome(
         |tx| {
             if tx.get_record("problem_meta", "workspace").is_none() {
                 return Err(CoreError::Validation("problem_not_initialized".into()));
+            }
+            let declared_form_ids: BTreeSet<String> = tx
+                .list_kind("forming_call")
+                .values()
+                .filter_map(|fc| fc.get("forms").and_then(Value::as_array))
+                .flatten()
+                .filter_map(|f| f.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect();
+            if !declared_form_ids.contains(&form_id) {
+                return Err(CoreError::Validation(format!(
+                    "strategy_reference_missing: form outcome '{id}' references unknown form_id '{form_id}' (record the parent forming_call first)"
+                )));
+            }
+            if target_kind == "form" && !declared_form_ids.contains(&target_id) {
+                return Err(CoreError::Validation(format!(
+                    "strategy_reference_missing: form outcome '{id}' target.id references unknown form '{target_id}' (record the parent forming_call first)"
+                )));
+            }
+            if let Some(ref cid) = required_candidate_id
+                && tx.get_record("problem_candidate", cid).is_none()
+            {
+                return Err(CoreError::Validation(format!(
+                    "disposition 'taken_up_as_candidate' references unknown candidate '{cid}'"
+                )));
             }
             put_immutable_record(tx, "form_outcome", &id, stored.clone())?;
             Ok(stored)
@@ -1159,6 +1226,30 @@ pub fn record_problem_candidate(
                     if !has_non_empty_field(obj, field) {
                         return Err(CoreError::Validation(format!(
                             "problem_v6_field_missing: candidate requires non-empty '{field}' under {PROBLEM_REVIEW_PROTOCOL_V6}"
+                        )));
+                    }
+                }
+            }
+            if let Some(fc_id) = source
+                .get("forming_call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && tx.get_record("forming_call", fc_id).is_none()
+            {
+                return Err(CoreError::Validation(format!(
+                    "strategy_reference_missing: candidate '{id}' source.forming_call_id references unknown forming_call '{fc_id}'"
+                )));
+            }
+            if let Some(ev) = source.get("evidence").and_then(Value::as_array) {
+                for (idx, item) in ev.iter().enumerate() {
+                    if item.get("kind").and_then(Value::as_str) == Some("record")
+                        && item.get("record_kind").and_then(Value::as_str) == Some("forming_call")
+                        && let Some(fc_id) = item.get("id").and_then(Value::as_str)
+                        && tx.get_record("forming_call", fc_id).is_none()
+                    {
+                        return Err(CoreError::Validation(format!(
+                            "strategy_reference_missing: candidate '{id}' source.evidence[{idx}] references unknown forming_call '{fc_id}'"
                         )));
                     }
                 }
@@ -2067,28 +2158,68 @@ pub fn record_problem_attempt(
         }
     } else if kind == "literature" {
         let lit = require_obj(&obj["literature"], "literature")?;
-        let _ = require_str(lit, "description")?;
-        let readings = lit
-            .get("readings")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
-            .ok_or_else(|| {
-                CoreError::Validation("literature.readings must be a non-empty array".into())
-            })?;
-        for r in readings {
-            let robj = require_obj(r, "literature.readings[]")?;
-            let rid = require_str(robj, "reading_id")?;
-            let vid = require_str(robj, "version_id")?;
-            let stored = snap.get_record("reading", rid).ok_or_else(|| {
-                CoreError::Validation(format!("unknown reading '{rid}' in literature attempt"))
-            })?;
-            if stored.get("depth").and_then(Value::as_str) != Some("fulltext")
-                || stored.get("version_id").and_then(Value::as_str) != Some(vid)
-            {
-                return Err(CoreError::Validation(format!(
-                    "literature attempt reading '{rid}' must be a fulltext reading for '{vid}'"
-                )));
+        let mut lit_errors: Vec<String> = Vec::new();
+        if lit
+            .get("description")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            lit_errors.push("missing or empty string field 'description'".into());
+        }
+        match lit.get("readings").and_then(Value::as_array) {
+            None => lit_errors.push("literature.readings must be a non-empty array".into()),
+            Some(readings) if readings.is_empty() => {
+                lit_errors.push("literature.readings must be a non-empty array".into());
             }
+            Some(readings) => {
+                for (idx, r) in readings.iter().enumerate() {
+                    let Some(robj) = r.as_object() else {
+                        lit_errors.push(format!(
+                            "literature.readings[{idx}] must be a JSON object with 'reading_id' and 'version_id'"
+                        ));
+                        continue;
+                    };
+                    let rid = robj
+                        .get("reading_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let vid = robj
+                        .get("version_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if rid.is_none() {
+                        lit_errors.push(format!(
+                            "literature.readings[{idx}] missing or empty string field 'reading_id'"
+                        ));
+                    }
+                    if vid.is_none() {
+                        lit_errors.push(format!(
+                            "literature.readings[{idx}] missing or empty string field 'version_id'"
+                        ));
+                    }
+                    if let (Some(rid), Some(vid)) = (rid, vid) {
+                        match snap.get_record("reading", rid) {
+                            None => lit_errors.push(format!(
+                                "unknown reading '{rid}' in literature.readings[{idx}]"
+                            )),
+                            Some(stored) => {
+                                if stored.get("depth").and_then(Value::as_str) != Some("fulltext")
+                                    || stored.get("version_id").and_then(Value::as_str) != Some(vid)
+                                {
+                                    lit_errors.push(format!(
+                                        "literature attempt reading '{rid}' must be a fulltext reading for '{vid}'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !lit_errors.is_empty() {
+            return Err(CoreError::Validation(lit_errors.join("; ")));
         }
     }
 
@@ -2289,29 +2420,60 @@ fn validate_accounts_v2(
                     "every refuted_conjectures entry requires a matching replacement entry backed by admissible evidence".into(),
                 )
             })?;
-        for rep in replacements {
-            let robj = require_obj(rep, "replacement[]")?;
-            let has_inline_evidence = match robj.get("evidence").filter(|v| !v.is_null()) {
-                Some(ev_val) => ev_val.as_array().is_some_and(|ev| {
-                    !ev.is_empty() && ev.iter().all(is_admissible_evidence_entry)
-                }),
-                None => false,
-            };
-            let has_cited_evidence = robj.get("evidence").is_none_or(Value::is_null)
-                && robj
-                    .get("evidence_ids")
-                    .and_then(Value::as_array)
-                    .is_some_and(|ids| {
-                        !ids.is_empty()
-                            && ids.iter().all(|id| {
-                                id.as_str()
-                                    .is_some_and(|s| admissible_entry_ids.contains(s))
-                            })
-                    });
+        for (rep_idx, rep) in replacements.iter().enumerate() {
+            let robj = require_obj(rep, &format!("replacement[{rep_idx}]"))?;
+            let mut has_inline_evidence = false;
+            if let Some(ev_val) = robj.get("evidence").filter(|v| !v.is_null()) {
+                let ev = ev_val.as_array().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "replacement[{rep_idx}].evidence must be an array"
+                    ))
+                })?;
+                if !ev.is_empty() {
+                    for (ev_idx, entry) in ev.iter().enumerate() {
+                        if let Some(reason) = explain_inadmissible_evidence_entry(entry, ev_idx) {
+                            return Err(CoreError::Validation(format!(
+                                "replacement[{rep_idx}].evidence[{ev_idx}] is inadmissible: {reason}"
+                            )));
+                        }
+                    }
+                    has_inline_evidence = true;
+                }
+            }
+            let mut has_cited_evidence = false;
+            if let Some(ids_val) = robj.get("evidence_ids").filter(|v| !v.is_null()) {
+                let ids = ids_val.as_array().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "replacement[{rep_idx}].evidence_ids must be an array"
+                    ))
+                })?;
+                if !ids.is_empty() {
+                    let mut invalid_reasons = Vec::new();
+                    for (id_idx, id_val) in ids.iter().enumerate() {
+                        match id_val.as_str() {
+                            Some(s) if admissible_entry_ids.contains(s) => {}
+                            Some(s) if all_ids.contains(s) => invalid_reasons.push(format!(
+                                "replacement[{rep_idx}].evidence_ids[{id_idx}] '{s}' does not carry admissible evidence"
+                            )),
+                            Some(s) => invalid_reasons.push(format!(
+                                "replacement[{rep_idx}].evidence_ids[{id_idx}] references unknown account entry '{s}'"
+                            )),
+                            None => invalid_reasons.push(format!(
+                                "replacement[{rep_idx}].evidence_ids[{id_idx}] must be a non-empty string"
+                            )),
+                        }
+                    }
+                    if invalid_reasons.is_empty() {
+                        has_cited_evidence = true;
+                    } else if !has_inline_evidence {
+                        return Err(CoreError::Validation(invalid_reasons.join("; ")));
+                    }
+                }
+            }
             if !has_inline_evidence && !has_cited_evidence {
-                return Err(CoreError::Validation(
-                    "replacement requires non-empty admissible 'evidence' (reading, computation, result, or matching record ref) or 'evidence_ids' referencing admissible account entries".into(),
-                ));
+                return Err(CoreError::Validation(format!(
+                    "replacement[{rep_idx}] requires non-empty admissible 'evidence' (reading, computation, result, or matching record ref) or 'evidence_ids' referencing admissible account entries"
+                )));
             }
         }
     }
@@ -2930,7 +3092,13 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
         }
     }
 
-    (obligations, has_slate, has_stmt, attempt_ok, open_ok)
+    (
+        deduplicate_obligations(obligations),
+        has_slate,
+        has_stmt,
+        attempt_ok,
+        open_ok,
+    )
 }
 
 pub fn record_problem_decision(
@@ -3003,13 +3171,18 @@ pub fn record_problem_posted(
             let stmt = find_current_statement(&snap)
                 .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
             let stmt_digest = compute_statement_digest(&stmt)?;
-            let (export_digest, _manifest) = verify_problem_export_dir(
+            let (export_digest, manifest) = verify_problem_export_dir(
                 workspace,
                 &export_dir,
                 Some(&stmt_digest),
                 expected_export_digest.as_deref(),
                 true,
             )?;
+            if manifest.get("export_kind").and_then(Value::as_str) != Some("problem") {
+                return Err(CoreError::Validation(
+                    "problem_export_kind_invalid: 'problem posted' requires an export with export_kind 'problem' (use 'problem post-external' for 'problem-override' exports)".into(),
+                ));
+            }
             let key = compute_canonical_digest(
                 &json!({"problem_id": problem_id, "export_digest": export_digest}),
             )?;
@@ -3028,13 +3201,40 @@ pub fn record_problem_posted(
     )
 }
 
-pub fn record_problem_post_external(
+fn find_target_statement_with_record_digest<'a>(
+    snap: &'a StoreSnapshot,
+    statement_id: Option<&str>,
+) -> CoreResult<Option<(&'a Value, String)>> {
+    if let Some(sid) = statement_id {
+        let stored = snap
+            .records
+            .get("problem_statement")
+            .and_then(|m| m.get(sid))
+            .ok_or_else(|| CoreError::Validation(format!("unknown problem_statement '{sid}'")))?;
+        return Ok(Some((&stored.value, stored.digest.clone())));
+    }
+    let Some(current) = snap.find_latest_record("problem_statement") else {
+        return Ok(None);
+    };
+    let rec_digest = current
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|sid| {
+            snap.records
+                .get("problem_statement")
+                .and_then(|m| m.get(sid))
+        })
+        .map(|s| s.digest.clone())
+        .unwrap_or_default();
+    Ok(Some((current, rec_digest)))
+}
+
+fn prepare_problem_post_external(
     workspace: &Path,
-    payload: Value,
-    expected_revision: u64,
-    request_id: &str,
-) -> CoreResult<Value> {
-    let obj = require_obj(&payload, "external problem post payload")?;
+    snap: &StoreSnapshot,
+    payload: &Value,
+) -> CoreResult<(String, Value)> {
+    let obj = require_obj(payload, "external problem post payload")?;
     let id = require_str(obj, "id")?.to_string();
     let _problem_id = require_str(obj, "problem_id")?;
     let stmt_digest = require_str(obj, "statement_digest")?.to_string();
@@ -3042,6 +3242,22 @@ pub fn record_problem_post_external(
     let _reason = require_str(obj, "reason")?;
     if !obj.contains_key("evidence") {
         return Err(CoreError::Validation("missing 'evidence'".into()));
+    }
+    let statement_id = parse_optional_non_empty_str(obj, "statement_id", false)?;
+    if let Some((stmt_val, record_digest)) =
+        find_target_statement_with_record_digest(snap, statement_id)?
+    {
+        let canonical_digest = compute_statement_digest(stmt_val)?;
+        if stmt_digest != canonical_digest {
+            let envelope_hint = if stmt_digest == record_digest {
+                " (matches stored problem_statement record envelope hash / manifest.files[\"statement.json\"])"
+            } else {
+                ""
+            };
+            return Err(CoreError::Validation(format!(
+                "problem_post_statement_digest_mismatch: received statement_digest '{stmt_digest}'{envelope_hint}, expected canonical statement_digest '{canonical_digest}' (from problem_statement.statement_digest or export manifest.statement_digest)"
+            )));
+        }
     }
     let expected_ed =
         parse_optional_non_empty_str(obj, "export_digest", false)?.map(str::to_string);
@@ -3067,8 +3283,36 @@ pub fn record_problem_post_external(
         }
     }
     rec.insert("gate".into(), Value::String("bypassed".into()));
-    let stored = Value::Object(rec);
-    ResearchStore::open(workspace, false)?.mutate(
+    Ok((id, Value::Object(rec)))
+}
+
+pub fn preview_problem_post_external(workspace: &Path, payload: &Value) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let (id, record) = prepare_problem_post_external(workspace, &snap, payload)?;
+    if snap.get_record("problem_post", &id).is_some() {
+        return Err(CoreError::Validation(format!(
+            "record_conflict: immutable record 'problem_post/{id}' already exists"
+        )));
+    }
+    Ok(json!({
+        "valid": true,
+        "check_only": true,
+        "revision": snap.revision,
+        "record": record,
+    }))
+}
+
+pub fn record_problem_post_external(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    let snap = store.load_snapshot()?;
+    let (id, stored) = prepare_problem_post_external(workspace, &snap, &payload)?;
+    store.mutate(
         "problem.post_external",
         payload,
         expected_revision,
@@ -3157,12 +3401,18 @@ pub fn record_problem_report(
         )));
     }
 
-    let has_forms = !snap.list_kind("forming_call").is_empty();
-    let has_posts = !snap.list_kind("problem_post").is_empty();
+    let posts = snap.list_kind("problem_post");
+    let has_forms = !snap.list_kind("forming_call").is_empty()
+        || !snap.list_kind("problem_statement").is_empty();
+    let has_unassessed_post = posts
+        .values()
+        .any(|p| p.get("gate").and_then(Value::as_str) == Some("bypassed"));
     let outcome = if !has_forms {
         "No statement was formed"
-    } else if !has_posts {
+    } else if posts.is_empty() {
         "Statements were formed and none was posted"
+    } else if has_unassessed_post {
+        "Statements were posted and the kind of at least one is unassessed"
     } else {
         "Only ordinary problems were posted"
     };
@@ -3171,7 +3421,7 @@ pub fn record_problem_report(
         "reopen_when": reopen_when,
         "outcome": outcome,
         "form_count": latest_form_disp.len(),
-        "post_count": snap.list_kind("problem_post").len(),
+        "post_count": posts.len(),
     });
     store.mutate(
         "problem.report",
@@ -3233,6 +3483,18 @@ pub(crate) fn summarize_problem_post(post: &Value) -> Value {
     })
 }
 
+fn deduplicate_obligations(items: Vec<Value>) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::with_capacity(items.len());
+    for item in items {
+        let key = encode_canonical_json(&item).unwrap_or_else(|_| item.to_string());
+        if seen.insert(key) {
+            unique.push(item);
+        }
+    }
+    unique
+}
+
 fn find_post_for_statement<'a>(snap: &'a StoreSnapshot, stmt_digest: &str) -> Option<&'a Value> {
     let matching: Vec<&Value> = snap
         .events
@@ -3263,9 +3525,21 @@ fn find_post_for_statement<'a>(snap: &'a StoreSnapshot, stmt_digest: &str) -> Op
 }
 
 pub(crate) fn find_authoritative_problem_post(snap: &StoreSnapshot) -> Option<&Value> {
-    if let Some(stmt) = find_current_statement(snap) {
-        let stmt_digest = compute_statement_digest(&stmt).ok()?;
-        return find_post_for_statement(snap, &stmt_digest);
+    if let Some((stmt, record_digest)) = find_target_statement_with_record_digest(snap, None)
+        .ok()
+        .flatten()
+    {
+        let stmt_digest = compute_statement_digest(stmt).ok()?;
+        let stmt_id = stmt.get("id").and_then(Value::as_str);
+        return find_post_for_statement(snap, &stmt_digest).or_else(|| {
+            (!record_digest.is_empty())
+                .then(|| find_post_for_statement(snap, &record_digest))
+                .flatten()
+                .filter(|post| {
+                    let post_sid = post.get("statement_id").and_then(Value::as_str);
+                    post_sid.is_none() || post_sid == stmt_id
+                })
+        });
     }
     snap.find_latest_record("problem_post")
 }
@@ -3287,10 +3561,9 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
     let decided_post =
         latest_post_decision.and_then(|d| d.get("action").and_then(Value::as_str)) == Some("post");
 
-    let stmt_digest = find_current_statement(snap).and_then(|s| compute_statement_digest(&s).ok());
-    let authoritative_post = stmt_digest
-        .as_deref()
-        .and_then(|sd| find_post_for_statement(snap, sd));
+    let authoritative_post = has_stmt
+        .then(|| find_authoritative_problem_post(snap))
+        .flatten();
     let already_posted = authoritative_post.is_some();
 
     min_obs.extend(rev_obs);
@@ -3300,6 +3573,7 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
     if already_posted {
         min_obs.push(json!({"code": "problem_already_posted"}));
     }
+    let obligations = deduplicate_obligations(min_obs);
 
     let milestone = if already_posted {
         "post"
@@ -3322,13 +3596,13 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
     let chains = project_review_chains(snap, authoritative_post);
 
     json!({
-        "ready": min_obs.is_empty(),
+        "ready": obligations.is_empty(),
         "milestone": milestone,
         "already_posted": already_posted,
         "post": post_summary,
         "terminal": terminal,
         "chains": chains,
-        "obligations": min_obs,
+        "obligations": obligations,
         "revision": snap.revision,
     })
 }
@@ -3452,26 +3726,179 @@ fn collect_referenced_work_ids_from_doc(doc: &Value, out: &mut BTreeSet<String>)
     }
 }
 
+fn canonicalize_export_work_id(works: &BTreeMap<String, Value>, raw_id: &str) -> String {
+    let trimmed = raw_id.trim();
+    if works.contains_key(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Some(norm_doi) = extract_normalized_doi(trimmed)
+        && let Some((key, _)) = works.iter().find(|(k, w)| {
+            extract_normalized_doi(k).as_deref() == Some(norm_doi.as_str())
+                || w.get("doi")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.trim().eq_ignore_ascii_case(&norm_doi))
+        })
+    {
+        return key.clone();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(arxiv_rest) = lower.strip_prefix("arxiv:")
+        && let Some((key, _)) = works.iter().find(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            kl.strip_prefix("arxiv:")
+                .is_some_and(|kr| kr == arxiv_rest || kr.split('v').next() == Some(arxiv_rest))
+        })
+    {
+        return key.clone();
+    }
+    trimmed.to_string()
+}
+
+fn collect_work_ids_from_evidence_array(
+    readings: &BTreeMap<String, Value>,
+    works: &BTreeMap<String, Value>,
+    entries: &[Value],
+    out: &mut BTreeSet<String>,
+) {
+    for entry in entries {
+        let kind = entry.get("kind").and_then(Value::as_str);
+        let is_reading = kind == Some("reading")
+            || (kind == Some("record")
+                && entry.get("record_kind").and_then(Value::as_str) == Some("reading"));
+        if !is_reading {
+            continue;
+        }
+        if let Some(vid) = entry
+            .get("version_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.insert(canonicalize_export_work_id(works, vid));
+            continue;
+        }
+        if let Some(rid) = entry
+            .get("reading_id")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|rid| readings.get(rid))
+            .and_then(|rec| rec.get("version_id").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.insert(canonicalize_export_work_id(works, rid));
+        }
+    }
+}
+
+fn contains_ascii_case_insensitive_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = haystack_lower[offset..].find(needle_lower) {
+        let start = offset + pos;
+        let end = start + needle_lower.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len()
+            || !bytes[end].is_ascii_alphanumeric()
+            || (needle_lower.contains('.') && bytes[end] == b'v');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn strip_arxiv_version_suffix(id: &str) -> &str {
+    match id.rsplit_once('v') {
+        Some((base, ver)) if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => id,
+    }
+}
+
+fn collect_acquired_works_cited_in_prose(
+    works: &BTreeMap<String, Value>,
+    prose_parts: &[&str],
+    out: &mut BTreeSet<String>,
+) {
+    if works.is_empty() || prose_parts.is_empty() {
+        return;
+    }
+    let haystack_lower = prose_parts.join("\n").to_ascii_lowercase();
+    for (work_key, work_val) in works {
+        let mut matched = false;
+        let key_lower = work_key.to_ascii_lowercase();
+        if contains_ascii_case_insensitive_token(&haystack_lower, &key_lower) {
+            matched = true;
+        }
+        if !matched && let Some(arxiv_id) = key_lower.strip_prefix("arxiv:") {
+            let base_id = strip_arxiv_version_suffix(arxiv_id);
+            matched = contains_ascii_case_insensitive_token(&haystack_lower, arxiv_id)
+                || contains_ascii_case_insensitive_token(&haystack_lower, base_id);
+        }
+        if !matched && let Some(norm_doi) = extract_normalized_doi(work_key) {
+            matched = contains_ascii_case_insensitive_token(&haystack_lower, &norm_doi);
+        }
+        if !matched
+            && let Some(doi) = work_val
+                .get("doi")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.starts_with("10."))
+        {
+            matched = contains_ascii_case_insensitive_token(&haystack_lower, &doi);
+        }
+        if matched {
+            out.insert(work_key.clone());
+        }
+    }
+}
+
 fn collect_export_work_ids(
     snap: &StoreSnapshot,
     stmt: &Value,
     value_rec: Option<&Value>,
 ) -> Vec<String> {
-    let mut ids = BTreeSet::new();
-    collect_referenced_work_ids_from_doc(stmt, &mut ids);
+    let works = snap.list_kind("work");
+    let readings = snap.list_kind("reading");
+    let mut raw_ids = BTreeSet::new();
+    let mut prose_parts: Vec<&str> = Vec::new();
+    collect_referenced_work_ids_from_doc(stmt, &mut raw_ids);
+    for field in ["statement", "statement_details", "resolution_criteria"] {
+        if let Some(text) = stmt.get(field).and_then(Value::as_str) {
+            prose_parts.push(text);
+        }
+    }
     let stmt_id = stmt.get("id").and_then(Value::as_str).unwrap_or("");
+    let mut ids: BTreeSet<String> = raw_ids
+        .into_iter()
+        .map(|id| canonicalize_export_work_id(&works, &id))
+        .collect();
     if let Some(val) = value_rec {
-        collect_referenced_work_ids_from_doc(val, &mut ids);
+        let mut val_raw = BTreeSet::new();
+        collect_referenced_work_ids_from_doc(val, &mut val_raw);
+        for id in val_raw {
+            ids.insert(canonicalize_export_work_id(&works, &id));
+        }
         for sec in ["motivation", "current_state", "changes_if_resolved"] {
             if let Some(paragraphs) = val.get(sec).and_then(Value::as_array) {
                 for p in paragraphs {
+                    if let Some(text) = p.get("text").and_then(Value::as_str) {
+                        prose_parts.push(text);
+                    }
                     if let Some(evs) = p.get("evidence").and_then(Value::as_array) {
-                        for e in evs {
-                            if e.get("kind").and_then(Value::as_str) == Some("reading")
-                                && let Some(vid) = e.get("version_id").and_then(Value::as_str)
-                            {
-                                ids.insert(vid.to_string());
-                            }
+                        collect_work_ids_from_evidence_array(&readings, &works, evs, &mut ids);
+                    }
+                }
+            }
+        }
+        if let Some(accounts) = val.get("accounts").and_then(Value::as_object) {
+            for sec_val in accounts.values() {
+                if let Some(items) = sec_val.as_array() {
+                    for item in items {
+                        if let Some(evs) = item.get("evidence").and_then(Value::as_array) {
+                            collect_work_ids_from_evidence_array(&readings, &works, evs, &mut ids);
                         }
                     }
                 }
@@ -3480,19 +3907,186 @@ fn collect_export_work_ids(
     }
     for att in snap.list_kind("problem_attempt").values() {
         if att.get("statement_id").and_then(Value::as_str) == Some(stmt_id)
-            && let Some(readings) = att
+            && let Some(att_readings) = att
                 .get("literature")
                 .and_then(|l| l.get("readings"))
                 .and_then(Value::as_array)
         {
-            for r in readings {
+            for r in att_readings {
                 if let Some(vid) = r.get("version_id").and_then(Value::as_str) {
-                    ids.insert(vid.to_string());
+                    ids.insert(canonicalize_export_work_id(&works, vid));
                 }
             }
         }
     }
+    collect_acquired_works_cited_in_prose(&works, &prose_parts, &mut ids);
     ids.into_iter().collect()
+}
+
+fn collapse_single_line_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_export_binding_year(snap: &StoreSnapshot, identifier: &str) -> Option<String> {
+    let work = snap.get_record("work", identifier)?;
+    if let Some(year_val) = work.get("year") {
+        if let Some(n) = year_val.as_i64() {
+            return Some(n.to_string());
+        }
+        if let Some(s) = year_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+    }
+    let meta_match = snap
+        .list_kind("problem_citation_metadata")
+        .into_values()
+        .rfind(|m| m.get("version_id").and_then(Value::as_str) == Some(identifier));
+    meta_match
+        .and_then(|m| m.get("year").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn format_post_ready_locator(binding: &Value) -> Option<String> {
+    if let Some(doi) = binding
+        .get("doi")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(norm) = normalize_citation_locator("citation.locator", doi)
+    {
+        return Some(norm);
+    }
+    let ident = binding
+        .get("identifier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_candidate = if let Some(rest) = ident
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("arxiv:"))
+        .map(|_| ident[6..].trim())
+    {
+        format!("arXiv:{rest}")
+    } else if let Some(doi) = extract_normalized_doi(ident) {
+        doi
+    } else if let Some(rest) = ident
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("url:"))
+        .map(|_| ident[4..].trim())
+    {
+        rest.to_string()
+    } else {
+        ident.to_string()
+    };
+    normalize_citation_locator("citation.locator", &raw_candidate).ok()
+}
+
+fn build_post_citation_entries_and_refs(
+    snap: &StoreSnapshot,
+    bindings: &[Value],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut post_entries = Vec::new();
+    let mut lookup_refs = Vec::new();
+    for binding in bindings {
+        let ident = binding
+            .get("identifier")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let authors: Vec<String> = binding
+            .get("authors")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(collapse_single_line_text)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let title = binding
+            .get("title")
+            .and_then(Value::as_str)
+            .map(collapse_single_line_text)
+            .filter(|s| !s.is_empty());
+        let year = extract_export_binding_year(snap, ident);
+        let doi = binding
+            .get("doi")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|d| normalize_citation_locator("citation.locator", d).ok());
+        let arxiv_id = ident
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("arxiv:"))
+            .map(|_| ident[6..].trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut bib = Map::new();
+        if let Some(ref d) = doi {
+            bib.insert("doi".into(), Value::String(d.clone()));
+        }
+        if let Some(ref ax) = arxiv_id {
+            bib.insert("arxivId".into(), Value::String(ax.clone()));
+        }
+        if let Some(ref t) = title {
+            bib.insert("title".into(), Value::String(t.clone()));
+        }
+        if !authors.is_empty() {
+            bib.insert("authors".into(), json!(authors));
+        }
+        if let Some(ref y) = year {
+            bib.insert("year".into(), Value::String(y.clone()));
+        }
+        if !bib.is_empty() {
+            lookup_refs.push(json!({ "bibliography": Value::Object(bib) }));
+        }
+
+        if let Some(locator) = format_post_ready_locator(binding) {
+            let mut parts = Vec::new();
+            if !authors.is_empty() {
+                parts.push(authors.join(", "));
+            }
+            if let Some(ref t) = title {
+                parts.push(t.trim_end_matches('.').to_string());
+            }
+            if let Some(ref y) = year {
+                parts.push(y.clone());
+            }
+            let mut citation = parts.join(". ");
+            if citation.is_empty() {
+                citation = format!("Reference {locator}");
+            } else if count_utf16_units(&citation) < 10 {
+                citation = format!("{citation} ({locator})");
+            }
+            if count_utf16_units(&citation) > 1000 {
+                let mut truncated = String::new();
+                let mut units = 0usize;
+                for ch in citation.chars() {
+                    let next = units + ch.len_utf16();
+                    if next > 1000 {
+                        break;
+                    }
+                    truncated.push(ch);
+                    units = next;
+                }
+                citation = truncated.trim_end().to_string();
+            }
+            post_entries.push(json!({
+                "citation": citation,
+                "locator": locator,
+            }));
+        }
+    }
+    (post_entries, lookup_refs)
+}
+
+fn join_value_section_markdown(value_rec: &Value, section: &str) -> Option<String> {
+    let paragraphs = value_rec.get(section)?.as_array()?;
+    let parts: Vec<&str> = paragraphs
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -3892,32 +4486,82 @@ pub fn export_problem_bundle_with_kind(
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
     let readiness = compute_problem_post_readiness_from_snapshot(&snap);
+    if export_kind == "problem" && readiness.get("ready").and_then(Value::as_bool) != Some(true) {
+        return Err(CoreError::Validation(format!(
+            "problem_not_ready_to_export: cannot export with --kind problem while readiness is false (unresolved obligations: {}); pass --kind problem-override only with explicit override authorization",
+            readiness["obligations"]
+        )));
+    }
     let value_rec = snap.find_latest_record("problem_value").cloned();
     let stmt_digest = compute_statement_digest(&stmt)?;
 
-    let stmt_bytes = encode_canonical_json(&stmt)?.into_bytes();
-    let read_bytes = encode_canonical_json(&readiness)?.into_bytes();
-    let val_bytes = encode_canonical_json(value_rec.as_ref().unwrap_or(&Value::Null))?.into_bytes();
-    let mut files_map = Map::new();
-    files_map.insert(
+    let mut emitted_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    emitted_files.insert(
         "statement.json".into(),
-        json!(compute_sha256_hex(&stmt_bytes)),
+        encode_canonical_json(&stmt)?.into_bytes(),
     );
-    files_map.insert(
+    emitted_files.insert(
         "readiness.json".into(),
-        json!(compute_sha256_hex(&read_bytes)),
+        encode_canonical_json(&readiness)?.into_bytes(),
     );
-    files_map.insert("value.json".into(), json!(compute_sha256_hex(&val_bytes)));
+    emitted_files.insert(
+        "value.json".into(),
+        encode_canonical_json(value_rec.as_ref().unwrap_or(&Value::Null))?.into_bytes(),
+    );
+    if let Some(title) = stmt.get("title").and_then(Value::as_str) {
+        emitted_files.insert("title.txt".into(), title.as_bytes().to_vec());
+    }
+    if let Some(body) = stmt.get("statement").and_then(Value::as_str) {
+        let statement_md = match stmt
+            .get("statement_details")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(details) => format!("{body}\n\n---\n\n{details}"),
+            None => body.to_string(),
+        };
+        emitted_files.insert("statement.md".into(), statement_md.into_bytes());
+    }
+    if let Some(criteria) = stmt.get("resolution_criteria").and_then(Value::as_str) {
+        emitted_files.insert(
+            "resolution-criteria.md".into(),
+            criteria.as_bytes().to_vec(),
+        );
+    }
+    if let Some(ref val) = value_rec {
+        for (sec, fname) in [
+            ("motivation", "motivation.md"),
+            ("changes_if_resolved", "changes-if-resolved.md"),
+            ("current_state", "current-state.md"),
+        ] {
+            if let Some(md) = join_value_section_markdown(val, sec) {
+                emitted_files.insert(fname.into(), md.into_bytes());
+            }
+        }
+    }
 
     let work_ids = collect_export_work_ids(&snap, &stmt, value_rec.as_ref());
-    let citations_bytes = if work_ids.is_empty() {
-        None
-    } else {
+    if !work_ids.is_empty() {
         let bindings = resolve_export_citation_bindings(&snap, &work_ids);
-        let bytes = encode_canonical_json(&Value::Array(bindings))?.into_bytes();
-        files_map.insert("citations.json".into(), json!(compute_sha256_hex(&bytes)));
-        Some(bytes)
-    };
+        let (post_entries, lookup_refs) = build_post_citation_entries_and_refs(&snap, &bindings);
+        emitted_files.insert(
+            "citation-bindings.json".into(),
+            encode_canonical_json(&Value::Array(bindings))?.into_bytes(),
+        );
+        emitted_files.insert(
+            "citations.json".into(),
+            encode_canonical_json(&Value::Array(post_entries))?.into_bytes(),
+        );
+        emitted_files.insert(
+            "citation-refs.json".into(),
+            encode_canonical_json(&Value::Array(lookup_refs))?.into_bytes(),
+        );
+    }
+
+    let mut files_map = Map::new();
+    for (fname, bytes) in &emitted_files {
+        files_map.insert(fname.clone(), json!(compute_sha256_hex(bytes)));
+    }
 
     let forming_digests: Vec<String> = value_rec
         .as_ref()
@@ -3948,11 +4592,8 @@ pub fn export_problem_bundle_with_kind(
     let export_digest = compute_sha256_hex(&manifest_bytes);
 
     let canon_dest = claim_export_destination(workspace, destination, &export_digest)?;
-    write_atomic_bytes(&canon_dest.join("statement.json"), &stmt_bytes, false)?;
-    write_atomic_bytes(&canon_dest.join("readiness.json"), &read_bytes, false)?;
-    write_atomic_bytes(&canon_dest.join("value.json"), &val_bytes, false)?;
-    if let Some(cit_bytes) = citations_bytes {
-        write_atomic_bytes(&canon_dest.join("citations.json"), &cit_bytes, false)?;
+    for (fname, bytes) in &emitted_files {
+        write_atomic_bytes(&canon_dest.join(fname), bytes, false)?;
     }
     write_atomic_bytes(&canon_dest.join("manifest.json"), &manifest_bytes, false)?;
 

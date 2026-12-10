@@ -1175,8 +1175,14 @@ pub enum ProblemCommand {
     Decision(ResearchJsonMutationArgs),
     /// Record a verified publication under final/problem/exports/
     Posted(ResearchJsonMutationArgs),
-    /// Record an external (gate-bypassed) problem post
-    PostExternal(ResearchJsonMutationArgs),
+    /// Record an external (gate-bypassed) problem post; statement_digest must match problem_statement.statement_digest (manifest.statement_digest), not manifest.files["statement.json"]
+    PostExternal {
+        #[command(flatten)]
+        mutation: ResearchJsonMutationArgs,
+        /// Validate payload and canonical statement_digest without mutating the store
+        #[arg(long)]
+        check: bool,
+    },
     /// Attach a sourced post-publication fact to an existing problem post
     PostFact(ResearchJsonMutationArgs),
     /// Record a closing problem report once no forms remain open
@@ -1185,11 +1191,11 @@ pub enum ProblemCommand {
     SearchStep(ResearchJsonMutationArgs),
     /// Report current milestone, post readiness, and unresolved obligations
     Readiness,
-    /// Export the problem statement, value, readiness, and manifest under final/problem/exports/
+    /// Export the problem bundle under final/problem/exports/ (--kind problem requires readiness=true; --kind problem-override allows unready override exports)
     Export {
         #[arg(long)]
         destination: Option<PathBuf>,
-        /// Export bundle kind ('problem' or 'problem-override')
+        /// Export bundle kind ('problem' requires ready=true; 'problem-override' exports unready snapshots with readiness.json)
         #[arg(long, default_value = "problem")]
         kind: String,
     },

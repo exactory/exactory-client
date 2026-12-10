@@ -55,6 +55,34 @@
     "formal_statement": null,
     "candidate_id": "problem-candidate-1"
   },
+  "problem-attempt-literature": {
+    "id": "problem-attempt-lit-1",
+    "statement_id": "statement-1",
+    "kind": "literature",
+    "solver": null,
+    "literature": {
+      "description": "Direct check of full-text anchor papers establishing that the stated claim remains unresolved.",
+      "readings": [
+        {
+          "reading_id": "reading-1",
+          "version_id": "arxiv:2501.00001v1"
+        }
+      ]
+    },
+    "outcomes": {
+      "resolved": false,
+      "footholds": [],
+      "unresolved": [
+        {
+          "description": "The sharp constant remains open in the cited full-text literature."
+        }
+      ],
+      "obstructions": []
+    },
+    "proportion": {
+      "extension_reason": null
+    }
+  },
   "problem-attempt": {
     "id": "problem-attempt-1",
     "statement_id": "statement-1",
