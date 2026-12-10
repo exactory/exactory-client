@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
 
-use console::Style;
+use console::{Style, Term};
+use dialoguer::Confirm;
 use exactory_core::CLI_VERSION_STR;
 use exactory_core::assets::compute_constitution_sha256;
 use exactory_core::config::ApiBaseUrl;
 use exactory_core::credentials::{WhoamiStatus, inspect_whoami};
 use exactory_core::draft::ZenodoEnvironment;
+use exactory_core::error::{CoreError, CoreResult};
 use exactory_core::settings::{
     AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, ModelRoute, ProviderId, ThinkingLevel,
-    ZenodoSettings, describe_agent_role, effective_agent_routes, format_priority_label,
+    UpdateMode, ZenodoSettings, describe_agent_role, effective_agent_routes, format_priority_label,
     resolve_agent_settings,
 };
 use exactory_core::vault::{SecretSource, SecretStatus};
@@ -44,6 +46,8 @@ pub struct BannerState<'a> {
     pub active_source: SecretSource,
     pub thinking_level: ThinkingLevel,
     pub approval_mode: ApprovalMode,
+    pub update_mode: UpdateMode,
+    pub update_notice: Option<&'a str>,
     pub active_routes: &'a [ModelRoute],
     pub active_skill: Option<&'a str>,
 }
@@ -96,6 +100,31 @@ pub fn format_approval_badge(mode: ApprovalMode) -> String {
             .apply_to("AUTO (safety gates active)")
             .to_string(),
     }
+}
+
+#[must_use]
+pub fn format_update_mode_badge(mode: UpdateMode) -> String {
+    match mode {
+        UpdateMode::Auto => Style::new()
+            .green()
+            .bold()
+            .apply_to("AUTO (background self-update)")
+            .to_string(),
+        UpdateMode::Ask => Style::new()
+            .yellow()
+            .bold()
+            .apply_to("ASK (confirm before replacing)")
+            .to_string(),
+        UpdateMode::Off => Style::new().dim().apply_to("OFF (manual only)").to_string(),
+    }
+}
+
+pub fn prompt_update_confirmation(prompt: &str, default_yes: bool) -> CoreResult<bool> {
+    Confirm::new()
+        .with_prompt(prompt)
+        .default(default_yes)
+        .interact_on(&Term::stderr())
+        .map_err(|e| CoreError::Validation(format!("failed reading confirmation prompt: {e}")))
 }
 
 #[must_use]
@@ -320,11 +349,15 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
     out.push('\n');
     out.push_str(&format_logo());
     out.push_str(&format!(
-        "  {}\n\n",
+        "  {}\n",
         dim.apply_to(format!(
             "standalone research cli · v{CLI_VERSION_STR} · constitution sha256:{short_sha}"
         ))
     ));
+    if let Some(notice) = state.update_notice {
+        out.push_str(&format!("  {}\n", Style::new().green().dim().apply_to(notice)));
+    }
+    out.push('\n');
     out.push_str(&format!(
         "  {}{}\n",
         dim.apply_to("╭─ session "),
@@ -356,6 +389,11 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
         format_approval_badge(state.approval_mode)
     ));
     out.push_str(&format!(
+        "  {bar} {:<11} {}\n",
+        label.apply_to("update"),
+        format_update_mode_badge(state.update_mode)
+    ));
+    out.push_str(&format!(
         "  {bar} {:<11} {account_text}\n",
         label.apply_to("exactory")
     ));
@@ -372,7 +410,7 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
     out.push_str(&format!(
         "  {}\n\n",
         dim.apply_to(
-            "/setup  /routes  /connect  /keys  /provider  /model  /thinking  /agent  /mode  /auto  /exactory  /zenodo  /help"
+            "/setup  /routes  /connect  /keys  /provider  /model  /thinking  /agent  /mode  /auto  /update  /exactory  /zenodo  /help"
         )
     ));
     out
@@ -812,6 +850,7 @@ pub fn render_help_text() -> String {
          \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\
+         \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\n\
          {}\n\
          \x20 {:<28} {}\n\
@@ -842,6 +881,8 @@ pub fn render_help_text() -> String {
         dim.apply_to("Configure Zenodo tokens and metadata, or verify access"),
         "/config [show|path]",
         dim.apply_to("Show non-secret config JSON and file locations"),
+        "/update [check|mode|<ver>]",
+        dim.apply_to("Check, install, or configure automatic CLI updates (auto, ask, off)"),
         section.apply_to("  Models, Priority Routes & Approval"),
         "/routes [agent|list]",
         dim.apply_to(
@@ -919,7 +960,8 @@ mod update_ui_tests {
         assert!(plain.contains("ASK"));
         assert!(plain.contains("/update"));
 
-        let help = console::strip_ansi_codes(&render_help_text());
+        let raw_help = render_help_text();
+        let help = console::strip_ansi_codes(&raw_help);
         assert!(help.contains("/update"));
         Ok(())
     }

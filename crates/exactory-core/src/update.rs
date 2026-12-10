@@ -373,6 +373,18 @@ pub enum BackgroundOutcome {
     Skipped,
 }
 
+pub struct ForegroundUpdateRequest<'a> {
+    pub check_only: bool,
+    pub plugin_bin: bool,
+    pub explicit_version: Option<&'a str>,
+    pub assume_yes: bool,
+    pub is_interactive: bool,
+    pub checksum_timeout: Duration,
+    pub archive_timeout: Duration,
+    pub lock_wait: Duration,
+    pub lock_poll: Duration,
+}
+
 struct FetchResponse {
     status: StatusCode,
     headers: HeaderMap,
@@ -1488,4 +1500,168 @@ pub async fn run_background_update(
         }
         UpdateMode::Off => Ok(BackgroundOutcome::Skipped),
     }
+}
+
+fn is_already_staged_for_current(
+    state_dir: &Path,
+    plan: &UpdateTargetPlan,
+    current_exe: &Path,
+    explicit_version: Option<&str>,
+    target_version: &str,
+) -> bool {
+    if explicit_version.is_some() || plan.target_path != canonicalize_or_owned(current_exe) {
+        return false;
+    }
+    load_update_state(state_dir)
+        .find_target_record(&plan.target_path)
+        .and_then(|r| r.last_installed_version.as_deref())
+        == Some(target_version)
+}
+
+pub async fn execute_foreground_update<F>(
+    opts: &UpdateRuntimeOptions<'_>,
+    req: &ForegroundUpdateRequest<'_>,
+    confirm_fn: F,
+) -> CoreResult<UpdateReport>
+where
+    F: FnOnce(&str, &str, bool) -> CoreResult<bool>,
+{
+    let plan = resolve_update_plan(
+        opts.current_exe,
+        opts.plugin_root,
+        req.plugin_bin,
+        req.explicit_version,
+    )?;
+    let target_path_str = plan.target_path.display().to_string();
+    let plugin_note = if plan.is_plugin_managed_default {
+        " (plugin-managed binary follows plugin.json; pass --version to override)"
+    } else {
+        ""
+    };
+    let Some(target_version) = check_target_update(opts, &plan).await? else {
+        let shadow_paths = scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
+        return Ok(UpdateReport {
+            status: UpdateStatus::UpToDate,
+            current_version: opts.current_version.to_string(),
+            target_version: None,
+            target_path: target_path_str,
+            update_mode: opts.effective_mode,
+            shadow_paths,
+            message: format!("exactory v{} is up to date{plugin_note}", opts.current_version),
+        });
+    };
+
+    if req.check_only {
+        let shadow_paths = scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
+        return Ok(UpdateReport {
+            status: UpdateStatus::Available,
+            current_version: opts.current_version.to_string(),
+            target_version: Some(target_version.clone()),
+            target_path: target_path_str,
+            update_mode: opts.effective_mode,
+            shadow_paths,
+            message: format!(
+                "update available: v{} -> v{target_version}{plugin_note}",
+                opts.current_version
+            ),
+        });
+    }
+
+    if is_already_staged_for_current(
+        opts.state_dir,
+        &plan,
+        opts.current_exe,
+        req.explicit_version,
+        &target_version,
+    ) {
+        let shadow_paths = scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
+        return Ok(UpdateReport {
+            status: UpdateStatus::Skipped,
+            current_version: opts.current_version.to_string(),
+            target_version: Some(target_version.clone()),
+            target_path: target_path_str.clone(),
+            update_mode: opts.effective_mode,
+            shadow_paths,
+            message: format!(
+                "exactory v{target_version} is already installed at {target_path_str} (active on next run){plugin_note}"
+            ),
+        });
+    }
+
+    if opts.effective_mode == UpdateMode::Ask && !req.assume_yes {
+        if !req.is_interactive {
+            let shadow_paths =
+                scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
+            return Ok(UpdateReport {
+                status: UpdateStatus::Available,
+                current_version: opts.current_version.to_string(),
+                target_version: Some(target_version.clone()),
+                target_path: target_path_str,
+                update_mode: opts.effective_mode,
+                shadow_paths,
+                message: format!(
+                    "update available: v{} -> v{target_version}; re-run with --yes to install{plugin_note}",
+                    opts.current_version
+                ),
+            });
+        }
+        if !confirm_fn(opts.current_version, &target_version, req.plugin_bin)? {
+            return Ok(UpdateReport {
+                status: UpdateStatus::Declined,
+                current_version: opts.current_version.to_string(),
+                target_version: Some(target_version.clone()),
+                target_path: target_path_str,
+                update_mode: opts.effective_mode,
+                shadow_paths: Vec::new(),
+                message: format!("update to v{target_version} declined"),
+            });
+        }
+    }
+
+    let _lock = acquire_update_lock_with_wait(opts.state_dir, req.lock_wait, req.lock_poll).await?;
+    if is_already_staged_for_current(
+        opts.state_dir,
+        &plan,
+        opts.current_exe,
+        req.explicit_version,
+        &target_version,
+    ) {
+        let shadow_paths = scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
+        return Ok(UpdateReport {
+            status: UpdateStatus::Skipped,
+            current_version: opts.current_version.to_string(),
+            target_version: Some(target_version.clone()),
+            target_path: target_path_str.clone(),
+            update_mode: opts.effective_mode,
+            shadow_paths,
+            message: format!(
+                "exactory v{target_version} is already installed at {target_path_str} (active on next run){plugin_note}"
+            ),
+        });
+    }
+
+    let shadow_paths = install_release_version(
+        opts,
+        &plan.target_path,
+        &target_version,
+        req.checksum_timeout,
+        req.archive_timeout,
+    )
+    .await?;
+    let restart_suffix = if plan.target_path == canonicalize_or_owned(opts.current_exe) {
+        " (active on next run)"
+    } else {
+        ""
+    };
+    Ok(UpdateReport {
+        status: UpdateStatus::Installed,
+        current_version: opts.current_version.to_string(),
+        target_version: Some(target_version.clone()),
+        target_path: target_path_str.clone(),
+        update_mode: opts.effective_mode,
+        shadow_paths,
+        message: format!(
+            "installed exactory v{target_version} to {target_path_str}{restart_suffix}{plugin_note}"
+        ),
+    })
 }

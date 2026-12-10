@@ -1,17 +1,29 @@
+use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use console::Style;
+use exactory_core::CLI_VERSION_STR;
 use exactory_core::assets::{extract_skill_description, list_embedded_skills};
 use exactory_core::credentials::{WhoamiStatus, inspect_whoami, remove_credentials};
 use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::settings::{
-    AppConfig, ApprovalMode, ModelRoute, ProviderId, ThinkingLevel, load_app_config,
-    resolve_agent_settings, validate_agent_name,
+    AppConfig, ApprovalMode, ModelRoute, ProviderId, ThinkingLevel, UpdateMode, load_app_config,
+    resolve_agent_settings, save_app_config, validate_agent_name,
+};
+use exactory_core::update::{
+    BackgroundOutcome, FOREGROUND_LOCK_POLL_MS, FOREGROUND_LOCK_WAIT_MS, ForegroundUpdateRequest,
+    PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, UPDATE_MODE_ENV_NAME,
+    UpdateEndpoints, UpdateRuntimeOptions, UpdateStatus, acknowledge_running_version,
+    execute_foreground_update, format_shadow_notice, is_auto_update_eligible, resolve_current_unix,
+    run_background_update,
 };
 use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -28,9 +40,10 @@ use crate::provider::{
 use crate::session::AgentSession;
 use crate::tools::{ApprovalReply, WorkspaceToolbox};
 use crate::ui::{
-    BannerState, format_approval_badge, prompt_cli_exec_approval, prompt_terminal_approval,
-    render_agent_routes_table, render_agents_table, render_help_text, render_probe_table,
-    render_secrets_table, render_startup_banner, render_zenodo_summary, shorten_home_path,
+    BannerState, format_approval_badge, format_update_mode_badge, prompt_cli_exec_approval,
+    prompt_terminal_approval, prompt_update_confirmation, render_agent_routes_table,
+    render_agents_table, render_help_text, render_probe_table, render_secrets_table,
+    render_startup_banner, render_zenodo_summary, shorten_home_path,
 };
 use crate::wizard::{
     CliStoragePaths, ModelPickOutcome, format_agent_list_names, pick_approval_interactive,
@@ -65,6 +78,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/skills",
     "/status",
     "/thinking",
+    "/update",
     "/zenodo",
 ];
 
@@ -72,6 +86,10 @@ const SLASH_COMMANDS: &[&str] = &[
 pub struct ReplLaunchOptions {
     pub paths: CliStoragePaths,
     pub history_path: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    pub current_exe: Option<PathBuf>,
+    pub plugin_root: Option<PathBuf>,
+    pub effective_update_mode: UpdateMode,
     pub agent_override: Option<String>,
     pub provider_override: Option<ProviderKind>,
     pub model_override: Option<String>,
@@ -122,6 +140,23 @@ impl ReplHelper {
         };
         let trimmed_start = line.len() - rest.trim_start().len();
         let prefix = rest.trim_start();
+        if cmd == "/update"
+            && let Some(mode_rest) = prefix.strip_prefix("mode")
+            && mode_rest.starts_with(char::is_whitespace)
+        {
+            let mode_prefix = mode_rest.trim_start();
+            let mode_start = line.len() - mode_prefix.len();
+            if mode_prefix.contains(char::is_whitespace) {
+                return (mode_start, Vec::new());
+            }
+            let matches = UpdateMode::ALL
+                .iter()
+                .map(|m| m.as_str())
+                .filter(|item| item.starts_with(mode_prefix))
+                .map(str::to_string)
+                .collect();
+            return (mode_start, matches);
+        }
         if prefix.contains(char::is_whitespace) {
             return (trimmed_start, Vec::new());
         }
@@ -158,6 +193,7 @@ impl ReplHelper {
             "/keys" => vec!["list", "set", "remove"],
             "/exactory" => vec!["status", "login", "signup", "code", "logout"],
             "/zenodo" => vec!["status", "setup", "verify"],
+            "/update" => vec!["check", "mode"],
             "/config" => vec!["show", "path"],
             _ => Vec::new(),
         };
@@ -215,6 +251,13 @@ impl Hinter for ReplHelper {
 
 struct InteractiveState {
     paths: CliStoragePaths,
+    state_dir: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+    plugin_root: Option<PathBuf>,
+    effective_update_mode: UpdateMode,
+    update_notice: Option<String>,
+    declined_update_versions: HashSet<String>,
+    bg_update_rx: Option<oneshot::Receiver<BackgroundOutcome>>,
     config: AppConfig,
     active_agent: String,
     provider_override: Option<ProviderId>,
@@ -241,8 +284,33 @@ impl InteractiveState {
             opts.thinking_override,
             opts.approval_override,
         );
+        let update_notice = match (opts.state_dir.as_deref(), opts.current_exe.as_deref()) {
+            (Some(state_dir), Some(current_exe)) => {
+                let banner_state = acknowledge_running_version(
+                    state_dir,
+                    current_exe,
+                    CLI_VERSION_STR,
+                    resolve_current_unix(),
+                );
+                if banner_state.just_updated {
+                    Some(format!("updated to v{CLI_VERSION_STR}"))
+                } else {
+                    banner_state
+                        .pending_restart_version
+                        .map(|ver| format!("update ready: v{ver} (active on next run)"))
+                }
+            }
+            _ => None,
+        };
         let mut state = Self {
             paths: opts.paths.clone(),
+            state_dir: opts.state_dir.clone(),
+            current_exe: opts.current_exe.clone(),
+            plugin_root: opts.plugin_root.clone(),
+            effective_update_mode: opts.effective_update_mode,
+            update_notice,
+            declined_update_versions: HashSet::new(),
+            bg_update_rx: None,
             config,
             active_agent: resolved.agent_name,
             provider_override: opts.provider_override,
@@ -349,6 +417,8 @@ impl InteractiveState {
             active_source: self.active_source,
             thinking_level: self.active_thinking,
             approval_mode: self.approval_mode,
+            update_mode: self.effective_update_mode,
+            update_notice: self.update_notice.as_deref(),
             active_routes: &self.active_routes,
             active_skill: skill,
         };
@@ -369,11 +439,107 @@ impl InteractiveState {
             .unwrap_or_default();
         format!("exactory[{}{skill_part}|{mode_tag}]> ", self.active_agent)
     }
+
+    fn spawn_background_update_if_eligible(&mut self) {
+        if self.plugin_root.is_some() {
+            return;
+        }
+        let (Some(state_dir), Some(current_exe)) =
+            (self.state_dir.clone(), self.current_exe.clone())
+        else {
+            return;
+        };
+        let exactory_bin = std::env::var_os("EXACTORY_BIN");
+        let ci_env = std::env::var("CI").ok();
+        let env_update_mode = std::env::var(UPDATE_MODE_ENV_NAME).ok();
+        let eligible = is_auto_update_eligible(
+            cfg!(debug_assertions),
+            exactory_bin.as_deref(),
+            ci_env.as_deref(),
+            env_update_mode.as_deref(),
+            self.effective_update_mode,
+        );
+        if !eligible {
+            return;
+        }
+        let path_env = std::env::var_os("PATH");
+        let effective_mode = self.effective_update_mode;
+        let (tx, rx) = oneshot::channel();
+        self.bg_update_rx = Some(rx);
+        tokio::spawn(async move {
+            let endpoints = UpdateEndpoints::production();
+            let opts = UpdateRuntimeOptions {
+                state_dir: &state_dir,
+                current_version: CLI_VERSION_STR,
+                current_exe: &current_exe,
+                plugin_root: None,
+                path_env: path_env.as_deref(),
+                effective_mode,
+                endpoints: &endpoints,
+                now_unix: resolve_current_unix(),
+            };
+            if let Ok(outcome) = run_background_update(&opts, true, false).await {
+                let _ = tx.send(outcome);
+            }
+        });
+    }
+
+    async fn poll_background_update(&mut self) {
+        let Some(rx) = self.bg_update_rx.as_mut() else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => {
+                self.bg_update_rx = None;
+                outcome
+            }
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Closed) => {
+                self.bg_update_rx = None;
+                return;
+            }
+        };
+        match outcome {
+            BackgroundOutcome::Installed {
+                version,
+                shadow_paths,
+            } => {
+                let notice = match format_shadow_notice(&shadow_paths) {
+                    Some(shadow) => {
+                        format!("update: installed v{version} (active on next run); {shadow}")
+                    }
+                    None => format!("update: installed v{version} (active on next run)"),
+                };
+                println!("  {}", Style::new().green().dim().apply_to(&notice));
+                self.update_notice = Some(format!("update ready: v{version} (active on next run)"));
+            }
+            BackgroundOutcome::Available { version } => {
+                if self.declined_update_versions.contains(&version) {
+                    return;
+                }
+                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                    return;
+                }
+                let prompt = format!("Update exactory from v{CLI_VERSION_STR} to v{version}?");
+                match prompt_update_confirmation(&prompt, false) {
+                    Ok(true) => {
+                        run_repl_foreground_update(self, false, Some(&version), true).await;
+                    }
+                    Ok(false) => {
+                        self.declined_update_versions.insert(version);
+                    }
+                    Err(err) => print_err(&err),
+                }
+            }
+            BackgroundOutcome::UpToDate | BackgroundOutcome::Skipped => {}
+        }
+    }
 }
 
 pub async fn run_interactive_repl(opts: ReplLaunchOptions) -> AgentResult<()> {
     let mut state = InteractiveState::initialize(&opts)?;
     state.print_banner();
+    state.spawn_background_update_if_eligible();
 
     let mut editor: Editor<ReplHelper, rustyline::history::DefaultHistory> = Editor::new()
         .map_err(|e| AgentError::Io(format!("failed to initialize terminal editor: {e}")))?;
@@ -386,6 +552,7 @@ pub async fn run_interactive_repl(opts: ReplLaunchOptions) -> AgentResult<()> {
     }
 
     loop {
+        state.poll_background_update().await;
         let prompt = state.format_prompt();
         match editor.readline(&prompt) {
             Ok(raw_line) => {
@@ -533,6 +700,7 @@ async fn handle_slash_command(line: &str, state: &mut InteractiveState) -> bool 
             println!("  approval mode: {}", format_approval_badge(next));
         }
         "/exactory" => handle_exactory_slash(rest, state).await,
+        "/update" => handle_update_slash(rest, state).await,
         "/zenodo" => handle_zenodo_slash(rest, state).await,
         "/config" => {
             if rest == "path" {
@@ -1073,6 +1241,124 @@ async fn handle_exactory_slash(rest: &str, state: &InteractiveState) {
         _ => println!(
             "  Usage: /exactory [status | signup <email> | login <email> | code <email> [code] | logout]"
         ),
+    }
+}
+
+async fn handle_update_slash(rest: &str, state: &mut InteractiveState) {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if let Some("mode") = tokens.first().copied() {
+        match tokens.get(1).copied() {
+            None => {
+                println!(
+                    "  update mode: {}  (choices: auto, ask, off)",
+                    format_update_mode_badge(state.effective_update_mode)
+                );
+                if let Ok(env_val) = std::env::var(UPDATE_MODE_ENV_NAME)
+                    && !env_val.trim().is_empty()
+                {
+                    println!(
+                        "  {}",
+                        Style::new().dim().apply_to(format!(
+                            "note: {UPDATE_MODE_ENV_NAME}={env_val} overrides config.json on startup"
+                        ))
+                    );
+                }
+            }
+            Some(raw_mode) if tokens.len() == 2 => match UpdateMode::parse_label(raw_mode) {
+                Ok(mode) => {
+                    state.config.update_mode = mode;
+                    if let Err(err) = save_app_config(&state.paths.config_path, &state.config) {
+                        print_err(&err);
+                        return;
+                    }
+                    state.effective_update_mode = mode;
+                    println!("  update mode saved: {}", format_update_mode_badge(mode));
+                    if let Ok(env_val) = std::env::var(UPDATE_MODE_ENV_NAME)
+                        && !env_val.trim().is_empty()
+                    {
+                        println!(
+                            "  {}",
+                            Style::new().dim().apply_to(format!(
+                                "note: {UPDATE_MODE_ENV_NAME}={env_val} is set in this shell and overrides config.json in new sessions"
+                            ))
+                        );
+                    }
+                }
+                Err(err) => print_err(&err),
+            },
+            _ => println!("  Usage: /update [check | mode [auto|ask|off] | <version>]"),
+        }
+        return;
+    }
+
+    let (check_only, explicit_version) = match tokens.as_slice() {
+        [] => (false, None),
+        ["check"] => (true, None),
+        [version] => (false, Some(*version)),
+        _ => {
+            println!("  Usage: /update [check | mode [auto|ask|off] | <version>]");
+            return;
+        }
+    };
+
+    run_repl_foreground_update(state, check_only, explicit_version, false).await;
+}
+
+async fn run_repl_foreground_update(
+    state: &mut InteractiveState,
+    check_only: bool,
+    explicit_version: Option<&str>,
+    assume_yes: bool,
+) {
+    let (Some(state_dir), Some(current_exe)) =
+        (state.state_dir.as_deref(), state.current_exe.as_deref())
+    else {
+        print_err(&"cannot resolve executable path or state directory for update");
+        return;
+    };
+    let path_env = std::env::var_os("PATH");
+    let endpoints = UpdateEndpoints::production();
+    let opts = UpdateRuntimeOptions {
+        state_dir,
+        current_version: CLI_VERSION_STR,
+        current_exe,
+        plugin_root: state.plugin_root.as_deref(),
+        path_env: path_env.as_deref(),
+        effective_mode: state.effective_update_mode,
+        endpoints: &endpoints,
+        now_unix: resolve_current_unix(),
+    };
+    let req = ForegroundUpdateRequest {
+        check_only,
+        plugin_bin: false,
+        explicit_version,
+        assume_yes,
+        is_interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        checksum_timeout: Duration::from_secs(PLUGIN_CHECKSUM_TIMEOUT_SECS),
+        archive_timeout: Duration::from_secs(PLUGIN_ARCHIVE_TIMEOUT_SECS),
+        lock_wait: Duration::from_millis(FOREGROUND_LOCK_WAIT_MS),
+        lock_poll: Duration::from_millis(FOREGROUND_LOCK_POLL_MS),
+    };
+    let result = execute_foreground_update(&opts, &req, |current, target, _| {
+        prompt_update_confirmation(
+            &format!("Update exactory from v{current} to v{target}?"),
+            true,
+        )
+    })
+    .await;
+    match result {
+        Ok(report) => {
+            println!("  {}", report.message);
+            if let Some(shadow) = format_shadow_notice(&report.shadow_paths) {
+                println!("  {}", Style::new().yellow().apply_to(shadow));
+            }
+            if matches!(report.status, UpdateStatus::Installed | UpdateStatus::Skipped)
+                && let Some(ver) = report.target_version
+            {
+                state.update_notice = Some(format!("update ready: v{ver} (active on next run)"));
+            }
+        }
+        Err(err) => print_err(&err),
     }
 }
 
