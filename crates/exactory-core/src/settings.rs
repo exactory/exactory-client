@@ -466,6 +466,39 @@ impl ApprovalMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateMode {
+    #[default]
+    Auto,
+    Ask,
+    Off,
+}
+
+impl UpdateMode {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Ask, Self::Off];
+
+    pub fn parse_label(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ask" | "prompt" | "confirm" => Ok(Self::Ask),
+            "off" | "disabled" | "none" | "manual" => Ok(Self::Off),
+            other => Err(CoreError::Usage(format!(
+                "unknown update mode '{other}'; choose auto, ask, or off"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ask => "ask",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,6 +582,8 @@ pub struct AppConfig {
     pub default_agent: String,
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    #[serde(default)]
+    pub update_mode: UpdateMode,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderSettings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -565,6 +600,7 @@ impl Default for AppConfig {
             default_provider: None,
             default_agent: DEFAULT_AGENT_NAME.to_string(),
             approval_mode: ApprovalMode::Ask,
+            update_mode: UpdateMode::Auto,
             providers: BTreeMap::new(),
             agents: BTreeMap::new(),
             zenodo: ZenodoSettings::default(),
@@ -962,5 +998,42 @@ pub fn describe_agent_role(agent_name: &str) -> &'static str {
         "writer" => "Paper drafting, citation checks, and Zenodo deposit",
         "reviewer" => "Independent evaluation and paper verification",
         _ => "Custom user-defined agent profile",
+    }
+}
+
+#[cfg(test)]
+mod update_mode_tests {
+    use super::*;
+
+    #[test]
+    fn parses_update_mode_labels_and_defaults_missing_config_field_to_auto() -> CoreResult<()> {
+        assert_eq!(UpdateMode::default(), UpdateMode::Auto);
+        assert_eq!(UpdateMode::parse_label("auto")?, UpdateMode::Auto);
+        assert_eq!(UpdateMode::parse_label("ask")?, UpdateMode::Ask);
+        assert_eq!(UpdateMode::parse_label("prompt")?, UpdateMode::Ask);
+        assert_eq!(UpdateMode::parse_label("CONFIRM")?, UpdateMode::Ask);
+        assert_eq!(UpdateMode::parse_label("off")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::parse_label("disabled")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::parse_label("none")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::parse_label("manual")?, UpdateMode::Off);
+        assert_eq!(UpdateMode::Auto.as_str(), "auto");
+        assert_eq!(UpdateMode::Ask.as_str(), "ask");
+        assert_eq!(UpdateMode::Off.as_str(), "off");
+        assert!(UpdateMode::parse_label("weekly").is_err());
+
+        let legacy_json = r#"{"version":1,"default_agent":"default","approval_mode":"ask"}"#;
+        let parsed: AppConfig =
+            serde_json::from_str(legacy_json).map_err(|e| CoreError::Json(e.to_string()))?;
+        assert_eq!(parsed.version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(parsed.update_mode, UpdateMode::Auto);
+        assert_eq!(AppConfig::default().update_mode, UpdateMode::Auto);
+
+        let serialized =
+            serde_json::to_value(&parsed).map_err(|e| CoreError::Json(e.to_string()))?;
+        assert_eq!(
+            serialized.get("update_mode").and_then(|v| v.as_str()),
+            Some("auto")
+        );
+        Ok(())
     }
 }

@@ -88,10 +88,11 @@ use exactory_core::review::{
 };
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    ApprovalMode, ThinkingLevel, format_zenodo_creator_names, load_app_config,
+    ApprovalMode, ThinkingLevel, UpdateMode, format_zenodo_creator_names, load_app_config,
     resolve_agent_settings,
 };
 use exactory_core::store::{ResearchStore, encode_canonical_json, find_research_workspace};
+use exactory_core::update::scan_shadow_binaries;
 use exactory_core::validation::{
     DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path, normalize_paper_identifier,
     parse_citations_json, parse_strict_json, split_math_statement, validate_evidence_url,
@@ -111,8 +112,8 @@ use crate::cli::{
 };
 
 use crate::suite::{
-    dispatch_config, dispatch_connect, dispatch_keys, dispatch_login, dispatch_setup,
-    dispatch_signup, dispatch_zenodo,
+    UpdateCommandArgs, dispatch_config, dispatch_connect, dispatch_keys, dispatch_login,
+    dispatch_setup, dispatch_signup, dispatch_update, dispatch_zenodo,
 };
 
 pub struct RuntimeContext {
@@ -121,12 +122,16 @@ pub struct RuntimeContext {
     pub config_path: PathBuf,
     pub secrets_path: PathBuf,
     pub credentials_path: PathBuf,
+    pub state_dir: Option<PathBuf>,
     pub history_path: Option<PathBuf>,
+    pub current_exe: Option<PathBuf>,
+    pub plugin_root: Option<PathBuf>,
+    pub effective_update_mode: UpdateMode,
     pub env_api_key: Option<String>,
 }
 
 impl RuntimeContext {
-    pub fn build(base_url: ApiBaseUrl) -> CoreResult<Self> {
+    pub fn build(base_url: ApiBaseUrl, current_exe: Option<PathBuf>) -> CoreResult<Self> {
         let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
         let xdg_config = std::env::var("XDG_CONFIG_HOME").ok();
         let xdg_state = std::env::var("XDG_STATE_HOME").ok();
@@ -134,9 +139,11 @@ impl RuntimeContext {
         let config_path = resolve_app_config_path(xdg_config.as_deref(), home.as_deref())?;
         let secrets_path = resolve_secrets_path(xdg_config.as_deref(), home.as_deref())?;
         let credentials_path = resolve_credentials_path(xdg_config.as_deref(), home.as_deref())?;
-        let history_path = resolve_state_dir(xdg_state.as_deref(), home.as_deref())
-            .ok()
-            .map(|d| d.join("history.txt"));
+        let state_dir = resolve_state_dir(xdg_state.as_deref(), home.as_deref()).ok();
+        let history_path = state_dir.as_ref().map(|d| d.join("history.txt"));
+        let plugin_root = std::env::var_os("EXACTORY_PLUGIN_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let env_api_key = std::env::var("EXACTORY_API_KEY").ok();
         Ok(Self {
             base_url,
@@ -144,7 +151,11 @@ impl RuntimeContext {
             config_path,
             secrets_path,
             credentials_path,
+            state_dir,
             history_path,
+            current_exe,
+            plugin_root,
+            effective_update_mode: UpdateMode::Auto,
             env_api_key,
         })
     }
@@ -276,6 +287,10 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
             run_interactive_repl(ReplLaunchOptions {
                 paths: ctx.storage_paths(),
                 history_path: ctx.history_path.clone(),
+                state_dir: ctx.state_dir.clone(),
+                current_exe: ctx.current_exe.clone(),
+                plugin_root: ctx.plugin_root.clone(),
+                effective_update_mode: ctx.effective_update_mode,
                 agent_override: agent,
                 provider_override: kind,
                 model_override: model,
@@ -338,6 +353,27 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         Command::Skills { action } => dispatch_skills(action),
         Command::GateCheck { command, write } => dispatch_gate_check(&ctx.cwd, command, write),
         Command::Doctor { check_auth } => dispatch_doctor(ctx, check_auth).await,
+        Command::Update {
+            check,
+            version,
+            plugin_bin,
+            yes,
+            json,
+            background,
+        } => {
+            dispatch_update(
+                ctx,
+                UpdateCommandArgs {
+                    check_only: check,
+                    version,
+                    plugin_bin,
+                    assume_yes: yes,
+                    as_json: json,
+                    background,
+                },
+            )
+            .await
+        }
         Command::Check { action } => dispatch_check(ctx, action).await,
         Command::Draft { action } => dispatch_draft(ctx, action).await,
         Command::Cohort { action } => dispatch_cohort(ctx, action).await,
@@ -378,6 +414,10 @@ async fn dispatch_default_invocation(ctx: &RuntimeContext) -> CoreResult<i32> {
         run_interactive_repl(ReplLaunchOptions {
             paths: ctx.storage_paths(),
             history_path: ctx.history_path.clone(),
+            state_dir: ctx.state_dir.clone(),
+            current_exe: ctx.current_exe.clone(),
+            plugin_root: ctx.plugin_root.clone(),
+            effective_update_mode: ctx.effective_update_mode,
             agent_override: None,
             provider_override: None,
             model_override: None,
@@ -612,6 +652,18 @@ async fn dispatch_doctor(ctx: &RuntimeContext, check_auth: bool) -> CoreResult<i
             "default_creators_count": config.zenodo.default_creators.len(),
             "has_default_license": config.zenodo.default_license.is_some(),
             "has_default_community": config.zenodo.default_community.is_some(),
+        },
+        "update": {
+            "mode": ctx.effective_update_mode.as_str(),
+            "executable_path": ctx.current_exe.as_ref().map(|p| p.display().to_string()),
+            "shadow_paths": ctx
+                .current_exe
+                .as_deref()
+                .map(|exe| {
+                    let path_env = std::env::var_os("PATH");
+                    scan_shadow_binaries(exe, path_env.as_deref(), ctx.plugin_root.as_deref())
+                })
+                .unwrap_or_default(),
         },
         "tools": {
             "git": has_binary_on_path("git"),
@@ -2576,6 +2628,7 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
         | Command::Skills { .. }
         | Command::GateCheck { .. }
         | Command::Doctor { .. }
+        | Command::Update { .. }
         | Command::Check { .. }
         | Command::Draft { .. }
         | Command::Cohort { .. }

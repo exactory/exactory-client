@@ -119,6 +119,15 @@ pub fn ensure_private_dir(path: &Path) -> CoreResult<()> {
 }
 
 pub fn write_atomic_bytes(path: &Path, bytes: &[u8], is_writable: bool) -> CoreResult<()> {
+    let unix_mode = if is_writable { 0o600 } else { 0o400 };
+    write_atomic_bytes_with_mode(path, bytes, unix_mode)
+}
+
+pub fn write_atomic_executable_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    write_atomic_bytes_with_mode(path, bytes, 0o755)
+}
+
+fn write_atomic_bytes_with_mode(path: &Path, bytes: &[u8], unix_mode: u32) -> CoreResult<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -136,12 +145,9 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8], is_writable: bool) -> CoreR
         tmp_file.write_all(bytes)?;
         tmp_file.sync_all()?;
         #[cfg(unix)]
-        {
-            let mode = if is_writable { 0o600 } else { 0o400 };
-            tmp_file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
+        tmp_file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
         #[cfg(not(unix))]
-        let _ = is_writable;
+        let _ = unix_mode;
         Ok(())
     })();
 
@@ -298,6 +304,20 @@ mod tests {
         let link_sub = dir.path().join("link_sub");
         symlink(&real_sub, &link_sub)?;
         assert!(write_atomic_bytes(&link_sub.join("file.txt"), b"hack", true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writes_atomic_executable_file_with_0755_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let bin_path = dir.path().join("exactory");
+        write_atomic_executable_bytes(&bin_path, b"#!/bin/sh\necho ok\n")?;
+        assert_eq!(read_regular_file(&bin_path)?, b"#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&bin_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
         Ok(())
     }
 }

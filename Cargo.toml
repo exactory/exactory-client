@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.95.0-alpha.5"
+version = "0.95.0-alpha.6"
 edition = "2024"
 license = "MIT"
 homepage = "https://www.exactory.ai"
@@ -32,6 +32,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 clap = { version = "4.6.10", features = ["derive", "env"] }
 console = "0.16.8"
 dialoguer = { version = "0.12.1", default-features = false, features = ["password"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 hex = "0.4.3"
 libm = "0.2.16"
 md-5 = "0.11.0"
@@ -41,9 +42,11 @@ quick-xml = "0.42.0"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query", "charset", "http2", "system-proxy"] }
 rustyline = "19.0.0"
+semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "io-std", "io-util", "time", "signal", "sync", "fs"] }

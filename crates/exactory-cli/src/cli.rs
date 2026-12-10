@@ -316,6 +316,28 @@ pub enum Command {
         #[arg(long)]
         check_auth: bool,
     },
+    /// Check for or install exactory CLI updates from GitHub Releases
+    #[command(disable_version_flag = true)]
+    Update {
+        /// Check whether an eligible update is available without writing the binary
+        #[arg(long)]
+        check: bool,
+        /// Install a specific published SemVer release version (without the exactory--v prefix)
+        #[arg(long)]
+        version: Option<String>,
+        /// Install into <EXACTORY_PLUGIN_ROOT>/bin/exactory-native (defaults to plugin.json version)
+        #[arg(long)]
+        plugin_bin: bool,
+        /// Confirm replacement without prompting when update_mode is ask
+        #[arg(long)]
+        yes: bool,
+        /// Print structured JSON status output non-interactively
+        #[arg(long)]
+        json: bool,
+        /// Internal detached background worker obeying update_mode and cooldown
+        #[arg(long, hide = true)]
+        background: bool,
+    },
 
     // --- Unified local tools ---
     /// Deterministic citation integrity checks (add, lookup, gate)
@@ -1699,6 +1721,8 @@ pub enum ConfigCommand {
         agent: Option<String>,
         #[arg(long)]
         approval: Option<String>,
+        #[arg(long)]
+        update_mode: Option<String>,
         #[arg(long)]
         api_url: Option<String>,
     },
