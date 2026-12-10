@@ -470,6 +470,7 @@ impl<'a> ZenodoSession<'a> {
                 detail: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
                 error_code: None,
                 successor_id: None,
+                retry_after_seconds: None,
             });
         }
         let parsed = if raw.trim().is_empty() {

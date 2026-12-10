@@ -1174,7 +1174,8 @@ fn build_canary_nonce() -> String {
     let seq = CANARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let digest =
         compute_sha256_hex(format!("canary:{}:{nanos}:{seq}", std::process::id()).as_bytes());
-    format!("EXCLUDED_PROJECT_{}", &digest[..16])
+    let prefix: String = digest.chars().take(16).collect();
+    format!("EXCLUDED_PROJECT_{prefix}")
 }
 
 fn is_secret_token_byte(b: u8) -> bool {
@@ -1200,10 +1201,14 @@ pub fn redact_inline_secrets(text: &str) -> String {
         let prev_is_word = i > 0 && is_secret_token_byte(bytes[i - 1]);
         if !prev_is_word
             && rest.len() > 7
-            && rest[..6].eq_ignore_ascii_case("bearer")
+            && rest
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"bearer"))
             && bytes[i + 6].is_ascii_whitespace()
+            && let Some(bearer_prefix) = rest.get(..6)
         {
-            out.push_str(&rest[..6]);
+            out.push_str(bearer_prefix);
             let mut j = i + 6;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 out.push(bytes[j] as char);
@@ -1265,10 +1270,13 @@ pub fn redact_inline_secrets(text: &str) -> String {
                         continue;
                     }
                     if b == b'.' && (tail.starts_with("..") || saw_mask) {
-                        let next_is_part = tail[1..].chars().next().is_some_and(|ch| {
-                            ch.is_ascii() && (is_secret_token_byte(ch as u8) || ch == '.')
-                                || matches!(ch, '\u{2022}' | '\u{2026}')
-                        });
+                        let next_is_part = tail
+                            .get(1..)
+                            .and_then(|after| after.chars().next())
+                            .is_some_and(|ch| {
+                                ch.is_ascii() && (is_secret_token_byte(ch as u8) || ch == '.')
+                                    || matches!(ch, '\u{2022}' | '\u{2026}')
+                            });
                         if next_is_part {
                             saw_mask = true;
                             j += 1;
@@ -2122,6 +2130,31 @@ fn resolve_http_route_base_url(
         .find_map(|suffix| trimmed.strip_suffix(suffix))
         .unwrap_or(trimmed);
     Ok(Some(base.to_string()))
+}
+
+pub fn resolve_requested_provider_for_route(
+    adapter: &str,
+    raw_provider: &str,
+) -> AgentResult<ProviderKind> {
+    let route_kind = resolve_provider_kind_for_route_adapter(adapter)?;
+    let trimmed = raw_provider.trim();
+    if trimmed.eq_ignore_ascii_case("claude")
+        && matches!(
+            route_kind,
+            ProviderKind::ClaudeCli | ProviderKind::Anthropic
+        )
+    {
+        return Ok(route_kind);
+    }
+    let parsed = ProviderKind::parse_label(trimmed)
+        .map_err(|err| AgentError::InvalidResponse(err.to_string()))?;
+    if parsed != route_kind {
+        return Err(AgentError::InvalidResponse(format!(
+            "route_provider_mismatch: route adapter '{adapter}' resolves to provider '{}', which conflicts with --provider '{trimmed}'",
+            route_kind.as_str()
+        )));
+    }
+    Ok(parsed)
 }
 
 pub fn build_provider_for_route(

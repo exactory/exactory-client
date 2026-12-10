@@ -40,14 +40,14 @@ use crate::cli::{
     ZenodoCommand, ZenodoEnvArg, ZenodoSetArgs, ZenodoTokenCommand,
 };
 use crate::dispatch::RuntimeContext;
+use crate::{write_stdout, write_stdout_line};
 
 const MAX_STDIN_SECRET_BYTES: u64 = 16 * 1024;
 
 fn print_json(value: &Value) -> CoreResult<()> {
     let rendered = serde_json::to_string_pretty(value)
         .map_err(|e| CoreError::Json(format!("failed to format JSON output: {e}")))?;
-    println!("{rendered}");
-    Ok(())
+    write_stdout_line(&rendered)
 }
 
 pub fn read_secret_from_stdin(label: &str) -> CoreResult<SecretString> {
@@ -75,7 +75,7 @@ pub fn read_secret_from_stdin(label: &str) -> CoreResult<SecretString> {
 }
 
 pub async fn dispatch_setup(paths: &CliStoragePaths) -> CoreResult<i32> {
-    print!("\n{}", format_logo());
+    write_stdout(&format!("\n{}", format_logo()))?;
     run_setup_wizard(paths).await?;
     Ok(EXIT_CODE_OK)
 }
@@ -180,11 +180,11 @@ pub async fn dispatch_connect(
         let val = serde_json::to_value(&reports).map_err(|e| CoreError::Json(e.to_string()))?;
         print_json(&val)?;
     } else {
-        println!("\n{}", render_probe_table(&reports));
+        write_stdout_line(&format!("\n{}", render_probe_table(&reports)))?;
         if target.is_none() && !all {
-            println!(
-                "Run `exactory connect <target>` (e.g. `exactory connect codex-cli`) or `exactory connect --all` for live checks."
-            );
+            write_stdout_line(
+                "Run `exactory connect <target>` (e.g. `exactory connect codex-cli`) or `exactory connect --all` for live checks.",
+            )?;
         }
     }
     Ok(exit_code)
@@ -321,7 +321,10 @@ pub async fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> 
                         "agents": val,
                     }))?;
                 } else {
-                    println!("\n{}", render_agents_table(&config, &config.default_agent));
+                    write_stdout_line(&format!(
+                        "\n{}",
+                        render_agents_table(&config, &config.default_agent)
+                    ))?;
                 }
             }
             AgentConfigCommand::Show { name } => {
@@ -445,10 +448,10 @@ pub fn dispatch_keys(paths: &CliStoragePaths, action: KeysCommand) -> CoreResult
                     serde_json::to_value(&statuses).map_err(|e| CoreError::Json(e.to_string()))?;
                 print_json(&val)?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "\n{}",
                     render_secrets_table(&statuses, &paths.secrets_path, &paths.credentials_path)
-                );
+                ))?;
             }
         }
         KeysCommand::Set { key, stdin } => {
@@ -501,10 +504,10 @@ pub async fn dispatch_zenodo(paths: &CliStoragePaths, action: ZenodoCommand) -> 
                     }
                 }))?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "\n{}",
                     render_zenodo_summary(&config.zenodo, sbx_src, prod_src)
-                );
+                ))?;
             }
         }
         ZenodoCommand::Setup => {
@@ -719,10 +722,10 @@ fn dispatch_agent_route(paths: &CliStoragePaths, action: AgentRouteCommand) -> C
                     .collect();
                 print_json(&json!({ "agent": clean, "routes": items }))?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "\n{}",
                     render_agent_routes_table(&config, &clean, &paths.secrets_path)
-                );
+                ))?;
             }
         }
         AgentRouteCommand::Set {
@@ -895,7 +898,7 @@ pub async fn dispatch_update(ctx: &RuntimeContext, args: UpdateCommandArgs) -> C
             .map_err(|e| CoreError::Json(format!("failed encoding update report: {e}")))?;
         print_json(&val)?;
     } else {
-        println!("{}", report.message);
+        write_stdout_line(&report.message)?;
         if let Some(shadow) = format_shadow_notice(&report.shadow_paths) {
             eprintln!("{shadow}");
         }

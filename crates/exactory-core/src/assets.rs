@@ -140,7 +140,11 @@ pub fn lookup_research_cli_example(operation: &str) -> CoreResult<Option<Value>>
     if normalized.is_empty() {
         return Ok(None);
     }
-    Ok(load_research_cli_examples_map()?.remove(&normalized))
+    let canonical = match normalized.as_str() {
+        "form-outcome" => "problem-form-outcome",
+        other => other,
+    };
+    Ok(load_research_cli_examples_map()?.remove(canonical))
 }
 
 #[cfg(test)]

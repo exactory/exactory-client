@@ -1526,6 +1526,7 @@ async fn query_track_latest(
             detail: String::new(),
             error_code: None,
             successor_id: None,
+            retry_after_seconds: None,
         };
         return Err(fail_metadata_fetch(
             error,
@@ -1659,6 +1660,7 @@ pub async fn install_release_version(
             detail: String::new(),
             error_code: None,
             successor_id: None,
+            retry_after_seconds: None,
         });
     }
     let sums_text = String::from_utf8(sums_resp.bytes).map_err(|_| {
@@ -1684,6 +1686,7 @@ pub async fn install_release_version(
             detail: String::new(),
             error_code: None,
             successor_id: None,
+            retry_after_seconds: None,
         });
     }
     let streamed_sha = archive_resp.sha256_hex.as_deref().unwrap_or("");

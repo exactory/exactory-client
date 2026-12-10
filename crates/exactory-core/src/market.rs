@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 pub use reqwest::Method;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::Value;
 use tracing::debug;
 use url::Url;
@@ -157,6 +157,11 @@ impl MarketClient {
         let response =
             send_same_origin_request(&self.client, method, &url, headers, body_bytes).await?;
         let status = response.status();
+        let response_headers = if status.is_success() {
+            HeaderMap::new()
+        } else {
+            response.headers().clone()
+        };
         let raw_text = response
             .text()
             .await
@@ -164,6 +169,8 @@ impl MarketClient {
 
         if !status.is_success() {
             let parsed_err = serde_json::from_str::<Value>(&raw_text).ok();
+            let retry_after_seconds =
+                parse_retry_after_seconds(&response_headers, parsed_err.as_ref());
             let error_code = parsed_err
                 .as_ref()
                 .and_then(|v| v.get("error"))
@@ -194,6 +201,7 @@ impl MarketClient {
                 detail,
                 error_code,
                 successor_id,
+                retry_after_seconds,
             });
         }
 
@@ -301,6 +309,22 @@ impl MarketClient {
             Err(other) => Err(other),
         }
     }
+}
+
+fn parse_retry_after_seconds(headers: &HeaderMap, parsed_err: Option<&Value>) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .or_else(|| {
+            parsed_err
+                .and_then(|value| {
+                    value
+                        .get("retryAfterSeconds")
+                        .or_else(|| value.get("retry_after_seconds"))
+                })
+                .and_then(Value::as_u64)
+        })
 }
 
 fn resolve_public_write_gate(method: &Method, api_path: &str) -> Option<&'static str> {

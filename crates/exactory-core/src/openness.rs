@@ -868,10 +868,20 @@ pub fn validate_minimum_bindings(
     statement: &str,
     snapshot: &StoreSnapshot,
 ) -> CoreResult<()> {
+    let _ = validate_minimum_bindings_inner(minimum, statement, snapshot, false)?;
+    Ok(())
+}
+
+fn validate_minimum_bindings_inner(
+    minimum: &Value,
+    statement: &str,
+    snapshot: &StoreSnapshot,
+    allow_unsearched: bool,
+) -> CoreResult<Vec<String>> {
     validate_openness_minimum(minimum)?;
     if minimum.get("statement").and_then(Value::as_str) != Some(statement) {
         return Err(CoreError::Validation(
-            "openness_statement_mismatch: minimum.statement differs from current statement".into(),
+            "openness_statement_mismatch: minimum.statement differs from current core problem_statement.statement (the section before '\\n\\n---\\n\\n' when statement_details is separated)".into(),
         ));
     }
     let mut formulations = BTreeSet::new();
@@ -911,20 +921,20 @@ pub fn validate_minimum_bindings(
                 .is_some_and(|qs| qs.iter().any(|q| q.as_str() == Some(form)));
             if !matches_q && !in_queries {
                 return Err(CoreError::Validation(format!(
-                    "openness_statement_mismatch: bound search '{}' does not address formulation '{form}'",
+                    "openness_statement_mismatch: bound search '{}' does not address formulation '{form}' (an exact string match is required on either literature_search.question or an element of literature_search.queries)",
                     search["id"].as_str().unwrap_or("")
                 )));
             }
             covered.insert(form.to_string());
         }
     }
-    let unsearched: Vec<&String> = formulations.difference(&covered).collect();
-    if !unsearched.is_empty() {
+    let unsearched: Vec<String> = formulations.difference(&covered).cloned().collect();
+    if !unsearched.is_empty() && !allow_unsearched {
         return Err(CoreError::Validation(format!(
             "openness_search_missing: unsearched formulations: {unsearched:?}"
         )));
     }
-    Ok(())
+    Ok(unsearched)
 }
 
 fn push_gap(
@@ -955,7 +965,17 @@ pub fn list_minimum_gaps(
     statement: &str,
     snapshot: &StoreSnapshot,
 ) -> CoreResult<Vec<Value>> {
-    validate_minimum_bindings(minimum, statement, snapshot)?;
+    list_minimum_gaps_inner(minimum, statement, snapshot, false)
+}
+
+fn list_minimum_gaps_inner(
+    minimum: &Value,
+    statement: &str,
+    snapshot: &StoreSnapshot,
+    allow_unsearched: bool,
+) -> CoreResult<Vec<Value>> {
+    let unsearched =
+        validate_minimum_bindings_inner(minimum, statement, snapshot, allow_unsearched)?;
     let searches_by_digest = index_searches_by_digest(snapshot);
     let mut selected: Vec<(String, String, &Value)> = Vec::new();
     if let Some(items) = minimum.get("searches").and_then(Value::as_array) {
@@ -978,6 +998,17 @@ pub fn list_minimum_gaps(
 
     let both = ["supported_open", "already_solved"];
     let mut gaps = Vec::new();
+    for form in &unsearched {
+        push_gap(
+            &mut gaps,
+            "minimum_search",
+            "openness_search_missing",
+            &both,
+            form,
+            None,
+            None,
+        );
+    }
     let mut required: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut duplicates: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
 
@@ -1498,7 +1529,7 @@ pub fn export_openness_packet_with_options(
         "results": min_spec.get("results").cloned().unwrap_or_else(|| json!([])),
     });
 
-    let gaps = list_minimum_gaps(&minimum, &statement, &snap)?;
+    let gaps = list_minimum_gaps_inner(&minimum, &statement, &snap, preview && accept_gaps)?;
     let forecast = forecast_openness_outcomes(&gaps);
     if !accept_gaps
         && forecast["supported_open"] == "blocked"

@@ -1,9 +1,11 @@
+use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use exactory_agent::provider::{
     ProviderKind, build_provider_for_route, build_provider_from_settings,
-    probe_model_providers_auth,
+    probe_model_providers_auth, resolve_requested_provider_for_route,
 };
 use exactory_agent::repl::{ReplLaunchOptions, run_interactive_repl};
 use exactory_agent::review_runner::{probe_review_route_live, run_review_assignment_live};
@@ -44,7 +46,7 @@ use exactory_core::execution::{
     RunExperimentOptions, bind_experiment_run, run_admitted_experiment, run_exploratory_probe,
     serve_colab_loop,
 };
-use exactory_core::fs_atomic::read_regular_file;
+use exactory_core::fs_atomic::{ensure_private_dir, read_regular_file};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::{
     StudyStatePatch, append_decision, check_colab_status, find_study_workspace,
@@ -107,14 +109,18 @@ use crate::cli::{
     AddFormalStatementArgs, CheckCommand, CohortCommand, Command, DeclaredProblemStatus,
     DeriveCommand, DraftCommand, LabCommand, LabStateCommand, MathCommand, MathJournalCommand,
     MathTaskCommand, MathVerifyCommand, OnOff, PostChallengeArgs, PostLeanCheckArgs,
-    PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand, ReviewCommand,
-    SkillsCommand, SubmitArgs, VerifyProblemArgs,
+    PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand,
+    ResearchJsonMutationArgs, ReviewCommand, SkillsCommand, SubmitArgs, VerifyProblemArgs,
 };
 
 use crate::suite::{
     UpdateCommandArgs, dispatch_config, dispatch_connect, dispatch_keys, dispatch_login,
     dispatch_setup, dispatch_signup, dispatch_update, dispatch_zenodo,
 };
+use crate::{write_stdout, write_stdout_line};
+
+const CHECK_PLACEHOLDER_REQUEST_ID: &str = "__check__";
+const MAX_DRY_RUN_DIR_ATTEMPTS_COUNT: u32 = 64;
 
 pub struct RuntimeContext {
     pub base_url: ApiBaseUrl,
@@ -180,8 +186,7 @@ impl RuntimeContext {
 fn print_json(value: &Value) -> CoreResult<()> {
     let rendered = serde_json::to_string_pretty(value)
         .map_err(|e| CoreError::Json(format!("failed to format JSON output: {e}")))?;
-    println!("{rendered}");
-    Ok(())
+    write_stdout_line(&rendered)
 }
 
 fn read_text_arg(
@@ -352,7 +357,10 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
         Command::Zenodo { action } => dispatch_zenodo(&ctx.storage_paths(), action).await,
         Command::Skills { action } => dispatch_skills(action),
         Command::GateCheck { command, write } => dispatch_gate_check(&ctx.cwd, command, write),
-        Command::Doctor { check_auth } => dispatch_doctor(ctx, check_auth).await,
+        Command::Doctor {
+            check_auth,
+            workspace,
+        } => dispatch_doctor(ctx, check_auth, workspace).await,
         Command::Update {
             check,
             version,
@@ -503,7 +511,7 @@ async fn run_single_prompt(ctx: &RuntimeContext, req: SinglePromptRequest<'_>) -
         .run_user_turn(req.prompt)
         .await
         .map_err(|e| CoreError::Validation(e.to_string()))?;
-    println!("{}", summary.reply_text);
+    write_stdout_line(&summary.reply_text)?;
     Ok(EXIT_CODE_OK)
 }
 
@@ -525,12 +533,12 @@ fn dispatch_skills(action: SkillsCommand) -> CoreResult<i32> {
                 print_json(&Value::Array(items))?;
             } else {
                 for s in skills {
-                    println!(
+                    write_stdout_line(&format!(
                         "{:<25} {:>7} B  {}",
                         s.name,
                         s.content.len(),
                         extract_skill_description(s)
-                    );
+                    ))?;
                 }
             }
             Ok(EXIT_CODE_OK)
@@ -538,14 +546,14 @@ fn dispatch_skills(action: SkillsCommand) -> CoreResult<i32> {
         SkillsCommand::Show { name } => {
             let skill = find_embedded_skill(&name)
                 .ok_or_else(|| CoreError::Usage(format!("unknown embedded skill '{name}'")))?;
-            print!("{}", skill.content);
+            write_stdout(skill.content)?;
             Ok(EXIT_CODE_OK)
         }
         SkillsCommand::Constitution { sha256_only } => {
             if sha256_only {
-                println!("{}", compute_constitution_sha256());
+                write_stdout_line(&compute_constitution_sha256())?;
             } else {
-                print!("{}", get_constitution_text());
+                write_stdout(get_constitution_text())?;
             }
             Ok(EXIT_CODE_OK)
         }
@@ -575,7 +583,12 @@ fn dispatch_gate_check(
     }
 }
 
-async fn dispatch_doctor(ctx: &RuntimeContext, check_auth: bool) -> CoreResult<i32> {
+async fn dispatch_doctor(
+    ctx: &RuntimeContext,
+    check_auth: bool,
+    workspace: Option<PathBuf>,
+) -> CoreResult<i32> {
+    let ws_dir = workspace.unwrap_or_else(|| ctx.cwd.clone());
     let config = load_app_config(&ctx.config_path).unwrap_or_default();
     let active_defaults = resolve_agent_settings(&config, None, None, None, None, None);
     let zs = load_secret_env_first("ZENODO_SANDBOX_TOKEN", &ctx.secrets_path);
@@ -603,7 +616,7 @@ async fn dispatch_doctor(ctx: &RuntimeContext, check_auth: bool) -> CoreResult<i
         std::env::var(k).ok()
     })
     .unwrap_or_default();
-    let legacy_sqlite = is_legacy_sqlite_workspace(&ctx.cwd);
+    let legacy_sqlite = is_legacy_sqlite_workspace(&ws_dir);
     let mut model_providers = json!({
         "openai_api_key_set": has_openai,
         "anthropic_api_key_set": has_anthropic,
@@ -671,10 +684,10 @@ async fn dispatch_doctor(ctx: &RuntimeContext, check_auth: bool) -> CoreResult<i
             "latexmk": has_binary_on_path("latexmk"),
         },
         "workspace": {
-            "cwd": ctx.cwd.display().to_string(),
-            "has_study_json": ctx.cwd.join(".exactory/study.json").is_file(),
-            "has_draft_json": ctx.cwd.join(".exactory/draft.json").is_file(),
-            "has_store_v2": ctx.cwd.join(".exactory/store-v2.json").is_file(),
+            "cwd": ws_dir.display().to_string(),
+            "has_study_json": ws_dir.join(".exactory/study.json").is_file(),
+            "has_draft_json": ws_dir.join(".exactory/draft.json").is_file(),
+            "has_store_v2": ws_dir.join(".exactory/store-v2.json").is_file(),
             "is_legacy_v1_sqlite": legacy_sqlite,
         }
     });
@@ -718,30 +731,53 @@ async fn dispatch_check(ctx: &RuntimeContext, action: CheckCommand) -> CoreResul
                 endpoints,
             })
             .await?;
-            println!("{}\n", outcome.bibtex);
-            println!("Appended '{}' to {}.", outcome.key, bib.display());
+            write_stdout_line(&format!("{}\n", outcome.bibtex))?;
+            write_stdout_line(&format!("Appended '{}' to {}.", outcome.key, bib.display()))?;
             if let Some(note) = outcome.notice {
-                println!("{note}");
+                write_stdout_line(&note)?;
             }
             for s in &outcome.searches {
                 if !s.complete {
-                    println!("Search coverage: {}", json!(s));
+                    write_stdout_line(&format!("Search coverage: {}", json!(s)))?;
                 }
             }
             Ok(EXIT_CODE_OK)
         }
         CheckCommand::Lookup {
             bib,
-            refs_json,
+            mut refs_json,
+            problem_export,
             main,
+            workspace,
             out,
+            cache_path,
             search_pages,
         } => {
+            if let Some(export_dir) = problem_export {
+                if !export_dir.is_dir() {
+                    return Err(CoreError::Usage(format!(
+                        "problem export directory not found: {}",
+                        export_dir.display()
+                    )));
+                }
+                if refs_json.is_none() {
+                    refs_json = Some(export_dir.join("citation-refs.json"));
+                }
+            }
+            let effective_out = out.unwrap_or_else(|| match workspace {
+                Some(ref ws) => ws.join(".exactory/citation-check.json"),
+                None => PathBuf::from(".exactory/citation-check.json"),
+            });
+            let effective_cache = cache_path.or_else(|| {
+                workspace
+                    .as_ref()
+                    .map(|ws| ws.join(".exactory/citation-cache.json"))
+            });
             let source = match (bib, refs_json) {
                 (_, Some(rp)) => {
                     if main.is_some() {
                         return Err(CoreError::Usage(
-                            "--main cannot be combined with --refs-json".into(),
+                            "--main cannot be combined with --refs-json or --problem-export".into(),
                         ));
                     }
                     LookupSource::RefsJson { path: rp }
@@ -757,12 +793,13 @@ async fn dispatch_check(ctx: &RuntimeContext, action: CheckCommand) -> CoreResul
             };
             let report = lookup_citations(&LookupOptions {
                 source,
-                out_path: out.clone(),
+                out_path: effective_out.clone(),
+                cache_path: effective_cache,
                 search_pages,
                 endpoints,
             })
             .await?;
-            println!("{}", format_lookup_report(&report, &out));
+            write_stdout_line(&format_lookup_report(&report, &effective_out))?;
             Ok(if report.ok {
                 EXIT_CODE_OK
             } else {
@@ -779,7 +816,7 @@ async fn dispatch_check(ctx: &RuntimeContext, action: CheckCommand) -> CoreResul
                 }
             };
             let summary = verify_citation_gate(&root)?;
-            println!("{}", format_gate_pass(&summary));
+            write_stdout_line(&format_gate_pass(&summary))?;
             Ok(EXIT_CODE_OK)
         }
     }
@@ -801,7 +838,10 @@ async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResul
             }
             init_draft_workspace(&dir, &title, &category, &corpus)?;
             let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
-            println!("Created the draft workspace in {}.", resolved.display());
+            write_stdout_line(&format!(
+                "Created the draft workspace in {}.",
+                resolved.display()
+            ))?;
             Ok(EXIT_CODE_OK)
         }
         DraftCommand::Deposit(args) => {
@@ -865,7 +905,7 @@ async fn dispatch_draft(ctx: &RuntimeContext, action: DraftCommand) -> CoreResul
             )
             .await?;
             for line in outcome.lines {
-                println!("{line}");
+                write_stdout_line(&line)?;
             }
             print_json(&outcome.json)?;
             Ok(EXIT_CODE_OK)
@@ -932,6 +972,160 @@ fn resolve_expected_revision(
     }
     let store = ResearchStore::open(workspace, create)?;
     Ok(store.load_snapshot()?.revision)
+}
+
+struct DryRunTempDir {
+    path: PathBuf,
+}
+
+impl DryRunTempDir {
+    fn create(anchor: &Path) -> CoreResult<Self> {
+        let raw_base = std::env::temp_dir();
+        let base = fs::canonicalize(&raw_base).unwrap_or(raw_base);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for attempt in 0..MAX_DRY_RUN_DIR_ATTEMPTS_COUNT {
+            let candidate = base.join(format!("exactory-check-{pid}-{nanos}-{attempt}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    ensure_private_dir(&candidate)?;
+                    return Ok(Self { path: candidate });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(CoreError::format_io(anchor, err)),
+            }
+        }
+        Err(CoreError::format_io(
+            anchor,
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not create unique dry-run workspace directory",
+            ),
+        ))
+    }
+}
+
+impl Drop for DryRunTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn mirror_readonly_tree(src: &Path, dst: &Path) -> CoreResult<()> {
+    fs::create_dir_all(dst).map_err(|e| CoreError::format_io(dst, e))?;
+    let entries = fs::read_dir(src).map_err(|e| CoreError::format_io(src, e))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| CoreError::format_io(src, e))?;
+        let src_path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| CoreError::format_io(&src_path, e))?;
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            mirror_readonly_tree(&src_path, &dst_path)?;
+        } else if file_type.is_file() && fs::hard_link(&src_path, &dst_path).is_err() {
+            fs::copy(&src_path, &dst_path).map_err(|e| CoreError::format_io(&dst_path, e))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_with_dry_run_workspace(
+    workspace: &Path,
+    operation: &str,
+    action_fn: impl FnOnce(&Path) -> CoreResult<Value>,
+) -> CoreResult<Value> {
+    let tmp = DryRunTempDir::create(workspace)?;
+    let src_store = workspace.join(".exactory/store-v2.json");
+    if src_store.is_file() {
+        let dst_meta = tmp.path.join(".exactory");
+        ensure_private_dir(&dst_meta)?;
+        let dst_store = dst_meta.join("store-v2.json");
+        fs::copy(&src_store, &dst_store).map_err(|e| CoreError::format_io(&dst_store, e))?;
+    }
+    for rel_dir in [
+        ".exactory/artifacts",
+        "research/sources/objects",
+        "research/sources/sealed",
+    ] {
+        let src_dir = workspace.join(rel_dir);
+        if src_dir.is_dir() {
+            mirror_readonly_tree(&src_dir, &tmp.path.join(rel_dir))?;
+        }
+    }
+    let preview = action_fn(&tmp.path)?;
+    Ok(json!({
+        "valid": true,
+        "check_only": true,
+        "operation": operation,
+        "preview": preview,
+    }))
+}
+
+fn resolve_mutation_request_id(request_id: Option<&str>, is_check: bool) -> CoreResult<&str> {
+    if let Some(id) = request_id {
+        Ok(id)
+    } else if is_check {
+        Ok(CHECK_PLACEHOLDER_REQUEST_ID)
+    } else {
+        Err(CoreError::Usage("--request-id is required".into()))
+    }
+}
+
+fn read_optional_payload_object(
+    file: Option<&Path>,
+    label: &str,
+) -> CoreResult<serde_json::Map<String, Value>> {
+    let Some(path) = file else {
+        return Ok(serde_json::Map::new());
+    };
+    let payload = read_json_payload_file(path)?;
+    payload
+        .as_object()
+        .cloned()
+        .ok_or_else(|| CoreError::Validation(format!("{label} must be a JSON object")))
+}
+
+fn resolve_flag_or_file_str(
+    cli_value: Option<String>,
+    file_obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> CoreResult<Option<String>> {
+    if cli_value.is_some() {
+        return Ok(cli_value);
+    }
+    match file_obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "field '{field}' must be a string"
+        ))),
+    }
+}
+
+fn execute_json_mutation(
+    workspace: &Path,
+    operation: &str,
+    args: ResearchJsonMutationArgs,
+    mutate_fn: impl FnOnce(&Path, Value, u64, &str) -> CoreResult<Value>,
+) -> CoreResult<i32> {
+    let rev = resolve_expected_revision(workspace, args.expected_revision, false)?;
+    let payload = read_json_payload_file(&args.file)?;
+    let req_id = resolve_mutation_request_id(args.request_id.as_deref(), args.check)?;
+    let out = if args.check {
+        run_with_dry_run_workspace(workspace, operation, |dry_ws| {
+            mutate_fn(dry_ws, payload, rev, req_id)
+        })?
+    } else {
+        mutate_fn(workspace, payload, rev, req_id)?
+    };
+    print_json(&out)?;
+    Ok(EXIT_CODE_OK)
 }
 
 fn resolve_arxiv_base_and_pace() -> (String, u64) {
@@ -1112,15 +1306,15 @@ async fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i3
             }
             let state = init_study_workspace(&dir, &slug, preparation_policy.as_deref())?;
             let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
-            println!(
+            write_stdout_line(&format!(
                 "Initialized study '{}' in {}.",
                 state.slug,
                 resolved.display()
-            );
-            println!(
+            ))?;
+            write_stdout_line(&format!(
                 "Constitution SHA-256: {} (policy: {})",
                 state.runtime.constitution_sha256, state.preparation_policy
-            );
+            ))?;
             Ok(EXIT_CODE_OK)
         }
         LabCommand::Keys => {
@@ -1413,6 +1607,7 @@ async fn dispatch_research(
         }
         ResearchCommand::ImportFulltext(args) => {
             let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+            let req_id = resolve_mutation_request_id(args.request_id.as_deref(), args.check)?;
             let origin = FulltextOrigin {
                 saved_by: args.saved_by,
                 obtained_from: args.obtained_from,
@@ -1424,7 +1619,7 @@ async fn dispatch_research(
                 &args.identifier,
                 &args.file,
                 &origin,
-                &args.request_id,
+                req_id,
                 rev,
                 FulltextImportOptions {
                     check_only: args.check,
@@ -1436,51 +1631,25 @@ async fn dispatch_research(
             Ok(EXIT_CODE_OK)
         }
         ResearchCommand::Search(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_literature_search(
-                &ws,
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research search", args, record_literature_search)
         }
         ResearchCommand::Read(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_reading(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research read", args, record_reading)
         }
         ResearchCommand::ReadBatch(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_reading_batch(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research read-batch", args, record_reading_batch)
         }
         ResearchCommand::RequireFulltext(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&require_fulltext(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research require-fulltext", args, require_fulltext)
         }
         ResearchCommand::Availability(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_availability(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research availability", args, record_availability)
         }
         ResearchCommand::DeferSource(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&defer_source(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research defer-source", args, defer_source)
         }
         ResearchCommand::ResumeSource(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&resume_source(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research resume-source", args, resume_source)
         }
         ResearchCommand::Artifact {
             id,
@@ -1501,90 +1670,41 @@ async fn dispatch_research(
             Ok(EXIT_CODE_OK)
         }
         ResearchCommand::Cycle(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&put_named_record(
-                &ws,
-                "cycle.record",
-                "cycle",
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research cycle", args, |w, p, r, id| {
+                put_named_record(w, "cycle.record", "cycle", p, r, id)
+            })
         }
         ResearchCommand::CyclePlan(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&put_named_record(
-                &ws,
-                "cycle_plan.record",
-                "cycle_plan",
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research cycle-plan", args, |w, p, r, id| {
+                put_named_record(w, "cycle_plan.record", "cycle_plan", p, r, id)
+            })
         }
         ResearchCommand::Admit(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&put_named_record(
-                &ws,
-                "execution.admit",
-                "execution_admission",
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research admit", args, |w, p, r, id| {
+                put_named_record(w, "execution.admit", "execution_admission", p, r, id)
+            })
         }
         ResearchCommand::BindRun(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            let binding: RunBindingInput = serde_json::from_value(payload)
-                .map_err(|e| CoreError::Validation(format!("invalid run binding JSON: {e}")))?;
-            print_json(&bind_experiment_run(&ws, &binding, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research bind-run", args, |w, p, r, id| {
+                let binding: RunBindingInput = serde_json::from_value(p)
+                    .map_err(|e| CoreError::Validation(format!("invalid run binding JSON: {e}")))?;
+                bind_experiment_run(w, &binding, r, id)
+            })
         }
         ResearchCommand::Checkpoint(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&put_named_record(
-                &ws,
-                "checkpoint.record",
-                "checkpoint",
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research checkpoint", args, |w, p, r, id| {
+                put_named_record(w, "checkpoint.record", "checkpoint", p, r, id)
+            })
         }
         ResearchCommand::Bundle(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&put_named_record(
-                &ws,
-                "publication.bundle",
-                "publication_bundle",
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research bundle", args, |w, p, r, id| {
+                put_named_record(w, "publication.bundle", "publication_bundle", p, r, id)
+            })
         }
         ResearchCommand::SelectBundle(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&put_named_record(
-                &ws,
-                "publication.select",
-                "bundle_selection",
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "research select-bundle", args, |w, p, r, id| {
+                put_named_record(w, "publication.select", "bundle_selection", p, r, id)
+            })
         }
         ResearchCommand::CheckClaims { file } => {
             let payload = read_json_payload_file(&file)?;
@@ -1625,9 +1745,12 @@ fn resolve_live_review_route_provider(
     let route_model = route.get("model").and_then(Value::as_str);
     let route_endpoint = route.get("endpoint").and_then(Value::as_str);
     let kind = requested_provider
-        .map(ProviderKind::parse_label)
+        .map(|raw| resolve_requested_provider_for_route(adapter, raw))
         .transpose()
-        .map_err(|e| CoreError::Usage(e.to_string()))?;
+        .map_err(|err| match err {
+            exactory_agent::AgentError::InvalidResponse(msg) => CoreError::Validation(msg),
+            other => CoreError::Usage(other.to_string()),
+        })?;
     build_provider_for_route(adapter, route_model, route_endpoint, kind, requested_model).map_err(
         |err| match err {
             exactory_agent::AgentError::InvalidResponse(msg) => CoreError::Validation(msg),
@@ -1644,54 +1767,84 @@ async fn dispatch_review(
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
     match action {
         ReviewCommand::Budget {
+            file,
             max_calls,
             unlimited,
             reason,
             request_id,
             expected_revision,
+            check,
         } => {
-            if max_calls.is_none() && !unlimited && reason.is_none() {
+            if file.is_none() && max_calls.is_none() && !unlimited && reason.is_none() {
                 let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
                 print_json(&compute_budget_usage(&snap))?;
                 return Ok(EXIT_CODE_OK);
             }
-            let effective_reason = reason.ok_or_else(|| {
-                CoreError::Usage("--reason is required when updating review budget".into())
-            })?;
-            let req_id = request_id.ok_or_else(|| {
-                CoreError::Usage("--request-id is required when updating review budget".into())
-            })?;
+            let file_obj = read_optional_payload_object(file.as_deref(), "review budget payload")?;
+            let file_max_calls = match file_obj.get("max_calls") {
+                None | Some(Value::Null) => None,
+                Some(val) => Some(val.as_u64().ok_or_else(|| {
+                    CoreError::Validation(
+                        "field 'max_calls' must be a non-negative integer or null".into(),
+                    )
+                })?),
+            };
+            let file_unlimited = match file_obj.get("unlimited") {
+                None | Some(Value::Null) => false,
+                Some(val) => val.as_bool().ok_or_else(|| {
+                    CoreError::Validation("field 'unlimited' must be a boolean".into())
+                })?,
+            };
+            let effective_reason = resolve_flag_or_file_str(reason, &file_obj, "reason")?
+                .ok_or_else(|| {
+                    CoreError::Usage("--reason is required when updating review budget".into())
+                })?;
+            let req_id =
+                resolve_mutation_request_id(request_id.as_deref(), check).map_err(|_| {
+                    CoreError::Usage("--request-id is required when updating review budget".into())
+                })?;
             let rev = resolve_expected_revision(&ws, expected_revision, false)?;
-            let limit = if unlimited { None } else { max_calls };
-            print_json(&set_review_budget(
-                &ws,
-                limit,
-                &effective_reason,
-                rev,
-                &req_id,
-            )?)?;
+            let limit = if unlimited {
+                None
+            } else if max_calls.is_some() {
+                max_calls
+            } else if file_unlimited {
+                None
+            } else {
+                file_max_calls
+            };
+            let out = if check {
+                run_with_dry_run_workspace(&ws, "review budget", |dry_ws| {
+                    set_review_budget(dry_ws, limit, &effective_reason, rev, req_id)
+                })?
+            } else {
+                set_review_budget(&ws, limit, &effective_reason, rev, req_id)?
+            };
+            print_json(&out)?;
             Ok(EXIT_CODE_OK)
         }
         ReviewCommand::Route(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&register_review_route(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review route", args, register_review_route)
         }
         ReviewCommand::Probe(args) => {
             let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
             let out = if args.execute {
-                let route_id = args.route_id.ok_or_else(|| {
-                    CoreError::Usage("--route-id is required with --execute".into())
-                })?;
-                let probe_id = args
-                    .id
+                let file_obj =
+                    read_optional_payload_object(args.file.as_deref(), "review probe payload")?;
+                let route_id = resolve_flag_or_file_str(args.route_id, &file_obj, "route_id")?
+                    .ok_or_else(|| {
+                        CoreError::Usage("--route-id is required with --execute".into())
+                    })?;
+                let probe_id = resolve_flag_or_file_str(args.id, &file_obj, "id")?
                     .ok_or_else(|| CoreError::Usage("--id is required with --execute".into()))?;
+                let requested_provider =
+                    resolve_flag_or_file_str(args.provider, &file_obj, "provider")?;
+                let requested_model = resolve_flag_or_file_str(args.model, &file_obj, "model")?;
                 let provider = resolve_live_review_route_provider(
                     &ws,
                     &route_id,
-                    args.provider.as_deref(),
-                    args.model.as_deref(),
+                    requested_provider.as_deref(),
+                    requested_model.as_deref(),
                 )?;
                 probe_review_route_live(
                     &ws,
@@ -1740,25 +1893,23 @@ async fn dispatch_review(
             Ok(EXIT_CODE_OK)
         }
         ReviewCommand::Assignment(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&create_review_assignment(
-                &ws,
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review assignment", args, create_review_assignment)
         }
         ReviewCommand::Run(args) => {
             let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
             let out = if args.execute {
-                let asg_id = args.assignment_id.ok_or_else(|| {
-                    CoreError::Usage("--assignment-id is required with --execute".into())
-                })?;
-                let inv_id = args
-                    .id
+                let file_obj =
+                    read_optional_payload_object(args.file.as_deref(), "review run payload")?;
+                let asg_id =
+                    resolve_flag_or_file_str(args.assignment_id, &file_obj, "assignment_id")?
+                        .ok_or_else(|| {
+                            CoreError::Usage("--assignment-id is required with --execute".into())
+                        })?;
+                let inv_id = resolve_flag_or_file_str(args.id, &file_obj, "id")?
                     .ok_or_else(|| CoreError::Usage("--id is required with --execute".into()))?;
+                let requested_provider =
+                    resolve_flag_or_file_str(args.provider, &file_obj, "provider")?;
+                let requested_model = resolve_flag_or_file_str(args.model, &file_obj, "model")?;
                 let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
                 let asg = snap
                     .get_record("review_assignment", &asg_id)
@@ -1777,8 +1928,8 @@ async fn dispatch_review(
                 let provider = resolve_live_review_route_provider(
                     &ws,
                     route_id,
-                    args.provider.as_deref(),
-                    args.model.as_deref(),
+                    requested_provider.as_deref(),
+                    requested_model.as_deref(),
                 )?;
                 run_review_assignment_live(
                     &ws,
@@ -1801,60 +1952,25 @@ async fn dispatch_review(
             Ok(EXIT_CODE_OK)
         }
         ReviewCommand::Attempt(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_imported_review_attempt(
-                &ws,
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review attempt", args, record_imported_review_attempt)
         }
         ReviewCommand::Refusal(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_output_refusal(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review refusal", args, record_output_refusal)
         }
-        ReviewCommand::OutputCorrection(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_output_correction(
-                &ws,
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
-        }
+        ReviewCommand::OutputCorrection(args) => execute_json_mutation(
+            &ws,
+            "review output-correction",
+            args,
+            record_output_correction,
+        ),
         ReviewCommand::Context(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_review_context_event(
-                &ws,
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review context", args, record_review_context_event)
         }
         ReviewCommand::ValueReview(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_value_review(&ws, payload, rev, &args.request_id)?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review value-review", args, record_value_review)
         }
         ReviewCommand::Adjudication(args) => {
-            let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-            let payload = read_json_payload_file(&args.file)?;
-            print_json(&record_review_adjudication(
-                &ws,
-                payload,
-                rev,
-                &args.request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
+            execute_json_mutation(&ws, "review adjudication", args, record_review_adjudication)
         }
         ReviewCommand::State { assignment_id } => {
             let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
@@ -1866,22 +1982,17 @@ async fn dispatch_review(
             request_id,
             expected_revision,
             check,
-        } => {
-            if check {
-                return Err(CoreError::Validation(
-                    "check_unsupported: --check is not supported on review stop".into(),
-                ));
-            }
-            let rev = resolve_expected_revision(&ws, expected_revision, false)?;
-            let payload = read_json_payload_file(&file)?;
-            print_json(&request_or_release_review_stop(
-                &ws,
-                payload,
-                rev,
-                &request_id,
-            )?)?;
-            Ok(EXIT_CODE_OK)
-        }
+        } => execute_json_mutation(
+            &ws,
+            "review stop",
+            ResearchJsonMutationArgs {
+                file,
+                request_id,
+                expected_revision,
+                check,
+            },
+            request_or_release_review_stop,
+        ),
         ReviewCommand::Series {
             assignment_id,
             check,
@@ -1918,26 +2029,41 @@ fn dispatch_problem(
     }
 
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
-    let run_mut = |args: crate::cli::ResearchJsonMutationArgs,
-                   func: fn(&Path, Value, u64, &str) -> CoreResult<Value>|
-     -> CoreResult<i32> {
-        let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
-        let payload = read_json_payload_file(&args.file)?;
-        print_json(&func(&ws, payload, rev, &args.request_id)?)?;
-        Ok(EXIT_CODE_OK)
-    };
-
     match action {
         ProblemCommand::Init { .. } => Ok(EXIT_CODE_OK),
-        ProblemCommand::Area(args) => run_mut(args, add_problem_area),
-        ProblemCommand::Forming(args) => run_mut(args, record_forming_call),
-        ProblemCommand::FormOutcome(args) => run_mut(args, record_form_outcome),
-        ProblemCommand::Candidate(args) => run_mut(args, record_problem_candidate),
-        ProblemCommand::CandidateTransfer(args) => run_mut(args, record_problem_candidate_transfer),
-        ProblemCommand::Slate(args) => run_mut(args, record_problem_slate),
-        ProblemCommand::ObjectionsCarry(args) => run_mut(args, carry_problem_objections),
-        ProblemCommand::Statement(args) => run_mut(args, record_problem_statement),
-        ProblemCommand::Attempt(args) => run_mut(args, record_problem_attempt),
+        ProblemCommand::Area(args) => {
+            execute_json_mutation(&ws, "problem area", args, add_problem_area)
+        }
+        ProblemCommand::Forming(args) => {
+            execute_json_mutation(&ws, "problem forming", args, record_forming_call)
+        }
+        ProblemCommand::FormOutcome(args) => {
+            execute_json_mutation(&ws, "problem form-outcome", args, record_form_outcome)
+        }
+        ProblemCommand::Candidate(args) => {
+            execute_json_mutation(&ws, "problem candidate", args, record_problem_candidate)
+        }
+        ProblemCommand::CandidateTransfer(args) => execute_json_mutation(
+            &ws,
+            "problem candidate-transfer",
+            args,
+            record_problem_candidate_transfer,
+        ),
+        ProblemCommand::Slate(args) => {
+            execute_json_mutation(&ws, "problem slate", args, record_problem_slate)
+        }
+        ProblemCommand::ObjectionsCarry(args) => execute_json_mutation(
+            &ws,
+            "problem objections-carry",
+            args,
+            carry_problem_objections,
+        ),
+        ProblemCommand::Statement(args) => {
+            execute_json_mutation(&ws, "problem statement", args, record_problem_statement)
+        }
+        ProblemCommand::Attempt(args) => {
+            execute_json_mutation(&ws, "problem attempt", args, record_problem_attempt)
+        }
         ProblemCommand::Openness {
             assignment_id,
             request_id,
@@ -1968,30 +2094,47 @@ fn dispatch_problem(
             )?)?;
             Ok(EXIT_CODE_OK)
         }
-        ProblemCommand::Value { mutation, check } => {
-            if check {
-                let payload = read_json_payload_file(&mutation.file)?;
+        ProblemCommand::Value(args) => {
+            if args.check {
+                let payload = read_json_payload_file(&args.file)?;
                 print_json(&preview_problem_value(&ws, &payload)?)?;
                 Ok(EXIT_CODE_OK)
             } else {
-                run_mut(mutation, record_problem_value)
+                execute_json_mutation(&ws, "problem value", args, record_problem_value)
             }
         }
-        ProblemCommand::Assessment(args) => run_mut(args, record_problem_assessment),
-        ProblemCommand::Decision(args) => run_mut(args, record_problem_decision),
-        ProblemCommand::Posted(args) => run_mut(args, record_problem_posted),
-        ProblemCommand::PostExternal { mutation, check } => {
-            if check {
-                let payload = read_json_payload_file(&mutation.file)?;
+        ProblemCommand::Assessment(args) => {
+            execute_json_mutation(&ws, "problem assessment", args, record_problem_assessment)
+        }
+        ProblemCommand::Decision(args) => {
+            execute_json_mutation(&ws, "problem decision", args, record_problem_decision)
+        }
+        ProblemCommand::Posted(args) => {
+            execute_json_mutation(&ws, "problem posted", args, record_problem_posted)
+        }
+        ProblemCommand::PostExternal(args) => {
+            if args.check {
+                let payload = read_json_payload_file(&args.file)?;
                 print_json(&preview_problem_post_external(&ws, &payload)?)?;
                 Ok(EXIT_CODE_OK)
             } else {
-                run_mut(mutation, record_problem_post_external)
+                execute_json_mutation(
+                    &ws,
+                    "problem post-external",
+                    args,
+                    record_problem_post_external,
+                )
             }
         }
-        ProblemCommand::PostFact(args) => run_mut(args, record_problem_post_fact),
-        ProblemCommand::Report(args) => run_mut(args, record_problem_report),
-        ProblemCommand::SearchStep(args) => run_mut(args, record_problem_search_step),
+        ProblemCommand::PostFact(args) => {
+            execute_json_mutation(&ws, "problem post-fact", args, record_problem_post_fact)
+        }
+        ProblemCommand::Report(args) => {
+            execute_json_mutation(&ws, "problem report", args, record_problem_report)
+        }
+        ProblemCommand::SearchStep(args) => {
+            execute_json_mutation(&ws, "problem search-step", args, record_problem_search_step)
+        }
         ProblemCommand::Readiness => {
             let report = assess_problem_post_readiness(&ws)?;
             print_json(&report)?;
@@ -2179,7 +2322,7 @@ async fn dispatch_math(
                 },
             )?;
             if compact {
-                println!("{}", encode_canonical_json(&out)?);
+                write_stdout_line(&encode_canonical_json(&out)?)?;
             } else {
                 print_json(&out)?;
             }

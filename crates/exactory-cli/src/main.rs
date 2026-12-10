@@ -4,7 +4,7 @@ mod cli;
 mod dispatch;
 mod suite;
 
-use std::io::{IsTerminal, Read};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,18 @@ use crate::cli::{Cli, Command, ConfigCommand, MathCommand, PluginCommand};
 use crate::dispatch::{RuntimeContext, dispatch_command};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn write_stdout(text: &str) -> CoreResult<()> {
+    std::io::stdout()
+        .lock()
+        .write_all(text.as_bytes())
+        .map_err(|e| CoreError::format_io(Path::new("stdout"), e))
+}
+
+pub(crate) fn write_stdout_line(text: &str) -> CoreResult<()> {
+    writeln!(std::io::stdout().lock(), "{text}")
+        .map_err(|e| CoreError::format_io(Path::new("stdout"), e))
+}
 
 const RELOCATED_PROBLEM_SUBCOMMANDS: &[&str] = &[
     "area",
@@ -261,16 +273,19 @@ pub(crate) fn run_sync_plugin_command(action: PluginCommand) -> CoreResult<i32> 
                 eprintln!("{err_text}");
             }
             if let Some(out_text) = response.stdout {
-                println!("{out_text}");
+                write_stdout_line(&out_text)?;
             }
             Ok(response.exit_code)
         }
         PluginCommand::Generate { root, check } => {
             let files = generate_plugin_files(&root, check)?;
             if check {
-                println!("ok: {} generated plugin files are up to date", files.len());
+                write_stdout_line(&format!(
+                    "ok: {} generated plugin files are up to date",
+                    files.len()
+                ))?;
             } else {
-                println!("generated {} plugin files", files.len());
+                write_stdout_line(&format!("generated {} plugin files", files.len()))?;
             }
             Ok(EXIT_CODE_OK)
         }
@@ -299,7 +314,7 @@ pub(crate) fn run_math_skill_dir() -> CoreResult<i32> {
                 .into(),
         ));
     };
-    println!("{}", skill_dir.display());
+    write_stdout_line(&skill_dir.display().to_string())?;
     Ok(EXIT_CODE_OK)
 }
 
@@ -308,6 +323,12 @@ fn format_exit(result: Result<i32>) -> ExitCode {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
             if let Some(core_err) = err.downcast_ref::<CoreError>() {
+                if matches!(
+                    core_err,
+                    CoreError::Io { source, .. } if source.kind() == ErrorKind::BrokenPipe
+                ) {
+                    return ExitCode::from(EXIT_CODE_OK as u8);
+                }
                 report_core_error(core_err);
                 return ExitCode::from(core_err.resolve_exit_code().clamp(0, 255) as u8);
             }
@@ -655,6 +676,7 @@ fn report_core_error(err: &CoreError) {
             detail,
             error_code,
             successor_id,
+            ..
         } => {
             eprintln!("HTTP {status}: {message}");
             if error_code.as_deref() == Some("verification_superseded")
