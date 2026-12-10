@@ -7,8 +7,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc};
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use regex::Regex;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -25,20 +23,18 @@ use crate::http_guard::{
     DEFAULT_ERROR_BODY_MAX_CHARS, build_no_redirect_client, send_same_origin_request,
     truncate_error_body,
 };
+use crate::sources::{
+    self, SCHOLARLY_SOURCES, ScholarlySourceSpec, build_atom_id_query_url,
+    format_persistent_abs_url, matches_atom_entry_id, require_scholarly_source,
+    strip_ascii_prefix_ignore_case,
+};
 use crate::store::{
     ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, compute_derived_id,
     validate_media_type,
 };
-use crate::validation::encode_uri_component;
+use crate::validation::{encode_uri_component, is_valid_persistent_bare_id};
 
-const IMPORT_FULLTEXT_ID_PREFIXES: &[&str] = &[
-    "arxiv:",
-    "crossref:",
-    "datacite:",
-    "doi:",
-    "openalex:",
-    "url:",
-];
+pub(crate) const EXTRA_FULLTEXT_IMPORT_PREFIX_STR: &str = "url:";
 pub const ARXIV_QUERY_CEILING_COUNT: u64 = 10_000;
 pub const DEFAULT_COHORT_PAGE_SIZE: usize = 100;
 pub const MAX_COHORT_PAGE_SIZE: usize = 2000;
@@ -92,8 +88,18 @@ pub struct FulltextImportOptions {
 struct ParsedWorkMetadata {
     title: Option<String>,
     authors: Vec<String>,
+    summary: Option<String>,
+    published: Option<String>,
+    updated: Option<String>,
     doi: Option<String>,
     version_id: Option<String>,
+    url: Option<String>,
+}
+
+struct AtomAcquisitionTarget {
+    spec: &'static ScholarlySourceSpec,
+    bare_id: String,
+    query_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,16 +132,186 @@ struct CollectionRecord {
     partitions: Vec<CohortPartition>,
 }
 
-#[derive(Debug, Clone)]
-struct AtomEntry {
-    exact_version_id: String,
-    base_work_id: String,
-    published: String,
-    title: String,
-    summary: String,
-    authors: Vec<String>,
-    primary_category: Option<String>,
-    doi: Option<String>,
+fn collect_allowed_fulltext_import_prefixes() -> Vec<&'static str> {
+    let mut prefixes: Vec<&'static str> = SCHOLARLY_SOURCES
+        .iter()
+        .filter(|spec| spec.allows_fulltext_import)
+        .map(|spec| spec.id_prefix)
+        .collect();
+    prefixes.push(EXTRA_FULLTEXT_IMPORT_PREFIX_STR);
+    prefixes
+}
+
+fn format_prefix_list(prefixes: &[&str]) -> String {
+    match prefixes {
+        [] => String::new(),
+        [only] => format!("'{only}'"),
+        [first, second] => format!("'{first}' or '{second}'"),
+        [head @ .., last] => {
+            let joined = head
+                .iter()
+                .map(|prefix| format!("'{prefix}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{joined}, or '{last}'")
+        }
+    }
+}
+
+fn validate_fulltext_import_identifier(trimmed_id: &str) -> CoreResult<()> {
+    let allowed_prefixes = collect_allowed_fulltext_import_prefixes();
+    if let Some((spec, rest)) = sources::find_scholarly_source_by_prefix(trimmed_id) {
+        if !spec.allows_fulltext_import {
+            return Err(CoreError::Validation(format!(
+                "fulltext import is not allowed for '{}' identifiers; identifier must start with a non-empty {} value",
+                spec.id_prefix,
+                format_prefix_list(&allowed_prefixes)
+            )));
+        }
+        let remainder = rest.trim();
+        if remainder.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "identifier must start with a non-empty {} value",
+                format_prefix_list(&allowed_prefixes)
+            )));
+        }
+        if let Some((nested_spec, _)) = sources::find_scholarly_source_by_prefix(remainder) {
+            return Err(CoreError::Validation(format!(
+                "identifier '{trimmed_id}' must not nest prefix '{}' inside '{}'",
+                nested_spec.id_prefix, spec.id_prefix
+            )));
+        }
+        return Ok(());
+    }
+    let is_valid_url = strip_ascii_prefix_ignore_case(trimmed_id, EXTRA_FULLTEXT_IMPORT_PREFIX_STR)
+        .is_some_and(|rest| !rest.trim().is_empty());
+    if !is_valid_url {
+        return Err(CoreError::Validation(format!(
+            "identifier must start with a non-empty {} value",
+            format_prefix_list(&allowed_prefixes)
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_atom_provider_identifier(
+    spec: &ScholarlySourceSpec,
+    raw: &str,
+) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    let (stripped_own_prefix, bare) = match strip_ascii_prefix_ignore_case(trimmed, spec.id_prefix)
+    {
+        Some(rest) => (true, rest.trim()),
+        None => (false, trimmed),
+    };
+    if stripped_own_prefix && strip_ascii_prefix_ignore_case(bare, spec.id_prefix).is_some() {
+        return Err(CoreError::Validation(format!(
+            "identifier '{trimmed}' contains duplicate '{}' prefix",
+            spec.id_prefix
+        )));
+    }
+    if let Some((other_spec, _)) = sources::find_scholarly_source_by_prefix(bare) {
+        return Err(CoreError::Validation(format!(
+            "identifier '{trimmed}' carries prefix '{}' which is invalid for provider '{}'",
+            other_spec.id_prefix, spec.source_id
+        )));
+    }
+    if bare.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "identifier for provider '{}' must not be empty",
+            spec.source_id
+        )));
+    }
+    if strip_ascii_prefix_ignore_case(bare, EXTRA_FULLTEXT_IMPORT_PREFIX_STR).is_some()
+        || bare.contains("://")
+        || bare.contains(':')
+        || !is_valid_persistent_bare_id(bare)
+    {
+        return Err(CoreError::Validation(format!(
+            "identifier '{trimmed}' is not a valid '{}' identifier",
+            spec.source_id
+        )));
+    }
+    Ok(bare.to_string())
+}
+
+fn resolve_atom_acquisition_target(
+    provider: &str,
+    trimmed_identifier: &str,
+    endpoints: &RegistryEndpoints,
+) -> CoreResult<AtomAcquisitionTarget> {
+    let spec = require_scholarly_source(provider)?;
+    let bare_id = normalize_atom_provider_identifier(spec, trimmed_identifier)?;
+    let base_url = match spec.source_id {
+        "arxiv" => endpoints.arxiv_base.as_str(),
+        "hexagon" => endpoints.hexagon_base.as_str(),
+        other => {
+            return Err(CoreError::Usage(format!(
+                "unsupported Atom acquisition provider '{other}'"
+            )));
+        }
+    };
+    let query_url = build_atom_id_query_url(base_url, spec, &bare_id);
+    Ok(AtomAcquisitionTarget {
+        spec,
+        bare_id,
+        query_url,
+    })
+}
+
+fn parse_atom_work_metadata(
+    spec: &ScholarlySourceSpec,
+    bare_id: &str,
+    work_key: &str,
+    body: &[u8],
+) -> CoreResult<ParsedWorkMetadata> {
+    let body_text = std::str::from_utf8(body).map_err(|err| {
+        CoreError::Validation(format!(
+            "invalid UTF-8 in {} Atom feed for '{bare_id}': {err}",
+            spec.source_id
+        ))
+    })?;
+    let feed = sources::parse_atom_feed(body_text, spec)?;
+    if feed.entries.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "source_not_found: {} returned HTTP 200 with zero Atom entries for '{bare_id}'",
+            spec.source_id
+        )));
+    }
+    let entry = feed
+        .entries
+        .into_iter()
+        .find(|item| matches_atom_entry_id(spec, item, work_key))
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "source_not_found: {} returned HTTP 200 with no Atom entry matching '{work_key}'",
+                spec.source_id
+            ))
+        })?;
+    let title = collapse_whitespace(&entry.title);
+    let summary = collapse_whitespace(&entry.summary);
+    let published = entry
+        .published
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty());
+    let updated = entry
+        .updated
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty());
+    let doi = entry
+        .doi
+        .map(|val| clean_doi(&val))
+        .filter(|val| !val.is_empty());
+    Ok(ParsedWorkMetadata {
+        title: (!title.is_empty()).then_some(title),
+        authors: entry.authors,
+        summary: (!summary.is_empty()).then_some(summary),
+        published,
+        updated,
+        doi,
+        version_id: (!entry.canonical_id.is_empty()).then_some(entry.canonical_id),
+        url: format_persistent_abs_url(spec, bare_id),
+    })
 }
 
 fn validate_cohort_definition(def: &CohortDefinition) -> CoreResult<(NaiveDate, NaiveDate)> {
@@ -215,155 +391,6 @@ fn split_partition(
         restart: false,
     };
     Ok(Some((left, right)))
-}
-
-fn parse_arxiv_feed(xml: &str) -> CoreResult<(Option<u64>, Vec<AtomEntry>)> {
-    let mut reader = Reader::from_str(xml);
-    let mut total_results: Option<u64> = None;
-    let mut in_total = false;
-    let mut total_buf = String::new();
-
-    let mut entries = Vec::new();
-    let mut in_entry = false;
-    let mut in_author = false;
-    let mut field = String::new();
-    let mut id_buf = String::new();
-    let mut pub_buf = String::new();
-    let mut title_buf = String::new();
-    let mut sum_buf = String::new();
-    let mut doi_buf = String::new();
-    let mut author_buf = String::new();
-    let mut authors = Vec::new();
-    let mut primary_cat: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = e.local_name().as_ref().to_string();
-                match name.as_str() {
-                    "totalResults" if !in_entry => {
-                        in_total = true;
-                        total_buf.clear();
-                    }
-                    "entry" => {
-                        in_entry = true;
-                        id_buf.clear();
-                        pub_buf.clear();
-                        title_buf.clear();
-                        sum_buf.clear();
-                        doi_buf.clear();
-                        authors.clear();
-                        primary_cat = None;
-                    }
-                    "author" if in_entry => {
-                        in_author = true;
-                        author_buf.clear();
-                    }
-                    "primary_category" if in_entry && primary_cat.is_none() => {
-                        primary_cat = read_attr(&e, "term");
-                    }
-                    _ if in_entry => field = name,
-                    _ => {}
-                }
-            }
-            Ok(Event::Empty(e))
-                if in_entry
-                    && e.local_name().as_ref() == "primary_category"
-                    && primary_cat.is_none() =>
-            {
-                primary_cat = read_attr(&e, "term");
-            }
-            Ok(Event::Text(t)) => {
-                let s = t.as_ref();
-                if in_total {
-                    total_buf.push_str(s);
-                } else if in_entry {
-                    if in_author && field == "name" {
-                        author_buf.push_str(s);
-                    } else {
-                        match field.as_str() {
-                            "id" => id_buf.push_str(s),
-                            "published" => pub_buf.push_str(s),
-                            "title" => title_buf.push_str(s),
-                            "summary" => sum_buf.push_str(s),
-                            "doi" => doi_buf.push_str(s),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "totalResults" if in_total => {
-                    in_total = false;
-                    total_results = total_buf.trim().parse::<u64>().ok();
-                }
-                "author" if in_author => {
-                    let a = author_buf.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !a.is_empty() {
-                        authors.push(a);
-                    }
-                    in_author = false;
-                    field.clear();
-                }
-                "entry" if in_entry => {
-                    in_entry = false;
-                    let raw_id = id_buf.trim();
-                    let short = raw_id
-                        .split("/abs/")
-                        .nth(1)
-                        .unwrap_or(raw_id)
-                        .trim()
-                        .to_string();
-                    let base = strip_version_suffix(&short);
-                    if !base.is_empty() {
-                        entries.push(AtomEntry {
-                            exact_version_id: format!("arxiv:{short}"),
-                            base_work_id: format!("arxiv:{base}"),
-                            published: pub_buf.trim().to_string(),
-                            title: title_buf.split_whitespace().collect::<Vec<_>>().join(" "),
-                            summary: sum_buf.split_whitespace().collect::<Vec<_>>().join(" "),
-                            authors: std::mem::take(&mut authors),
-                            primary_category: primary_cat.take(),
-                            doi: (!doi_buf.trim().is_empty()).then(|| clean_doi(&doi_buf)),
-                        });
-                    }
-                    field.clear();
-                }
-                _ => field.clear(),
-            },
-            Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(CoreError::Validation(format!(
-                    "invalid arXiv Atom feed XML: {err}"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok((total_results, entries))
-}
-
-fn read_attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == name {
-            let v = attr.value.as_ref().trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-fn strip_version_suffix(raw: &str) -> String {
-    if let Some(pos) = raw.rfind('v')
-        && pos > 0
-        && raw[pos + 1..].chars().all(|c| c.is_ascii_digit())
-        && !raw[pos + 1..].is_empty()
-    {
-        return raw[..pos].to_string();
-    }
-    raw.to_string()
 }
 
 pub async fn collect_cohort(workspace: &Path, options: &CollectCohortOptions) -> CoreResult<Value> {
@@ -577,6 +604,7 @@ async fn drive_cohort_pages(
     arxiv_base_url: &str,
     pace_ms: u64,
 ) -> CoreResult<Value> {
+    let arxiv_spec = require_scholarly_source("arxiv")?;
     let ua = format!("exactory-cohort/{CLI_VERSION_STR}");
     let client = build_no_redirect_client(&ua, Duration::from_secs(ACQUISITION_TIMEOUT_SECS))?;
     let artifacts = store.build_artifact_store();
@@ -689,8 +717,13 @@ async fn drive_cohort_pages(
 
         if let (Some(200), Some(bytes)) = (http_status, raw_bytes.as_deref()) {
             let xml = String::from_utf8_lossy(bytes);
-            match parse_arxiv_feed(&xml) {
-                Ok((tot_opt, entries)) => {
+            match sources::parse_atom_feed(&xml, arxiv_spec) {
+                Ok(mut feed) => {
+                    feed.entries.retain(|entry| {
+                        !entry.canonical_id.is_empty() && !entry.base_id.is_empty()
+                    });
+                    let tot_opt = feed.total_results;
+                    let entries = feed.entries;
                     reported_total = tot_opt;
                     returned_count = entries.len() as u64;
                     updated_rec.returned_count += returned_count;
@@ -730,32 +763,36 @@ async fn drive_cohort_pages(
                             disposition = "failed".into();
                         } else {
                             for entry in entries {
-                                let abs_artifact = if entry.summary.is_empty() {
+                                let title = collapse_whitespace(&entry.title);
+                                let summary = collapse_whitespace(&entry.summary);
+                                let published = entry.published.unwrap_or_default();
+                                let doi = entry
+                                    .doi
+                                    .map(|raw| clean_doi(&raw))
+                                    .filter(|cleaned| !cleaned.is_empty());
+                                let abs_artifact = if summary.is_empty() {
                                     None
                                 } else {
-                                    Some(
-                                        artifacts
-                                            .put_bytes(entry.summary.as_bytes(), "text/plain")?,
-                                    )
+                                    Some(artifacts.put_bytes(summary.as_bytes(), "text/plain")?)
                                 };
                                 work_puts.push((
-                                    entry.exact_version_id.clone(),
+                                    entry.canonical_id.clone(),
                                     json!({
-                                        "id": entry.exact_version_id,
-                                        "work_id": entry.base_work_id,
+                                        "id": entry.canonical_id,
+                                        "work_id": entry.base_id,
                                         "provider": "arxiv",
-                                        "title": entry.title,
+                                        "title": title,
                                         "authors": entry.authors,
-                                        "published": entry.published,
+                                        "published": published,
                                         "primary_category": entry.primary_category,
-                                        "doi": entry.doi,
+                                        "doi": doi,
                                         "abstract_artifact": abs_artifact,
                                         "source_id": source_id,
                                     }),
                                 ));
 
                                 let mut reasons = Vec::new();
-                                if let Some(date_prefix) = entry.published.get(0..10)
+                                if let Some(date_prefix) = published.get(..10)
                                     && (date_prefix < rec.definition.window_start.as_str()
                                         || date_prefix > rec.definition.window_end.as_str())
                                 {
@@ -770,15 +807,15 @@ async fn drive_cohort_pages(
                                 }
                                 let mk = compute_canonical_digest(&json!([
                                     collection_id,
-                                    entry.base_work_id
+                                    entry.base_id
                                 ]))?;
                                 if reasons.is_empty() {
                                     member_puts.push((
                                         mk,
                                         json!({
                                             "collection_id": collection_id,
-                                            "work_id": entry.base_work_id,
-                                            "version_ids": [entry.exact_version_id],
+                                            "work_id": entry.base_id,
+                                            "version_ids": [entry.canonical_id],
                                             "source_ids": [source_id],
                                         }),
                                     ));
@@ -787,8 +824,8 @@ async fn drive_cohort_pages(
                                         mk,
                                         json!({
                                             "collection_id": collection_id,
-                                            "work_id": entry.base_work_id,
-                                            "version_ids": [entry.exact_version_id],
+                                            "work_id": entry.base_id,
+                                            "version_ids": [entry.canonical_id],
                                             "source_ids": [source_id],
                                             "exclusion_reasons": reasons,
                                         }),
@@ -1041,22 +1078,6 @@ fn collapse_whitespace(raw: &str) -> String {
 }
 
 fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
-    if provider == "arxiv" {
-        let xml = String::from_utf8_lossy(body);
-        let Ok((_, entries)) = parse_arxiv_feed(&xml) else {
-            return ParsedWorkMetadata::default();
-        };
-        let Some(entry) = entries.into_iter().next() else {
-            return ParsedWorkMetadata::default();
-        };
-        return ParsedWorkMetadata {
-            title: (!entry.title.is_empty()).then_some(entry.title),
-            authors: entry.authors,
-            doi: entry.doi.filter(|d| !d.is_empty()),
-            version_id: (!entry.exact_version_id.is_empty()).then_some(entry.exact_version_id),
-        };
-    }
-
     let Ok(root) = serde_json::from_slice::<Value>(body) else {
         return ParsedWorkMetadata::default();
     };
@@ -1089,6 +1110,7 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 authors,
                 doi,
                 version_id,
+                ..ParsedWorkMetadata::default()
             }
         }
         "datacite" => {
@@ -1154,6 +1176,7 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 authors,
                 doi,
                 version_id,
+                ..ParsedWorkMetadata::default()
             }
         }
         "openalex" => {
@@ -1198,6 +1221,7 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 authors,
                 doi,
                 version_id,
+                ..ParsedWorkMetadata::default()
             }
         }
         _ => ParsedWorkMetadata::default(),
@@ -1212,8 +1236,9 @@ pub async fn acquire_work(
     expected_revision: u64,
     endpoints: &RegistryEndpoints,
 ) -> CoreResult<Value> {
+    let trimmed_provider = provider.trim();
     let trimmed = identifier.trim();
-    let payload = json!({ "provider": provider, "identifier": trimmed });
+    let payload = json!({ "provider": trimmed_provider, "identifier": trimmed });
     let store = ResearchStore::open(workspace, true)?;
     if let Some(replayed) =
         store.read_committed_request_checked(request_id, "source.acquire", &payload)?
@@ -1223,58 +1248,66 @@ pub async fn acquire_work(
 
     let ua = format!("exactory-client/{CLI_VERSION_STR}");
     let client = build_no_redirect_client(&ua, Duration::from_secs(ACQUISITION_TIMEOUT_SECS))?;
-    let mut active_provider = provider.to_ascii_lowercase();
+    let mut active_provider = trimmed_provider.to_ascii_lowercase();
 
-    let (url_str, accept, media_type, extra_auth) = match active_provider.as_str() {
-        "arxiv" => (
-            format!(
-                "{}/api/query?id_list={}&max_results=1",
-                endpoints.arxiv_base.trim_end_matches('/'),
-                encode_uri_component(trimmed)
+    let (atom_spec, normalized_identifier, url_str, accept, media_type, extra_auth) =
+        match active_provider.as_str() {
+            "arxiv" | "hexagon" => {
+                let target = resolve_atom_acquisition_target(&active_provider, trimmed, endpoints)?;
+                (
+                    Some(target.spec),
+                    target.bare_id,
+                    target.query_url,
+                    "application/atom+xml",
+                    "application/atom+xml",
+                    None,
+                )
+            }
+            "crossref" => (
+                None,
+                trimmed.to_string(),
+                format!(
+                    "{}/works/{}",
+                    endpoints.crossref_base.trim_end_matches('/'),
+                    encode_uri_component(&clean_doi(trimmed))
+                ),
+                "application/json",
+                "application/json",
+                None,
             ),
-            "application/atom+xml",
-            "application/atom+xml",
-            None,
-        ),
-        "crossref" => (
-            format!(
-                "{}/works/{}",
-                endpoints.crossref_base.trim_end_matches('/'),
-                encode_uri_component(&clean_doi(trimmed))
+            "datacite" => (
+                None,
+                trimmed.to_string(),
+                format!(
+                    "{}/dois/{}",
+                    endpoints.datacite_base.trim_end_matches('/'),
+                    encode_uri_component(&clean_doi(trimmed))
+                ),
+                "application/json",
+                "application/json",
+                None,
             ),
-            "application/json",
-            "application/json",
-            None,
-        ),
-        "datacite" => (
-            format!(
-                "{}/dois/{}",
-                endpoints.datacite_base.trim_end_matches('/'),
-                encode_uri_component(&clean_doi(trimmed))
+            "openalex" => (
+                None,
+                trimmed.to_string(),
+                format!(
+                    "{}/works/{}",
+                    endpoints.openalex_base.trim_end_matches('/'),
+                    encode_uri_component(trimmed)
+                ),
+                "application/json",
+                "application/json",
+                endpoints
+                    .openalex_api_key
+                    .as_deref()
+                    .map(|k| format!("Bearer {k}")),
             ),
-            "application/json",
-            "application/json",
-            None,
-        ),
-        "openalex" => (
-            format!(
-                "{}/works/{}",
-                endpoints.openalex_base.trim_end_matches('/'),
-                encode_uri_component(trimmed)
-            ),
-            "application/json",
-            "application/json",
-            endpoints
-                .openalex_api_key
-                .as_deref()
-                .map(|k| format!("Bearer {k}")),
-        ),
-        other => {
-            return Err(CoreError::Usage(format!(
-                "unsupported provider '{other}'; choose arxiv, crossref, datacite, or openalex"
-            )));
-        }
-    };
+            other => {
+                return Err(CoreError::Usage(format!(
+                    "unsupported provider '{other}'; choose arxiv, hexagon, crossref, datacite, or openalex"
+                )));
+            }
+        };
 
     let mut headers = HeaderMap::new();
     if let Ok(hv) = HeaderValue::from_str(accept) {
@@ -1340,12 +1373,18 @@ pub async fn acquire_work(
             retry_after_seconds: None,
         });
     }
-    let parsed_meta = parse_work_metadata(&active_provider, &body);
+    let work_key = match atom_spec {
+        Some(spec) => format!("{}{normalized_identifier}", spec.id_prefix),
+        None => format!("{active_provider}:{normalized_identifier}"),
+    };
+    let parsed_meta = match atom_spec.filter(|spec| spec.is_empty_200_atom_feed) {
+        Some(spec) => parse_atom_work_metadata(spec, &normalized_identifier, &work_key, &body)?,
+        None => parse_work_metadata(&active_provider, &body),
+    };
     let received_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let artifacts = store.build_artifact_store();
     let artifact = artifacts.put_bytes(&body, media_type)?;
     let source_id = compute_derived_id(request_id, "source", Some(json!(1)))?;
-    let work_key = format!("{active_provider}:{trimmed}");
 
     store.mutate(
         "source.acquire",
@@ -1378,16 +1417,28 @@ pub async fn acquire_work(
                 let mut work_record = json!({
                     "id": work_key,
                     "provider": active_provider,
-                    "identifier": trimmed,
+                    "identifier": normalized_identifier,
                     "source_id": source_id,
                     "response": artifact,
                 });
                 if let Some(obj) = work_record.as_object_mut() {
+                    if let Some(url) = parsed_meta.url {
+                        obj.insert("url".into(), Value::String(url));
+                    }
                     if let Some(title) = parsed_meta.title {
                         obj.insert("title".into(), Value::String(title));
                     }
                     if !parsed_meta.authors.is_empty() {
                         obj.insert("authors".into(), json!(parsed_meta.authors));
+                    }
+                    if let Some(summary) = parsed_meta.summary {
+                        obj.insert("summary".into(), Value::String(summary));
+                    }
+                    if let Some(published) = parsed_meta.published {
+                        obj.insert("published".into(), Value::String(published));
+                    }
+                    if let Some(updated) = parsed_meta.updated {
+                        obj.insert("updated".into(), Value::String(updated));
                     }
                     if let Some(doi) = parsed_meta.doi {
                         obj.insert("doi".into(), Value::String(doi));
@@ -1713,17 +1764,7 @@ pub fn import_fulltext_file_with_options(
     options: FulltextImportOptions,
 ) -> CoreResult<Value> {
     let trimmed_id = identifier.trim();
-    let has_valid_prefix = IMPORT_FULLTEXT_ID_PREFIXES.iter().any(|prefix| {
-        trimmed_id
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-            && !trimmed_id[prefix.len()..].trim().is_empty()
-    });
-    if !has_valid_prefix {
-        return Err(CoreError::Validation(
-            "identifier must start with a non-empty 'arxiv:', 'crossref:', 'datacite:', 'doi:', 'openalex:', or 'url:' value".into(),
-        ));
-    }
+    validate_fulltext_import_identifier(trimmed_id)?;
     let validated = read_and_validate_fulltext_file(file_path, None)?;
     let is_pdf = validated.media_type == "application/pdf";
     let pdf_text_bytes = if is_pdf {

@@ -5,18 +5,23 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::Utc;
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use regex::Regex;
-use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
+use url::Url;
 
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
+use crate::http_guard::{build_no_redirect_client, send_same_origin_request};
+use crate::sources::{
+    ScholarlySourceSpec, build_atom_id_query_url, extract_source_url_bare_id,
+    find_scholarly_source, find_scholarly_source_by_prefix, matches_atom_entry_id, parse_atom_feed,
+    require_scholarly_source, strip_ascii_prefix_ignore_case, strip_version_suffix,
+};
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, encode_uri_component, parse_strict_json};
 
 const CHECK_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -42,13 +47,30 @@ const VALID_STATUSES: &[&str] = &[
     "network_error",
     "search_incomplete",
 ];
-const ACCEPTED_REFS_JSON_KEYS: &[&str] = &["arxivId", "doi", "title", "pmid", "year", "authors"];
+const ARXIV_SOURCE_ID: &str = "arxiv";
+const ARXIV_ID_PREFIX: &str = "arxiv:";
+const HEXAGON_SOURCE_ID: &str = "hexagon";
+const HEXAGON_ID_PREFIX: &str = "hexagon:";
+const URL_SCHEME_PREFIX: &str = "url:";
+const TRAILING_LOCATOR_CHARS: &[char] = &['/', '.', ',', ';', ')'];
+const HEXAGON_LOCATOR_FIELDS: &[&str] = &["eprint", "url", "howpublished", "note", "doi"];
+const ENTRY_SEARCH_FIELDS: &[&str] = &["eprint", "url", "doi", "journal", "note", "howpublished"];
+const ACCEPTED_REFS_JSON_KEYS: &[&str] = &[
+    "arxivId",
+    "hexagonId",
+    "doi",
+    "title",
+    "pmid",
+    "year",
+    "authors",
+];
 
 #[derive(Debug, Clone)]
 pub struct RegistryEndpoints {
     pub crossref_base: String,
     pub datacite_base: String,
     pub arxiv_base: String,
+    pub hexagon_base: String,
     pub openalex_base: String,
     pub pubmed_base: String,
     pub contact_email: Option<String>,
@@ -64,6 +86,7 @@ impl Default for RegistryEndpoints {
             crossref_base: "https://api.crossref.org".into(),
             datacite_base: "https://api.datacite.org".into(),
             arxiv_base: "https://export.arxiv.org".into(),
+            hexagon_base: "https://hexagonmath.org".into(),
             openalex_base: "https://api.openalex.org".into(),
             pubmed_base: "https://eutils.ncbi.nlm.nih.gov".into(),
             contact_email: None,
@@ -101,6 +124,8 @@ pub struct CitationEntryReport {
     pub key: String,
     pub doi: String,
     pub arxiv_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub record_id: String,
     pub title: String,
     pub status: String,
     pub detail: String,
@@ -209,6 +234,8 @@ struct RegistryRecord {
     doi: String,
     #[serde(default)]
     arxiv_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    record_id: String,
     #[serde(default)]
     published_doi: String,
     #[serde(default)]
@@ -457,23 +484,151 @@ pub fn extract_entry_doi(entry: &BibEntry) -> String {
     String::new()
 }
 
-#[must_use]
-pub fn extract_entry_arxiv_id(entry: &BibEntry) -> String {
-    static NEW_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static OLD_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let archive_prefix = entry
+fn read_entry_archive_prefix(entry: &BibEntry) -> &str {
+    entry
         .fields
-        .get("archiveprefix")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("archiveprefix"))
+        .map(|(_, value)| value.trim())
+        .unwrap_or("")
+}
+
+fn strip_ascii_prefix_repeated<'a>(raw: &'a str, prefix: &str) -> &'a str {
+    let mut current = raw.trim();
+    while let Some(rest) = strip_ascii_prefix_ignore_case(current, prefix) {
+        current = rest.trim_start();
+    }
+    current.trim()
+}
+
+fn starts_with_hexagon_prefix(raw: &str) -> bool {
+    strip_ascii_prefix_ignore_case(raw.trim(), HEXAGON_ID_PREFIX).is_some()
+}
+
+fn normalize_bare_hexagon_id(raw: &str) -> Option<String> {
+    let bare = strip_ascii_prefix_repeated(raw, HEXAGON_ID_PREFIX)
+        .trim_end_matches(TRAILING_LOCATOR_CHARS)
+        .trim();
+    if bare.is_empty()
+        || bare.contains("://")
+        || strip_ascii_prefix_ignore_case(bare, URL_SCHEME_PREFIX).is_some()
+        || find_scholarly_source_by_prefix(bare).is_some()
+    {
+        return None;
+    }
+    Some(bare.to_string())
+}
+
+fn extract_hexagon_id_from_url(raw: &str) -> Option<String> {
+    static HTTP_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let hex_spec = find_scholarly_source(HEXAGON_SOURCE_ID)?;
+    let re = compile_regex(&HTTP_URL_RE, r#"(?i)https?://[^\s{}"<>\]\[]+"#)?;
+    for matched in re.find_iter(raw) {
+        let candidate = matched.as_str().trim_end_matches(TRAILING_LOCATOR_CHARS);
+        if let Some(bare) = extract_source_url_bare_id(candidate, hex_spec, true, true)
+            && let Some(cleaned) = normalize_bare_hexagon_id(&bare)
+        {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn extract_hexagon_id_from_text(raw: &str) -> Option<String> {
+    static HEXAGON_PREFIX_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(from_url) = extract_hexagon_id_from_url(raw) {
+        return Some(from_url);
+    }
+    let re = compile_regex(
+        &HEXAGON_PREFIX_RE,
+        r#"(?i)\b(?:hexagon:\s*)+([^\s,;){\]}"]+)"#,
+    )?;
+    for captures in re.captures_iter(raw) {
+        if let Some(matched) = captures.get(1)
+            && let Some(cleaned) = normalize_bare_hexagon_id(matched.as_str())
+        {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn contains_hexagon_locator(raw: &str) -> bool {
+    static HEXAGON_HOST_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let has_hexagon_host = compile_regex(
+        &HEXAGON_HOST_RE,
+        r"(?i)(?:^|[^a-z0-9-])(?:www\.)?hexagonmath\.org(?:/|$|[^a-z0-9-])",
+    )
+    .is_some_and(|re| re.is_match(raw));
+    has_hexagon_host
+        || starts_with_hexagon_prefix(raw)
+        || extract_hexagon_id_from_text(raw).is_some()
+}
+
+#[must_use]
+pub fn extract_entry_hexagon_id(entry: &BibEntry) -> String {
+    let archive_prefix = read_entry_archive_prefix(entry);
+    let is_explicit_hexagon = archive_prefix.eq_ignore_ascii_case(HEXAGON_SOURCE_ID);
+    if !archive_prefix.is_empty() && !is_explicit_hexagon {
+        return String::new();
+    }
     let eprint = entry
         .fields
         .get("eprint")
         .map(String::as_str)
         .unwrap_or("")
+        .trim()
+        .trim_end_matches(TRAILING_LOCATOR_CHARS)
         .trim();
+    if !eprint.is_empty() && (is_explicit_hexagon || starts_with_hexagon_prefix(eprint)) {
+        if let Some(from_url) = extract_hexagon_id_from_url(eprint) {
+            return from_url;
+        }
+        return normalize_bare_hexagon_id(eprint).unwrap_or_default();
+    }
+    for key in ["eprint", "url", "journal", "note", "howpublished"] {
+        if let Some(val) = entry.fields.get(key)
+            && let Some(found) = extract_hexagon_id_from_text(val)
+        {
+            return found;
+        }
+    }
+    String::new()
+}
 
-    if archive_prefix.contains("arxiv") && !eprint.is_empty() {
+#[must_use]
+pub fn extract_entry_arxiv_id(entry: &BibEntry) -> String {
+    static NEW_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static OLD_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let archive_prefix = read_entry_archive_prefix(entry);
+    let is_explicit_arxiv = archive_prefix.eq_ignore_ascii_case(ARXIV_SOURCE_ID);
+    if !archive_prefix.is_empty() && !is_explicit_arxiv {
+        return String::new();
+    }
+    if !is_explicit_arxiv
+        && (!extract_entry_hexagon_id(entry).is_empty()
+            || HEXAGON_LOCATOR_FIELDS.iter().any(|key| {
+                entry
+                    .fields
+                    .get(*key)
+                    .is_some_and(|v| contains_hexagon_locator(v))
+            }))
+    {
+        return String::new();
+    }
+    let raw_eprint = entry
+        .fields
+        .get("eprint")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let eprint = strip_ascii_prefix_repeated(raw_eprint, ARXIV_ID_PREFIX);
+
+    if is_explicit_arxiv
+        && !raw_eprint.is_empty()
+        && !contains_hexagon_locator(raw_eprint)
+        && !eprint.is_empty()
+    {
         return eprint.to_string();
     }
     let new_re = compile_regex(&NEW_RE, r"\b([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?)\b");
@@ -481,28 +636,28 @@ pub fn extract_entry_arxiv_id(entry: &BibEntry) -> String {
         &OLD_RE,
         r"\b([a-z-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v[0-9]+)?)\b",
     );
-    let mentions_arxiv = !archive_prefix.is_empty()
-        || ["eprint", "url", "doi", "journal", "note", "howpublished"]
-            .iter()
-            .any(|k| {
-                entry
-                    .fields
-                    .get(*k)
-                    .is_some_and(|v| v.to_ascii_lowercase().contains("arxiv"))
-            });
+    let mentions_arxiv = is_explicit_arxiv
+        || ENTRY_SEARCH_FIELDS.iter().any(|k| {
+            entry.fields.get(*k).is_some_and(|v| {
+                !contains_hexagon_locator(v) && v.to_ascii_lowercase().contains("arxiv")
+            })
+        });
     if mentions_arxiv {
-        for key in ["eprint", "url", "doi", "journal", "note", "howpublished"] {
-            if let Some(val) = entry.fields.get(key) {
+        for key in ENTRY_SEARCH_FIELDS {
+            if let Some(val) = entry.fields.get(*key)
+                && !contains_hexagon_locator(val)
+            {
                 if let Some(m) = new_re.and_then(|r| r.find(val)) {
-                    return m.as_str().to_string();
+                    return strip_ascii_prefix_repeated(m.as_str(), ARXIV_ID_PREFIX).to_string();
                 }
                 if let Some(m) = old_re.and_then(|r| r.find(val)) {
-                    return m.as_str().to_string();
+                    return strip_ascii_prefix_repeated(m.as_str(), ARXIV_ID_PREFIX).to_string();
                 }
             }
         }
     }
     if !eprint.is_empty()
+        && !contains_hexagon_locator(raw_eprint)
         && (new_re.is_some_and(|r| r.find(eprint).is_some_and(|m| m.as_str() == eprint))
             || old_re.is_some_and(|r| r.find(eprint).is_some_and(|m| m.as_str() == eprint)))
     {
@@ -882,11 +1037,7 @@ fn build_check_client(endpoints: &RegistryEndpoints) -> CoreResult<Client> {
         Some(email) => format!("exactory-check/{CLI_VERSION_STR} (mailto:{email})"),
         None => format!("exactory-check/{CLI_VERSION_STR}"),
     };
-    Client::builder()
-        .user_agent(ua)
-        .timeout(Duration::from_secs(CHECK_HTTP_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| CoreError::Network(format!("failed to create HTTP client: {e}")))
+    build_no_redirect_client(&ua, Duration::from_secs(CHECK_HTTP_TIMEOUT_SECS))
 }
 
 async fn fetch_with_retry(
@@ -895,7 +1046,9 @@ async fn fetch_with_retry(
     accept: &str,
     extra_header: Option<(&str, &str)>,
     pace_ms: u64,
-) -> Option<(u16, String)> {
+) -> CoreResult<(u16, String)> {
+    let parsed_url =
+        Url::parse(url).map_err(|e| CoreError::Validation(format!("invalid registry URL: {e}")))?;
     if pace_ms > 0 {
         tokio::time::sleep(Duration::from_millis(pace_ms)).await;
     }
@@ -913,10 +1066,8 @@ async fn fetch_with_retry(
         {
             headers.insert(hn, hv);
         }
-        let resp = match client.get(url).headers(headers).send().await {
-            Ok(r) => r,
-            Err(_) => return None,
-        };
+        let resp =
+            send_same_origin_request(client, Method::GET, &parsed_url, headers, None).await?;
         let status = resp.status().as_u16();
         if matches!(status, 429 | 503) && attempt < MAX_HTTP_RETRIES_COUNT {
             let retry_after = resp
@@ -931,10 +1082,15 @@ async fn fetch_with_retry(
             backoff *= 2.0;
             continue;
         }
-        let text = resp.text().await.ok()?;
-        return Some((status, text));
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| CoreError::Network(format!("failed to read registry response: {e}")))?;
+        return Ok((status, text));
     }
-    None
+    Err(CoreError::Network(
+        "exhausted registry request retry attempts".into(),
+    ))
 }
 
 fn parse_crossref_work(msg: &Value) -> RegistryRecord {
@@ -992,6 +1148,7 @@ fn parse_crossref_work(msg: &Value) -> RegistryRecord {
             .unwrap_or("")
             .to_string(),
         arxiv_id: String::new(),
+        record_id: String::new(),
         published_doi: String::new(),
         work_type: msg
             .get("type")
@@ -1081,6 +1238,7 @@ fn parse_datacite_work(data: &Value) -> RegistryRecord {
             .unwrap_or("")
             .to_string(),
         arxiv_id: String::new(),
+        record_id: String::new(),
         published_doi: String::new(),
         work_type: attrs
             .get("types")
@@ -1105,106 +1263,69 @@ fn parse_datacite_work(data: &Value) -> RegistryRecord {
     }
 }
 
-fn parse_arxiv_record(xml: &str, requested_id: &str) -> Option<RegistryRecord> {
-    let mut reader = Reader::from_str(xml);
-    let mut in_entry = false;
-    let mut field = String::new();
-    let mut in_author = false;
-    let mut title = String::new();
-    let mut published = String::new();
-    let mut pub_doi = String::new();
-    let mut primary_class = String::new();
-    let mut authors = Vec::new();
-    let mut current_author = String::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = e.local_name().as_ref().to_string();
-                match name.as_str() {
-                    "entry" => in_entry = true,
-                    "author" if in_entry => {
-                        in_author = true;
-                        current_author.clear();
-                    }
-                    "primary_category" if in_entry && primary_class.is_empty() => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == "term" {
-                                primary_class = attr.value.as_ref().trim().to_string();
-                            }
-                        }
-                    }
-                    _ if in_entry => field = name,
-                    _ => {}
-                }
-            }
-            Ok(Event::Empty(e)) if in_entry && e.local_name().as_ref() == "primary_category" => {
-                if primary_class.is_empty() {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == "term" {
-                            primary_class = attr.value.as_ref().trim().to_string();
-                        }
-                    }
-                }
-            }
-            Ok(Event::Text(t)) if in_entry => {
-                let text = t.as_ref();
-                if in_author && field == "name" {
-                    current_author.push_str(text);
-                } else if field == "title" {
-                    title.push_str(text);
-                } else if field == "published" {
-                    published.push_str(text);
-                } else if field == "doi" {
-                    pub_doi.push_str(text);
-                }
-            }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "author" => {
-                    let trimmed = current_author
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if !trimmed.is_empty() {
-                        authors.push(trimmed);
-                    }
-                    in_author = false;
-                    field.clear();
-                }
-                "entry" if in_entry => break,
-                _ => field.clear(),
-            },
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-
-    let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+fn parse_atom_record(
+    xml: &str,
+    spec: &ScholarlySourceSpec,
+    requested_id: &str,
+) -> CoreResult<Option<RegistryRecord>> {
+    let feed = parse_atom_feed(xml, spec)?;
+    let Some(entry) = feed
+        .entries
+        .into_iter()
+        .find(|entry| matches_atom_entry_id(spec, entry, requested_id))
+    else {
+        return Ok(None);
+    };
+    let clean_title = entry.title.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean_title.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(RegistryRecord {
-        source: "arxiv".into(),
+    let canonical_tail = strip_ascii_prefix_repeated(&entry.canonical_id, spec.id_prefix);
+    if canonical_tail.is_empty()
+        || canonical_tail.contains("://")
+        || find_scholarly_source_by_prefix(canonical_tail).is_some()
+    {
+        return Ok(None);
+    }
+    let record_id = format!("{}{canonical_tail}", spec.id_prefix);
+    let authors = entry
+        .authors
+        .into_iter()
+        .map(|author| author.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|author| !author.is_empty())
+        .collect();
+    let arxiv_id = if spec.source_id == ARXIV_SOURCE_ID {
+        requested_id.to_string()
+    } else {
+        String::new()
+    };
+    Ok(Some(RegistryRecord {
+        source: spec.source_id.to_string(),
         registry_title: clean_title.clone(),
         titles: vec![clean_title],
         authors,
-        year: extract_year_from_str(&published),
+        year: entry.published.as_deref().and_then(extract_year_from_str),
         doi: String::new(),
-        arxiv_id: requested_id.to_string(),
-        published_doi: clean_doi(&pub_doi),
+        arxiv_id,
+        record_id,
+        published_doi: entry.doi.as_deref().map(clean_doi).unwrap_or_default(),
         work_type: "preprint".into(),
         venue: String::new(),
         volume: String::new(),
         issue: String::new(),
         pages: String::new(),
         publisher: String::new(),
-        primary_class,
-    })
+        primary_class: entry
+            .primary_category
+            .map(|category| category.trim().to_string())
+            .unwrap_or_default(),
+    }))
 }
 
 enum FetchOutcome {
     Found(Box<RegistryRecord>),
     NotFound,
+    RefusedRedirect(String),
     NetworkError,
 }
 
@@ -1220,7 +1341,7 @@ async fn fetch_by_doi(client: &Client, ep: &RegistryEndpoints, doi: &str) -> Fet
     )
     .await
     {
-        Some((200, body)) => {
+        Ok((200, body)) => {
             if let Ok(val) = serde_json::from_str::<Value>(&body)
                 && let Some(msg) = val.get("message")
             {
@@ -1232,7 +1353,7 @@ async fn fetch_by_doi(client: &Client, ep: &RegistryEndpoints, doi: &str) -> Fet
             }
             FetchOutcome::NetworkError
         }
-        Some((404, _)) => {
+        Ok((404, _)) => {
             let dc_url = format!("{}/dois/{encoded}", ep.datacite_base.trim_end_matches('/'));
             match fetch_with_retry(
                 client,
@@ -1243,7 +1364,7 @@ async fn fetch_by_doi(client: &Client, ep: &RegistryEndpoints, doi: &str) -> Fet
             )
             .await
             {
-                Some((200, body)) => {
+                Ok((200, body)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&body)
                         && let Some(data) = val.get("data")
                     {
@@ -1255,28 +1376,63 @@ async fn fetch_by_doi(client: &Client, ep: &RegistryEndpoints, doi: &str) -> Fet
                     }
                     FetchOutcome::NetworkError
                 }
-                Some((404, _)) => FetchOutcome::NotFound,
+                Ok((404, _)) => FetchOutcome::NotFound,
+                Err(CoreError::RefusedRedirect(msg)) => FetchOutcome::RefusedRedirect(msg),
                 _ => FetchOutcome::NetworkError,
             }
         }
+        Err(CoreError::RefusedRedirect(msg)) => FetchOutcome::RefusedRedirect(msg),
+        _ => FetchOutcome::NetworkError,
+    }
+}
+
+async fn fetch_by_atom_source(
+    client: &Client,
+    base_url: &str,
+    pace_ms: u64,
+    source_id: &str,
+    requested_id: &str,
+) -> FetchOutcome {
+    let Ok(spec) = require_scholarly_source(source_id) else {
+        return FetchOutcome::NetworkError;
+    };
+    let url = build_atom_id_query_url(base_url, spec, requested_id);
+    match fetch_with_retry(client, &url, "application/atom+xml", None, pace_ms).await {
+        Ok((200, xml)) => match parse_atom_record(&xml, spec, requested_id) {
+            Ok(Some(rec)) => FetchOutcome::Found(Box::new(rec)),
+            Ok(None) => FetchOutcome::NotFound,
+            Err(_) => FetchOutcome::NetworkError,
+        },
+        Ok((404, _)) => FetchOutcome::NotFound,
+        Err(CoreError::RefusedRedirect(msg)) => FetchOutcome::RefusedRedirect(msg),
         _ => FetchOutcome::NetworkError,
     }
 }
 
 async fn fetch_by_arxiv(client: &Client, ep: &RegistryEndpoints, arxiv_id: &str) -> FetchOutcome {
-    let url = format!(
-        "{}/api/query?id_list={}&max_results=1",
-        ep.arxiv_base.trim_end_matches('/'),
-        encode_uri_component(arxiv_id)
-    );
-    match fetch_with_retry(client, &url, "application/atom+xml", None, ep.arxiv_pace_ms).await {
-        Some((200, xml)) => match parse_arxiv_record(&xml, arxiv_id) {
-            Some(rec) => FetchOutcome::Found(Box::new(rec)),
-            None => FetchOutcome::NotFound,
-        },
-        Some((404, _)) => FetchOutcome::NotFound,
-        _ => FetchOutcome::NetworkError,
-    }
+    fetch_by_atom_source(
+        client,
+        &ep.arxiv_base,
+        ep.arxiv_pace_ms,
+        ARXIV_SOURCE_ID,
+        arxiv_id,
+    )
+    .await
+}
+
+async fn fetch_by_hexagon(
+    client: &Client,
+    ep: &RegistryEndpoints,
+    hexagon_id: &str,
+) -> FetchOutcome {
+    fetch_by_atom_source(
+        client,
+        &ep.hexagon_base,
+        ep.default_pace_ms,
+        HEXAGON_SOURCE_ID,
+        hexagon_id,
+    )
+    .await
 }
 
 async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> FetchOutcome {
@@ -1295,7 +1451,7 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
         url.push_str(&encode_uri_component(email));
     }
     match fetch_with_retry(client, &url, "application/json", None, ep.default_pace_ms).await {
-        Some((200, body)) => {
+        Ok((200, body)) => {
             let Ok(val) = serde_json::from_str::<Value>(&body) else {
                 return FetchOutcome::NetworkError;
             };
@@ -1335,6 +1491,7 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
                 year,
                 doi: String::new(),
                 arxiv_id: String::new(),
+                record_id: String::new(),
                 published_doi: String::new(),
                 work_type: "journal-article".into(),
                 venue: String::new(),
@@ -1345,7 +1502,8 @@ async fn fetch_by_pmid(client: &Client, ep: &RegistryEndpoints, pmid: &str) -> F
                 primary_class: String::new(),
             }))
         }
-        Some((404, _)) => FetchOutcome::NotFound,
+        Ok((404, _)) => FetchOutcome::NotFound,
+        Err(CoreError::RefusedRedirect(msg)) => FetchOutcome::RefusedRedirect(msg),
         _ => FetchOutcome::NetworkError,
     }
 }
@@ -1454,8 +1612,8 @@ async fn search_by_title(
         )
         .await
         {
-            Some((200, body)) => body,
-            Some((429, _)) => {
+            Ok((200, body)) => body,
+            Ok((429, _)) => {
                 termination = "rate_limited".into();
                 break;
             }
@@ -1542,6 +1700,7 @@ async fn search_by_title(
                         .map(|y| y as i32),
                     doi: clean_doi(item.get("doi").and_then(Value::as_str).unwrap_or("")),
                     arxiv_id: String::new(),
+                    record_id: String::new(),
                     published_doi: String::new(),
                     work_type: item
                         .get("type")
@@ -1619,18 +1778,44 @@ fn load_positive_cache(path: &Path) -> CitationCache {
     }
 }
 
-fn compute_cache_key(doi: &str, arxiv_id: &str, title: &str) -> Option<String> {
+fn compute_cache_key(doi: &str, arxiv_id: &str, hexagon_id: &str, title: &str) -> Option<String> {
     if !doi.is_empty() {
         return Some(format!("doi:{}", doi.to_ascii_lowercase()));
     }
     if !arxiv_id.is_empty() {
-        return Some(format!("arxiv:{}", arxiv_id.to_ascii_lowercase()));
+        let base_id = strip_version_suffix(arxiv_id.trim()).to_ascii_lowercase();
+        if !base_id.is_empty() {
+            return Some(format!("{ARXIV_SOURCE_ID}:{base_id}"));
+        }
+    }
+    if !hexagon_id.is_empty() {
+        let base_id = strip_version_suffix(hexagon_id.trim()).to_ascii_lowercase();
+        if !base_id.is_empty() {
+            return Some(format!("{HEXAGON_SOURCE_ID}:{base_id}"));
+        }
     }
     let norm = normalize_title_for_match(title);
     if !norm.is_empty() {
         return Some(format!("title:{norm}"));
     }
     None
+}
+
+fn resolve_entry_record_id(hexagon_id: &str, record: Option<&RegistryRecord>) -> String {
+    match record {
+        Some(rec) if rec.source == HEXAGON_SOURCE_ID => {
+            if !rec.record_id.is_empty() {
+                rec.record_id.clone()
+            } else if !hexagon_id.is_empty() {
+                format!("{HEXAGON_ID_PREFIX}{hexagon_id}")
+            } else {
+                String::new()
+            }
+        }
+        Some(_) => String::new(),
+        None if !hexagon_id.is_empty() => format!("{HEXAGON_ID_PREFIX}{hexagon_id}"),
+        None => String::new(),
+    }
 }
 
 fn summarize_entries(
@@ -1961,6 +2146,53 @@ pub fn scan_manuscript(
     })
 }
 
+fn read_refs_json_source_id(
+    bib: &serde_json::Map<String, Value>,
+    idx: usize,
+    field_name: &str,
+    expected_source_id: &str,
+    expected_prefix: &str,
+) -> CoreResult<Option<String>> {
+    let Some(raw_value) = bib.get(field_name) else {
+        return Ok(None);
+    };
+    if raw_value.is_null() {
+        return Ok(None);
+    }
+    let Some(raw_str) = raw_value.as_str() else {
+        return Err(CoreError::Usage(format!(
+            "refs[{idx}].bibliography.{field_name} must be a string"
+        )));
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let remainder = strip_ascii_prefix_repeated(trimmed, expected_prefix);
+    if let Some((foreign_spec, _)) = find_scholarly_source_by_prefix(remainder)
+        && foreign_spec.source_id != expected_source_id
+    {
+        return Err(CoreError::Usage(format!(
+            "refs[{idx}].bibliography.{field_name} must not use foreign namespace prefix '{}'",
+            foreign_spec.id_prefix
+        )));
+    }
+    if expected_source_id == ARXIV_SOURCE_ID && contains_hexagon_locator(remainder) {
+        return Err(CoreError::Usage(format!(
+            "refs[{idx}].bibliography.{field_name} must not contain a Hexagon locator"
+        )));
+    }
+    if expected_source_id == HEXAGON_SOURCE_ID
+        && let Some(arxiv_spec) = find_scholarly_source(ARXIV_SOURCE_ID)
+        && extract_source_url_bare_id(remainder, arxiv_spec, false, true).is_some()
+    {
+        return Err(CoreError::Usage(format!(
+            "refs[{idx}].bibliography.{field_name} must not contain an arXiv locator"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
     let parsed = parse_strict_json(raw, DEFAULT_JSON_MAX_DEPTH)
         .map_err(|e| CoreError::Usage(format!("invalid --refs-json: {e}")))?;
@@ -1987,6 +2219,10 @@ fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
                     || key.eq_ignore_ascii_case("eprint")
                 {
                     " (use 'arxivId' instead)"
+                } else if key.eq_ignore_ascii_case("hexagon_id")
+                    || key.eq_ignore_ascii_case("hexagon")
+                {
+                    " (use 'hexagonId' instead)"
                 } else {
                     ""
                 };
@@ -1996,21 +2232,29 @@ fn parse_refs_json(raw: &str) -> CoreResult<Vec<BibEntry>> {
                 )));
             }
         }
+        let arxiv_id =
+            read_refs_json_source_id(bib, idx, "arxivId", ARXIV_SOURCE_ID, ARXIV_ID_PREFIX)?;
+        let hexagon_id =
+            read_refs_json_source_id(bib, idx, "hexagonId", HEXAGON_SOURCE_ID, HEXAGON_ID_PREFIX)?;
+        if arxiv_id.is_some() && hexagon_id.is_some() {
+            return Err(CoreError::Usage(format!(
+                "refs[{idx}].bibliography cannot specify both 'arxivId' and 'hexagonId'"
+            )));
+        }
         let mut fields = BTreeMap::new();
-        for (src, dst) in [
-            ("doi", "doi"),
-            ("title", "title"),
-            ("arxivId", "eprint"),
-            ("pmid", "pmid"),
-        ] {
+        for (src, dst) in [("doi", "doi"), ("title", "title"), ("pmid", "pmid")] {
             if let Some(s) = bib.get(src).and_then(Value::as_str)
                 && !s.trim().is_empty()
             {
                 fields.insert(dst.into(), s.trim().to_string());
-                if src == "arxivId" {
-                    fields.insert("archiveprefix".into(), "arXiv".into());
-                }
             }
+        }
+        if let Some(id) = arxiv_id {
+            fields.insert("eprint".into(), id);
+            fields.insert("archiveprefix".into(), "arXiv".into());
+        } else if let Some(id) = hexagon_id {
+            fields.insert("eprint".into(), id);
+            fields.insert("archiveprefix".into(), "Hexagon".into());
         }
         if let Some(year) = bib.get("year") {
             let y_str = year
@@ -2109,9 +2353,10 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
     for entry in &entries {
         let doi = extract_entry_doi(entry);
         let arxiv_id = extract_entry_arxiv_id(entry);
+        let hexagon_id = extract_entry_hexagon_id(entry);
         let pmid = entry.fields.get("pmid").cloned().unwrap_or_default();
         let title = entry.fields.get("title").cloned().unwrap_or_default();
-        let cache_key = compute_cache_key(&doi, &arxiv_id, &title);
+        let cache_key = compute_cache_key(&doi, &arxiv_id, &hexagon_id, &title);
 
         if let Some(ref ck) = cache_key
             && let Some(cached) = cache.records.get(ck)
@@ -2128,10 +2373,12 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
                 other => other,
             };
             if !(status == "title_mismatch" && cached.registry_title.is_empty()) {
+                let record_id = resolve_entry_record_id(&hexagon_id, Some(cached));
                 entry_reports.push(CitationEntryReport {
                     key: entry.key.clone(),
                     doi,
                     arxiv_id,
+                    record_id,
                     title,
                     status,
                     detail,
@@ -2144,12 +2391,14 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
         let query = EntryLookupQuery {
             doi: &doi,
             arxiv_id: &arxiv_id,
+            hexagon_id: &hexagon_id,
             pmid: &pmid,
             title: &title,
             search_pages: options.search_pages,
         };
         let (status, detail, searches, positive_rec) =
             resolve_entry_cascade(&client, &options.endpoints, entry, &query).await;
+        let record_id = resolve_entry_record_id(&hexagon_id, positive_rec.as_ref());
 
         if matches!(status.as_str(), "verified" | "year_mismatch")
             && let (Some(ck), Some(rec)) = (cache_key, positive_rec)
@@ -2161,6 +2410,7 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
             key: entry.key.clone(),
             doi,
             arxiv_id,
+            record_id,
             title,
             status,
             detail,
@@ -2243,6 +2493,7 @@ fn try_match_doi_without_articles(
 struct EntryLookupQuery<'a> {
     doi: &'a str,
     arxiv_id: &'a str,
+    hexagon_id: &'a str,
     pmid: &'a str,
     title: &'a str,
     search_pages: usize,
@@ -2256,6 +2507,7 @@ async fn resolve_entry_cascade(
 ) -> (String, String, Vec<SearchCoverage>, Option<RegistryRecord>) {
     let doi = query.doi;
     let arxiv_id = query.arxiv_id;
+    let hexagon_id = query.hexagon_id;
     let pmid = query.pmid;
     let title = query.title;
     let search_pages = query.search_pages;
@@ -2293,6 +2545,14 @@ async fn resolve_entry_cascade(
                 }
                 return (st, det, Vec::new(), Some(*doi_rec));
             }
+            FetchOutcome::RefusedRedirect(msg) => {
+                return (
+                    "network_error".into(),
+                    format!("refused redirect: {msg}"),
+                    Vec::new(),
+                    None,
+                );
+            }
             FetchOutcome::NetworkError => {
                 return (
                     "network_error".into(),
@@ -2302,7 +2562,11 @@ async fn resolve_entry_cascade(
                 );
             }
             FetchOutcome::NotFound => {
-                if arxiv_id.is_empty() && pmid.is_empty() && title.trim().is_empty() {
+                if arxiv_id.is_empty()
+                    && hexagon_id.is_empty()
+                    && pmid.is_empty()
+                    && title.trim().is_empty()
+                {
                     return (
                         "not_found".into(),
                         format!("DOI '{doi}' not found"),
@@ -2320,6 +2584,14 @@ async fn resolve_entry_cascade(
                 let (st, det) = compare_entry_with_record(entry, &rec);
                 return (st, det, Vec::new(), Some(*rec));
             }
+            FetchOutcome::RefusedRedirect(msg) => {
+                return (
+                    "network_error".into(),
+                    format!("refused redirect: {msg}"),
+                    Vec::new(),
+                    None,
+                );
+            }
             FetchOutcome::NetworkError => {
                 return (
                     "network_error".into(),
@@ -2329,10 +2601,45 @@ async fn resolve_entry_cascade(
                 );
             }
             FetchOutcome::NotFound => {
-                if pmid.is_empty() && title.trim().is_empty() {
+                if hexagon_id.is_empty() && pmid.is_empty() && title.trim().is_empty() {
                     return (
                         "not_found".into(),
                         format!("arXiv ID '{arxiv_id}' not found"),
+                        Vec::new(),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    if !hexagon_id.is_empty() {
+        match fetch_by_hexagon(client, ep, hexagon_id).await {
+            FetchOutcome::Found(rec) => {
+                let (st, det) = compare_entry_with_record(entry, &rec);
+                return (st, det, Vec::new(), Some(*rec));
+            }
+            FetchOutcome::RefusedRedirect(msg) => {
+                return (
+                    "network_error".into(),
+                    format!("refused redirect: {msg}"),
+                    Vec::new(),
+                    None,
+                );
+            }
+            FetchOutcome::NetworkError => {
+                return (
+                    "network_error".into(),
+                    "Hexagon lookup failed".into(),
+                    Vec::new(),
+                    None,
+                );
+            }
+            FetchOutcome::NotFound => {
+                if pmid.is_empty() {
+                    return (
+                        "not_found".into(),
+                        format!("Hexagon ID '{HEXAGON_ID_PREFIX}{hexagon_id}' not found"),
                         Vec::new(),
                         None,
                     );
@@ -2346,6 +2653,14 @@ async fn resolve_entry_cascade(
             FetchOutcome::Found(rec) => {
                 let (st, det) = compare_entry_with_record(entry, &rec);
                 return (st, det, Vec::new(), Some(*rec));
+            }
+            FetchOutcome::RefusedRedirect(msg) => {
+                return (
+                    "network_error".into(),
+                    format!("refused redirect: {msg}"),
+                    Vec::new(),
+                    None,
+                );
             }
             FetchOutcome::NetworkError => {
                 return (
@@ -2371,7 +2686,7 @@ async fn resolve_entry_cascade(
     if title.trim().is_empty() {
         return (
             "no_query".into(),
-            "entry has no DOI, arXiv ID, PMID, or title".into(),
+            "entry has no DOI, arXiv ID, Hexagon ID, PMID, or title".into(),
             Vec::new(),
             None,
         );
@@ -2570,7 +2885,7 @@ pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome
         .iter()
         .map(extract_entry_arxiv_id)
         .filter(|a| !a.is_empty())
-        .map(|a| strip_arxiv_version(&a).to_ascii_lowercase())
+        .map(|a| strip_version_suffix(&a).to_ascii_lowercase())
         .collect();
 
     let (record, arxiv_eprint, notice, searches) = match &options.target {
@@ -2586,13 +2901,16 @@ pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome
                 FetchOutcome::NotFound => {
                     return Err(CoreError::Validation(format!("DOI '{doi}' not found")));
                 }
+                FetchOutcome::RefusedRedirect(msg) => {
+                    return Err(CoreError::RefusedRedirect(msg));
+                }
                 FetchOutcome::NetworkError => {
                     return Err(CoreError::Network(format!("failed to fetch DOI '{doi}'")));
                 }
             }
         }
         AddTarget::Arxiv { id, keep_preprint } => {
-            let base_id = strip_arxiv_version(id.trim());
+            let base_id = strip_version_suffix(id.trim());
             if existing_arxiv.contains(&base_id.to_ascii_lowercase()) {
                 return Err(CoreError::Validation(format!(
                     "duplicate bibliography entry for arXiv '{base_id}'"
@@ -2604,6 +2922,9 @@ pub async fn add_citation(options: &AddOptions) -> CoreResult<AddCitationOutcome
                     return Err(CoreError::Validation(format!(
                         "arXiv '{base_id}' not found"
                     )));
+                }
+                FetchOutcome::RefusedRedirect(msg) => {
+                    return Err(CoreError::RefusedRedirect(msg));
                 }
                 FetchOutcome::NetworkError => {
                     return Err(CoreError::Network(format!(
@@ -2744,12 +3065,6 @@ fn is_published_upgrade_valid(
             .any(|t| normalize_title_for_match(t) == pt);
     }
     true
-}
-
-fn strip_arxiv_version(raw: &str) -> String {
-    static VER_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    compile_regex(&VER_RE, r"(?i)v[0-9]+$")
-        .map_or_else(|| raw.to_string(), |re| re.replace(raw, "").to_string())
 }
 
 pub fn find_draft_workspace(start: &Path) -> CoreResult<PathBuf> {

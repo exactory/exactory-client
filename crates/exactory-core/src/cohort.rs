@@ -1,8 +1,6 @@
 use std::time::Duration;
 
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use reqwest::Method;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -12,6 +10,7 @@ use url::Url;
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request};
+use crate::sources::{parse_atom_feed, require_scholarly_source};
 use crate::validation::encode_uri_component;
 
 pub const DEFAULT_ARXIV_BASE_URL: &str = "https://export.arxiv.org";
@@ -192,65 +191,25 @@ pub async fn freeze_cohort_from_zenodo(
 }
 
 fn parse_arxiv_entry_meta(xml: &str) -> CoreResult<(String, Option<String>)> {
-    let mut reader = Reader::from_str(xml);
-    let mut in_entry = false;
-    let mut in_published = false;
-    let mut published = String::new();
-    let mut primary_category: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "entry" => in_entry = true,
-                "published" if in_entry => in_published = true,
-                "primary_category" if in_entry && primary_category.is_none() => {
-                    primary_category = read_term_attribute(&e);
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => {
-                if in_entry
-                    && e.local_name().as_ref() == "primary_category"
-                    && primary_category.is_none()
-                {
-                    primary_category = read_term_attribute(&e);
-                }
-            }
-            Ok(Event::Text(t)) if in_published => {
-                published.push_str(t.as_ref());
-            }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "published" => in_published = false,
-                "entry" if in_entry => break,
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(CoreError::Validation(format!(
-                    "failed to parse arXiv Atom XML: {err}"
-                )));
-            }
-            _ => {}
-        }
-    }
-
-    let trimmed = published.trim().to_string();
+    let spec = require_scholarly_source("arxiv")?;
+    let feed = parse_atom_feed(xml, spec)?;
+    let entry = feed.entries.into_iter().next().ok_or_else(|| {
+        CoreError::Validation("no entry with <published> found in arXiv Atom response".into())
+    })?;
+    let trimmed = entry
+        .published
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     if trimmed.is_empty() {
         return Err(CoreError::Validation(
             "no entry with <published> found in arXiv Atom response".into(),
         ));
     }
+    let primary_category = entry
+        .primary_category
+        .map(|term| term.trim().to_string())
+        .filter(|term| !term.is_empty());
     Ok((trimmed, primary_category))
-}
-
-fn read_term_attribute(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == "term" {
-            let text = attr.value.as_ref().trim().to_string();
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    None
 }
