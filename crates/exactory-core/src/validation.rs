@@ -9,6 +9,10 @@ use serde_json::{Map, Number, Value};
 use url::Url;
 
 use crate::error::{CoreError, CoreResult};
+use crate::sources::{
+    SCHOLARLY_SOURCES, ScholarlySourceSpec, extract_source_url_bare_id,
+    find_scholarly_source_by_prefix, format_persistent_abs_url, strip_version_suffix,
+};
 
 pub const POST_CITATION_LIMIT_COUNT: usize = 50;
 pub const POSTED_LINK_MAX_UTF16_LEN: usize = 500;
@@ -68,9 +72,76 @@ pub fn count_utf16_units(raw: &str) -> usize {
     raw.encode_utf16().count()
 }
 
+pub(crate) fn is_valid_persistent_bare_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|ch| {
+            ch.is_whitespace() || is_js_whitespace(ch) || ch.is_control() || is_format_char(ch)
+        })
+        && !raw.contains(['?', '#', '\\', ':'])
+        && find_scholarly_source_by_prefix(raw).is_none()
+        && !raw
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+pub(crate) fn parse_prefixed_scholarly_work_id(
+    raw: &str,
+) -> Option<(&'static ScholarlySourceSpec, &str)> {
+    let (spec, rest) = find_scholarly_source_by_prefix(raw)?;
+    let bare_id = rest.trim();
+    (!bare_id.is_empty()).then_some((spec, bare_id))
+}
+
+fn parse_prefixed_versioned_source(raw: &str) -> Option<(&'static ScholarlySourceSpec, &str)> {
+    let (spec, bare_id) = parse_prefixed_scholarly_work_id(raw)?;
+    (spec.is_persistent_locator && spec.has_version_suffix && is_valid_persistent_bare_id(bare_id))
+        .then_some((spec, bare_id))
+}
+
+pub(crate) fn parse_persistent_source_abs_url(
+    raw: &str,
+    allow_query_or_fragment: bool,
+) -> Option<(&'static ScholarlySourceSpec, String)> {
+    let trimmed = raw.trim();
+    for spec in SCHOLARLY_SOURCES {
+        if !spec.is_persistent_locator || !spec.has_version_suffix {
+            continue;
+        }
+        let allow_root_path = spec.source_id == "hexagon";
+        if let Some(bare_id) =
+            extract_source_url_bare_id(trimmed, spec, allow_root_path, allow_query_or_fragment)
+            && is_valid_persistent_bare_id(&bare_id)
+        {
+            return Some((spec, bare_id));
+        }
+    }
+    None
+}
+
+fn is_valid_https_url(locator: &str) -> bool {
+    locator.starts_with("https://")
+        && Url::parse(locator).is_ok_and(|parsed| {
+            parsed.scheme() == "https"
+                && parsed.host_str().is_some_and(|h| !h.is_empty())
+                && parsed.port() != Some(0)
+        })
+        && !locator.starts_with("https:///")
+}
+
 #[must_use]
 pub fn normalize_paper_identifier(raw: &str) -> String {
     static BARE_ARXIV_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    if let Some((spec, bare_id)) = parse_prefixed_versioned_source(raw) {
+        if spec.source_id == "arxiv" {
+            return raw.to_string();
+        }
+        return format!("{}{}", spec.id_prefix, bare_id.to_ascii_lowercase());
+    }
+    if let Some((spec, bare_id)) = parse_persistent_source_abs_url(raw, false)
+        && spec.source_id != "arxiv"
+    {
+        return format!("{}{}", spec.id_prefix, bare_id.to_ascii_lowercase());
+    }
     let Ok(re) = compile_static_regex(&BARE_ARXIV_RE, r"^([0-9]{4}\.[0-9]{4,5})(?:v[0-9]+)?$")
     else {
         return raw.to_string();
@@ -213,7 +284,7 @@ pub(crate) fn normalize_citation_locator(field: &str, locator: &str) -> CoreResu
 
     if locator.is_empty() {
         return Err(CoreError::Validation(format!(
-            "{field} must be a DOI, arXiv identifier, or https:// URL"
+            "{field} must be a DOI, arXiv or persistent repository identifier, or https:// URL"
         )));
     }
     let has_js_ws = locator.chars().any(is_js_whitespace);
@@ -232,17 +303,21 @@ pub(crate) fn normalize_citation_locator(field: &str, locator: &str) -> CoreResu
     if arxiv_re.is_match(locator) {
         return Ok(locator.to_string());
     }
-    if locator.starts_with("https://")
-        && let Ok(parsed) = Url::parse(locator)
-        && parsed.scheme() == "https"
-        && parsed.host_str().is_some_and(|h| !h.is_empty())
-        && parsed.port() != Some(0)
-        && !locator.starts_with("https:///")
+    if !has_js_ws
+        && let Some((spec, bare_id)) = parse_prefixed_versioned_source(locator)
+            .map(|(spec, bare)| (spec, bare.to_string()))
+            .or_else(|| parse_persistent_source_abs_url(locator, false))
+        && spec.source_id != "arxiv"
+        && let Some(abs_url) = format_persistent_abs_url(spec, &bare_id.to_ascii_lowercase())
+        && is_valid_https_url(&abs_url)
     {
+        return Ok(abs_url);
+    }
+    if is_valid_https_url(locator) {
         return Ok(locator.to_string());
     }
     Err(CoreError::Validation(format!(
-        "{field} must be a valid DOI (10.xxxx/... or doi:10.xxxx/...), arXiv identifier, or https:// URL"
+        "{field} must be a valid DOI (10.xxxx/... or doi:10.xxxx/...), arXiv or persistent repository identifier, or https:// URL"
     )))
 }
 
@@ -420,6 +495,44 @@ pub fn validate_versioned_writeup(raw: &str) -> CoreResult<String> {
     let trimmed = trim_js_whitespace(raw);
     if trimmed.is_empty() {
         return Err(CoreError::Validation("writeup must not be empty".into()));
+    }
+    let require_version_suffix =
+        |spec: &ScholarlySourceSpec, bare_id: &str| -> CoreResult<String> {
+            let bare_lower = bare_id.to_ascii_lowercase();
+            if strip_version_suffix(&bare_lower) == bare_lower {
+                return Err(CoreError::Validation(format!(
+                    "{} writeup must pin an explicit version suffix (for example v2)",
+                    spec.source_id
+                )));
+            }
+            Ok(trimmed.to_string())
+        };
+    if let Some((spec, rest)) = find_scholarly_source_by_prefix(trimmed)
+        && spec.is_persistent_locator
+        && spec.has_version_suffix
+    {
+        let before_query = rest.trim().split(['?', '#']).next().unwrap_or("").trim();
+        let bare_id = before_query.strip_suffix('/').unwrap_or(before_query);
+        if bare_id.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "{} writeup identifier must not be empty",
+                spec.source_id
+            )));
+        }
+        if spec.source_id != "arxiv" {
+            if !is_valid_persistent_bare_id(bare_id) {
+                return Err(CoreError::Validation(format!(
+                    "{} writeup identifier is invalid",
+                    spec.source_id
+                )));
+            }
+            return require_version_suffix(spec, bare_id);
+        }
+    }
+    if let Some((spec, bare_id)) = parse_persistent_source_abs_url(trimmed, true)
+        && spec.source_id != "arxiv"
+    {
+        return require_version_suffix(spec, &bare_id);
     }
     let bare = compile_static_regex(
         &UNVERSIONED_BARE_RE,
@@ -825,6 +938,91 @@ mod tests {
             assert!(
                 validate_pinned_github_url("proof-github-link url", &rejected, true).is_err(),
                 "expected proof url rejection for {rejected}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_hexagon_identifiers_and_urls_disjoint_from_arxiv()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let canonical = "hexagon:2612.01095v1";
+        let canonical_url = "https://hexagonmath.org/abs/2612.01095v1";
+        for input in [
+            "hexagon:2612.01095v1",
+            "HEXAGON:2612.01095V1",
+            "https://hexagonmath.org/abs/2612.01095v1",
+            "http://hexagonmath.org/abs/2612.01095v1",
+            "https://www.hexagonmath.org/abs/2612.01095v1/",
+            "https://hexagonmath.org/2612.01095v1",
+            "http://hexagonmath.org/2612.01095v1",
+        ] {
+            assert_eq!(
+                normalize_paper_identifier(input),
+                canonical,
+                "input={input}"
+            );
+            assert_eq!(
+                normalize_citation_locator("citation.locator", input)?,
+                canonical_url,
+                "input={input}"
+            );
+        }
+
+        assert_eq!(
+            normalize_paper_identifier("arxiv:2612.01095v1"),
+            "arxiv:2612.01095v1"
+        );
+        assert_eq!(
+            normalize_paper_identifier("arXiv:2301.00001"),
+            "arXiv:2301.00001"
+        );
+        assert_eq!(
+            normalize_paper_identifier("https://arxiv.org/abs/2612.01095v1"),
+            "https://arxiv.org/abs/2612.01095v1"
+        );
+        assert_ne!(normalize_paper_identifier("2612.01095v1"), canonical);
+        assert_eq!(
+            normalize_citation_locator("citation.locator", "arXiv:2612.01095v1")?,
+            "arXiv:2612.01095v1"
+        );
+        for rejected_locator in [
+            "hexagon:",
+            "hexagon:arxiv:2612.01095v1",
+            "hexagon:https://example.org/2612.01095v1",
+        ] {
+            assert!(
+                normalize_citation_locator("citation.locator", rejected_locator).is_err(),
+                "expected rejection for {rejected_locator}"
+            );
+        }
+        assert_eq!(
+            normalize_paper_identifier("hexagon:arxiv:2612.01095v1"),
+            "hexagon:arxiv:2612.01095v1"
+        );
+
+        assert_eq!(validate_versioned_writeup(canonical)?, canonical);
+        assert_eq!(validate_versioned_writeup(canonical_url)?, canonical_url);
+        assert_eq!(
+            validate_versioned_writeup("https://hexagonmath.org/2612.01095v1")?,
+            "https://hexagonmath.org/2612.01095v1"
+        );
+        let unversioned_err = match validate_versioned_writeup("hexagon:2612.01095") {
+            Ok(val) => return Err(format!("expected version error, got {val}").into()),
+            Err(err) => err.to_string(),
+        };
+        assert!(!unversioned_err.to_ascii_lowercase().contains("arxiv"));
+        for rejected_writeup in [
+            "hexagon:",
+            "hexagon:   ",
+            "hexagon:2612.01095?x=1",
+            "https://hexagonmath.org/abs/2612.01095",
+            "https://hexagonmath.org/abs/2612.01095?ref=atom",
+            "https://hexagonmath.org/2612.01095",
+        ] {
+            assert!(
+                validate_versioned_writeup(rejected_writeup).is_err(),
+                "expected writeup rejection for {rejected_writeup}"
             );
         }
         Ok(())

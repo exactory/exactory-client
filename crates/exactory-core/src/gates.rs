@@ -9,15 +9,30 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::check::{extract_entry_arxiv_id, extract_entry_doi, parse_bibtex};
+use crate::check::{
+    BibEntry, extract_entry_arxiv_id, extract_entry_doi, extract_entry_hexagon_id, parse_bibtex,
+};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
 use crate::math_search::{SearchCommandRequest, execute_search_command};
+use crate::sources::{find_scholarly_source, find_scholarly_source_by_prefix};
+use crate::validation::{
+    is_valid_persistent_bare_id, parse_persistent_source_abs_url, parse_prefixed_scholarly_work_id,
+};
 
 const PAUSED_AUTOPILOT_COUNT: i64 = -1;
 const MAX_VERBATIM_BIB_ADVISORIES_COUNT: usize = 4;
 const TRUNCATED_BIB_ADVISORIES_COUNT: usize = 3;
 const MAX_NESTED_SHELL_DEPTH: usize = 4;
 const MAX_PATH_COMPONENT_BYTES: usize = 255;
+const BIBTEX_LOCATOR_FIELDS: &[&str] = &[
+    "eprint",
+    "url",
+    "howpublished",
+    "note",
+    "journal",
+    "id",
+    "identifier",
+];
 
 pub const CANNOT_CHECK_GUIDANCE_MSG: &str = "Tell the user which call was denied and quote the diagnostic. Only the user can disable the plugin with `/plugin disable exactory@exactory-ai` or resolve the underlying file state.";
 
@@ -2798,6 +2813,70 @@ pub fn evaluate_post_tool_hooks(cwd: &Path, action: &ToolAction) -> PostToolOutc
     }
 }
 
+fn contains_persistent_source_locator(raw: &str) -> bool {
+    for token in raw.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '{' | '}' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''
+            )
+    }) {
+        let cleaned = token.trim_end_matches('.');
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some((spec, bare_id)) = parse_prefixed_scholarly_work_id(cleaned)
+            && spec.is_persistent_locator
+            && !matches!(spec.source_id, "arxiv" | "doi" | "crossref" | "datacite")
+            && is_valid_persistent_bare_id(bare_id)
+        {
+            return true;
+        }
+        if parse_persistent_source_abs_url(cleaned, false)
+            .is_some_and(|(spec, _)| spec.source_id != "arxiv")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_persistent_bibtex_locator(entry: &BibEntry) -> bool {
+    let eprint = entry
+        .fields
+        .get("eprint")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let archive_source = entry
+        .fields
+        .get("archiveprefix")
+        .map(String::as_str)
+        .and_then(find_scholarly_source);
+    let has_valid_eprint = if eprint.is_empty() {
+        false
+    } else {
+        match archive_source {
+            Some(spec) if spec.source_id == "hexagon" => {
+                is_valid_persistent_bare_id(&extract_entry_hexagon_id(entry))
+            }
+            Some(spec) if spec.source_id == "arxiv" => !extract_entry_arxiv_id(entry).is_empty(),
+            Some(spec) if spec.is_persistent_locator => is_valid_persistent_bare_id(eprint),
+            _ => find_scholarly_source_by_prefix(eprint).is_none(),
+        }
+    };
+    if has_valid_eprint
+        || !extract_entry_doi(entry).is_empty()
+        || !extract_entry_arxiv_id(entry).is_empty()
+    {
+        return true;
+    }
+    BIBTEX_LOCATOR_FIELDS
+        .iter()
+        .filter_map(|field| entry.fields.get(*field).map(String::as_str))
+        .any(contains_persistent_source_locator)
+}
+
 fn inspect_bibtex_advisories(raw: &str, filename: &str) -> Vec<String> {
     let entries = parse_bibtex(raw);
     if !raw.trim().is_empty() && entries.is_empty() {
@@ -2812,20 +2891,14 @@ fn inspect_bibtex_advisories(raw: &str, filename: &str) -> Vec<String> {
         if !entry.key.is_empty() {
             *key_counts.entry(entry.key.as_str()).or_insert(0) += 1;
         }
-        let doi = extract_entry_doi(entry);
-        let arxiv = extract_entry_arxiv_id(entry);
-        let has_eprint = entry
-            .fields
-            .get("eprint")
-            .is_some_and(|v| !v.trim().is_empty());
-        if doi.is_empty() && arxiv.is_empty() && !has_eprint {
+        if !has_persistent_bibtex_locator(entry) {
             let label = if entry.key.is_empty() {
                 "(no key)"
             } else {
                 entry.key.as_str()
             };
             missing_id_findings.push(format!(
-                "entry '{label}' lacks DOI, eprint, or arXiv identifier"
+                "entry '{label}' lacks DOI, eprint, or persistent repository identifier"
             ));
         }
     }
@@ -2926,5 +2999,31 @@ pub fn evaluate_autopilot_stop(
         reason: format!(
             "[ai-science advance {next}/{max_advances}] Study '{slug}' is at stage '{stage}' (status={status}): continue the Exactory AI Science loop. Park with `exactory lab state set --waiting <reason>` when input is needed, and set stage to 'complete' when done."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_bibtex_advisories_recognizes_hexagon_persistent_locators() {
+        let raw = concat!(
+            "@misc{hex_eprint, title={Hexagon A}, archivePrefix={Hexagon}, eprint={2612.01095v1}}\n",
+            "@misc{hex_prefix, title={Hexagon B}, note={Available at hexagon:2612.01096v1.}}\n",
+            "@misc{hex_url, title={Hexagon C}, url={https://hexagonmath.org/abs/2612.01097v1}}\n",
+            "@misc{hex_root_url, title={Hexagon Root}, url={https://hexagonmath.org/2612.01098v1}}\n",
+            "@misc{hex_empty_prefix, title={Hexagon D}, archivePrefix={Hexagon}}\n",
+            "@misc{hex_empty_eprint, title={Hexagon E}, archivePrefix={Hexagon}, eprint={hexagon:}}\n",
+            "@misc{bad_arxiv_url, title={Bad arXiv}, url={https://arxiv.org/abs/not-an-id}}\n",
+            "@misc{web_only, title={Web Note}, url={https://example.org/note}}\n",
+        );
+        let advisories = inspect_bibtex_advisories(raw, "references.bib");
+        assert_eq!(advisories.len(), 4, "advisories={advisories:?}");
+        assert!(advisories[0].contains("hex_empty_prefix"));
+        assert!(!advisories[0].to_ascii_lowercase().contains("arxiv"));
+        assert!(advisories[1].contains("hex_empty_eprint"));
+        assert!(advisories[2].contains("bad_arxiv_url"));
+        assert!(advisories[3].contains("web_only"));
     }
 }

@@ -3,11 +3,18 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use url::Url;
 
+use crate::acquisition::{EXTRA_FULLTEXT_IMPORT_PREFIX_STR, normalize_atom_provider_identifier};
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
+use crate::sources::{
+    self, SCHOLARLY_SOURCES, ScholarlySourceSpec, extract_source_url_bare_id,
+    matches_atom_entry_id, strip_ascii_prefix_ignore_case,
+};
 use crate::store::{
-    ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
+    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, compute_canonical_digest,
+    encode_canonical_json,
 };
 
 pub const SEARCH_PURPOSES: &[&str] = &["direct", "originals", "theory", "adjacent", "recent"];
@@ -52,6 +59,8 @@ const DEPENDENT_FULLTEXT_PURPOSES: &[&str] = &["lineage", "classic", "core"];
 const TERMINAL_FAILURE_HTTP_STATUSES: &[u64] = &[403, 404, 410, 451];
 const RESPONSE_RESULT_ARRAY_FIELDS: &[&str] = &["results", "rows", "entries", "items", "works"];
 const MAX_READING_BATCH_ITEMS: usize = 100;
+const OTHER_REGISTRY_ID: &str = "other";
+const CALLER_SUPPLIED_PROVENANCE_STR: &str = "caller_supplied";
 
 pub const RESEARCH_GATES: &[&str] = &[
     "cohort",
@@ -172,6 +181,51 @@ fn collect_carried_dispositions(
     pending
 }
 
+fn parse_optional_search_registry(obj: &Map<String, Value>) -> CoreResult<Option<String>> {
+    let Some(raw_val) = obj.get("registry").filter(|val| !val.is_null()) else {
+        return Ok(None);
+    };
+    let normalized = raw_val
+        .as_str()
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            CoreError::Validation("field 'registry' must be a non-empty string".into())
+        })?;
+    if normalized == OTHER_REGISTRY_ID || sources::find_scholarly_source(&normalized).is_some() {
+        return Ok(Some(normalized));
+    }
+    let mut allowed: Vec<&str> = SCHOLARLY_SOURCES
+        .iter()
+        .map(|spec| spec.source_id)
+        .collect();
+    allowed.push(OTHER_REGISTRY_ID);
+    Err(CoreError::Validation(format!(
+        "invalid registry '{normalized}' (expected one of: {})",
+        allowed.join(", ")
+    )))
+}
+
+fn parse_external_search_provenance(obj: &Map<String, Value>) -> CoreResult<String> {
+    let Some(raw_val) = obj.get("provenance").filter(|val| !val.is_null()) else {
+        return Ok(CALLER_SUPPLIED_PROVENANCE_STR.to_string());
+    };
+    let trimmed = raw_val
+        .as_str()
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("field 'provenance' must be a non-empty string".into())
+        })?;
+    if trimmed == CALLER_SUPPLIED_PROVENANCE_STR {
+        return Ok(CALLER_SUPPLIED_PROVENANCE_STR.to_string());
+    }
+    Err(CoreError::Validation(format!(
+        "invalid provenance '{trimmed}': external literature search records only accept '{CALLER_SUPPLIED_PROVENANCE_STR}'"
+    )))
+}
+
 pub fn record_literature_search(
     workspace: &Path,
     payload: Value,
@@ -182,6 +236,17 @@ pub fn record_literature_search(
     let id = require_non_empty_str(obj, "id")?.to_string();
     let profile = require_non_empty_str(obj, "profile")?.to_string();
     let _purpose = require_enum_str(obj, "purpose", SEARCH_PURPOSES)?;
+    if let Ok(existing_store) = ResearchStore::open(workspace, false)
+        && let Some(receipt) = existing_store.read_committed_request_checked(
+            request_id,
+            "literature.search",
+            &payload,
+        )?
+    {
+        return Ok(receipt);
+    }
+    let registry_value = parse_optional_search_registry(obj)?;
+    let provenance_value = parse_external_search_provenance(obj)?;
     let _question = require_non_empty_str(obj, "question")?;
     let queries = require_string_array(obj, "queries")?;
     if !obj.get("responses").is_some_and(Value::is_array) {
@@ -291,6 +356,15 @@ pub fn record_literature_search(
 
     let mut rec = obj.clone();
     rec.insert("gaps".into(), gaps_value);
+    match registry_value {
+        Some(registry) => {
+            rec.insert("registry".into(), Value::String(registry));
+        }
+        None => {
+            rec.remove("registry");
+        }
+    }
+    rec.insert("provenance".into(), Value::String(provenance_value));
     if url_only_work_ids.is_empty() {
         rec.remove("url_only_work_ids");
     } else {
@@ -349,11 +423,22 @@ fn is_usable_fulltext_capture(record: &Value) -> bool {
 }
 
 fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
-    if candidate == version_id {
+    let trimmed_candidate = candidate.trim();
+    let trimmed_version = version_id.trim();
+    if trimmed_candidate == trimmed_version {
         return true;
     }
-    let target_doi = crate::acquisition::extract_normalized_doi(version_id);
-    target_doi.is_some() && crate::acquisition::extract_normalized_doi(candidate) == target_doi
+    if let (Some((cand_spec, _)), Some((target_spec, _))) = (
+        sources::find_scholarly_source_by_prefix(trimmed_candidate),
+        sources::find_scholarly_source_by_prefix(trimmed_version),
+    ) && cand_spec.source_id == target_spec.source_id
+        && sources::match_versioned_work_id(cand_spec, trimmed_candidate, trimmed_version)
+    {
+        return true;
+    }
+    let target_doi = crate::acquisition::extract_normalized_doi(trimmed_version);
+    target_doi.is_some()
+        && crate::acquisition::extract_normalized_doi(trimmed_candidate) == target_doi
 }
 
 fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
@@ -390,7 +475,11 @@ fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -
         return true;
     }
     tx.list_kind("work").iter().any(|(work_id, work)| {
-        work.get("version_id").and_then(Value::as_str) == Some(version_id)
+        (matches_identifier_or_doi(work_id, version_id)
+            || work
+                .get("version_id")
+                .and_then(Value::as_str)
+                .is_some_and(|cand| matches_identifier_or_doi(cand, version_id)))
             && captures
                 .get(work_id)
                 .is_some_and(is_usable_fulltext_capture)
@@ -565,6 +654,202 @@ pub fn require_fulltext(
     )
 }
 
+fn find_target_scholarly_source(target_work_id: &str) -> Option<&'static ScholarlySourceSpec> {
+    if let Some((spec, _)) = sources::find_scholarly_source_by_prefix(target_work_id) {
+        return Some(spec);
+    }
+    let trimmed = target_work_id.trim();
+    let url_candidate = strip_ascii_prefix_ignore_case(trimmed, EXTRA_FULLTEXT_IMPORT_PREFIX_STR)
+        .map_or(trimmed, str::trim);
+    SCHOLARLY_SOURCES.iter().find(|spec| {
+        spec.is_empty_200_atom_feed
+            && extract_source_url_bare_id(url_candidate, spec, spec.source_id == "hexagon", true)
+                .is_some()
+    })
+}
+
+fn resolve_empty_200_atom_spec(
+    sid: &str,
+    src: &Value,
+    target_work_id: &str,
+) -> CoreResult<Option<&'static ScholarlySourceSpec>> {
+    let provider_spec = src
+        .get("provider")
+        .and_then(Value::as_str)
+        .and_then(sources::find_scholarly_source);
+    let target_spec = find_target_scholarly_source(target_work_id);
+    let requires_atom = provider_spec.is_some_and(|spec| spec.is_empty_200_atom_feed)
+        || target_spec.is_some_and(|spec| spec.is_empty_200_atom_feed);
+    if !requires_atom {
+        return Ok(None);
+    }
+    match (provider_spec, target_spec) {
+        (Some(prov), Some(target)) if prov.source_id != target.source_id => {
+            Err(CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' provider '{}' cannot prove HTTP 200 absence for '{}' target '{target_work_id}'",
+                prov.source_id, target.source_id
+            )))
+        }
+        (Some(spec), _) | (None, Some(spec)) => Ok(Some(spec)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn normalize_atom_absence_target(
+    spec: &ScholarlySourceSpec,
+    raw: &str,
+    sid: &str,
+    label: &str,
+) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    let candidate = if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, spec.id_prefix) {
+        let without_slash = rest.trim().trim_end_matches('/').trim();
+        format!("{}{without_slash}", spec.id_prefix)
+    } else if let Some(url_bare) =
+        extract_source_url_bare_id(trimmed, spec, spec.source_id == "hexagon", true)
+    {
+        let without_slash = url_bare.trim().trim_end_matches('/').trim();
+        format!("{}{without_slash}", spec.id_prefix)
+    } else {
+        trimmed.trim_end_matches('/').trim().to_string()
+    };
+    let bare_id = normalize_atom_provider_identifier(spec, &candidate).map_err(|err| {
+        CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' has invalid {label}: {err}"
+        ))
+    })?;
+    Ok(format!("{}{bare_id}", spec.id_prefix))
+}
+
+fn verify_atom_source_query_binding(
+    sid: &str,
+    src: &Value,
+    spec: &ScholarlySourceSpec,
+    canonical_target: &str,
+) -> CoreResult<()> {
+    let mut has_binding = false;
+    if let Some(raw_val) = src.get("requested_identifier").filter(|val| !val.is_null()) {
+        let raw_id = raw_val.as_str().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' field 'requested_identifier' must be a string"
+            ))
+        })?;
+        let normalized_req =
+            normalize_atom_absence_target(spec, raw_id, sid, "requested_identifier")?;
+        if !sources::match_versioned_work_id(spec, &normalized_req, canonical_target) {
+            return Err(CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' requested_identifier '{raw_id}' does not match '{canonical_target}'"
+            )));
+        }
+        has_binding = true;
+    }
+    if let Some(raw_url_val) = src.get("url").filter(|val| !val.is_null()) {
+        let raw_url = raw_url_val.as_str().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' field 'url' must be a string"
+            ))
+        })?;
+        let parsed_url = Url::parse(raw_url).map_err(|err| {
+            CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' has invalid url '{raw_url}': {err}"
+            ))
+        })?;
+        if parsed_url
+            .query_pairs()
+            .any(|(key, _)| key == "search_query")
+        {
+            return Err(CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' search_query URL cannot prove single-record HTTP 200 absence for '{canonical_target}'"
+            )));
+        }
+        let id_list_values: Vec<String> = parsed_url
+            .query_pairs()
+            .filter(|(key, _)| key == "id_list")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        if !id_list_values.is_empty() {
+            let [single_id] = id_list_values.as_slice() else {
+                return Err(CoreError::Validation(format!(
+                    "availability_evidence_insufficient: source '{sid}' url must specify a single id_list value"
+                )));
+            };
+            if single_id.contains(',') {
+                return Err(CoreError::Validation(format!(
+                    "availability_evidence_insufficient: source '{sid}' url id_list must contain a single identifier"
+                )));
+            }
+            let normalized_query_id =
+                normalize_atom_absence_target(spec, single_id, sid, "url id_list")?;
+            if !sources::match_versioned_work_id(spec, &normalized_query_id, canonical_target) {
+                return Err(CoreError::Validation(format!(
+                    "availability_evidence_insufficient: source '{sid}' url id_list '{single_id}' does not match '{canonical_target}'"
+                )));
+            }
+            has_binding = true;
+        }
+    }
+    if !has_binding {
+        return Err(CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' missing requested_identifier or url id_list binding for '{canonical_target}'"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_atom_200_absence(
+    artifacts: &ArtifactStore,
+    sid: &str,
+    src: &Value,
+    spec: &ScholarlySourceSpec,
+    target_work_id: &str,
+) -> CoreResult<()> {
+    if src.get("status").and_then(Value::as_str) != Some("captured") {
+        return Err(CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' must have status 'captured' for an HTTP 200 Atom absence proof"
+        )));
+    }
+    let canonical_target = normalize_atom_absence_target(spec, target_work_id, sid, "version_id")?;
+    verify_atom_source_query_binding(sid, src, spec, &canonical_target)?;
+    let response_val = src
+        .get("response")
+        .filter(|val| !val.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "availability_evidence_insufficient: source '{sid}' missing archived response artifact for HTTP 200 Atom absence proof"
+            ))
+        })?;
+    let artifact_ref: ArtifactRef = serde_json::from_value(response_val.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' has invalid response ArtifactRef: {err}"
+        ))
+    })?;
+    let raw_bytes = artifacts.read_verified(&artifact_ref).map_err(|err| {
+        CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' response artifact failed verification: {err}"
+        ))
+    })?;
+    let xml = std::str::from_utf8(&raw_bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' response is not valid UTF-8: {err}"
+        ))
+    })?;
+    let feed = sources::parse_atom_feed(xml, spec).map_err(|err| {
+        CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' response is not valid Atom XML: {err}"
+        ))
+    })?;
+    if feed
+        .entries
+        .iter()
+        .any(|entry| matches_atom_entry_id(spec, entry, &canonical_target))
+    {
+        return Err(CoreError::Validation(format!(
+            "availability_evidence_insufficient: source '{sid}' Atom feed contains a matching entry for '{canonical_target}'"
+        )));
+    }
+    Ok(())
+}
+
 pub fn record_availability(
     workspace: &Path,
     payload: Value,
@@ -574,7 +859,7 @@ pub fn record_availability(
     let obj = require_object(&payload, "availability payload")?;
     let id = require_non_empty_str(obj, "id")?.to_string();
     let _profile = require_non_empty_str(obj, "profile")?;
-    let _version_id = require_non_empty_str(obj, "version_id")?;
+    let version_id = require_non_empty_str(obj, "version_id")?.to_string();
     let _depth = require_enum_str(obj, "depth", &["fulltext", "abstract"])?;
     let source_ids = require_string_array(obj, "source_ids")?;
     if source_ids.is_empty() {
@@ -626,6 +911,7 @@ pub fn record_availability(
     let stored = Value::Object(rec);
 
     let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
     store.mutate(
         "source.availability",
         payload,
@@ -633,7 +919,7 @@ pub fn record_availability(
         request_id,
         |tx| {
             let mut all_terminal_failure = true;
-            let mut all_non_arxiv_200 = true;
+            let mut all_valid_200_absence = true;
 
             for sid in &source_ids {
                 let src = tx.get_record("source", sid).ok_or_else(|| {
@@ -657,16 +943,22 @@ pub fn record_availability(
                 if !is_terminal {
                     all_terminal_failure = false;
                 }
-                let is_non_arxiv_200 = http_status == 200
-                    && src.get("provider").and_then(Value::as_str) != Some("arxiv");
-                if !is_non_arxiv_200 {
-                    all_non_arxiv_200 = false;
+                let is_valid_200_absence = if http_status == 200 {
+                    if let Some(atom_spec) = resolve_empty_200_atom_spec(sid, src, &version_id)? {
+                        verify_atom_200_absence(&artifacts, sid, src, atom_spec, &version_id)?;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !is_valid_200_absence {
+                    all_valid_200_absence = false;
                 }
             }
 
-            if !all_terminal_failure && !all_non_arxiv_200 {
+            if !all_terminal_failure && !all_valid_200_absence {
                 return Err(CoreError::Validation(
-                    "availability_evidence_insufficient: sources must be terminal 403/404/410/451 failed captures or HTTP 200 non-arXiv absence proofs".into(),
+                    "availability_evidence_insufficient: sources must be terminal 403/404/410/451 failed captures or verified HTTP 200 absence proofs".into(),
                 ));
             }
 

@@ -19,6 +19,7 @@ fn build_endpoints(base: &str) -> RegistryEndpoints {
         crossref_base: base.into(),
         datacite_base: base.into(),
         arxiv_base: base.into(),
+        hexagon_base: base.into(),
         openalex_base: base.into(),
         pubmed_base: base.into(),
         contact_email: Some("test@exactory.ai".into()),

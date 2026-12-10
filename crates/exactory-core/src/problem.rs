@@ -9,6 +9,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
+use url::Url;
 
 use crate::acquisition::extract_normalized_doi;
 use crate::check::normalize_title_for_match;
@@ -27,12 +28,14 @@ use crate::review::{
     project_review_chains, put_immutable_record, validate_authoring_provenance,
     validate_evidence_entries,
 };
+use crate::sources::{SCHOLARLY_SOURCES, format_persistent_abs_url, strip_version_suffix};
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, StoreTx, compute_canonical_digest,
     encode_canonical_json, validate_sha256_hex,
 };
 use crate::validation::{
-    DEFAULT_JSON_MAX_DEPTH, count_utf16_units, is_format_char, normalize_citation_locator,
+    DEFAULT_JSON_MAX_DEPTH, count_utf16_units, is_format_char, is_valid_persistent_bare_id,
+    normalize_citation_locator, parse_persistent_source_abs_url, parse_prefixed_scholarly_work_id,
     parse_strict_json, split_math_statement, validate_pinned_github_url,
     validate_plain_text_bounds,
 };
@@ -4091,7 +4094,7 @@ struct ExportBindingCandidate {
     has_mathml: u8,
     identifier: String,
     norm_doi: Option<String>,
-    arxiv_base: Option<String>,
+    versioned_source_base: Option<String>,
     norm_title: String,
     author_surnames: BTreeSet<String>,
     value: Value,
@@ -4115,29 +4118,38 @@ fn normalize_raw_doi(raw: &str) -> Option<String> {
     (lower.starts_with("10.") && lower.contains('/')).then_some(lower)
 }
 
-fn extract_arxiv_base_id(raw: &str) -> Option<String> {
-    let lower = raw.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("arxiv:")?.trim();
-    let base = strip_arxiv_version_suffix(rest);
-    (!base.is_empty()).then(|| base.to_string())
-}
-
-fn has_arxiv_version_suffix(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("arxiv:").map(str::trim) else {
-        return false;
-    };
-    !rest.is_empty() && strip_arxiv_version_suffix(rest) != rest
-}
-
-fn format_lowercase_arxiv_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let prefix = trimmed.get(..6)?;
-    if !prefix.eq_ignore_ascii_case("arxiv:") {
+fn extract_versioned_source_base_key(raw: &str) -> Option<String> {
+    let (spec, bare_id) = parse_prefixed_scholarly_work_id(raw)?;
+    if !spec.has_version_suffix {
         return None;
     }
-    let rest = trimmed.get(6..)?.trim().to_ascii_lowercase();
-    (!rest.is_empty()).then(|| format!("arxiv:{rest}"))
+    let bare_lower = bare_id.to_ascii_lowercase();
+    let base_lower = strip_version_suffix(&bare_lower);
+    (!base_lower.is_empty()).then(|| format!("{}{}", spec.id_prefix, base_lower))
+}
+
+fn has_versioned_source_suffix(raw: &str) -> bool {
+    let Some((spec, bare_id)) = parse_prefixed_scholarly_work_id(raw) else {
+        return false;
+    };
+    if !spec.has_version_suffix {
+        return false;
+    }
+    let bare_lower = bare_id.to_ascii_lowercase();
+    let base_lower = strip_version_suffix(&bare_lower);
+    !base_lower.is_empty() && base_lower != bare_lower
+}
+
+fn format_lowercase_versioned_source_id(raw: &str) -> Option<String> {
+    let (spec, bare_id) = parse_prefixed_scholarly_work_id(raw)?;
+    if !spec.has_version_suffix {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        spec.id_prefix,
+        bare_id.to_ascii_lowercase()
+    ))
 }
 
 fn has_title_and_authors(work: &Value) -> bool {
@@ -4185,8 +4197,8 @@ fn is_duplicate_binding(a: &ExportBindingCandidate, b: &ExportBindingCandidate) 
     {
         return true;
     }
-    if let (Some(arxiv_a), Some(arxiv_b)) = (&a.arxiv_base, &b.arxiv_base)
-        && arxiv_a == arxiv_b
+    if let (Some(base_a), Some(base_b)) = (&a.versioned_source_base, &b.versioned_source_base)
+        && base_a == base_b
     {
         return true;
     }
@@ -4237,7 +4249,8 @@ fn merge_duplicate_binding_metadata(
         winner_obj.insert("authors".into(), Value::Array(loser_authors.clone()));
         winner.author_surnames.clone_from(&loser.author_surnames);
     }
-    let same_arxiv_base = winner.arxiv_base.is_some() && winner.arxiv_base == loser.arxiv_base;
+    let same_versioned_base = winner.versioned_source_base.is_some()
+        && winner.versioned_source_base == loser.versioned_source_base;
     let winner_ver = winner_obj
         .get("version_id")
         .and_then(Value::as_str)
@@ -4246,9 +4259,9 @@ fn merge_duplicate_binding_metadata(
         .get("version_id")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if same_arxiv_base
-        && !has_arxiv_version_suffix(winner_ver)
-        && has_arxiv_version_suffix(loser_ver)
+    if same_versioned_base
+        && !has_versioned_source_suffix(winner_ver)
+        && has_versioned_source_suffix(loser_ver)
     {
         winner_obj.insert("version_id".into(), Value::String(loser_ver.to_string()));
     }
@@ -4276,8 +4289,8 @@ fn resolve_export_citation_bindings_prioritized(
         }
         let canonical_key = canonicalize_export_work_id(&works, wid);
         let work = works.get(wid).or_else(|| works.get(&canonical_key));
-        let version_id = if has_arxiv_version_suffix(wid) {
-            format_lowercase_arxiv_id(wid).unwrap_or_else(|| wid.to_string())
+        let version_id = if has_versioned_source_suffix(wid) {
+            format_lowercase_versioned_source_id(wid).unwrap_or_else(|| wid.to_string())
         } else {
             work.and_then(|w| {
                 w.get("version_id")
@@ -4358,9 +4371,9 @@ fn resolve_export_citation_bindings_prioritized(
             .and_then(normalize_raw_doi)
             .or_else(|| normalize_raw_doi(wid))
             .or_else(|| normalize_raw_doi(&canonical_key));
-        let arxiv_base = extract_arxiv_base_id(wid)
-            .or_else(|| extract_arxiv_base_id(&version_id))
-            .or_else(|| extract_arxiv_base_id(&canonical_key));
+        let versioned_source_base = extract_versioned_source_base_key(wid)
+            .or_else(|| extract_versioned_source_base_key(&version_id))
+            .or_else(|| extract_versioned_source_base_key(&canonical_key));
         let norm_title = title
             .as_deref()
             .map(normalize_title_for_match)
@@ -4387,7 +4400,7 @@ fn resolve_export_citation_bindings_prioritized(
             has_mathml,
             identifier: wid.to_string(),
             norm_doi,
-            arxiv_base,
+            versioned_source_base,
             norm_title,
             author_surnames,
             value,
@@ -4467,13 +4480,13 @@ fn canonicalize_export_work_id(works: &BTreeMap<String, Value>, raw_id: &str) ->
     {
         return key.to_string();
     }
-    if let Some(target_base) = extract_arxiv_base_id(trimmed)
+    if let Some(target_base) = extract_versioned_source_base_key(trimmed)
         && let Some((_, key)) = works
             .iter()
             .filter_map(|(k, w)| {
-                let key_base = extract_arxiv_base_id(k);
+                let key_base = extract_versioned_source_base_key(k);
                 let ver = w.get("version_id").and_then(Value::as_str).map(str::trim);
-                let ver_base = ver.and_then(extract_arxiv_base_id);
+                let ver_base = ver.and_then(extract_versioned_source_base_key);
                 if key_base.as_deref() != Some(target_base.as_str())
                     && ver_base.as_deref() != Some(target_base.as_str())
                 {
@@ -4500,9 +4513,9 @@ fn canonicalize_export_work_id(works: &BTreeMap<String, Value>, raw_id: &str) ->
 fn resolve_export_work_id(works: &BTreeMap<String, Value>, raw_id: &str) -> String {
     let trimmed = raw_id.trim();
     let canonical = canonicalize_export_work_id(works, trimmed);
-    if has_arxiv_version_suffix(trimmed)
+    if has_versioned_source_suffix(trimmed)
         && !trimmed.eq_ignore_ascii_case(&canonical)
-        && let Some(versioned) = format_lowercase_arxiv_id(trimmed)
+        && let Some(versioned) = format_lowercase_versioned_source_id(trimmed)
     {
         versioned
     } else {
@@ -4545,7 +4558,100 @@ fn collect_work_ids_from_evidence_array(
     }
 }
 
-fn contains_ascii_case_insensitive_token(haystack_lower: &str, needle_lower: &str) -> bool {
+fn is_prose_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';'
+        )
+}
+
+fn extract_normalized_url_host(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
+fn is_preceded_by_other_source_qualifier(prefix_lower: &str, source_id: &str) -> bool {
+    let trimmed_end = prefix_lower.trim_end();
+    let token_start = prefix_lower
+        .rfind(is_prose_token_delimiter)
+        .map_or(0, |idx| {
+            prefix_lower[idx..]
+                .chars()
+                .next()
+                .map_or(prefix_lower.len(), |ch| idx + ch.len_utf8())
+        });
+    let current_token = &prefix_lower[token_start..];
+    if current_token.contains("://") {
+        let is_same_source_url = SCHOLARLY_SOURCES
+            .iter()
+            .find(|spec| spec.source_id == source_id)
+            .and_then(|spec| spec.abs_base_url)
+            .and_then(extract_normalized_url_host)
+            .is_some_and(|same_host| {
+                extract_normalized_url_host(current_token)
+                    .is_some_and(|tok_host| tok_host == same_host)
+            });
+        if !is_same_source_url {
+            return true;
+        }
+    }
+    let token_without_scheme = current_token
+        .strip_prefix("https://")
+        .or_else(|| current_token.strip_prefix("http://"))
+        .unwrap_or(current_token);
+    let token_without_www = token_without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(token_without_scheme);
+    let token_authority = token_without_www
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let token_host_port = token_authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(token_authority);
+    let token_host = token_host_port.split(':').next().unwrap_or("");
+
+    SCHOLARLY_SOURCES
+        .iter()
+        .filter(|other| other.source_id != source_id)
+        .any(|other| {
+            trimmed_end.ends_with(other.id_prefix)
+                || other
+                    .abs_base_url
+                    .and_then(extract_normalized_url_host)
+                    .is_some_and(|peer_host| !peer_host.is_empty() && token_host == peer_host)
+        })
+}
+
+fn contains_source_url_for_work(
+    haystack_lower: &str,
+    source_id: &str,
+    bare_lower: &str,
+    base_lower: &str,
+) -> bool {
+    haystack_lower.split(is_prose_token_delimiter).any(|token| {
+        let trimmed = token.trim_end_matches('.');
+        let cleaned = trimmed.strip_prefix("url:").unwrap_or(trimmed);
+        let Some((tok_spec, tok_bare)) = parse_persistent_source_abs_url(cleaned, true) else {
+            return false;
+        };
+        if tok_spec.source_id != source_id {
+            return false;
+        }
+        let tok_bare_lower = tok_bare.to_ascii_lowercase();
+        let tok_base_lower = strip_version_suffix(&tok_bare_lower);
+        tok_bare_lower == bare_lower || (!base_lower.is_empty() && tok_base_lower == base_lower)
+    })
+}
+
+fn contains_ascii_case_insensitive_token(
+    haystack_lower: &str,
+    needle_lower: &str,
+    excluded_peer_source_id: Option<&str>,
+) -> bool {
     if needle_lower.is_empty() {
         return false;
     }
@@ -4558,7 +4664,10 @@ fn contains_ascii_case_insensitive_token(haystack_lower: &str, needle_lower: &st
         let right_ok = end == bytes.len()
             || !bytes[end].is_ascii_alphanumeric()
             || (needle_lower.contains('.') && bytes[end] == b'v');
-        if left_ok && right_ok {
+        let qualifier_ok = excluded_peer_source_id.is_none_or(|source_id| {
+            !is_preceded_by_other_source_qualifier(&haystack_lower[..start], source_id)
+        });
+        if left_ok && right_ok && qualifier_ok {
             return true;
         }
         offset = haystack_lower[start..]
@@ -4567,13 +4676,6 @@ fn contains_ascii_case_insensitive_token(haystack_lower: &str, needle_lower: &st
             .map_or(bytes.len(), |c| start + c.len_utf8());
     }
     false
-}
-
-fn strip_arxiv_version_suffix(id: &str) -> &str {
-    match id.rsplit_once('v') {
-        Some((base, ver)) if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) => base,
-        _ => id,
-    }
 }
 
 fn collect_work_match_keys(
@@ -4593,8 +4695,8 @@ fn collect_work_match_keys(
     if let Some(doi) = normalize_raw_doi(trimmed) {
         keys.push(format!("doi:{doi}"));
     }
-    if let Some(base) = extract_arxiv_base_id(trimmed) {
-        keys.push(format!("arxiv:{base}"));
+    if let Some(base_key) = extract_versioned_source_base_key(trimmed) {
+        keys.push(base_key);
     }
     let resolved = work
         .or_else(|| works.get(trimmed))
@@ -4614,8 +4716,8 @@ fn collect_work_match_keys(
             .filter(|s| !s.is_empty())
         {
             keys.push(format!("id:{}", vid.to_ascii_lowercase()));
-            if let Some(base) = extract_arxiv_base_id(vid) {
-                keys.push(format!("arxiv:{base}"));
+            if let Some(base_key) = extract_versioned_source_base_key(vid) {
+                keys.push(base_key);
             }
         }
     }
@@ -4696,16 +4798,39 @@ fn collect_acquired_works_cited_in_prose(
         }
         let mut matched = false;
         let key_lower = work_key.to_ascii_lowercase();
-        if contains_ascii_case_insensitive_token(&haystack_lower, &key_lower) {
+        if contains_ascii_case_insensitive_token(&haystack_lower, &key_lower, None) {
             matched = true;
         }
-        if !matched && let Some(arxiv_id) = key_lower.strip_prefix("arxiv:") {
-            let base_id = strip_arxiv_version_suffix(arxiv_id);
-            matched = contains_ascii_case_insensitive_token(&haystack_lower, arxiv_id)
-                || contains_ascii_case_insensitive_token(&haystack_lower, base_id);
+        if !matched
+            && let Some((spec, bare_id)) = parse_prefixed_scholarly_work_id(work_key)
+            && spec.has_version_suffix
+        {
+            let bare_lower = bare_id.to_ascii_lowercase();
+            let base_lower = strip_version_suffix(&bare_lower);
+            let has_base = !base_lower.is_empty();
+            let prefixed_base = format!("{}{}", spec.id_prefix, base_lower);
+            matched = (has_base
+                && contains_ascii_case_insensitive_token(&haystack_lower, &prefixed_base, None))
+                || contains_source_url_for_work(
+                    &haystack_lower,
+                    spec.source_id,
+                    &bare_lower,
+                    &base_lower,
+                )
+                || (spec.source_id == "arxiv"
+                    && (contains_ascii_case_insensitive_token(
+                        &haystack_lower,
+                        &bare_lower,
+                        Some(spec.source_id),
+                    ) || (has_base
+                        && contains_ascii_case_insensitive_token(
+                            &haystack_lower,
+                            &base_lower,
+                            Some(spec.source_id),
+                        ))));
         }
         if !matched && let Some(norm_doi) = extract_normalized_doi(work_key) {
-            matched = contains_ascii_case_insensitive_token(&haystack_lower, &norm_doi);
+            matched = contains_ascii_case_insensitive_token(&haystack_lower, &norm_doi, None);
         }
         if !matched
             && let Some(doi) = work_val
@@ -4714,7 +4839,7 @@ fn collect_acquired_works_cited_in_prose(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| s.starts_with("10."))
         {
-            matched = contains_ascii_case_insensitive_token(&haystack_lower, &doi);
+            matched = contains_ascii_case_insensitive_token(&haystack_lower, &doi, None);
         }
         if matched {
             out.insert(work_key.clone());
@@ -4857,12 +4982,34 @@ fn format_post_ready_locator(binding: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let raw_candidate = if let Some(rest) = ident
-        .get(..6)
-        .filter(|p| p.eq_ignore_ascii_case("arxiv:"))
-        .map(|_| ident[6..].trim())
-    {
-        format!("arXiv:{rest}")
+    let raw_candidate = if let Some((spec, bare_id)) = parse_prefixed_scholarly_work_id(ident) {
+        match spec.source_id {
+            "arxiv" => format!("arXiv:{bare_id}"),
+            "doi" | "crossref" | "datacite" => {
+                return extract_normalized_doi(ident)
+                    .and_then(|doi| normalize_citation_locator("citation.locator", &doi).ok());
+            }
+            "pubmed" => {
+                if !bare_id.is_empty()
+                    && bare_id.bytes().all(|b| b.is_ascii_digit())
+                    && let Some(abs_url) = format_persistent_abs_url(spec, bare_id)
+                {
+                    abs_url
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                if spec.is_persistent_locator
+                    && is_valid_persistent_bare_id(bare_id)
+                    && let Some(abs_url) = format_persistent_abs_url(spec, bare_id)
+                {
+                    abs_url
+                } else {
+                    ident.to_string()
+                }
+            }
+        }
     } else if let Some(doi) = extract_normalized_doi(ident) {
         doi
     } else if let Some(rest) = ident
@@ -4911,11 +5058,15 @@ fn build_post_citation_entries_and_refs(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|d| normalize_citation_locator("citation.locator", d).ok());
-        let arxiv_id = ident
-            .get(..6)
-            .filter(|p| p.eq_ignore_ascii_case("arxiv:"))
-            .map(|_| ident[6..].trim().to_string())
-            .filter(|s| !s.is_empty());
+        let prefixed_source = parse_prefixed_scholarly_work_id(ident);
+        let arxiv_id = prefixed_source
+            .filter(|(spec, _)| spec.source_id == "arxiv")
+            .map(|(_, bare_id)| bare_id.to_string());
+        let hexagon_id = prefixed_source
+            .filter(|(spec, bare_id)| {
+                spec.source_id == "hexagon" && is_valid_persistent_bare_id(bare_id)
+            })
+            .map(|(_, bare_id)| bare_id.to_string());
 
         let mut bib = Map::new();
         if let Some(ref d) = doi {
@@ -4923,6 +5074,9 @@ fn build_post_citation_entries_and_refs(
         }
         if let Some(ref ax) = arxiv_id {
             bib.insert("arxivId".into(), Value::String(ax.clone()));
+        }
+        if let Some(ref hx) = hexagon_id {
+            bib.insert("hexagonId".into(), Value::String(hx.clone()));
         }
         if let Some(ref t) = title {
             bib.insert("title".into(), Value::String(t.clone()));
@@ -5752,6 +5906,24 @@ fn has_valid_field_arxiv(record: &Value) -> bool {
         })
 }
 
+fn has_persistent_scholarly_work_id(raw: &str) -> bool {
+    let Some((spec, bare_id)) = parse_prefixed_scholarly_work_id(raw) else {
+        return false;
+    };
+    if !spec.is_persistent_locator {
+        return false;
+    }
+    match spec.source_id {
+        "doi" | "crossref" | "datacite" => is_valid_doi_suffix(bare_id),
+        "arxiv" => is_valid_arxiv_suffix(bare_id),
+        "pubmed" => !bare_id.is_empty() && bare_id.bytes().all(|b| b.is_ascii_digit()),
+        _ => {
+            is_valid_persistent_bare_id(bare_id)
+                && format_persistent_abs_url(spec, bare_id).is_some()
+        }
+    }
+}
+
 pub fn check_problem_citations(workspace: &Path, citations: &[Value]) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
@@ -5768,7 +5940,8 @@ pub fn check_problem_citations(workspace: &Path, citations: &[Value]) -> CoreRes
             .or_else(|| cit.get("id").and_then(Value::as_str))
             .unwrap_or("")
             .trim();
-        let work = works.get(work_id);
+        let canonical_key = canonicalize_export_work_id(&works, work_id);
+        let work = works.get(work_id).or_else(|| works.get(&canonical_key));
         let url = cit
             .get("url")
             .and_then(Value::as_str)
@@ -5777,12 +5950,7 @@ pub fn check_problem_citations(workspace: &Path, citations: &[Value]) -> CoreRes
             .or_else(|| work_id.starts_with("https://").then_some(work_id))
             .unwrap_or("")
             .trim();
-        let has_persistent_id = work_id
-            .strip_prefix("doi:")
-            .is_some_and(is_valid_doi_suffix)
-            || work_id
-                .strip_prefix("arxiv:")
-                .is_some_and(is_valid_arxiv_suffix)
+        let has_persistent_id = has_persistent_scholarly_work_id(work_id)
             || has_valid_field_doi(cit)
             || has_valid_field_arxiv(cit)
             || work.is_some_and(has_valid_field_doi)
@@ -6321,6 +6489,205 @@ mod tests {
         assert_eq!(
             resolve_selected_candidate_source_kind(&snap).as_deref(),
             Some("literature")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hexagon_work_formats_as_persistent_locator_outside_url_only_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wrap = |value: Value| StoredRecord {
+            value,
+            digest: "0".repeat(64),
+        };
+        let mut snap = build_test_snapshot(Vec::new());
+        let works_entry = snap.records.entry("work".into()).or_default();
+        works_entry.insert(
+            "hexagon:2612.01095".into(),
+            wrap(json!({
+                "id": "hexagon:2612.01095",
+                "title": "Sharp Hexagon Spectral Threshold",
+                "authors": ["Ada Example"],
+                "year": 2026,
+            })),
+        );
+        works_entry.insert(
+            "hexagon:2612.02000v2".into(),
+            wrap(json!({
+                "id": "hexagon:2612.02000v2",
+                "version_id": "hexagon:2612.02000v2",
+                "title": "Reverse Lookup Preprint",
+                "authors": ["Grace Example"],
+                "year": 2026,
+            })),
+        );
+        works_entry.insert(
+            "arxiv:2612.01095".into(),
+            wrap(json!({
+                "id": "arxiv:2612.01095",
+                "title": "Distinct ArXiv Manuscript",
+                "authors": ["Carl Example"],
+                "year": 2026,
+            })),
+        );
+
+        let bindings = resolve_export_citation_bindings_prioritized(
+            &snap,
+            &[
+                "arxiv:2612.01095v1".into(),
+                "hexagon:2612.01095v1".into(),
+                "hexagon:2612.01095".into(),
+            ],
+            2,
+        );
+        assert_eq!(bindings.len(), 2, "bindings={bindings:?}");
+        assert_eq!(bindings[0]["identifier"], json!("arxiv:2612.01095v1"));
+        assert_eq!(bindings[0]["title"], json!("Distinct ArXiv Manuscript"));
+        assert_eq!(bindings[1]["identifier"], json!("hexagon:2612.01095v1"));
+        assert_eq!(bindings[1]["version_id"], json!("hexagon:2612.01095v1"));
+        assert_eq!(
+            bindings[1]["title"],
+            json!("Sharp Hexagon Spectral Threshold")
+        );
+
+        let reverse = resolve_export_citation_bindings(&snap, &["hexagon:2612.02000".into()]);
+        assert_eq!(reverse.len(), 1);
+        assert_eq!(reverse[0]["version_id"], json!("hexagon:2612.02000v2"));
+        assert_eq!(reverse[0]["title"], json!("Reverse Lookup Preprint"));
+
+        let deduped = resolve_export_citation_bindings(
+            &snap,
+            &["hexagon:2612.01095".into(), "hexagon:2612.01095v1".into()],
+        );
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0]["version_id"], json!("hexagon:2612.01095v1"));
+
+        let (post_entries, lookup_refs) = build_post_citation_entries_and_refs(&snap, &bindings);
+        assert_eq!(post_entries.len(), 2);
+        assert_eq!(post_entries[0]["locator"], json!("arXiv:2612.01095v1"));
+        assert_eq!(
+            post_entries[1]["locator"],
+            json!("https://hexagonmath.org/abs/2612.01095v1")
+        );
+        let parsed =
+            crate::validation::parse_citations_json(&serde_json::to_string(&post_entries)?)?;
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].locator, "arXiv:2612.01095v1");
+        assert_eq!(
+            parsed[1].locator,
+            "https://hexagonmath.org/abs/2612.01095v1"
+        );
+
+        assert_eq!(lookup_refs.len(), 2);
+        assert_eq!(
+            lookup_refs[0]["bibliography"]["arxivId"],
+            json!("2612.01095v1")
+        );
+        assert!(lookup_refs[0]["bibliography"].get("hexagonId").is_none());
+        assert_eq!(
+            lookup_refs[1]["bibliography"]["hexagonId"],
+            json!("2612.01095v1")
+        );
+        assert!(lookup_refs[1]["bibliography"].get("arxivId").is_none());
+        assert_eq!(
+            lookup_refs[1]["bibliography"]["title"],
+            json!("Sharp Hexagon Spectral Threshold")
+        );
+
+        assert_eq!(
+            format_post_ready_locator(&json!({"identifier": "doi:not-a-doi"})),
+            None
+        );
+        assert_eq!(
+            format_post_ready_locator(&json!({"identifier": "crossref:not-a-doi"})),
+            None
+        );
+        assert_eq!(
+            format_post_ready_locator(&json!({"identifier": "pubmed:not-a-pmid"})),
+            None
+        );
+        assert_eq!(
+            format_post_ready_locator(&json!({"identifier": "pubmed:12345678"})),
+            Some(String::from("https://pubmed.ncbi.nlm.nih.gov/12345678"))
+        );
+
+        let works = snap.list_kind("work");
+        let empty_scope = SearchDispositionScope {
+            out_of_scope: BTreeSet::new(),
+            other: BTreeSet::new(),
+        };
+        for prose in [
+            "See https://hexagonmath.org/abs/2612.01095v1 for the construction.",
+            "See https://hexagonmath.org/2612.01095v1 for the construction.",
+            "See http://www.hexagonmath.org/2612.01095v1 for the construction.",
+        ] {
+            let mut hex_prose = BTreeSet::new();
+            collect_acquired_works_cited_in_prose(&works, &[prose], &empty_scope, &mut hex_prose);
+            assert_eq!(
+                hex_prose,
+                BTreeSet::from([String::from("hexagon:2612.01095")]),
+                "prose={prose}"
+            );
+        }
+        for non_arxiv_prose in [
+            "See hexagon: 2612.01095v1 for the construction.",
+            "See hexagonmath.org/pdf/2612.01095v1.pdf for the PDF.",
+            "See doi.org/10.1234/hex.2612.01095 for the record.",
+        ] {
+            let mut matched_prose = BTreeSet::new();
+            collect_acquired_works_cited_in_prose(
+                &works,
+                &[non_arxiv_prose],
+                &empty_scope,
+                &mut matched_prose,
+            );
+            assert!(
+                !matched_prose.contains("arxiv:2612.01095"),
+                "unexpected arxiv match for prose={non_arxiv_prose}: {matched_prose:?}"
+            );
+        }
+        let mut arxiv_prose = BTreeSet::new();
+        collect_acquired_works_cited_in_prose(
+            &works,
+            &["See arXiv:2612.01095v1 for the separate construction."],
+            &empty_scope,
+            &mut arxiv_prose,
+        );
+        assert_eq!(
+            arxiv_prose,
+            BTreeSet::from([String::from("arxiv:2612.01095")])
+        );
+
+        let dir = tempfile::tempdir()?;
+        let _store = ResearchStore::open(dir.path(), true)?;
+        let checked = check_problem_citations(
+            dir.path(),
+            &[
+                json!({
+                    "work_id": "hexagon:2612.01095v1",
+                    "url": "https://hexagonmath.org/abs/2612.01095v1",
+                }),
+                json!({
+                    "work_id": "url:https://example.org/untracked-note",
+                }),
+                json!({
+                    "work_id": "hexagon:",
+                }),
+            ],
+        )?;
+        assert_eq!(
+            checked["citations"][0]["status"],
+            json!("identifier_present")
+        );
+        assert_eq!(checked["citations"][1]["status"], json!("unverified"));
+        assert_eq!(
+            checked["citations"][1]["reason"],
+            json!("missing_or_invalid_citation_metadata")
+        );
+        assert_eq!(checked["citations"][2]["status"], json!("unverified"));
+        assert_eq!(
+            checked["citations"][2]["reason"],
+            json!("missing_persistent_identifier")
         );
         Ok(())
     }

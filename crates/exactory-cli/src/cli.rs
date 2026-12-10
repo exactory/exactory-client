@@ -632,7 +632,7 @@ pub enum CheckCommand {
     Lookup {
         #[arg(long, conflicts_with = "refs_json")]
         bib: Option<PathBuf>,
-        /// JSON array of {"bibliography": {"title": "...", "authors": [...], "doi": "...", "arxivId": "...", "pmid": "...", "year": 2024}} objects (for example citation-refs.json emitted by exactory problem export)
+        /// JSON array of {"bibliography": {"title": "...", "authors": [...], "doi": "...", "arxivId": "...", "hexagonId": "...", "pmid": "...", "year": 2024}} objects (for example citation-refs.json emitted by exactory problem export)
         #[arg(long, conflicts_with = "bib")]
         refs_json: Option<PathBuf>,
         /// Export directory emitted by exactory problem export (defaults --refs-json to <DIR>/citation-refs.json)
@@ -962,7 +962,7 @@ pub enum ResearchCommand {
         #[arg(long)]
         cursor: Option<usize>,
     },
-    /// Acquire work metadata from arXiv, Crossref, DataCite, or OpenAlex
+    /// Acquire work metadata from arXiv, Hexagon, Crossref, DataCite, or OpenAlex
     Acquire {
         #[arg(long)]
         provider: String,
