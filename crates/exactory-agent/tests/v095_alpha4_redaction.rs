@@ -2,7 +2,7 @@ use std::error::Error;
 
 use async_trait::async_trait;
 use exactory_agent::provider::{
-    ChatMessage, ModelProvider, ProviderTurn, ToolSpec, redact_inline_secrets,
+    ChatMessage, ModelProvider, ProviderTurn, ReviewTurn, ToolSpec, redact_inline_secrets,
 };
 use exactory_agent::review_runner::probe_review_route_live;
 use exactory_agent::{AgentError, AgentResult};
@@ -29,6 +29,18 @@ impl ModelProvider for FailingSecretProvider {
         _messages: &[ChatMessage],
         _tools: &[ToolSpec],
     ) -> AgentResult<ProviderTurn> {
+        Err(AgentError::Network(
+            "upstream rejected sk-ab...9876 and sk-proj-****...WXYZ (raw sk-proj-SECRET1234)."
+                .into(),
+        ))
+    }
+
+    async fn generate_isolated_review_turn(
+        &self,
+        _system_prompt: &str,
+        _user_packet: &str,
+        _excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
         Err(AgentError::Network(
             "upstream rejected sk-ab...9876 and sk-proj-****...WXYZ (raw sk-proj-SECRET1234)."
                 .into(),

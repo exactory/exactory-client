@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -21,9 +21,15 @@ use crate::fs_atomic::{
     compute_sha256_hex, ensure_private_dir, read_regular_file, write_atomic_bytes,
 };
 use crate::openness::OPENNESS_OUTCOMES;
-use crate::review::put_immutable_record;
+use crate::review::{
+    IndependenceStanding, IsolationAssuranceTier, PanelReviewerLineage, assess_assignment_state,
+    classify_panel_independence, find_review_adapter_spec, format_authoring_provenance_value,
+    has_contamination_signal, is_context_evidence_verified, merge_authoring_provenance_lineages,
+    normalize_actor_id, put_immutable_record, resolve_model_lineage, validate_authoring_provenance,
+};
 use crate::store::{
-    ResearchStore, compute_canonical_digest, encode_canonical_json, validate_sha256_hex,
+    ArtifactRef, ResearchStore, compute_canonical_digest, encode_canonical_json,
+    validate_sha256_hex,
 };
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
@@ -36,6 +42,52 @@ const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
 const MAX_NONPROGRESS_REPLANS: u64 = 3;
 const MAX_STOP_COUNT: u64 = 40;
 const STEP_TIMEOUT_SECS: u64 = 300;
+pub const STANDING_LOCAL_UNATTESTED_REVIEW: &str = "local_unattested_review";
+const SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR: &str = "filesystem-audit:";
+const REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR: &str = "review-assignment:";
+const DELIVERY_ATTEMPT_INTEGRITY_ID: &str = "filesystem-audit:deliver-attempt";
+const DELIVERY_CLOSURE_INTEGRITY_ID: &str = "filesystem-audit:deliver-closure";
+const STORE_FILE_REL_PATH: &str = ".exactory/store-v2.json";
+const LEAN_AXIOMS_CHECK_FILE_NAME: &str = "axioms-check.lean";
+const LEAN_NO_AXIOMS_SUFFIX_STR: &str = " does not depend on any axioms";
+const LEAN_DEPENDS_ON_AXIOMS_MARKER_STR: &str = " depends on axioms:";
+const LEAN_DEPENDS_ON_AXIOMS_PHRASE_STR: &str = "depends on axioms";
+const CHECKPOINT_DIGEST_EXCLUDED_KEYS: &[&str] = &[
+    "created_at",
+    "updated_at",
+    "recorded_at",
+    "timestamp",
+    "verification_status",
+];
+const ALLOWED_STEP_KINDS: &[&str] = &["lean", "certificate"];
+const REVIEW_KINDS: &[&str] = &["proposal", "result", "recovery"];
+const LEGACY_ADMISSION_SPEC_PAIRS: &[(&str, &str)] = &[
+    ("_verified_step_evidence", "verified_step_evidence"),
+    ("_isolation_assurance_tier", "isolation_assurance_tier"),
+    ("_independence_standing", "independence_standing"),
+    ("_attestation_invocation_id", "attestation_invocation_id"),
+    ("_axiom_check_status", "axiom_check_status"),
+    ("_standing", "standing"),
+];
+const ACCEPT_ADMISSION_FIELD_KEYS: &[&str] = &[
+    "verified_step_evidence",
+    "isolation_assurance_tier",
+    "independence_standing",
+    "attestation_invocation_id",
+    "axiom_check_status",
+    "standing",
+];
+const COMPLETE_ADMISSION_FIELD_KEYS: &[&str] = &[
+    "isolation_assurance_tier",
+    "independence_standing",
+    "attestation_invocation_id",
+    "standing",
+];
+const ATTESTED_METADATA_FIELD_KEYS: &[&str] = &[
+    "isolation_assurance_tier",
+    "independence_standing",
+    "attestation_invocation_id",
+];
 
 pub const POLICIES: &[&str] = &["reviewed", "certificate", "lean-kernel"];
 pub const STANDARD_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
@@ -144,6 +196,105 @@ pub enum TaskAction {
 pub enum StepVerifyKind {
     Lean,
     Certificate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttestationLookup<'a> {
+    pub attestation_id: &'a str,
+    pub reviewer_id: &'a str,
+    pub role: &'a str,
+    pub target_id: &'a str,
+    pub objective_id: &'a str,
+    pub checkpoint_sha256: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedReviewAttestation {
+    pub assignment_id: String,
+    pub invocation_id: String,
+    pub isolation_assurance_tier: IsolationAssuranceTier,
+    pub independence_standing: IndependenceStanding,
+}
+
+pub trait AttestationResolver: Send + Sync {
+    fn resolve_review_attestation(
+        &self,
+        lookup: &AttestationLookup<'_>,
+    ) -> CoreResult<VerifiedReviewAttestation>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceAttestationResolver<'a> {
+    store: &'a ResearchStore,
+}
+
+impl<'a> WorkspaceAttestationResolver<'a> {
+    #[must_use]
+    pub fn new(store: &'a ResearchStore) -> Self {
+        Self { store }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedLeanAxioms {
+    pub checked_declarations: Vec<String>,
+    pub axioms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxiomCheckStatus {
+    PassedZeroAxioms,
+    PassedStandard,
+    NativeEvaluationOnly,
+    DisallowedAxiom,
+    MissingDeclarationOutput,
+    FailedExecution,
+}
+
+impl AxiomCheckStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PassedZeroAxioms => "passed_zero_axioms",
+            Self::PassedStandard => "passed_standard",
+            Self::NativeEvaluationOnly => "native_evaluation_only",
+            Self::DisallowedAxiom => "disallowed_axiom",
+            Self::MissingDeclarationOutput => "missing_declaration_output",
+            Self::FailedExecution => "failed_execution",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepVerificationStatus {
+    Pass,
+    Evidence,
+    Fail,
+}
+
+impl StepVerificationStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Evidence => "evidence",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepEvidencePointer {
+    pub step_dir: String,
+    pub result_sha256: String,
+    pub log_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedStepEvidence {
+    pub entries: Vec<StepEvidencePointer>,
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +449,1555 @@ pub fn classify_lean_axioms(axioms: &[String]) -> &'static str {
         return "fail";
     }
     if has_native { "evidence" } else { "pass" }
+}
+
+fn build_empty_parsed_lean_axioms() -> ParsedLeanAxioms {
+    ParsedLeanAxioms {
+        checked_declarations: Vec::new(),
+        axioms: Vec::new(),
+    }
+}
+
+fn strip_lean_declaration_name(raw: &str) -> Option<&str> {
+    let interior = raw.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    if interior.is_empty() || interior.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(interior)
+}
+
+enum PendingLeanAxioms {
+    AwaitingOpenBracket(String),
+    Collecting { decl: String, buffer: String },
+}
+
+fn consume_lean_axiom_bracket_fragment(
+    decl: String,
+    mut buffer: String,
+    fragment: &str,
+    checked_declarations: &mut Vec<String>,
+    axioms: &mut Vec<String>,
+) -> Option<Option<PendingLeanAxioms>> {
+    if let Some((before_close, after_close)) = fragment.split_once(']') {
+        if !after_close.trim().is_empty() || before_close.contains('[') {
+            return None;
+        }
+        append_spaced_fragment(&mut buffer, before_close);
+        let line_axioms = parse_lean_axiom_list(&buffer)?;
+        checked_declarations.push(decl);
+        axioms.extend(line_axioms);
+        Some(None)
+    } else {
+        if fragment.contains('[') {
+            return None;
+        }
+        append_spaced_fragment(&mut buffer, fragment);
+        Some(Some(PendingLeanAxioms::Collecting { decl, buffer }))
+    }
+}
+
+fn append_spaced_fragment(buffer: &mut String, fragment: &str) {
+    let trimmed = fragment.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !buffer.is_empty() {
+        buffer.push(' ');
+    }
+    buffer.push_str(trimmed);
+}
+
+fn parse_lean_axiom_list(inner: &str) -> Option<Vec<String>> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() || trimmed.contains('[') {
+        return None;
+    }
+    let mut parsed = Vec::new();
+    for raw_axiom in trimmed.split(',') {
+        let axiom = raw_axiom.trim();
+        if axiom.is_empty() {
+            return None;
+        }
+        parsed.push(axiom.to_string());
+    }
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+#[must_use]
+pub fn parse_lean_axiom_output(standard_output: &str) -> ParsedLeanAxioms {
+    let mut checked_declarations = Vec::new();
+    let mut axioms = Vec::new();
+    let mut pending: Option<PendingLeanAxioms> = None;
+    for raw_line in standard_output.lines() {
+        let line = raw_line.trim();
+        match pending.take() {
+            Some(PendingLeanAxioms::AwaitingOpenBracket(decl)) => {
+                if line.is_empty() {
+                    pending = Some(PendingLeanAxioms::AwaitingOpenBracket(decl));
+                } else if let Some(after_open) = line.strip_prefix('[') {
+                    let Some(next_pending) = consume_lean_axiom_bracket_fragment(
+                        decl,
+                        String::new(),
+                        after_open,
+                        &mut checked_declarations,
+                        &mut axioms,
+                    ) else {
+                        return build_empty_parsed_lean_axioms();
+                    };
+                    pending = next_pending;
+                } else {
+                    return build_empty_parsed_lean_axioms();
+                }
+            }
+            Some(PendingLeanAxioms::Collecting { decl, buffer }) => {
+                let Some(next_pending) = consume_lean_axiom_bracket_fragment(
+                    decl,
+                    buffer,
+                    line,
+                    &mut checked_declarations,
+                    &mut axioms,
+                ) else {
+                    return build_empty_parsed_lean_axioms();
+                };
+                pending = next_pending;
+            }
+            None => {
+                if let Some(prefix) = line.strip_suffix(LEAN_NO_AXIOMS_SUFFIX_STR) {
+                    if line.contains('[') || line.contains(']') {
+                        return build_empty_parsed_lean_axioms();
+                    }
+                    let Some(decl) = strip_lean_declaration_name(prefix) else {
+                        return build_empty_parsed_lean_axioms();
+                    };
+                    checked_declarations.push(decl.to_string());
+                } else if let Some((prefix, rest)) =
+                    line.split_once(LEAN_DEPENDS_ON_AXIOMS_MARKER_STR)
+                {
+                    let Some(decl) = strip_lean_declaration_name(prefix) else {
+                        return build_empty_parsed_lean_axioms();
+                    };
+                    if decl.contains('[') || decl.contains(']') {
+                        return build_empty_parsed_lean_axioms();
+                    }
+                    let trimmed_rest = rest.trim();
+                    if trimmed_rest.is_empty() {
+                        pending = Some(PendingLeanAxioms::AwaitingOpenBracket(decl.to_string()));
+                    } else if let Some(after_open) = trimmed_rest.strip_prefix('[') {
+                        let Some(next_pending) = consume_lean_axiom_bracket_fragment(
+                            decl.to_string(),
+                            String::new(),
+                            after_open,
+                            &mut checked_declarations,
+                            &mut axioms,
+                        ) else {
+                            return build_empty_parsed_lean_axioms();
+                        };
+                        pending = next_pending;
+                    } else {
+                        return build_empty_parsed_lean_axioms();
+                    }
+                } else if line.contains(LEAN_DEPENDS_ON_AXIOMS_PHRASE_STR)
+                    || line.contains('[')
+                    || line.contains(']')
+                {
+                    return build_empty_parsed_lean_axioms();
+                }
+            }
+        }
+    }
+    if pending.is_some() {
+        return build_empty_parsed_lean_axioms();
+    }
+    ParsedLeanAxioms {
+        checked_declarations,
+        axioms,
+    }
+}
+
+fn has_lean_stderr_error(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines().any(|raw_line| {
+        let line = raw_line.trim();
+        !line.is_empty() && (line.starts_with("error:") || line.contains(": error:"))
+    })
+}
+
+#[must_use]
+pub fn classify_lean_verification(
+    exit_code: i32,
+    parsed: &ParsedLeanAxioms,
+) -> (StepVerificationStatus, AxiomCheckStatus) {
+    if exit_code != 0 {
+        (
+            StepVerificationStatus::Fail,
+            AxiomCheckStatus::FailedExecution,
+        )
+    } else if parsed.checked_declarations.is_empty() {
+        (
+            StepVerificationStatus::Fail,
+            AxiomCheckStatus::MissingDeclarationOutput,
+        )
+    } else if parsed.axioms.is_empty() {
+        (
+            StepVerificationStatus::Pass,
+            AxiomCheckStatus::PassedZeroAxioms,
+        )
+    } else {
+        match classify_lean_axioms(&parsed.axioms) {
+            "pass" => (
+                StepVerificationStatus::Pass,
+                AxiomCheckStatus::PassedStandard,
+            ),
+            "evidence" => (
+                StepVerificationStatus::Evidence,
+                AxiomCheckStatus::NativeEvaluationOnly,
+            ),
+            _ => (
+                StepVerificationStatus::Fail,
+                AxiomCheckStatus::DisallowedAxiom,
+            ),
+        }
+    }
+}
+
+pub fn compute_checkpoint_canonical_digest(checkpoint: &Value) -> CoreResult<String> {
+    let mut normalized = checkpoint.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        for key in CHECKPOINT_DIGEST_EXCLUDED_KEYS {
+            obj.remove(*key);
+        }
+    }
+    compute_canonical_digest(&normalized)
+}
+
+#[must_use]
+pub fn resolve_parent_research_store_root(
+    start: &Path,
+    explicit_workspace: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(ws) = explicit_workspace {
+        if ws.as_os_str().is_empty() || ws.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return None;
+        }
+        return ws
+            .join(STORE_FILE_REL_PATH)
+            .is_file()
+            .then(|| ws.to_path_buf());
+    }
+    let anchor = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| start.to_path_buf(), |cwd| cwd.join(start))
+    };
+    anchor
+        .ancestors()
+        .find(|dir| dir.join(STORE_FILE_REL_PATH).is_file())
+        .map(Path::to_path_buf)
+}
+
+const fn format_isolation_assurance_tier(tier: IsolationAssuranceTier) -> &'static str {
+    match tier {
+        IsolationAssuranceTier::ObservedRuntimeRollout => "observed_runtime_rollout",
+        IsolationAssuranceTier::HarnessConstructedHttpWire => "harness_constructed_http_wire",
+        IsolationAssuranceTier::CliFlagsAndCanaryOnly => "cli_flags_and_canary_only",
+    }
+}
+
+const fn resolve_isolation_tier_severity(tier: IsolationAssuranceTier) -> u8 {
+    match tier {
+        IsolationAssuranceTier::ObservedRuntimeRollout => 0,
+        IsolationAssuranceTier::HarnessConstructedHttpWire => 1,
+        IsolationAssuranceTier::CliFlagsAndCanaryOnly => 2,
+    }
+}
+
+const fn resolve_independence_standing_severity(standing: IndependenceStanding) -> u8 {
+    match standing {
+        IndependenceStanding::CrossFamilyAttested => 0,
+        IndependenceStanding::SingleFamilyDegraded => 1,
+        IndependenceStanding::UnknownIsolation => 2,
+        IndependenceStanding::Bypassed => 3,
+        IndependenceStanding::Contaminated => 4,
+    }
+}
+
+fn verify_checkpoint_binding(
+    container: &Value,
+    pointers: &[&str],
+    expected_sha: &str,
+    assignment_id: &str,
+    source_label: &str,
+) -> CoreResult<bool> {
+    let mut has_binding = false;
+    for ptr in pointers {
+        if let Some(val) = container.pointer(ptr)
+            && !val.is_null()
+        {
+            let recorded_sha = val.as_str().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_checkpoint_mismatch: {source_label} for review_assignment '{assignment_id}' has non-string checkpoint_sha256"
+                ))
+            })?;
+            if recorded_sha != expected_sha {
+                return Err(CoreError::Validation(format!(
+                    "attestation_checkpoint_mismatch: {source_label} for review_assignment '{assignment_id}' binds checkpoint '{recorded_sha}', expected '{expected_sha}'"
+                )));
+            }
+            has_binding = true;
+        }
+    }
+    Ok(has_binding)
+}
+
+fn ensure_no_checkpoint_binding(
+    container: &Value,
+    pointers: &[&str],
+    assignment_id: &str,
+    source_label: &str,
+) -> CoreResult<()> {
+    for ptr in pointers {
+        if let Some(val) = container.pointer(ptr)
+            && !val.is_null()
+            && val.as_str().is_none_or(|s| !s.trim().is_empty())
+        {
+            return Err(CoreError::Validation(format!(
+                "attestation_target_mismatch: {source_label} for review_assignment '{assignment_id}' binds checkpoint_sha256 and cannot attest a non-checkpoint target"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_non_checkpoint_target_binding(
+    container: &Value,
+    expected_target_id: &str,
+    expected_objective_id: &str,
+    assignment_id: &str,
+    source_label: &str,
+) -> CoreResult<bool> {
+    let is_objective_target =
+        !expected_objective_id.is_empty() && expected_target_id == expected_objective_id;
+    let mut has_binding = false;
+    for ptr in ["/context/target_id", "/target_id"] {
+        if let Some(val) = container.pointer(ptr)
+            && !val.is_null()
+        {
+            let recorded_target = val.as_str().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_target_mismatch: {source_label} for review_assignment '{assignment_id}' has non-string target_id"
+                ))
+            })?;
+            if expected_target_id.is_empty() || recorded_target != expected_target_id {
+                return Err(CoreError::Validation(format!(
+                    "attestation_target_mismatch: {source_label} for review_assignment '{assignment_id}' binds target_id '{recorded_target}', expected '{expected_target_id}'"
+                )));
+            }
+            has_binding = true;
+        }
+    }
+    for ptr in ["/context/objective_id", "/objective_id"] {
+        if let Some(val) = container.pointer(ptr)
+            && !val.is_null()
+        {
+            let recorded_objective = val.as_str().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_target_mismatch: {source_label} for review_assignment '{assignment_id}' has non-string objective_id"
+                ))
+            })?;
+            if expected_objective_id.is_empty() || recorded_objective != expected_objective_id {
+                return Err(CoreError::Validation(format!(
+                    "attestation_target_mismatch: {source_label} for review_assignment '{assignment_id}' binds objective_id '{recorded_objective}', expected '{expected_objective_id}'"
+                )));
+            }
+            if is_objective_target {
+                has_binding = true;
+            }
+        }
+    }
+    Ok(has_binding)
+}
+
+fn read_verified_assignment_packet(
+    store: &ResearchStore,
+    assignment: &Value,
+    assignment_id: &str,
+) -> CoreResult<Option<Value>> {
+    let Some(packet_val) = assignment.get("packet").filter(|val| !val.is_null()) else {
+        return Ok(None);
+    };
+    let packet_ref = serde_json::from_value::<ArtifactRef>(packet_val.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "attestation_packet_invalid: review_assignment '{assignment_id}' has invalid packet reference: {err}"
+        ))
+    })?;
+    let packet_bytes = store
+        .build_artifact_store()
+        .read_verified(&packet_ref)
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "attestation_packet_invalid: review_assignment '{assignment_id}' packet verification failed: {err}"
+            ))
+        })?;
+    let packet_text = String::from_utf8(packet_bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "attestation_packet_invalid: review_assignment '{assignment_id}' packet is invalid UTF-8: {err}"
+        ))
+    })?;
+    let parsed = parse_strict_json(&packet_text, DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
+        CoreError::Validation(format!(
+            "attestation_packet_invalid: review_assignment '{assignment_id}' packet is invalid JSON: {err}"
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+impl AttestationResolver for WorkspaceAttestationResolver<'_> {
+    fn resolve_review_attestation(
+        &self,
+        lookup: &AttestationLookup<'_>,
+    ) -> CoreResult<VerifiedReviewAttestation> {
+        let raw_att_id = lookup.attestation_id.trim();
+        if raw_att_id.is_empty() {
+            return Err(CoreError::Validation(
+                "attestation_invalid: attestation_id must not be empty".into(),
+            ));
+        }
+        if raw_att_id.starts_with(SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR) {
+            return Err(CoreError::Validation(
+                "attestation_invalid: synthetic filesystem-audit attestation_id is forbidden"
+                    .into(),
+            ));
+        }
+        let assignment_id = raw_att_id
+            .strip_prefix(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR)
+            .filter(|id| !id.is_empty() && *id == id.trim())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_invalid: attestation_id '{raw_att_id}' must start with '{REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR}' followed by an assignment id"
+                ))
+            })?;
+
+        let snap = self.store.load_snapshot()?;
+        let assignment = snap
+            .get_record("review_assignment", assignment_id)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_not_found: unknown review_assignment '{assignment_id}'"
+                ))
+            })?;
+
+        let recorded_reviewer = assignment
+            .get("reviewer_id")
+            .and_then(Value::as_str)
+            .map(normalize_actor_id)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_reviewer_mismatch: review_assignment '{assignment_id}' lacks reviewer_id"
+                ))
+            })?;
+        let expected_reviewer = normalize_actor_id(lookup.reviewer_id);
+        if expected_reviewer.is_empty() || recorded_reviewer != expected_reviewer {
+            return Err(CoreError::Validation(format!(
+                "attestation_reviewer_mismatch: review_assignment '{assignment_id}' belongs to '{recorded_reviewer}', expected '{expected_reviewer}'"
+            )));
+        }
+
+        let recorded_role = assignment.get("role").and_then(Value::as_str).unwrap_or("");
+        let is_role_match = match lookup.role {
+            "result" => matches!(recorded_role, "result" | "native_math"),
+            // review::REVIEW_ROLES omits proposal and recovery, so native_math assignments cover those controller review kinds.
+            "proposal" | "recovery" => {
+                recorded_role == "native_math" || recorded_role == lookup.role
+            }
+            other => recorded_role == other,
+        };
+        if !is_role_match {
+            return Err(CoreError::Validation(format!(
+                "attestation_role_mismatch: review_assignment '{assignment_id}' has role '{recorded_role}', expected '{}'",
+                lookup.role
+            )));
+        }
+
+        let packet_json = read_verified_assignment_packet(self.store, assignment, assignment_id)?;
+        if !lookup.checkpoint_sha256.is_empty() {
+            let has_assignment_binding = verify_checkpoint_binding(
+                assignment,
+                &["/context/checkpoint_sha256", "/checkpoint_sha256"],
+                lookup.checkpoint_sha256,
+                assignment_id,
+                "assignment",
+            )?;
+            let has_packet_binding = match packet_json.as_ref() {
+                Some(parsed_packet) => verify_checkpoint_binding(
+                    parsed_packet,
+                    &["/checkpoint_sha256", "/context/checkpoint_sha256"],
+                    lookup.checkpoint_sha256,
+                    assignment_id,
+                    "packet",
+                )?,
+                None => false,
+            };
+            if !has_assignment_binding && !has_packet_binding {
+                return Err(CoreError::Validation(format!(
+                    "attestation_checkpoint_missing: review_assignment '{assignment_id}' lacks matching checkpoint_sha256 binding"
+                )));
+            }
+        } else {
+            ensure_no_checkpoint_binding(
+                assignment,
+                &["/context/checkpoint_sha256", "/checkpoint_sha256"],
+                assignment_id,
+                "assignment",
+            )?;
+            if let Some(parsed_packet) = packet_json.as_ref() {
+                ensure_no_checkpoint_binding(
+                    parsed_packet,
+                    &["/checkpoint_sha256", "/context/checkpoint_sha256"],
+                    assignment_id,
+                    "packet",
+                )?;
+            }
+            let expected_target = lookup.target_id.trim();
+            let expected_objective = lookup.objective_id.trim();
+            let has_assignment_target = verify_non_checkpoint_target_binding(
+                assignment,
+                expected_target,
+                expected_objective,
+                assignment_id,
+                "assignment",
+            )?;
+            let has_packet_target = match packet_json.as_ref() {
+                Some(parsed_packet) => verify_non_checkpoint_target_binding(
+                    parsed_packet,
+                    expected_target,
+                    expected_objective,
+                    assignment_id,
+                    "packet",
+                )?,
+                None => false,
+            };
+            if !has_assignment_target && !has_packet_target {
+                return Err(CoreError::Validation(format!(
+                    "attestation_target_missing: review_assignment '{assignment_id}' lacks matching target_id '{expected_target}' binding"
+                )));
+            }
+        }
+
+        let route_id = assignment
+            .get("route_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_route_missing: review_assignment '{assignment_id}' lacks route_id"
+                ))
+            })?;
+        let route = snap.get_record("review_route", route_id).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "attestation_route_missing: unknown review_route '{route_id}'"
+            ))
+        })?;
+        let adapter = route
+            .get("adapter")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_route_missing: review_route '{route_id}' lacks adapter"
+                ))
+            })?;
+        let model = route
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_route_missing: review_route '{route_id}' lacks model"
+                ))
+            })?;
+        let endpoint = route.get("endpoint").and_then(Value::as_str);
+
+        let probes = snap.list_kind("review_route_probe");
+        let is_probe_contaminated = probes.values().any(|probe| {
+            probe.get("route_id").and_then(Value::as_str) == Some(route_id)
+                && has_contamination_signal(probe)
+        });
+        if is_probe_contaminated {
+            return Err(CoreError::Validation(format!(
+                "attestation_contaminated: review_route '{route_id}' has a contaminated probe"
+            )));
+        }
+
+        for (record_kind, label) in [
+            ("review_attempt", "attempt"),
+            ("review_output_correction", "output correction"),
+        ] {
+            let records = snap.list_kind(record_kind);
+            let is_contaminated = records.values().any(|record| {
+                record.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                    && has_contamination_signal(record)
+            });
+            if is_contaminated {
+                return Err(CoreError::Validation(format!(
+                    "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated {label}"
+                )));
+            }
+        }
+
+        let assignment_state = assess_assignment_state(&snap, assignment_id)?;
+        let obligations: Vec<&str> = assignment_state
+            .get("obligations")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if assignment_state.get("ready").and_then(Value::as_bool) != Some(true)
+            || !obligations.is_empty()
+        {
+            let prefix = if obligations.contains(&"assignment_contaminated") {
+                "attestation_contaminated"
+            } else if obligations.contains(&"route_unverified") {
+                "attestation_route_unverified"
+            } else {
+                "attestation_not_ready"
+            };
+            return Err(CoreError::Validation(format!(
+                "{prefix}: review_assignment '{assignment_id}' has unresolved obligations: {}",
+                obligations.join(", ")
+            )));
+        }
+
+        let context_status = assignment_state
+            .pointer("/route_state/context_status")
+            .and_then(Value::as_str)
+            .unwrap_or("unverified");
+        if context_status != "verified_for_route" {
+            return Err(CoreError::Validation(format!(
+                "attestation_route_unverified: review_route '{route_id}' has context_status '{context_status}'"
+            )));
+        }
+        let expected_route_digest = assignment_state
+            .pointer("/route_state/route_digest")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_route_missing: review_route '{route_id}' lacks route_digest"
+                ))
+            })?;
+        if assignment.get("route_digest").and_then(Value::as_str) != Some(expected_route_digest) {
+            return Err(CoreError::Validation(format!(
+                "attestation_route_mismatch: review_assignment '{assignment_id}' route_digest does not match route '{route_id}'"
+            )));
+        }
+
+        let selected_attempt_id = assignment_state
+            .get("attempt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_attempt_missing: review_assignment '{assignment_id}' has no selected completed attempt"
+                ))
+            })?;
+        let completed_attempt = snap
+            .get_record("review_attempt", selected_attempt_id)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a review_attempt"
+                ))
+            })?;
+        if completed_attempt
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            != Some(assignment_id)
+            || completed_attempt.get("origin").and_then(Value::as_str) != Some("instrumented")
+            || completed_attempt.get("status").and_then(Value::as_str) != Some("completed")
+        {
+            return Err(CoreError::Validation(format!(
+                "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a completed instrumented attempt"
+            )));
+        }
+        if completed_attempt.get("route_id").and_then(Value::as_str) != Some(route_id) {
+            return Err(CoreError::Validation(format!(
+                "attestation_route_mismatch: review_attempt '{selected_attempt_id}' route_id does not match expected route '{route_id}'"
+            )));
+        }
+        if !is_context_evidence_verified(completed_attempt, Some(adapter), false) {
+            return Err(CoreError::Validation(format!(
+                "attestation_unverified_context: review_attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' failed context verification"
+            )));
+        }
+
+        let invocation_id = completed_attempt
+            .get("invocation_id")
+            .and_then(Value::as_str)
+            .or_else(|| completed_attempt.get("id").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(selected_attempt_id)
+            .to_string();
+        let isolation_assurance_tier = match completed_attempt
+            .pointer("/context_evidence/isolation_assurance_tier")
+            .filter(|val| !val.is_null())
+        {
+            Some(tier_val) => serde_json::from_value::<IsolationAssuranceTier>(tier_val.clone())
+                .map_err(|err| {
+                    CoreError::Validation(format!(
+                        "attestation_invalid_assurance_tier: review_attempt '{invocation_id}' has invalid isolation_assurance_tier: {err}"
+                    ))
+                })?,
+            None => find_review_adapter_spec(adapter)
+                .map(|spec| spec.assurance_tier)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "attestation_unknown_adapter: review adapter '{adapter}' has no declared isolation assurance tier"
+                    ))
+                })?,
+        };
+
+        let lineage = resolve_model_lineage(adapter, model, endpoint);
+        let panel = classify_panel_independence(
+            &[PanelReviewerLineage {
+                reviewer_id: lookup.reviewer_id.to_string(),
+                lineage,
+            }],
+            &[],
+            true,
+            false,
+            false,
+            true,
+        );
+        Ok(VerifiedReviewAttestation {
+            assignment_id: assignment_id.to_string(),
+            invocation_id,
+            isolation_assurance_tier,
+            independence_standing: panel.standing,
+        })
+    }
+}
+
+fn is_valid_step_dir_name(step_dir: &str) -> bool {
+    if step_dir.is_empty() || step_dir.contains('/') || step_dir.contains('\\') {
+        return false;
+    }
+    let path = Path::new(step_dir);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn canonicalize_deterministic_root(attack_dir: &Path) -> CoreResult<PathBuf> {
+    let attack_meta = fs::symlink_metadata(attack_dir).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_dir_missing: attack directory '{}' does not exist: {err}",
+            attack_dir.display()
+        ))
+    })?;
+    if attack_meta.file_type().is_symlink() || !attack_meta.file_type().is_dir() {
+        return Err(CoreError::Validation(format!(
+            "evidence_symlink_refused: attack directory '{}' must be a regular directory",
+            attack_dir.display()
+        )));
+    }
+    let canon_attack = fs::canonicalize(attack_dir).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_dir_missing: cannot canonicalize attack directory '{}': {err}",
+            attack_dir.display()
+        ))
+    })?;
+    let det_root = canon_attack.join("deterministic");
+    let meta = fs::symlink_metadata(&det_root).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_dir_missing: deterministic directory '{}' is missing: {err}",
+            det_root.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(CoreError::Validation(format!(
+            "evidence_symlink_refused: '{}' must be a regular directory",
+            det_root.display()
+        )));
+    }
+    let canon_det = fs::canonicalize(&det_root).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_dir_missing: cannot canonicalize '{}': {err}",
+            det_root.display()
+        ))
+    })?;
+    if !canon_det.starts_with(&canon_attack) {
+        return Err(CoreError::Validation(format!(
+            "evidence_path_escape: '{}' escapes attack directory",
+            det_root.display()
+        )));
+    }
+    Ok(canon_det)
+}
+
+fn canonicalize_confined_step_dir(canon_det_root: &Path, step_dir: &str) -> CoreResult<PathBuf> {
+    if !is_valid_step_dir_name(step_dir) {
+        return Err(CoreError::Validation(format!(
+            "evidence_path_invalid: step_dir '{step_dir}' must be a single relative directory name"
+        )));
+    }
+    let step_path = canon_det_root.join(step_dir);
+    let step_meta = fs::symlink_metadata(&step_path).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_step_missing: cannot stat step directory '{step_dir}': {err}"
+        ))
+    })?;
+    if step_meta.file_type().is_symlink() || !step_meta.file_type().is_dir() {
+        return Err(CoreError::Validation(format!(
+            "evidence_symlink_refused: step directory '{step_dir}' must be a regular directory"
+        )));
+    }
+    let canon_step = fs::canonicalize(&step_path).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_path_invalid: cannot canonicalize step directory '{step_dir}': {err}"
+        ))
+    })?;
+    if !canon_step.starts_with(canon_det_root) || canon_step == canon_det_root {
+        return Err(CoreError::Validation(format!(
+            "evidence_path_escape: step directory '{step_dir}' escapes deterministic root"
+        )));
+    }
+    Ok(canon_step)
+}
+
+fn read_confined_regular_file(canon_step: &Path, path: &Path, label: &str) -> CoreResult<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_file_missing: missing '{label}' in {}: {err}",
+            canon_step.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "evidence_symlink_refused: '{label}' in {} must be a regular file",
+            canon_step.display()
+        )));
+    }
+    let canon_file = fs::canonicalize(path).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_path_invalid: cannot canonicalize '{label}' in {}: {err}",
+            canon_step.display()
+        ))
+    })?;
+    if !canon_file.starts_with(canon_step) {
+        return Err(CoreError::Validation(format!(
+            "evidence_path_escape: '{label}' escapes step directory {}",
+            canon_step.display()
+        )));
+    }
+    read_regular_file(&canon_file)
+}
+
+fn verify_single_step_dir(
+    canon_det_root: &Path,
+    step_dir: &str,
+) -> CoreResult<(StepEvidencePointer, Value)> {
+    let canon_step = canonicalize_confined_step_dir(canon_det_root, step_dir)?;
+    let result_bytes =
+        read_confined_regular_file(&canon_step, &canon_step.join("result.json"), "result.json")?;
+    let log_bytes = read_confined_regular_file(
+        &canon_step,
+        &canon_step.join("inspection.log"),
+        "inspection.log",
+    )?;
+    let result_sha256 = compute_sha256_hex(&result_bytes);
+    let result_text = String::from_utf8(result_bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "evidence_invalid_json: step '{step_dir}' result.json is invalid UTF-8: {err}"
+        ))
+    })?;
+    let result_val = parse_strict_json(&result_text, DEFAULT_JSON_MAX_DEPTH)?;
+    let recorded_log_sha = result_val
+        .get("log_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_log_hash_missing: step '{step_dir}' result.json missing string field 'log_sha256'"
+            ))
+        })?;
+    let log_sha256 = compute_sha256_hex(&log_bytes);
+    if log_sha256 != recorded_log_sha {
+        return Err(CoreError::Validation(format!(
+            "evidence_log_hash_mismatch: step '{step_dir}' inspection.log sha256 '{log_sha256}' does not match recorded '{recorded_log_sha}'"
+        )));
+    }
+    Ok((
+        StepEvidencePointer {
+            step_dir: step_dir.to_string(),
+            result_sha256,
+            log_sha256,
+        },
+        result_val,
+    ))
+}
+
+fn compute_confined_result_sha_if_regular(canon_det_root: &Path, step_dir: &str) -> Option<String> {
+    let canon_step = canonicalize_confined_step_dir(canon_det_root, step_dir).ok()?;
+    let bytes =
+        read_confined_regular_file(&canon_step, &canon_step.join("result.json"), "result.json")
+            .ok()?;
+    Some(compute_sha256_hex(&bytes))
+}
+
+fn verify_confined_step_evidence_with_results(
+    attack_dir: &Path,
+    evidence_digests: &[String],
+    evidence_artifacts: Option<&[StepEvidencePointer]>,
+) -> CoreResult<(VerifiedStepEvidence, Vec<Value>)> {
+    if evidence_digests.is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_missing: at least one evidence_digest is required".into(),
+        ));
+    }
+    for digest in evidence_digests {
+        validate_sha256_hex(digest)?;
+    }
+    let canon_det_root = canonicalize_deterministic_root(attack_dir)?;
+    let needed: BTreeSet<&str> = evidence_digests.iter().map(String::as_str).collect();
+    let mut entries = Vec::new();
+    let mut results = Vec::new();
+    let mut seen_steps = BTreeSet::new();
+    let mut resolved_by_digest: BTreeMap<String, (StepEvidencePointer, Value)> = BTreeMap::new();
+
+    if let Some(pointers) = evidence_artifacts {
+        let mut seen_canon_steps = BTreeSet::new();
+        for ptr in pointers {
+            let trimmed_step = ptr.step_dir.trim();
+            if trimmed_step != ptr.step_dir {
+                return Err(CoreError::Validation(format!(
+                    "evidence_path_invalid: step_dir '{}' must not contain leading or trailing whitespace",
+                    ptr.step_dir
+                )));
+            }
+            if !seen_steps.insert(ptr.step_dir.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_duplicate_step_dir: duplicate step_dir '{}' in evidence_artifacts",
+                    ptr.step_dir
+                )));
+            }
+            validate_sha256_hex(&ptr.result_sha256)?;
+            validate_sha256_hex(&ptr.log_sha256)?;
+            let canon_step = canonicalize_confined_step_dir(&canon_det_root, &ptr.step_dir)?;
+            if !seen_canon_steps.insert(canon_step) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_duplicate_step_dir: duplicate canonical step_dir '{}' in evidence_artifacts",
+                    ptr.step_dir
+                )));
+            }
+            let (actual_ptr, result_val) = verify_single_step_dir(&canon_det_root, &ptr.step_dir)?;
+            if actual_ptr.result_sha256 != ptr.result_sha256 {
+                return Err(CoreError::Validation(format!(
+                    "evidence_result_hash_mismatch: step '{}' result.json sha256 '{}' does not match declared '{}'",
+                    ptr.step_dir, actual_ptr.result_sha256, ptr.result_sha256
+                )));
+            }
+            if actual_ptr.log_sha256 != ptr.log_sha256 {
+                return Err(CoreError::Validation(format!(
+                    "evidence_log_hash_mismatch: step '{}' inspection.log sha256 '{}' does not match declared '{}'",
+                    ptr.step_dir, actual_ptr.log_sha256, ptr.log_sha256
+                )));
+            }
+            if !needed.contains(actual_ptr.result_sha256.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_unexpected_artifact: step '{}' digest '{}' is not referenced in evidence_digests",
+                    ptr.step_dir, actual_ptr.result_sha256
+                )));
+            }
+            entries.push(actual_ptr.clone());
+            results.push(result_val.clone());
+            resolved_by_digest
+                .entry(actual_ptr.result_sha256.clone())
+                .or_insert((actual_ptr, result_val));
+        }
+        for digest in evidence_digests {
+            if !resolved_by_digest.contains_key(digest.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_digest_unverified: digest '{digest}' is not covered by evidence_artifacts"
+                )));
+            }
+        }
+        return Ok((VerifiedStepEvidence { entries }, results));
+    }
+
+    let mut step_names = Vec::new();
+    let dir_entries =
+        fs::read_dir(&canon_det_root).map_err(|err| CoreError::format_io(&canon_det_root, err))?;
+    for entry in dir_entries {
+        let entry = entry.map_err(|err| CoreError::format_io(&canon_det_root, err))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| CoreError::format_io(&entry.path(), err))?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            step_names.push(name.to_string());
+        }
+    }
+    step_names.sort();
+
+    let mut digest_errors: BTreeMap<String, CoreError> = BTreeMap::new();
+    for step_name in step_names {
+        match verify_single_step_dir(&canon_det_root, &step_name) {
+            Ok((ptr, val)) => {
+                resolved_by_digest
+                    .entry(ptr.result_sha256.clone())
+                    .or_insert((ptr, val));
+            }
+            Err(err) => {
+                if let Some(raw_sha) =
+                    compute_confined_result_sha_if_regular(&canon_det_root, &step_name)
+                    && needed.contains(raw_sha.as_str())
+                {
+                    digest_errors.entry(raw_sha).or_insert(err);
+                }
+            }
+        }
+    }
+
+    for digest in evidence_digests {
+        if let Some((ptr, val)) = resolved_by_digest.get(digest.as_str()) {
+            if seen_steps.insert(ptr.step_dir.clone()) {
+                entries.push(ptr.clone());
+                results.push(val.clone());
+            }
+        } else if let Some(err) = digest_errors.remove(digest.as_str()) {
+            return Err(err);
+        } else {
+            return Err(CoreError::Validation(format!(
+                "evidence_digest_unverified: no verified deterministic step matches digest '{digest}'"
+            )));
+        }
+    }
+    Ok((VerifiedStepEvidence { entries }, results))
+}
+
+pub fn verify_confined_step_evidence(
+    attack_dir: &Path,
+    evidence_digests: &[String],
+    evidence_artifacts: Option<&[StepEvidencePointer]>,
+) -> CoreResult<VerifiedStepEvidence> {
+    let (verified, _) = verify_confined_step_evidence_with_results(
+        attack_dir,
+        evidence_digests,
+        evidence_artifacts,
+    )?;
+    Ok(verified)
+}
+
+fn is_regular_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn resolve_candidate_evidence_attack_dirs(
+    attack_root: &Path,
+    state: &ControllerState,
+    ckpt: &Value,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let recorded_slug = ckpt
+        .get("node_id")
+        .and_then(Value::as_str)
+        .and_then(|node_id| state.nodes.get(node_id))
+        .and_then(|node| node.get("slug"))
+        .and_then(Value::as_str)
+        .filter(|slug| is_valid_step_dir_name(slug));
+    if let Some(slug) = recorded_slug {
+        let candidate = attack_root.join(slug);
+        let is_symlink =
+            fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink());
+        if is_symlink {
+            return vec![candidate];
+        }
+        if is_regular_dir(&candidate) {
+            if is_regular_dir(&candidate.join("deterministic")) {
+                return vec![candidate];
+            }
+            dirs.push(candidate);
+        }
+    }
+    if is_regular_dir(&attack_root.join("deterministic")) {
+        let root_buf = attack_root.to_path_buf();
+        if !dirs.contains(&root_buf) {
+            dirs.push(root_buf);
+        }
+    }
+    if recorded_slug.is_none()
+        && let Ok(entries) = fs::read_dir(attack_root)
+    {
+        let mut child_dirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || !is_valid_step_dir_name(&name) {
+                continue;
+            }
+            let candidate = entry.path();
+            if is_regular_dir(&candidate.join("deterministic")) && !dirs.contains(&candidate) {
+                child_dirs.push(candidate);
+            }
+        }
+        child_dirs.sort();
+        dirs.extend(child_dirs);
+    }
+    dirs
+}
+
+fn parse_evidence_digests_field(raw: Option<&Value>) -> CoreResult<Vec<String>> {
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    CoreError::Validation(
+                        "checkpoint.evidence_digests must contain only strings".into(),
+                    )
+                })
+            })
+            .collect(),
+        Some(_) => Err(CoreError::Validation(
+            "checkpoint.evidence_digests must be an array of strings".into(),
+        )),
+    }
+}
+
+fn extract_optional_step_pointers(
+    raw: Option<&Value>,
+    field_label: &str,
+) -> CoreResult<Option<Vec<StepEvidencePointer>>> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value::<Vec<StepEvidencePointer>>(value.clone())
+            .map(Some)
+            .map_err(|err| CoreError::Validation(format!("{field_label} is invalid: {err}"))),
+    }
+}
+
+fn resolve_evidence_error_priority(err: &CoreError) -> u8 {
+    match err {
+        CoreError::Validation(msg) if msg.starts_with("evidence_dir_missing:") => 0,
+        CoreError::Validation(msg) if msg.starts_with("evidence_digest_unverified:") => 1,
+        _ => 2,
+    }
+}
+
+fn verify_checkpoint_step_evidence(
+    attack_root: &Path,
+    state: &ControllerState,
+    ckpt: &Value,
+    override_digests: Option<&Value>,
+    override_artifacts: Option<&[StepEvidencePointer]>,
+) -> CoreResult<(VerifiedStepEvidence, Vec<Value>)> {
+    let evidence_digests =
+        parse_evidence_digests_field(override_digests.or_else(|| ckpt.get("evidence_digests")))?;
+    let effective_artifacts = match override_artifacts {
+        Some(pointers) => Some(pointers.to_vec()),
+        None => extract_optional_step_pointers(
+            ckpt.get("evidence_artifacts"),
+            "checkpoint.evidence_artifacts",
+        )?,
+    };
+    let candidate_dirs = resolve_candidate_evidence_attack_dirs(attack_root, state, ckpt);
+    let mut deferred_err: Option<CoreError> = None;
+    for attack_dir in &candidate_dirs {
+        match verify_confined_step_evidence_with_results(
+            attack_dir,
+            &evidence_digests,
+            effective_artifacts.as_deref(),
+        ) {
+            Ok(verified) => return Ok(verified),
+            Err(err) => {
+                let should_replace = deferred_err.as_ref().is_none_or(|prev| {
+                    resolve_evidence_error_priority(&err) > resolve_evidence_error_priority(prev)
+                });
+                if should_replace {
+                    deferred_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(deferred_err.unwrap_or_else(|| {
+        CoreError::Validation(format!(
+            "evidence_dir_missing: no deterministic directory found under '{}'",
+            attack_root.display()
+        ))
+    }))
+}
+
+fn resolve_axiom_status_severity(status: AxiomCheckStatus) -> u8 {
+    match status {
+        AxiomCheckStatus::PassedZeroAxioms => 0,
+        AxiomCheckStatus::PassedStandard => 1,
+        AxiomCheckStatus::NativeEvaluationOnly => 2,
+        AxiomCheckStatus::DisallowedAxiom => 3,
+        AxiomCheckStatus::MissingDeclarationOutput => 4,
+        AxiomCheckStatus::FailedExecution => 5,
+    }
+}
+
+fn parse_required_step_string_array(
+    record: &Value,
+    field: &str,
+    step_name: &str,
+) -> CoreResult<Vec<String>> {
+    let items = record.get(field).and_then(Value::as_array).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "evidence_field_invalid: lean step '{step_name}' requires string array '{field}'"
+        ))
+    })?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_field_invalid: lean step '{step_name}' field '{field}' must contain non-empty strings"
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn validate_step_evidence_against_policy(
+    results: &[Value],
+    required_policy: &str,
+    standard: &str,
+) -> CoreResult<Option<AxiomCheckStatus>> {
+    if !POLICIES.contains(&required_policy) {
+        return Err(CoreError::Validation(format!(
+            "evidence_policy_invalid: unknown required_policy '{required_policy}'"
+        )));
+    }
+    if !POLICIES.contains(&standard) {
+        return Err(CoreError::Validation(format!(
+            "evidence_policy_invalid: unknown standard '{standard}'"
+        )));
+    }
+    let mut strictest_axiom_status: Option<AxiomCheckStatus> = None;
+    let mut has_lean_step = false;
+    let mut has_passing_certificate_or_lean_step = false;
+    for res in results {
+        let step_name = res
+            .get("step")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+        let kind = res.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !ALLOWED_STEP_KINDS.contains(&kind) {
+            return Err(CoreError::Validation(format!(
+                "evidence_kind_invalid: deterministic step '{step_name}' has unsupported kind '{kind}'"
+            )));
+        }
+        if status == "fail" || !matches!(status, "pass" | "evidence") {
+            return Err(CoreError::Validation(format!(
+                "evidence_step_failed: deterministic step '{step_name}' has status '{status}'"
+            )));
+        }
+        if kind == "certificate" {
+            if status == "pass" {
+                if let Some(raw_exit_code) = res.get("exit_code")
+                    && raw_exit_code.as_i64() != Some(0)
+                {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_exit_code_invalid: passing certificate step '{step_name}' requires exit_code 0"
+                    )));
+                }
+                has_passing_certificate_or_lean_step = true;
+            }
+            continue;
+        }
+        has_lean_step = true;
+        let raw_ax_status = res
+            .get("axiom_check_status")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_missing_axiom_status: lean step '{step_name}' is missing axiom_check_status"
+                ))
+            })?;
+        let ax_status = serde_json::from_value::<AxiomCheckStatus>(raw_ax_status.clone()).map_err(
+            |err| {
+                CoreError::Validation(format!(
+                    "evidence_invalid_axiom_status: step '{step_name}' has invalid axiom_check_status: {err}"
+                ))
+            },
+        )?;
+        match ax_status {
+            AxiomCheckStatus::DisallowedAxiom
+            | AxiomCheckStatus::MissingDeclarationOutput
+            | AxiomCheckStatus::FailedExecution => {
+                return Err(CoreError::Validation(format!(
+                    "evidence_axiom_check_failed: lean step '{step_name}' has disallowed axiom_check_status '{}'",
+                    ax_status.as_str()
+                )));
+            }
+            AxiomCheckStatus::PassedZeroAxioms | AxiomCheckStatus::PassedStandard => {
+                if status != "pass" {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_status_mismatch: lean step '{step_name}' with axiom_check_status '{}' must have status 'pass', got '{status}'",
+                        ax_status.as_str()
+                    )));
+                }
+                has_passing_certificate_or_lean_step = true;
+            }
+            AxiomCheckStatus::NativeEvaluationOnly => {
+                if status != "evidence" {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_status_mismatch: lean step '{step_name}' with axiom_check_status 'native_evaluation_only' must have status 'evidence', got '{status}'"
+                    )));
+                }
+            }
+        }
+        let exit_code_i64 = res
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_exit_code_invalid: lean step '{step_name}' requires integer exit_code"
+                ))
+            })?;
+        let exit_code = i32::try_from(exit_code_i64).map_err(|_| {
+            CoreError::Validation(format!(
+                "evidence_exit_code_invalid: lean step '{step_name}' exit_code {exit_code_i64} overflows i32"
+            ))
+        })?;
+        let axioms_check_sha = res
+            .get("axioms_check_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_missing_axioms_sha: lean step '{step_name}' is missing string field 'axioms_check_sha256'"
+                ))
+            })?;
+        validate_sha256_hex(axioms_check_sha)?;
+        let checked_declarations =
+            parse_required_step_string_array(res, "checked_declarations", step_name)?;
+        let axioms = parse_required_step_string_array(res, "axioms", step_name)?;
+        let parsed_lean = ParsedLeanAxioms {
+            checked_declarations,
+            axioms,
+        };
+        let (expected_step_status, expected_ax_status) =
+            classify_lean_verification(exit_code, &parsed_lean);
+        if status != expected_step_status.as_str() || ax_status != expected_ax_status {
+            return Err(CoreError::Validation(format!(
+                "evidence_lean_classification_mismatch: lean step '{step_name}' recorded ('{status}', '{}') but evidence classifies as ('{}', '{}')",
+                ax_status.as_str(),
+                expected_step_status.as_str(),
+                expected_ax_status.as_str()
+            )));
+        }
+        let should_replace = strictest_axiom_status.is_none_or(|cur| {
+            resolve_axiom_status_severity(ax_status) > resolve_axiom_status_severity(cur)
+        });
+        if should_replace {
+            strictest_axiom_status = Some(ax_status);
+        }
+    }
+    if (standard == "lean-kernel" || required_policy == "lean-kernel")
+        && (!has_lean_step
+            || !matches!(
+                strictest_axiom_status,
+                Some(AxiomCheckStatus::PassedZeroAxioms | AxiomCheckStatus::PassedStandard)
+            ))
+    {
+        return Err(CoreError::Validation(
+            "evidence_policy_mismatch: lean-kernel policy requires at least one lean step and all lean steps to have axiom_check_status 'passed_zero_axioms' or 'passed_standard'".into(),
+        ));
+    }
+    if (standard == "certificate" || required_policy == "certificate")
+        && !has_passing_certificate_or_lean_step
+    {
+        return Err(CoreError::Validation(
+            "evidence_policy_mismatch: certificate policy requires at least one passing certificate step or passing lean step with standard or zero axioms".into(),
+        ));
+    }
+    Ok(strictest_axiom_status)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AggregatedAcceptanceStanding {
+    isolation_assurance_tier: Option<IsolationAssuranceTier>,
+    independence_standing: Option<IndependenceStanding>,
+    axiom_check_status: Option<AxiomCheckStatus>,
+}
+
+fn parse_strict_enum_field<T: for<'de> Deserialize<'de>>(
+    value: &Value,
+    field: &str,
+    acc_id: &str,
+) -> CoreResult<T> {
+    if !value.is_string() {
+        return Err(CoreError::Validation(format!(
+            "invalid {field} on acceptance '{acc_id}': expected string"
+        )));
+    }
+    serde_json::from_value::<T>(value.clone()).map_err(|err| {
+        CoreError::Validation(format!("invalid {field} on acceptance '{acc_id}': {err}"))
+    })
+}
+
+fn aggregate_acceptance_standings(
+    acceptances: &[Value],
+) -> CoreResult<AggregatedAcceptanceStanding> {
+    let mut weakest_tier: Option<IsolationAssuranceTier> = None;
+    let mut weakest_standing: Option<IndependenceStanding> = None;
+    let mut weakest_axiom: Option<AxiomCheckStatus> = None;
+    let mut has_missing_tier = false;
+    let mut has_missing_standing = false;
+    let mut has_missing_lean_kernel_axiom = false;
+
+    for acc in acceptances {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        let acc_id = acc.get("id").and_then(Value::as_str).unwrap_or("<unknown>");
+        match acc.get("isolation_assurance_tier").filter(|v| !v.is_null()) {
+            Some(raw) => {
+                let tier: IsolationAssuranceTier =
+                    parse_strict_enum_field(raw, "isolation_assurance_tier", acc_id)?;
+                if weakest_tier.is_none_or(|cur| {
+                    resolve_isolation_tier_severity(tier) > resolve_isolation_tier_severity(cur)
+                }) {
+                    weakest_tier = Some(tier);
+                }
+            }
+            None => has_missing_tier = true,
+        }
+        match acc.get("independence_standing").filter(|v| !v.is_null()) {
+            Some(raw) => {
+                let standing: IndependenceStanding =
+                    parse_strict_enum_field(raw, "independence_standing", acc_id)?;
+                if weakest_standing.is_none_or(|cur| {
+                    resolve_independence_standing_severity(standing)
+                        > resolve_independence_standing_severity(cur)
+                }) {
+                    weakest_standing = Some(standing);
+                }
+            }
+            None => has_missing_standing = true,
+        }
+        match acc.get("axiom_check_status").filter(|v| !v.is_null()) {
+            Some(raw) => {
+                let ax_status: AxiomCheckStatus =
+                    parse_strict_enum_field(raw, "axiom_check_status", acc_id)?;
+                if weakest_axiom.is_none_or(|cur| {
+                    resolve_axiom_status_severity(ax_status) > resolve_axiom_status_severity(cur)
+                }) {
+                    weakest_axiom = Some(ax_status);
+                }
+            }
+            None => {
+                if acc.get("standard").and_then(Value::as_str) == Some("lean-kernel") {
+                    has_missing_lean_kernel_axiom = true;
+                }
+            }
+        }
+    }
+
+    let aggregated_standing = match weakest_standing {
+        Some(standing @ (IndependenceStanding::Contaminated | IndependenceStanding::Bypassed)) => {
+            Some(standing)
+        }
+        other if !has_missing_standing => other,
+        _ => None,
+    };
+    let aggregated_axiom = match weakest_axiom {
+        Some(
+            ax_status @ (AxiomCheckStatus::NativeEvaluationOnly
+            | AxiomCheckStatus::DisallowedAxiom
+            | AxiomCheckStatus::MissingDeclarationOutput
+            | AxiomCheckStatus::FailedExecution),
+        ) => Some(ax_status),
+        other if !has_missing_lean_kernel_axiom => other,
+        _ => None,
+    };
+    Ok(AggregatedAcceptanceStanding {
+        isolation_assurance_tier: if has_missing_tier { None } else { weakest_tier },
+        independence_standing: aggregated_standing,
+        axiom_check_status: aggregated_axiom,
+    })
+}
+
+fn normalize_authoring_provenance_value(raw: &Value) -> CoreResult<Value> {
+    let lineages = validate_authoring_provenance(raw)?;
+    Ok(format_authoring_provenance_value(&lineages))
+}
+
+fn extract_legacy_spec_admission(spec: &Value) -> Option<Value> {
+    let spec_obj = spec.as_object()?;
+    let mut adm = Map::new();
+    for (legacy_key, stored_key) in LEGACY_ADMISSION_SPEC_PAIRS {
+        if let Some(val) = spec_obj.get(*legacy_key)
+            && !val.is_null()
+        {
+            adm.insert((*stored_key).to_string(), val.clone());
+        }
+    }
+    (!adm.is_empty()).then_some(Value::Object(adm))
+}
+
+fn copy_admission_fields(
+    target_obj: &mut Map<String, Value>,
+    admission: Option<&Value>,
+    allowed_keys: &[&str],
+) {
+    let Some(adm_obj) = admission.and_then(Value::as_object) else {
+        return;
+    };
+    for key in allowed_keys {
+        if let Some(val) = adm_obj.get(*key)
+            && !val.is_null()
+        {
+            target_obj.insert((*key).to_string(), val.clone());
+        }
+    }
+}
+
+fn find_approving_result_review<'a>(
+    state: &'a ControllerState,
+    target_id: &str,
+) -> Option<&'a Value> {
+    state.reviews.values().rev().find(|review| {
+        review.get("target_id").and_then(Value::as_str) == Some(target_id)
+            && review.get("kind").and_then(Value::as_str) == Some("result")
+            && review.get("decision").and_then(Value::as_str) == Some("approve")
+    })
+}
+
+fn extract_reviewer_credentials<'a>(
+    review: &'a Value,
+    context_label: &str,
+) -> CoreResult<(&'a str, &'a str)> {
+    let reviewer = review
+        .get("reviewer")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "attestation_invalid: {context_label} is missing review.reviewer"
+            ))
+        })?;
+    let reviewer_id = require_str(reviewer, "id")?;
+    let attestation_id = require_str(reviewer, "attestation_id")?;
+    Ok((reviewer_id, attestation_id))
 }
 
 #[must_use]
@@ -1355,14 +3055,39 @@ pub fn manage_attack_task(attack_root: &Path, slug: &str, action: TaskAction) ->
     }
 }
 
+struct StepProcessOutput {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    combined_log: Vec<u8>,
+    is_stdout_truncated: bool,
+    is_stderr_truncated: bool,
+}
+
+async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    cap: u64,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let read_limit = cap.saturating_add(1);
+    let _ = (&mut pipe).take(read_limit).read_to_end(&mut buf).await;
+    let is_truncated = (buf.len() as u64) > cap;
+    if is_truncated {
+        buf.truncate(cap as usize);
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+    }
+    (buf, is_truncated)
+}
+
 async fn run_sanitized_step(
     program: &str,
     args: &[&str],
     dir: &Path,
-) -> CoreResult<(i32, Vec<u8>)> {
+) -> CoreResult<StepProcessOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(dir)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1384,43 +3109,76 @@ async fn run_sanitized_step(
     let mut child = cmd
         .spawn()
         .map_err(|e| CoreError::Validation(format!("failed to spawn '{program}': {e}")))?;
-    let mut out_pipe = child
+    let out_pipe = child
         .stdout
         .take()
         .ok_or_else(|| CoreError::Validation("stdout pipe unavailable".into()))?;
-    let mut err_pipe = child
+    let err_pipe = child
         .stderr
         .take()
         .ok_or_else(|| CoreError::Validation("stderr pipe unavailable".into()))?;
 
     let read_fut = async {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let _ = (&mut out_pipe)
-            .take(OUTPUT_LIMIT_BYTES)
-            .read_to_end(&mut out_buf)
-            .await;
-        let _ = (&mut err_pipe)
-            .take(OUTPUT_LIMIT_BYTES)
-            .read_to_end(&mut err_buf)
-            .await;
+        let ((out_buf, is_stdout_truncated), (err_buf, is_stderr_truncated)) = tokio::join!(
+            read_capped_and_drain(out_pipe, OUTPUT_LIMIT_BYTES),
+            read_capped_and_drain(err_pipe, OUTPUT_LIMIT_BYTES),
+        );
         let status = child.wait().await;
-        (status, out_buf, err_buf)
+        (
+            status,
+            out_buf,
+            is_stdout_truncated,
+            err_buf,
+            is_stderr_truncated,
+        )
     };
-    let (status_res, mut out_buf, err_buf) =
+    let (status_res, out_buf, is_stdout_truncated, err_buf, is_stderr_truncated) =
         match tokio::time::timeout(Duration::from_secs(STEP_TIMEOUT_SECS), read_fut).await {
-            Ok(triple) => triple,
-            Err(_) => return Ok((-1, b"verification step timed out\n".to_vec())),
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return Ok(StepProcessOutput {
+                    exit_code: -1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    combined_log: b"verification step timed out\n".to_vec(),
+                    is_stdout_truncated: false,
+                    is_stderr_truncated: false,
+                });
+            }
         };
-    let code = status_res
+    let exit_code = status_res
         .map_err(|e| CoreError::format_io(dir, e))?
         .code()
         .unwrap_or(-1);
-    if !err_buf.is_empty() {
-        out_buf.extend_from_slice(b"\n--- STDERR ---\n");
-        out_buf.extend_from_slice(&err_buf);
+    let combined_log = if err_buf.is_empty() {
+        out_buf.clone()
+    } else {
+        let mut buf = Vec::with_capacity(out_buf.len() + 16 + err_buf.len());
+        buf.extend_from_slice(&out_buf);
+        buf.extend_from_slice(b"\n--- STDERR ---\n");
+        buf.extend_from_slice(&err_buf);
+        buf
+    };
+    Ok(StepProcessOutput {
+        exit_code,
+        stdout: out_buf,
+        stderr: err_buf,
+        combined_log,
+        is_stdout_truncated,
+        is_stderr_truncated,
+    })
+}
+
+fn map_missing_step_dir_to_usage(err: CoreError) -> CoreError {
+    match err {
+        CoreError::Validation(msg)
+            if msg.starts_with("evidence_dir_missing:")
+                || msg.starts_with("evidence_step_missing:") =>
+        {
+            CoreError::Usage(msg)
+        }
+        other => other,
     }
-    Ok((code, out_buf))
 }
 
 pub async fn verify_attack_step(
@@ -1430,70 +3188,134 @@ pub async fn verify_attack_step(
     kind: StepVerifyKind,
 ) -> CoreResult<Value> {
     validate_slug(slug)?;
-    if step_dir.is_empty() || step_dir.contains('/') || step_dir.contains("..") {
+    if !is_valid_step_dir_name(step_dir) {
         return Err(CoreError::Usage(format!("invalid step_dir '{step_dir}'")));
     }
-    let dir = attack_root.join(slug).join("deterministic").join(step_dir);
-    if !dir.is_dir() {
+    let slug_dir = attack_root.join(slug);
+    if !is_regular_dir(&slug_dir) {
         return Err(CoreError::Usage(format!(
-            "step directory does not exist: {}",
-            dir.display()
+            "attack directory does not exist: {}",
+            slug_dir.display()
         )));
     }
+    let canon_det_root =
+        canonicalize_deterministic_root(&slug_dir).map_err(map_missing_step_dir_to_usage)?;
+    let dir = canonicalize_confined_step_dir(&canon_det_root, step_dir)
+        .map_err(map_missing_step_dir_to_usage)?;
     let started = Instant::now();
-    let (status, exit_code, log_bytes, axioms) = match kind {
+    let (status, exit_code, log_bytes, axioms, lean_metadata) = match kind {
         StepVerifyKind::Certificate => {
-            if !dir.join("check.sh").is_file() {
-                return Err(CoreError::Usage("certificate step missing check.sh".into()));
+            let check_path = dir.join("check.sh");
+            let is_regular_check = fs::symlink_metadata(&check_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+            if !is_regular_check {
+                return Err(CoreError::Usage(
+                    "certificate step missing regular file check.sh".into(),
+                ));
             }
-            let (code, log) = run_sanitized_step("/bin/sh", &["check.sh"], &dir).await?;
-            let st = if code == 0 { "pass" } else { "fail" };
-            (st.to_string(), code, log, Vec::new())
+            let canon_check = fs::canonicalize(&check_path)
+                .map_err(|err| CoreError::format_io(&check_path, err))?;
+            if !canon_check.starts_with(&dir) {
+                return Err(CoreError::Validation(
+                    "evidence_path_escape: check.sh escapes step directory".into(),
+                ));
+            }
+            let proc_out = run_sanitized_step("/bin/sh", &["check.sh"], &dir).await?;
+            let step_status = if proc_out.exit_code == 0 {
+                StepVerificationStatus::Pass
+            } else {
+                StepVerificationStatus::Fail
+            };
+            (
+                step_status,
+                proc_out.exit_code,
+                proc_out.combined_log,
+                Vec::new(),
+                None,
+            )
         }
         StepVerifyKind::Lean => {
-            let (build_code, mut log) = run_sanitized_step("lake", &["build"], &dir).await?;
-            if build_code != 0 {
-                ("fail".to_string(), build_code, log, Vec::new())
-            } else if dir.join("axioms-check.lean").is_file() {
-                let (ax_code, ax_log) =
-                    run_sanitized_step("lake", &["env", "lean", "axioms-check.lean"], &dir).await?;
-                log.extend_from_slice(&ax_log);
-                let text = String::from_utf8_lossy(&ax_log);
-                let mut found_axioms = Vec::new();
-                for line in text.lines() {
-                    if let Some((_, rest)) = line.split_once("depends on axioms: [")
-                        && let Some(inner) = rest.strip_suffix(']')
-                    {
-                        for ax in inner.split(',') {
-                            let t = ax.trim();
-                            if !t.is_empty() {
-                                found_axioms.push(t.to_string());
-                            }
-                        }
-                    }
-                }
-                let st = if ax_code == 0 {
-                    classify_lean_axioms(&found_axioms)
-                } else {
-                    "fail"
-                };
-                (st.to_string(), ax_code, log, found_axioms)
-            } else {
-                ("pass".to_string(), 0, log, Vec::new())
+            let axioms_path = dir.join(LEAN_AXIOMS_CHECK_FILE_NAME);
+            let is_regular_axioms = fs::symlink_metadata(&axioms_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+            if !is_regular_axioms {
+                return Err(CoreError::Usage(format!(
+                    "missing required regular file {LEAN_AXIOMS_CHECK_FILE_NAME} in {}",
+                    dir.display()
+                )));
             }
+            let axioms_bytes =
+                read_confined_regular_file(&dir, &axioms_path, LEAN_AXIOMS_CHECK_FILE_NAME)?;
+            let axioms_sha = compute_sha256_hex(&axioms_bytes);
+            let build_out = run_sanitized_step("lake", &["build"], &dir).await?;
+            let mut log = build_out.combined_log;
+            let (step_status, axiom_status, final_code, parsed) = if build_out.exit_code != 0 {
+                (
+                    StepVerificationStatus::Fail,
+                    AxiomCheckStatus::FailedExecution,
+                    build_out.exit_code,
+                    build_empty_parsed_lean_axioms(),
+                )
+            } else {
+                let ax_out =
+                    run_sanitized_step("lake", &["env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME], &dir)
+                        .await?;
+                let post_axioms_bytes =
+                    read_confined_regular_file(&dir, &axioms_path, LEAN_AXIOMS_CHECK_FILE_NAME)?;
+                let post_axioms_sha = compute_sha256_hex(&post_axioms_bytes);
+                if post_axioms_sha != axioms_sha {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_toctou_mismatch: {LEAN_AXIOMS_CHECK_FILE_NAME} changed during verification (before '{axioms_sha}', after '{post_axioms_sha}')"
+                    )));
+                }
+                log.extend_from_slice(&ax_out.combined_log);
+                if ax_out.is_stdout_truncated
+                    || ax_out.is_stderr_truncated
+                    || has_lean_stderr_error(&ax_out.stderr)
+                {
+                    (
+                        StepVerificationStatus::Fail,
+                        AxiomCheckStatus::FailedExecution,
+                        ax_out.exit_code,
+                        build_empty_parsed_lean_axioms(),
+                    )
+                } else {
+                    let ax_stdout_text = String::from_utf8_lossy(&ax_out.stdout);
+                    let parsed = parse_lean_axiom_output(&ax_stdout_text);
+                    let (step_status, axiom_status) =
+                        classify_lean_verification(ax_out.exit_code, &parsed);
+                    (step_status, axiom_status, ax_out.exit_code, parsed)
+                }
+            };
+            (
+                step_status,
+                final_code,
+                log,
+                parsed.axioms,
+                Some((axioms_sha, parsed.checked_declarations, axiom_status)),
+            )
         }
     };
 
     write_atomic_bytes(&dir.join("inspection.log"), &log_bytes, false)?;
-    let result = json!({
+    let mut result = json!({
         "step": step_dir,
         "kind": if kind == StepVerifyKind::Lean { "lean" } else { "certificate" },
-        "status": status,
+        "status": status.as_str(),
         "exit_code": exit_code,
         "duration_s": started.elapsed().as_secs_f64(),
         "axioms": axioms,
         "log_sha256": compute_sha256_hex(&log_bytes),
     });
+    if let (Some((axioms_sha, checked_declarations, axiom_status)), Some(result_obj)) =
+        (lean_metadata, result.as_object_mut())
+    {
+        let axiom_status_val =
+            serde_json::to_value(axiom_status).map_err(|e| CoreError::Json(e.to_string()))?;
+        result_obj.insert("axioms_check_sha256".into(), Value::String(axioms_sha));
+        result_obj.insert("checked_declarations".into(), json!(checked_declarations));
+        result_obj.insert("axiom_check_status".into(), axiom_status_val);
+    }
     let _ = write_canonical_file(&dir.join("result.json"), &result, false)?;
     Ok(result)
 }
@@ -1544,6 +3366,9 @@ fn validate_contract(contract: &Value) -> CoreResult<String> {
         return Err(CoreError::Validation(
             "resource_policy.max_workers must be >= 1".into(),
         ));
+    }
+    if let Some(authoring) = obj.get("authoring_provenance").filter(|v| !v.is_null()) {
+        let _ = validate_authoring_provenance(authoring)?;
     }
     compute_canonical_digest(contract)
 }
@@ -1745,6 +3570,7 @@ fn apply_operation(
     command: &str,
     target: Option<&str>,
     spec: &Value,
+    admission: Option<&Value>,
 ) -> CoreResult<Value> {
     if compute_canonical_digest(&state.contract)? != state.contract_digest {
         return Err(CoreError::Validation(
@@ -2018,7 +3844,7 @@ fn apply_operation(
         "review" => {
             let obj = require_obj(spec, "review spec")?;
             let target_id = require_str(obj, "target_id")?;
-            let kind = require_enum(obj, "kind", &["proposal", "result", "recovery"])?;
+            let kind = require_enum(obj, "kind", REVIEW_KINDS)?;
             let decision = require_enum(obj, "decision", &["approve", "revise", "reject"])?;
             let reviewer = require_obj(
                 obj.get("reviewer")
@@ -2026,7 +3852,13 @@ fn apply_operation(
                 "reviewer",
             )?;
             let _ = require_str(reviewer, "id")?;
-            let _ = require_str(reviewer, "attestation_id")?;
+            let att_id = require_str(reviewer, "attestation_id")?;
+            if att_id.starts_with(SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR) {
+                return Err(CoreError::Validation(
+                    "synthetic filesystem-audit attestation_id is forbidden on reviewer records"
+                        .into(),
+                ));
+            }
             if let Some(out) = obj
                 .get("findings")
                 .and_then(|f| f.get("openness"))
@@ -2239,16 +4071,11 @@ fn apply_operation(
                 "origin",
             )?;
             let origin_kind = require_enum(origin, "kind", &["journal_move", "external_result"])?;
-            let ev_digests: Vec<String> = obj
-                .get("evidence_digests")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ev_digests = parse_evidence_digests_field(obj.get("evidence_digests"))?;
+            let ev_artifacts = extract_optional_step_pointers(
+                obj.get("evidence_artifacts"),
+                "checkpoint.evidence_artifacts",
+            )?;
             if kind != "hypothesis" && ev_digests.is_empty() {
                 return Err(CoreError::Validation(
                     "non-hypothesis checkpoint requires non-empty evidence_digests".into(),
@@ -2261,7 +4088,7 @@ fn apply_operation(
                 )));
             }
             let ckpt_id = alloc_id(state, "checkpoint");
-            let rec = json!({
+            let mut rec = json!({
                 "id": ckpt_id,
                 "node_id": target,
                 "obligation_id": ob_id,
@@ -2272,6 +4099,11 @@ fn apply_operation(
                 "origin_kind": origin_kind,
                 "evidence_digests": ev_digests,
             });
+            if let (Some(artifacts), Some(rec_obj)) = (ev_artifacts, rec.as_object_mut()) {
+                let artifacts_val =
+                    serde_json::to_value(artifacts).map_err(|e| CoreError::Json(e.to_string()))?;
+                rec_obj.insert("evidence_artifacts".into(), artifacts_val);
+            }
             state.checkpoints.insert(ckpt_id.clone(), rec);
             if matches!(state.proof_status.as_str(), "proved" | "disproved") {
                 state.proof_status = "open".into();
@@ -2314,7 +4146,12 @@ fn apply_operation(
                 .get("obligation_id")
                 .and_then(Value::as_str)
                 .unwrap_or("obligation-000001");
-            let req_policy = state.obligations[ob_id]["claim"]
+            let obligation = state.obligations.get(ob_id).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "unknown obligation '{ob_id}' referenced by checkpoint '{ckpt_id}'"
+                ))
+            })?;
+            let req_policy = obligation["claim"]
                 .get("proof_policy")
                 .and_then(Value::as_str)
                 .unwrap_or("reviewed");
@@ -2347,21 +4184,26 @@ fn apply_operation(
                 }
             }
 
-            let review = state
-                .reviews
-                .values()
-                .rev()
-                .find(|r| {
-                    r.get("target_id").and_then(Value::as_str) == Some(ckpt_id)
-                        && r.get("kind").and_then(Value::as_str) == Some("result")
-                        && r.get("decision").and_then(Value::as_str) == Some("approve")
-                })
+            let review = find_approving_result_review(state, ckpt_id)
                 .cloned()
                 .ok_or_else(|| {
                     CoreError::Validation(format!(
                         "checkpoint '{ckpt_id}' requires an approving result review"
                     ))
                 })?;
+            if review["reviewer"]
+                .get("attestation_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| {
+                    id.trim()
+                        .starts_with(SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR)
+                })
+            {
+                return Err(CoreError::Validation(
+                    "synthetic filesystem-audit attestation_id is forbidden on reviewer records"
+                        .into(),
+                ));
+            }
             let openness_out = review["findings"]
                 .get("openness")
                 .and_then(|o| o.get("outcome"))
@@ -2375,7 +4217,7 @@ fn apply_operation(
             let claims_openness = openness_out == "supported_open";
 
             let acc_id = alloc_id(state, "acceptance");
-            let rec = json!({
+            let mut rec = json!({
                 "schema_version": 2,
                 "id": acc_id,
                 "checkpoint_id": ckpt_id,
@@ -2389,6 +4231,9 @@ fn apply_operation(
                 "review": review,
                 "evidence_digests": ckpt["evidence_digests"],
             });
+            if let Some(rec_obj) = rec.as_object_mut() {
+                copy_admission_fields(rec_obj, admission, ACCEPT_ADMISSION_FIELD_KEYS);
+            }
             state.acceptances.insert(acc_id.clone(), rec);
             if let Some(cm) = state
                 .checkpoints
@@ -2501,15 +4346,7 @@ fn apply_operation(
                     "deliverables must exactly match contract.required_deliverables".into(),
                 ));
             }
-            let review = state
-                .reviews
-                .values()
-                .rev()
-                .find(|r| {
-                    r.get("target_id").and_then(Value::as_str) == Some(state.objective_id.as_str())
-                        && r.get("kind").and_then(Value::as_str) == Some("result")
-                        && r.get("decision").and_then(Value::as_str) == Some("approve")
-                })
+            let review = find_approving_result_review(state, state.objective_id.as_str())
                 .cloned()
                 .ok_or_else(|| {
                     CoreError::Validation(
@@ -2561,6 +4398,7 @@ fn apply_operation(
             let mut cls_stored = cls;
             if let Some(m) = cls_stored.as_object_mut() {
                 m.insert("digest".into(), Value::String(cls_digest.clone()));
+                copy_admission_fields(m, admission, COMPLETE_ADMISSION_FIELD_KEYS);
             }
             state.closure = Some(cls_stored);
             state.proof_status = if support == "proof" {
@@ -2607,13 +4445,19 @@ fn replay_tree(doc: &TreeDocument) -> CoreResult<ControllerState> {
             .unwrap_or("");
         let target = ev.payload.get("target").and_then(Value::as_str);
         let spec = ev.payload.get("spec").unwrap_or(&Value::Null);
-        let _ = apply_operation(&mut state, cmd, target, spec)?;
+        let legacy_admission = if ev.payload.get("admission").is_none() {
+            extract_legacy_spec_admission(spec)
+        } else {
+            None
+        };
+        let admission = ev.payload.get("admission").or(legacy_admission.as_ref());
+        let _ = apply_operation(&mut state, cmd, target, spec, admission)?;
         state.revision = ev.sequence;
     }
     Ok(state)
 }
 
-fn build_attempt_summary(attack_root: &Path, state: &ControllerState) -> Value {
+fn build_attempt_summary(attack_root: &Path, state: &ControllerState) -> CoreResult<Value> {
     let canonical_root =
         fs::canonicalize(attack_root).unwrap_or_else(|_| attack_root.to_path_buf());
     let openness = state.closure.as_ref().map(|c| {
@@ -2651,17 +4495,35 @@ fn build_attempt_summary(attack_root: &Path, state: &ControllerState) -> Value {
         .acceptances
         .values()
         .map(|a| {
-            json!({
-                "id": a["id"],
-                "checkpoint_id": a["checkpoint_id"],
-                "obligation_id": a["obligation_id"],
-                "outcome": a["outcome"],
-                "classification": a["classification"],
-                "standard": a["standard"],
-                "status": a["status"],
-                "claims_openness": a["claims_openness"],
-                "evidence_digests": a["evidence_digests"],
-            })
+            let mut entry = Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+            ] {
+                entry.insert(key.to_string(), a.get(key).cloned().unwrap_or(Value::Null));
+            }
+            for opt_key in [
+                "standing",
+                "isolation_assurance_tier",
+                "independence_standing",
+                "attestation_invocation_id",
+                "axiom_check_status",
+                "verified_step_evidence",
+            ] {
+                if let Some(val) = a.get(opt_key)
+                    && !val.is_null()
+                {
+                    entry.insert(opt_key.to_string(), val.clone());
+                }
+            }
+            Value::Object(entry)
         })
         .collect();
     let nodes: Vec<Value> = state
@@ -2702,15 +4564,44 @@ fn build_attempt_summary(attack_root: &Path, state: &ControllerState) -> Value {
             "historical_usage": state.historical_usage,
         },
     });
-    if !state.dispositions.is_empty()
-        && let Some(m) = summary.as_object_mut()
-    {
-        m.insert(
-            "dispositions".into(),
-            Value::Array(state.dispositions.clone()),
-        );
+    let aggregated = aggregate_acceptance_standings(&acceptances)?;
+    if let Some(m) = summary.as_object_mut() {
+        if let Some(tier) = aggregated.isolation_assurance_tier {
+            m.insert(
+                "isolation_assurance_tier".into(),
+                Value::String(format_isolation_assurance_tier(tier).to_string()),
+            );
+        }
+        if let Some(standing) = aggregated.independence_standing {
+            m.insert(
+                "independence_standing".into(),
+                Value::String(standing.as_str().to_string()),
+            );
+        }
+        if let Some(axiom_status) = aggregated.axiom_check_status {
+            m.insert(
+                "axiom_check_status".into(),
+                Value::String(axiom_status.as_str().to_string()),
+            );
+        }
+        if let Some(authoring) = state
+            .contract
+            .get("authoring_provenance")
+            .filter(|v| !v.is_null())
+        {
+            m.insert(
+                "authoring_provenance".into(),
+                normalize_authoring_provenance_value(authoring)?,
+            );
+        }
+        if !state.dispositions.is_empty() {
+            m.insert(
+                "dispositions".into(),
+                Value::Array(state.dispositions.clone()),
+            );
+        }
     }
-    summary
+    Ok(summary)
 }
 
 fn compute_next_action(state: &ControllerState) -> Value {
@@ -2873,12 +4764,88 @@ fn render_search_views(attack_root: &Path, state: &ControllerState) -> CoreResul
     Ok(manifest)
 }
 
+fn resolve_acceptance_checkpoint_digest(
+    state: &ControllerState,
+    acc_id: &str,
+    acc: &Value,
+) -> CoreResult<String> {
+    let ckpt_id = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "attestation_checkpoint_missing: acceptance '{acc_id}' lacks checkpoint_id"
+            ))
+        })?;
+    let ckpt = state.checkpoints.get(ckpt_id).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "attestation_checkpoint_missing: acceptance '{acc_id}' references unknown checkpoint '{ckpt_id}'"
+        ))
+    })?;
+    compute_checkpoint_canonical_digest(ckpt)
+}
+
+fn verify_accepted_attestations(
+    state: &ControllerState,
+    resolver: &dyn AttestationResolver,
+) -> CoreResult<BTreeMap<String, VerifiedReviewAttestation>> {
+    let mut verified_assignments = BTreeMap::new();
+    for (acc_id, acc) in &state.acceptances {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        if acc.get("standing").and_then(Value::as_str) == Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
+            return Err(CoreError::Validation(format!(
+                "local_unattested_review_refused: acceptance '{acc_id}' cannot be delivered"
+            )));
+        }
+        let review = acc.get("review").unwrap_or(&Value::Null);
+        let (reviewer_id, attestation_id) =
+            extract_reviewer_credentials(review, &format!("acceptance '{acc_id}'"))?;
+        let checkpoint_id = acc
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let checkpoint_sha256 = resolve_acceptance_checkpoint_digest(state, acc_id, acc)?;
+        let verified = resolver.resolve_review_attestation(&AttestationLookup {
+            attestation_id,
+            reviewer_id,
+            role: "result",
+            target_id: checkpoint_id,
+            objective_id: state.objective_id.as_str(),
+            checkpoint_sha256: &checkpoint_sha256,
+        })?;
+        verified_assignments.insert(acc_id.clone(), verified);
+    }
+    Ok(verified_assignments)
+}
+
 fn deliver_attempt_records(
     attack_root: &Path,
     state: &ControllerState,
     target_workspace: &Path,
+    spec: &Map<String, Value>,
 ) -> CoreResult<Value> {
-    let summary = build_attempt_summary(attack_root, state);
+    let mut summary = build_attempt_summary(attack_root, state)?;
+    if let Some(spec_authoring) = spec.get("authoring_provenance").filter(|v| !v.is_null()) {
+        let contract_lineages = state
+            .contract
+            .get("authoring_provenance")
+            .filter(|v| !v.is_null())
+            .map(validate_authoring_provenance)
+            .transpose()?
+            .unwrap_or_default();
+        let spec_lineages = validate_authoring_provenance(spec_authoring)?;
+        let merged_lineages =
+            merge_authoring_provenance_lineages(&contract_lineages, &spec_lineages);
+        if let Some(summary_obj) = summary.as_object_mut() {
+            summary_obj.insert(
+                "authoring_provenance".into(),
+                format_authoring_provenance_value(&merged_lineages),
+            );
+        }
+    }
     let summary_digest = compute_canonical_digest(&summary)?;
     let canon_root = fs::canonicalize(attack_root)
         .unwrap_or_else(|_| attack_root.to_path_buf())
@@ -2889,6 +4856,9 @@ fn deliver_attempt_records(
         "objective_id": state.objective_id,
     }))?;
     let store = ResearchStore::open(target_workspace, false)?;
+    let resolver = WorkspaceAttestationResolver::new(&store);
+    let verified_assignments = verify_accepted_attestations(state, &resolver)?;
+
     let snap = store.load_snapshot()?;
     let req_id = if store
         .read_committed_request(&format!("native-attempt:{summary_digest}"))?
@@ -2905,7 +4875,7 @@ fn deliver_attempt_records(
     let provenance = json!({
         "source": "operator",
         "actor_id": "search-controller",
-        "attestation_id": "filesystem-audit:deliver-attempt",
+        "delivery_integrity_id": DELIVERY_ATTEMPT_INTEGRITY_ID,
     });
 
     let mut attempt_rec = summary.as_object().cloned().unwrap_or_default();
@@ -2937,41 +4907,35 @@ fn deliver_attempt_records(
                     "recorded_revision": rev,
                 }),
             )?;
-            for acc in state.acceptances.values() {
-                if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            for (acc_id, acc) in &state.acceptances {
+                let Some(verified) = verified_assignments.get(acc_id) else {
                     continue;
-                }
-                let att_id = acc["review"]["reviewer"]
-                    .get("attestation_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if let Some(asg_id) = att_id.strip_prefix("review-assignment:") {
-                    let acc_dig = compute_canonical_digest(acc)?;
-                    let link_key = compute_canonical_digest(&json!({
-                        "attack_root": canon_root,
-                        "objective_id": state.objective_id,
-                        "acceptance_digest": acc_dig,
-                    }))?;
-                    if tx
-                        .get_record("native_acceptance_review", &link_key)
-                        .is_none()
-                    {
-                        put_immutable_record(
-                            tx,
-                            "native_acceptance_review",
-                            &link_key,
-                            json!({
-                                "attack_root": canon_root,
-                                "objective_id": state.objective_id,
-                                "acceptance_digest": acc_dig,
-                                "acceptance_id": acc["id"],
-                                "checkpoint_id": acc["checkpoint_id"],
-                                "evidence_digests": acc["evidence_digests"],
-                                "review": {"assignment_id": asg_id},
-                                "provenance": provenance,
-                            }),
-                        )?;
-                    }
+                };
+                let acc_dig = compute_canonical_digest(acc)?;
+                let link_key = compute_canonical_digest(&json!({
+                    "attack_root": canon_root,
+                    "objective_id": state.objective_id,
+                    "acceptance_digest": acc_dig,
+                }))?;
+                if tx
+                    .get_record("native_acceptance_review", &link_key)
+                    .is_none()
+                {
+                    put_immutable_record(
+                        tx,
+                        "native_acceptance_review",
+                        &link_key,
+                        json!({
+                            "attack_root": canon_root,
+                            "objective_id": state.objective_id,
+                            "acceptance_digest": acc_dig,
+                            "acceptance_id": acc["id"],
+                            "checkpoint_id": acc["checkpoint_id"],
+                            "evidence_digests": acc["evidence_digests"],
+                            "review": {"assignment_id": verified.assignment_id},
+                            "provenance": provenance,
+                        }),
+                    )?;
                 }
             }
             Ok(json!({"native_attempt_digest": summary_digest}))
@@ -3005,21 +4969,34 @@ fn deliver_closure_record(
         .closure
         .as_ref()
         .ok_or_else(|| CoreError::Validation("missing objective closure record".into()))?;
-    let att_id = closure["review"]["reviewer"]
-        .get("attestation_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !att_id.starts_with("review-assignment:") {
+    if closure.get("standing").and_then(Value::as_str) == Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
+        return Err(CoreError::Validation(
+            "local_unattested_review_refused: closure cannot be delivered".into(),
+        ));
+    }
+    let review = closure.get("review").unwrap_or(&Value::Null);
+    let (reviewer_id, att_id) = extract_reviewer_credentials(review, "closure")?;
+    if !att_id.starts_with(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR) {
         return Err(CoreError::Validation(
             "closure review reviewer.attestation_id must begin with 'review-assignment:'".into(),
         ));
     }
+    let store = ResearchStore::open(target_workspace, false)?;
+    let resolver = WorkspaceAttestationResolver::new(&store);
+    let _ = verify_accepted_attestations(state, &resolver)?;
+    let _ = resolver.resolve_review_attestation(&AttestationLookup {
+        attestation_id: att_id,
+        reviewer_id,
+        role: "result",
+        target_id: state.objective_id.as_str(),
+        objective_id: state.objective_id.as_str(),
+        checkpoint_sha256: "",
+    })?;
     let cls_digest = compute_canonical_digest(closure)?;
     let canon_root = fs::canonicalize(attack_root)
         .unwrap_or_else(|_| attack_root.to_path_buf())
         .display()
         .to_string();
-    let store = ResearchStore::open(target_workspace, false)?;
     let rec = json!({
         "schema_version": 1,
         "objective_id": state.objective_id,
@@ -3029,7 +5006,7 @@ fn deliver_closure_record(
         "provenance": {
             "source": "operator",
             "actor_id": "search-controller",
-            "attestation_id": "filesystem-audit:deliver-closure",
+            "delivery_integrity_id": DELIVERY_CLOSURE_INTEGRITY_ID,
         },
     });
     let _ = store.mutate_serialized(
@@ -3051,15 +5028,502 @@ fn deliver_closure_record(
     }))
 }
 
+struct AuditAttestationTarget<'a> {
+    record_id: &'a str,
+    target_id: &'a str,
+    objective_id: &'a str,
+    context_label: String,
+    review: &'a Value,
+    standing: Option<&'a str>,
+    persisted_record: Option<&'a Value>,
+    checkpoint_sha256: CoreResult<String>,
+}
+
+fn check_persisted_attestation_metadata(
+    persisted: &Value,
+    verified: &VerifiedReviewAttestation,
+    is_metadata_required: bool,
+) -> Option<String> {
+    let has_any_field = ATTESTED_METADATA_FIELD_KEYS
+        .iter()
+        .any(|key| persisted.get(*key).is_some());
+    if !is_metadata_required && !has_any_field {
+        return None;
+    }
+    let expected_pairs = [
+        (
+            "isolation_assurance_tier",
+            format_isolation_assurance_tier(verified.isolation_assurance_tier),
+        ),
+        (
+            "independence_standing",
+            verified.independence_standing.as_str(),
+        ),
+        ("attestation_invocation_id", verified.invocation_id.as_str()),
+    ];
+    let mut mismatches = Vec::new();
+    for (field, expected) in expected_pairs {
+        let actual = persisted.get(field).and_then(Value::as_str);
+        if actual != Some(expected) {
+            mismatches.push(format!(
+                "{field} persisted={actual:?} resolved='{expected}'"
+            ));
+        }
+    }
+    (!mismatches.is_empty()).then(|| {
+        format!(
+            "persisted attestation metadata drifted: {}",
+            mismatches.join("; ")
+        )
+    })
+}
+
+fn append_attestation_audit_findings(
+    findings: &mut Vec<Value>,
+    target: AuditAttestationTarget<'_>,
+    resolver: Option<&dyn AttestationResolver>,
+) {
+    if target.standing == Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
+        findings.push(json!({
+            "code": "local_unattested_review",
+            "record_id": target.record_id,
+        }));
+    }
+    let Some(active_resolver) = resolver else {
+        return;
+    };
+    let checkpoint_sha256 = match target.checkpoint_sha256 {
+        Ok(digest) => digest,
+        Err(err) => {
+            findings.push(json!({
+                "code": "attestation_drift",
+                "record_id": target.record_id,
+                "detail": err.to_string(),
+            }));
+            return;
+        }
+    };
+    let role = target
+        .review
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !REVIEW_KINDS.contains(&role) {
+        findings.push(json!({
+            "code": "attestation_drift",
+            "record_id": target.record_id,
+            "detail": format!("unsupported review kind '{role}' on {}", target.context_label),
+        }));
+        return;
+    }
+    let check_result = extract_reviewer_credentials(target.review, &target.context_label).and_then(
+        |(reviewer_id, attestation_id)| {
+            active_resolver.resolve_review_attestation(&AttestationLookup {
+                attestation_id,
+                reviewer_id,
+                role,
+                target_id: target.target_id,
+                objective_id: target.objective_id,
+                checkpoint_sha256: &checkpoint_sha256,
+            })
+        },
+    );
+    match check_result {
+        Ok(verified) => {
+            let is_metadata_required = target.standing != Some(STANDING_LOCAL_UNATTESTED_REVIEW);
+            if let Some(persisted) = target.persisted_record
+                && let Some(detail) =
+                    check_persisted_attestation_metadata(persisted, &verified, is_metadata_required)
+            {
+                findings.push(json!({
+                    "code": "attestation_drift",
+                    "record_id": target.record_id,
+                    "detail": detail,
+                }));
+            }
+        }
+        Err(err) => {
+            findings.push(json!({
+                "code": "attestation_drift",
+                "record_id": target.record_id,
+                "detail": err.to_string(),
+            }));
+        }
+    }
+}
+
+fn resolve_target_checkpoint_digest(
+    state: &ControllerState,
+    target_id: &str,
+) -> CoreResult<String> {
+    if let Some(ckpt) = state.checkpoints.get(target_id) {
+        compute_checkpoint_canonical_digest(ckpt)
+    } else if target_id.starts_with("checkpoint-") {
+        Err(CoreError::Validation(format!(
+            "attestation_checkpoint_missing: unknown checkpoint target '{target_id}'"
+        )))
+    } else {
+        Ok(String::new())
+    }
+}
+
+fn build_audit_report(
+    attack_root: &Path,
+    state: &ControllerState,
+    resolver: Option<&dyn AttestationResolver>,
+) -> CoreResult<Value> {
+    let mut findings = Vec::new();
+    for (review_id, review) in &state.reviews {
+        let target_id = review
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        append_attestation_audit_findings(
+            &mut findings,
+            AuditAttestationTarget {
+                record_id: review_id,
+                target_id,
+                objective_id: state.objective_id.as_str(),
+                context_label: format!("review '{review_id}'"),
+                review,
+                standing: None,
+                persisted_record: None,
+                checkpoint_sha256: resolve_target_checkpoint_digest(state, target_id),
+            },
+            resolver,
+        );
+    }
+
+    for (acc_id, acc) in &state.acceptances {
+        let checkpoint_id = acc
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ckpt_opt = (!checkpoint_id.is_empty())
+            .then(|| state.checkpoints.get(checkpoint_id))
+            .flatten();
+        append_attestation_audit_findings(
+            &mut findings,
+            AuditAttestationTarget {
+                record_id: acc_id,
+                target_id: checkpoint_id,
+                objective_id: state.objective_id.as_str(),
+                context_label: format!("acceptance '{acc_id}'"),
+                review: acc.get("review").unwrap_or(&Value::Null),
+                standing: acc.get("standing").and_then(Value::as_str),
+                persisted_record: Some(acc),
+                checkpoint_sha256: resolve_acceptance_checkpoint_digest(state, acc_id, acc),
+            },
+            resolver,
+        );
+
+        let is_accepted = acc.get("status").and_then(Value::as_str) == Some("accepted");
+        let ev_digests_opt = acc.get("evidence_digests");
+        let has_non_empty_digests =
+            ev_digests_opt.is_some_and(|v| v.as_array().is_some_and(|arr| !arr.is_empty()));
+        if is_accepted && !has_non_empty_digests {
+            findings.push(json!({
+                "code": "evidence_drift",
+                "record_id": acc_id,
+                "detail": "evidence_missing: accepted record requires a non-empty evidence_digests array",
+            }));
+        } else if let Some(ev_digests) = ev_digests_opt
+            && has_non_empty_digests
+        {
+            let fallback_ckpt = json!({ "evidence_digests": ev_digests });
+            let ckpt_ref = ckpt_opt.unwrap_or(&fallback_ckpt);
+            let pinned_result = extract_optional_step_pointers(
+                acc.pointer("/verified_step_evidence/entries"),
+                "acceptance.verified_step_evidence.entries",
+            );
+            let ob_id = acc
+                .get("obligation_id")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    ckpt_opt
+                        .and_then(|c| c.get("obligation_id"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            let req_policy_res = state
+                .obligations
+                .get(ob_id)
+                .and_then(|ob| ob.pointer("/claim/proof_policy"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_policy_invalid: unknown obligation '{ob_id}' or missing claim.proof_policy on acceptance '{acc_id}'"
+                    ))
+                });
+            let standard = acc.get("standard").and_then(Value::as_str).unwrap_or("");
+            let evidence_check = pinned_result.and_then(|pinned_pointers| {
+                let (_, step_results) = verify_checkpoint_step_evidence(
+                    attack_root,
+                    state,
+                    ckpt_ref,
+                    Some(ev_digests),
+                    pinned_pointers.as_deref(),
+                )?;
+                let req_policy = req_policy_res?;
+                let computed_axiom =
+                    validate_step_evidence_against_policy(&step_results, req_policy, standard)?;
+                let persisted_axiom = acc.get("axiom_check_status").filter(|v| !v.is_null());
+                match (persisted_axiom, computed_axiom) {
+                    (Some(raw), Some(expected)) if raw.as_str() == Some(expected.as_str()) => {
+                        Ok(())
+                    }
+                    (None, None) => Ok(()),
+                    (persisted, expected) => Err(CoreError::Validation(format!(
+                        "evidence_axiom_status_drift: persisted={persisted:?} recomputed={:?}",
+                        expected.map(AxiomCheckStatus::as_str)
+                    ))),
+                }
+            });
+            if let Err(err) = evidence_check {
+                findings.push(json!({
+                    "code": "evidence_drift",
+                    "record_id": acc_id,
+                    "detail": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    if let Some(closure) = state.closure.as_ref() {
+        append_attestation_audit_findings(
+            &mut findings,
+            AuditAttestationTarget {
+                record_id: state.objective_id.as_str(),
+                target_id: state.objective_id.as_str(),
+                objective_id: state.objective_id.as_str(),
+                context_label: format!("closure '{}'", state.objective_id),
+                review: closure.get("review").unwrap_or(&Value::Null),
+                standing: closure.get("standing").and_then(Value::as_str),
+                persisted_record: Some(closure),
+                checkpoint_sha256: Ok(String::new()),
+            },
+            resolver,
+        );
+    }
+
+    Ok(json!({
+        "command": "audit",
+        "ok": findings.is_empty(),
+        "findings": findings,
+    }))
+}
+
+fn insert_verified_attestation_fields(
+    admission: &mut Map<String, Value>,
+    verified: &VerifiedReviewAttestation,
+) {
+    admission.insert(
+        "isolation_assurance_tier".into(),
+        Value::String(format_isolation_assurance_tier(verified.isolation_assurance_tier).into()),
+    );
+    admission.insert(
+        "independence_standing".into(),
+        Value::String(verified.independence_standing.as_str().into()),
+    );
+    admission.insert(
+        "attestation_invocation_id".into(),
+        Value::String(verified.invocation_id.clone()),
+    );
+}
+
+fn prepare_accept_admission(
+    attack_root: &Path,
+    state: &ControllerState,
+    target: Option<&str>,
+    raw_spec: &Value,
+    resolver: Option<&dyn AttestationResolver>,
+) -> CoreResult<Option<Value>> {
+    let Some(spec_obj) = raw_spec.as_object() else {
+        return Ok(None);
+    };
+    let Some(ckpt_id) = target else {
+        return Ok(None);
+    };
+    let Some(ckpt) = state.checkpoints.get(ckpt_id) else {
+        return Ok(None);
+    };
+    if ckpt.get("kind").and_then(Value::as_str) == Some("hypothesis") {
+        return Ok(None);
+    }
+    let Some(classification) = spec_obj
+        .get("classification")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| ACCEPTANCE_CLASSIFICATIONS.contains(c))
+    else {
+        return Ok(None);
+    };
+    let Some(standard) = spec_obj
+        .get("standard")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| POLICIES.contains(s))
+    else {
+        return Ok(None);
+    };
+    let ob_id = ckpt
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .unwrap_or("obligation-000001");
+    let req_policy = state
+        .obligations
+        .get(ob_id)
+        .and_then(|ob| ob.pointer("/claim/proof_policy"))
+        .and_then(Value::as_str)
+        .unwrap_or("reviewed");
+    if !policy_allows(req_policy, classification, standard) {
+        return Ok(None);
+    }
+    let Some(review) = find_approving_result_review(state, ckpt_id) else {
+        return Ok(None);
+    };
+
+    let (verified_evidence, step_results) =
+        verify_checkpoint_step_evidence(attack_root, state, ckpt, None, None)?;
+    let axiom_check_status =
+        validate_step_evidence_against_policy(&step_results, req_policy, standard)?;
+    let checkpoint_sha256 = compute_checkpoint_canonical_digest(ckpt)?;
+    let verified_evidence_val =
+        serde_json::to_value(&verified_evidence).map_err(|e| CoreError::Json(e.to_string()))?;
+
+    let mut admission = Map::new();
+    admission.insert("verified_step_evidence".into(), verified_evidence_val);
+    if let Some(ax_status) = axiom_check_status {
+        admission.insert(
+            "axiom_check_status".into(),
+            Value::String(ax_status.as_str().to_string()),
+        );
+    }
+    if let Some(active_resolver) = resolver {
+        let (reviewer_id, attestation_id) =
+            extract_reviewer_credentials(review, &format!("checkpoint '{ckpt_id}'"))?;
+        let verified_att = active_resolver.resolve_review_attestation(&AttestationLookup {
+            attestation_id,
+            reviewer_id,
+            role: "result",
+            target_id: ckpt_id,
+            objective_id: state.objective_id.as_str(),
+            checkpoint_sha256: &checkpoint_sha256,
+        })?;
+        insert_verified_attestation_fields(&mut admission, &verified_att);
+    } else {
+        admission.insert(
+            "standing".into(),
+            Value::String(STANDING_LOCAL_UNATTESTED_REVIEW.to_string()),
+        );
+    }
+    Ok(Some(Value::Object(admission)))
+}
+
+fn prepare_complete_admission(
+    state: &ControllerState,
+    resolver: Option<&dyn AttestationResolver>,
+) -> CoreResult<Option<Value>> {
+    if state.focus != "focused" || state.execution_status == "paused" {
+        return Ok(None);
+    }
+    let Some(review) = find_approving_result_review(state, state.objective_id.as_str()) else {
+        return Ok(None);
+    };
+    let mut admission = Map::new();
+    if let Some(active_resolver) = resolver {
+        let (reviewer_id, attestation_id) = extract_reviewer_credentials(review, "closure")?;
+        let verified_att = active_resolver.resolve_review_attestation(&AttestationLookup {
+            attestation_id,
+            reviewer_id,
+            role: "result",
+            target_id: state.objective_id.as_str(),
+            objective_id: state.objective_id.as_str(),
+            checkpoint_sha256: "",
+        })?;
+        insert_verified_attestation_fields(&mut admission, &verified_att);
+    } else {
+        admission.insert(
+            "standing".into(),
+            Value::String(STANDING_LOCAL_UNATTESTED_REVIEW.to_string()),
+        );
+    }
+    Ok(Some(Value::Object(admission)))
+}
+
+fn resolve_explicit_workspace_path<'a>(
+    request: &'a SearchCommandRequest<'_>,
+) -> CoreResult<Option<&'a Path>> {
+    if let Some(ws) = request.workspace_root {
+        if ws.as_os_str().is_empty() || ws.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return Err(CoreError::Validation(
+                "workspace_invalid: explicit workspace_root must not be empty".into(),
+            ));
+        }
+        return Ok(Some(ws));
+    }
+    match request.spec.get("workspace") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(
+                    "workspace_invalid: spec.workspace must not be empty".into(),
+                ));
+            }
+            Ok(Some(Path::new(trimmed)))
+        }
+        Some(_) => Err(CoreError::Validation(
+            "workspace_invalid: spec.workspace must be a string".into(),
+        )),
+    }
+}
+
 pub fn execute_search_command(
     attack_root: &Path,
     request: &SearchCommandRequest<'_>,
+) -> CoreResult<Value> {
+    let explicit_workspace = resolve_explicit_workspace_path(request)?;
+    let needs_parent_resolver =
+        matches!(request.command, "review" | "accept" | "complete" | "audit");
+    let parent_store = if needs_parent_resolver {
+        let store_root = match explicit_workspace {
+            Some(ws) => Some(
+                resolve_parent_research_store_root(attack_root, Some(ws)).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
+                        ws.display()
+                    ))
+                })?,
+            ),
+            None => resolve_parent_research_store_root(attack_root, None),
+        };
+        store_root
+            .map(|root| ResearchStore::open(&root, false))
+            .transpose()?
+    } else {
+        None
+    };
+    let resolver = parent_store.as_ref().map(WorkspaceAttestationResolver::new);
+    execute_search_command_with_resolver(
+        attack_root,
+        request,
+        resolver.as_ref().map(|r| r as &dyn AttestationResolver),
+    )
+}
+
+pub fn execute_search_command_with_resolver(
+    attack_root: &Path,
+    request: &SearchCommandRequest<'_>,
+    resolver: Option<&dyn AttestationResolver>,
 ) -> CoreResult<Value> {
     let search_dir = attack_root.join(".search");
     let tree_path = search_dir.join("tree.json");
     let read_only = matches!(
         request.command,
-        "status" | "guard-status" | "next" | "strategy-context" | "review-packet"
+        "status" | "guard-status" | "next" | "strategy-context" | "review-packet" | "audit"
     );
 
     if read_only {
@@ -3081,13 +5545,25 @@ pub fn execute_search_command(
                 "acceptances": state.acceptances.len(),
             })),
             "next" => Ok(compute_next_action(&state)),
-            "review-packet" => Ok(json!({
-                "protocol": "native-math-review-v1",
-                "objective_id": state.objective_id,
-                "contract_digest": state.contract_digest,
-                "target": request.target,
-                "summary": build_attempt_summary(attack_root, &state),
-            })),
+            "review-packet" => {
+                let mut packet = json!({
+                    "protocol": "native-math-review-v1",
+                    "objective_id": state.objective_id,
+                    "contract_digest": state.contract_digest,
+                    "target": request.target,
+                    "target_id": request.target,
+                    "summary": build_attempt_summary(attack_root, &state)?,
+                });
+                if let Some(target_id) = request.target
+                    && let Some(ckpt) = state.checkpoints.get(target_id)
+                    && let Some(packet_obj) = packet.as_object_mut()
+                {
+                    let checkpoint_sha256 = compute_checkpoint_canonical_digest(ckpt)?;
+                    packet_obj.insert("checkpoint_sha256".into(), Value::String(checkpoint_sha256));
+                }
+                Ok(packet)
+            }
+            "audit" => build_audit_report(attack_root, &state, resolver),
             _ => Ok(json!({
                 "objective_id": state.objective_id,
                 "revision": state.revision,
@@ -3175,7 +5651,49 @@ pub fn execute_search_command(
         }
     }
 
-    let mut result = apply_operation(&mut state, request.command, request.target, &request.spec)?;
+    if request.command == "review"
+        && let Some(active_resolver) = resolver
+        && let Some(obj) = request.spec.as_object()
+        && let Some(kind) = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| REVIEW_KINDS.contains(k))
+        && let Some(target_id) = obj
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        && let Some(reviewer) = obj.get("reviewer").and_then(Value::as_object)
+    {
+        let reviewer_id = require_str(reviewer, "id")?;
+        let attestation_id = require_str(reviewer, "attestation_id")?;
+        let checkpoint_sha256 = resolve_target_checkpoint_digest(&state, target_id)?;
+        let _ = active_resolver.resolve_review_attestation(&AttestationLookup {
+            attestation_id,
+            reviewer_id,
+            role: kind,
+            target_id,
+            objective_id: state.objective_id.as_str(),
+            checkpoint_sha256: &checkpoint_sha256,
+        })?;
+    }
+
+    let admission = match request.command {
+        "accept" => {
+            prepare_accept_admission(attack_root, &state, request.target, &request.spec, resolver)?
+        }
+        "complete" => prepare_complete_admission(&state, resolver)?,
+        _ => None,
+    };
+
+    let mut result = apply_operation(
+        &mut state,
+        request.command,
+        request.target,
+        &request.spec,
+        admission.as_ref(),
+    )?;
     if request.is_check {
         return Ok(json!({
             "check": "accepted",
@@ -3230,11 +5748,9 @@ pub fn execute_search_command(
             result = render_search_views(attack_root, &state)?;
         }
         "deliver-attempt" => {
-            let target_ws = PathBuf::from(require_str(
-                require_obj(&request.spec, "deliver-attempt spec")?,
-                "workspace",
-            )?);
-            result = deliver_attempt_records(attack_root, &state, &target_ws)?;
+            let spec_obj = require_obj(&request.spec, "deliver-attempt spec")?;
+            let target_ws = PathBuf::from(require_str(spec_obj, "workspace")?);
+            result = deliver_attempt_records(attack_root, &state, &target_ws, spec_obj)?;
         }
         "deliver-closure" => {
             let target_ws = PathBuf::from(require_str(
@@ -3246,17 +5762,21 @@ pub fn execute_search_command(
         _ => {}
     }
 
+    let mut payload = json!({
+        "command": request.command,
+        "target": request.target,
+        "spec_digest": spec_digest,
+        "spec": request.spec,
+        "result": result,
+    });
+    if let (Some(adm), Some(payload_obj)) = (admission, payload.as_object_mut()) {
+        payload_obj.insert("admission".into(), adm);
+    }
     doc.events.push(TreeEvent {
         sequence: next_seq,
         request_id: req_id.to_string(),
         kind: "service_operation".into(),
-        payload: json!({
-            "command": request.command,
-            "target": request.target,
-            "spec_digest": spec_digest,
-            "spec": request.spec,
-            "result": result,
-        }),
+        payload,
     });
     let tree_val = serde_json::to_value(&doc).map_err(|e| CoreError::Json(e.to_string()))?;
     let _ = write_canonical_file(&tree_path, &tree_val, false)?;
@@ -3275,4 +5795,750 @@ pub fn execute_search_command(
         "request_id": req_id,
         "result": result,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn lean_verify_rejects_missing_and_empty_axiom_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let attack_root = tmp.path().join("attack");
+        let step_dir = attack_root
+            .join("demo")
+            .join("deterministic")
+            .join("step-lean");
+        fs::create_dir_all(&step_dir)?;
+
+        let missing =
+            verify_attack_step(&attack_root, "demo", "step-lean", StepVerifyKind::Lean).await;
+        assert!(matches!(
+            missing,
+            Err(CoreError::Usage(ref msg)) if msg.contains("axioms-check.lean")
+        ));
+        assert!(!step_dir.join("result.json").exists());
+        assert!(!step_dir.join("inspection.log").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-axioms.lean");
+            fs::write(&outside, "#print axioms Demo.thm\n")?;
+            std::os::unix::fs::symlink(&outside, step_dir.join(LEAN_AXIOMS_CHECK_FILE_NAME))?;
+            let symlinked =
+                verify_attack_step(&attack_root, "demo", "step-lean", StepVerifyKind::Lean).await;
+            assert!(matches!(
+                symlinked,
+                Err(CoreError::Usage(ref msg)) if msg.contains("axioms-check.lean")
+            ));
+            assert!(!step_dir.join("result.json").exists());
+            assert!(!step_dir.join("inspection.log").exists());
+        }
+
+        let empty = parse_lean_axiom_output("");
+        assert!(empty.checked_declarations.is_empty());
+        assert!(empty.axioms.is_empty());
+        assert_eq!(
+            classify_lean_verification(0, &empty),
+            (
+                StepVerificationStatus::Fail,
+                AxiomCheckStatus::MissingDeclarationOutput,
+            )
+        );
+
+        let zero = parse_lean_axiom_output("'Demo.thm_zero' does not depend on any axioms\n");
+        assert_eq!(zero.checked_declarations, vec!["Demo.thm_zero".to_string()]);
+        assert!(zero.axioms.is_empty());
+        assert_eq!(
+            classify_lean_verification(0, &zero),
+            (
+                StepVerificationStatus::Pass,
+                AxiomCheckStatus::PassedZeroAxioms,
+            )
+        );
+        assert_eq!(
+            classify_lean_verification(1, &zero),
+            (
+                StepVerificationStatus::Fail,
+                AxiomCheckStatus::FailedExecution,
+            )
+        );
+
+        let standard = parse_lean_axiom_output(
+            "'Demo.thm_std' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+        );
+        assert_eq!(
+            standard.checked_declarations,
+            vec!["Demo.thm_std".to_string()]
+        );
+        assert_eq!(
+            standard.axioms,
+            vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ]
+        );
+        assert_eq!(
+            classify_lean_verification(0, &standard),
+            (
+                StepVerificationStatus::Pass,
+                AxiomCheckStatus::PassedStandard,
+            )
+        );
+
+        let reduce_bool = parse_lean_axiom_output(
+            "'Demo.thm_rb' depends on axioms: [propext, Lean.ofReduceBool]\n",
+        );
+        assert_eq!(
+            classify_lean_verification(0, &reduce_bool),
+            (
+                StepVerificationStatus::Evidence,
+                AxiomCheckStatus::NativeEvaluationOnly,
+            )
+        );
+
+        let native_dec = parse_lean_axiom_output(
+            "'Demo.thm_nd' depends on axioms: [Demo._native.native_decide.ax_1]\n",
+        );
+        assert_eq!(
+            classify_lean_verification(0, &native_dec),
+            (
+                StepVerificationStatus::Evidence,
+                AxiomCheckStatus::NativeEvaluationOnly,
+            )
+        );
+
+        let sorry =
+            parse_lean_axiom_output("'Demo.thm_sorry' depends on axioms: [propext, sorryAx]\n");
+        assert_eq!(
+            classify_lean_verification(0, &sorry),
+            (
+                StepVerificationStatus::Fail,
+                AxiomCheckStatus::DisallowedAxiom,
+            )
+        );
+
+        let custom =
+            parse_lean_axiom_output("'Demo.thm_ext' depends on axioms: [External.oracleAxiom]\n");
+        assert_eq!(
+            classify_lean_verification(0, &custom),
+            (
+                StepVerificationStatus::Fail,
+                AxiomCheckStatus::DisallowedAxiom,
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_confined_step_evidence_rejects_traversal_symlink_and_log_tamper()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let attack_dir = tmp.path().join("attack").join("node-a");
+        let det_dir = attack_dir.join("deterministic");
+        let step_dir = det_dir.join("step-1");
+        fs::create_dir_all(&step_dir)?;
+
+        let log_bytes = b"all checks passed\n";
+        let log_sha = compute_sha256_hex(log_bytes);
+        fs::write(step_dir.join("inspection.log"), log_bytes)?;
+        let result_val = json!({
+            "step": "step-1",
+            "kind": "certificate",
+            "status": "pass",
+            "log_sha256": log_sha,
+        });
+        let result_sha = write_canonical_file(&step_dir.join("result.json"), &result_val, true)?;
+        let expected_ptr = StepEvidencePointer {
+            step_dir: "step-1".into(),
+            result_sha256: result_sha.clone(),
+            log_sha256: log_sha.clone(),
+        };
+
+        let scanned =
+            verify_confined_step_evidence(&attack_dir, std::slice::from_ref(&result_sha), None)?;
+        assert_eq!(scanned.entries, vec![expected_ptr.clone()]);
+
+        let pinned = verify_confined_step_evidence(
+            &attack_dir,
+            std::slice::from_ref(&result_sha),
+            Some(std::slice::from_ref(&expected_ptr)),
+        )?;
+        assert_eq!(pinned.entries, vec![expected_ptr.clone()]);
+
+        for bad_step in ["", ".", "..", "../outside", "/etc", "a/b", "a\\b"] {
+            let bad_ptr = StepEvidencePointer {
+                step_dir: bad_step.into(),
+                result_sha256: result_sha.clone(),
+                log_sha256: log_sha.clone(),
+            };
+            let res = verify_confined_step_evidence(
+                &attack_dir,
+                std::slice::from_ref(&result_sha),
+                Some(std::slice::from_ref(&bad_ptr)),
+            );
+            assert!(matches!(res, Err(CoreError::Validation(_))));
+        }
+
+        #[cfg(unix)]
+        {
+            let outside_step = tmp.path().join("outside-step");
+            fs::create_dir_all(&outside_step)?;
+            fs::write(outside_step.join("inspection.log"), log_bytes)?;
+            let _ = write_canonical_file(&outside_step.join("result.json"), &result_val, true)?;
+
+            std::os::unix::fs::symlink(&outside_step, det_dir.join("step-link"))?;
+            let dir_link_ptr = StepEvidencePointer {
+                step_dir: "step-link".into(),
+                result_sha256: result_sha.clone(),
+                log_sha256: log_sha.clone(),
+            };
+            assert!(matches!(
+                verify_confined_step_evidence(
+                    &attack_dir,
+                    std::slice::from_ref(&result_sha),
+                    Some(std::slice::from_ref(&dir_link_ptr)),
+                ),
+                Err(CoreError::Validation(ref msg)) if msg.contains("evidence_symlink_refused")
+            ));
+
+            let res_link_dir = det_dir.join("step-result-link");
+            fs::create_dir_all(&res_link_dir)?;
+            fs::write(res_link_dir.join("inspection.log"), log_bytes)?;
+            std::os::unix::fs::symlink(
+                outside_step.join("result.json"),
+                res_link_dir.join("result.json"),
+            )?;
+            let res_link_ptr = StepEvidencePointer {
+                step_dir: "step-result-link".into(),
+                result_sha256: result_sha.clone(),
+                log_sha256: log_sha.clone(),
+            };
+            assert!(matches!(
+                verify_confined_step_evidence(
+                    &attack_dir,
+                    std::slice::from_ref(&result_sha),
+                    Some(std::slice::from_ref(&res_link_ptr)),
+                ),
+                Err(CoreError::Validation(ref msg)) if msg.contains("evidence_symlink_refused")
+            ));
+
+            let log_link_dir = det_dir.join("step-log-link");
+            fs::create_dir_all(&log_link_dir)?;
+            let _ = write_canonical_file(&log_link_dir.join("result.json"), &result_val, true)?;
+            std::os::unix::fs::symlink(
+                outside_step.join("inspection.log"),
+                log_link_dir.join("inspection.log"),
+            )?;
+            let log_link_ptr = StepEvidencePointer {
+                step_dir: "step-log-link".into(),
+                result_sha256: result_sha.clone(),
+                log_sha256: log_sha.clone(),
+            };
+            assert!(matches!(
+                verify_confined_step_evidence(
+                    &attack_dir,
+                    std::slice::from_ref(&result_sha),
+                    Some(std::slice::from_ref(&log_link_ptr)),
+                ),
+                Err(CoreError::Validation(ref msg)) if msg.contains("evidence_symlink_refused")
+            ));
+            fs::remove_dir_all(&log_link_dir)?;
+        }
+
+        fs::write(step_dir.join("inspection.log"), b"tampered output\n")?;
+        assert!(matches!(
+            verify_confined_step_evidence(&attack_dir, std::slice::from_ref(&result_sha), None),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_log_hash_mismatch")
+        ));
+        assert!(matches!(
+            verify_confined_step_evidence(
+                &attack_dir,
+                std::slice::from_ref(&result_sha),
+                Some(std::slice::from_ref(&expected_ptr)),
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_log_hash_mismatch")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_lean_axiom_output_handles_multiple_declarations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let output = "\n  info: checking axioms\n  'Demo.alpha' does not depend on any axioms\n'Demo.beta' depends on axioms: [propext, Classical.choice]\n'Demo.gamma' depends on axioms: [Quot.sound]\n";
+        let parsed = parse_lean_axiom_output(output);
+        assert_eq!(
+            parsed.checked_declarations,
+            vec![
+                "Demo.alpha".to_string(),
+                "Demo.beta".to_string(),
+                "Demo.gamma".to_string(),
+            ]
+        );
+        assert_eq!(
+            parsed.axioms,
+            vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ]
+        );
+        assert_eq!(
+            classify_lean_verification(0, &parsed),
+            (
+                StepVerificationStatus::Pass,
+                AxiomCheckStatus::PassedStandard,
+            )
+        );
+
+        let mixed = "'Demo.clean' does not depend on any axioms\n'Demo.hole' depends on axioms: [propext, sorryAx]\n";
+        let parsed_mixed = parse_lean_axiom_output(mixed);
+        assert_eq!(
+            parsed_mixed.checked_declarations,
+            vec!["Demo.clean".to_string(), "Demo.hole".to_string()]
+        );
+        assert_eq!(
+            classify_lean_verification(0, &parsed_mixed),
+            (
+                StepVerificationStatus::Fail,
+                AxiomCheckStatus::DisallowedAxiom,
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_lean_axiom_output_handles_multiline_and_rejects_malformed_lists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let multiline =
+            "'Demo.multi' depends on axioms: [\n  propext,\n  Classical.choice,\n  Quot.sound\n]\n";
+        let parsed = parse_lean_axiom_output(multiline);
+        assert_eq!(parsed.checked_declarations, vec!["Demo.multi".to_string()]);
+        assert_eq!(
+            parsed.axioms,
+            vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ]
+        );
+        assert_eq!(
+            classify_lean_verification(0, &parsed),
+            (
+                StepVerificationStatus::Pass,
+                AxiomCheckStatus::PassedStandard,
+            )
+        );
+
+        let primed = parse_lean_axiom_output("'Foo.thm'' does not depend on any axioms\n");
+        assert_eq!(primed.checked_declarations, vec!["Foo.thm'".to_string()]);
+        assert_eq!(
+            classify_lean_verification(0, &primed),
+            (
+                StepVerificationStatus::Pass,
+                AxiomCheckStatus::PassedZeroAxioms,
+            )
+        );
+
+        let newline_bracket =
+            parse_lean_axiom_output("'Bar.lem'' depends on axioms:\n\n  [propext, Quot.sound]\n");
+        assert_eq!(
+            newline_bracket.checked_declarations,
+            vec!["Bar.lem'".to_string()]
+        );
+        assert_eq!(
+            newline_bracket.axioms,
+            vec!["propext".to_string(), "Quot.sound".to_string()]
+        );
+
+        let invalid_cases = [
+            "'Demo.empty' depends on axioms: []\n",
+            "'Demo.ws' depends on axioms: [   ]\n",
+            "'Demo.unclosed' depends on axioms: [propext, Quot.sound\n",
+            "'Demo.eof_after_colon' depends on axioms:\n",
+            "'Demo.non_bracket' depends on axioms: propext\n",
+            "'Demo.no_colon' depends on axioms [propext]\n",
+            "'Demo.trailing_comma' depends on axioms: [propext, ]\n",
+            "'Demo.leading_comma' depends on axioms: [, propext]\n",
+            "'Demo.double_comma' depends on axioms: [propext,, Quot.sound]\n",
+            "Demo.unquoted does not depend on any axioms\n",
+            "Demo.unquoted depends on axioms: [propext]\n",
+            "'Demo inner' does not depend on any axioms\n",
+            "'Demo.extra' depends on axioms: [propext] trailing\n",
+            "'Demo.ok' does not depend on any axioms\n[stray]\n",
+            "'Demo.ok' does not depend on any axioms\nstray]\n",
+            "'Demo.ok' does not depend on any axioms\n'Demo.bad' depends on axioms: []\n",
+        ];
+        for case in invalid_cases {
+            let result = parse_lean_axiom_output(case);
+            assert!(result.checked_declarations.is_empty());
+            assert!(result.axioms.is_empty());
+            assert_eq!(
+                classify_lean_verification(0, &result),
+                (
+                    StepVerificationStatus::Fail,
+                    AxiomCheckStatus::MissingDeclarationOutput,
+                )
+            );
+        }
+
+        assert!(has_lean_stderr_error(b"error: unknown identifier\n"));
+        assert!(has_lean_stderr_error(
+            b"axioms-check.lean:2:0: error: failed\n"
+        ));
+        assert!(!has_lean_stderr_error(
+            b"axioms-check.lean:2:0: warning: unused variable\n"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_step_evidence_enforces_kinds_certificate_and_lean_invariants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid_sha = "a".repeat(64);
+        let cert_pass = json!({"step": "c1", "kind": "certificate", "status": "pass"});
+        let cert_bad_exit = json!({
+            "step": "c_bad",
+            "kind": "certificate",
+            "status": "pass",
+            "exit_code": 1
+        });
+        let cert_str_exit = json!({
+            "step": "c_str",
+            "kind": "certificate",
+            "status": "pass",
+            "exit_code": "0"
+        });
+        let cert_ev = json!({"step": "c2", "kind": "certificate", "status": "evidence"});
+        let lean_zero = json!({
+            "step": "l0",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.l0"],
+            "axioms": [],
+            "axiom_check_status": "passed_zero_axioms"
+        });
+        let lean_std = json!({
+            "step": "l1",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.l1"],
+            "axioms": ["propext"],
+            "axiom_check_status": "passed_standard"
+        });
+        let lean_native = json!({
+            "step": "l2",
+            "kind": "lean",
+            "status": "evidence",
+            "exit_code": 0,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.l2"],
+            "axioms": ["Lean.ofReduceBool"],
+            "axiom_check_status": "native_evaluation_only"
+        });
+        let lean_bad = json!({
+            "step": "l3",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.l3"],
+            "axioms": ["sorryAx"],
+            "axiom_check_status": "disallowed_axiom"
+        });
+        let lean_forged_sorry = json!({
+            "step": "l_sorry",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.forged"],
+            "axioms": ["sorryAx"],
+            "axiom_check_status": "passed_standard"
+        });
+        let lean_forged_exit = json!({
+            "step": "l_exit",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 1,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.forged"],
+            "axioms": [],
+            "axiom_check_status": "passed_zero_axioms"
+        });
+        let lean_missing_ax = json!({"step": "l4", "kind": "lean", "status": "pass"});
+        let lean_status_mismatch = json!({
+            "step": "l5",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "axioms_check_sha256": valid_sha,
+            "checked_declarations": ["Demo.l5"],
+            "axioms": ["Lean.ofReduceBool"],
+            "axiom_check_status": "native_evaluation_only"
+        });
+        let unknown_kind = json!({"step": "x1", "kind": "script", "status": "pass"});
+
+        assert!(matches!(
+            validate_step_evidence_against_policy(
+                std::slice::from_ref(&cert_pass),
+                "bogus-policy",
+                "reviewed"
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_policy_invalid")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[cert_bad_exit], "certificate", "certificate"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_exit_code_invalid")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[cert_str_exit], "certificate", "certificate"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_exit_code_invalid")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[lean_forged_sorry], "lean-kernel", "lean-kernel"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_lean_classification_mismatch")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[lean_forged_exit], "lean-kernel", "lean-kernel"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_lean_classification_mismatch")
+        ));
+
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[unknown_kind], "reviewed", "reviewed"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_kind_invalid")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[cert_ev], "certificate", "certificate"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_policy_mismatch")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(
+                std::slice::from_ref(&lean_native),
+                "certificate",
+                "reviewed"
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_policy_mismatch")
+        ));
+        assert_eq!(
+            validate_step_evidence_against_policy(
+                std::slice::from_ref(&cert_pass),
+                "certificate",
+                "certificate"
+            )?,
+            None
+        );
+        assert_eq!(
+            validate_step_evidence_against_policy(
+                std::slice::from_ref(&lean_zero),
+                "certificate",
+                "certificate"
+            )?,
+            Some(AxiomCheckStatus::PassedZeroAxioms)
+        );
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[lean_missing_ax], "reviewed", "reviewed"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_missing_axiom_status")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(
+                &[lean_std.clone(), lean_bad],
+                "reviewed",
+                "reviewed"
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_axiom_check_failed")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(&[lean_status_mismatch], "reviewed", "reviewed"),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_status_mismatch")
+        ));
+        assert!(matches!(
+            validate_step_evidence_against_policy(
+                &[lean_std, lean_native],
+                "lean-kernel",
+                "lean-kernel"
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_policy_mismatch")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_acceptance_standings_picks_weakest_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            aggregate_acceptance_standings(&[])?,
+            AggregatedAcceptanceStanding::default()
+        );
+
+        let mixed = vec![
+            json!({
+                "id": "acceptance-000001",
+                "status": "accepted",
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": "passed_zero_axioms"
+            }),
+            json!({
+                "id": "acceptance-000002",
+                "status": "accepted",
+                "isolation_assurance_tier": "cli_flags_and_canary_only",
+                "independence_standing": "unknown_isolation",
+                "axiom_check_status": "passed_standard"
+            }),
+        ];
+        assert_eq!(
+            aggregate_acceptance_standings(&mixed)?,
+            AggregatedAcceptanceStanding {
+                isolation_assurance_tier: Some(IsolationAssuranceTier::CliFlagsAndCanaryOnly),
+                independence_standing: Some(IndependenceStanding::UnknownIsolation),
+                axiom_check_status: Some(AxiomCheckStatus::PassedStandard),
+            }
+        );
+
+        let partial = vec![
+            json!({
+                "id": "acceptance-000001",
+                "status": "accepted",
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested"
+            }),
+            json!({
+                "id": "acceptance-000002",
+                "status": "accepted"
+            }),
+        ];
+        assert_eq!(
+            aggregate_acceptance_standings(&partial)?,
+            AggregatedAcceptanceStanding::default()
+        );
+
+        let contaminated_with_missing = vec![
+            json!({
+                "id": "acceptance-000001",
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "independence_standing": "contaminated",
+                "axiom_check_status": "passed_zero_axioms"
+            }),
+            json!({
+                "id": "acceptance-000002",
+                "status": "accepted",
+                "standard": "lean-kernel"
+            }),
+        ];
+        assert_eq!(
+            aggregate_acceptance_standings(&contaminated_with_missing)?,
+            AggregatedAcceptanceStanding {
+                isolation_assurance_tier: None,
+                independence_standing: Some(IndependenceStanding::Contaminated),
+                axiom_check_status: None,
+            }
+        );
+
+        let lean_native_with_missing = vec![
+            json!({
+                "id": "acceptance-000001",
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "independence_standing": "bypassed",
+                "axiom_check_status": "native_evaluation_only"
+            }),
+            json!({
+                "id": "acceptance-000002",
+                "status": "accepted",
+                "standard": "lean-kernel"
+            }),
+        ];
+        assert_eq!(
+            aggregate_acceptance_standings(&lean_native_with_missing)?,
+            AggregatedAcceptanceStanding {
+                isolation_assurance_tier: None,
+                independence_standing: Some(IndependenceStanding::Bypassed),
+                axiom_check_status: Some(AxiomCheckStatus::NativeEvaluationOnly),
+            }
+        );
+
+        let unknown = vec![json!({
+            "id": "acceptance-000003",
+            "status": "accepted",
+            "isolation_assurance_tier": "unrecognized_tier"
+        })];
+        assert!(aggregate_acceptance_standings(&unknown).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_confined_step_evidence_rejects_duplicate_and_unreferenced_pointers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let attack_dir = tmp.path().join("attack").join("node-a");
+        let step1 = attack_dir.join("deterministic").join("step-1");
+        let step2 = attack_dir.join("deterministic").join("step-2");
+        fs::create_dir_all(&step1)?;
+        fs::create_dir_all(&step2)?;
+
+        let log1 = b"step 1 ok\n";
+        let log1_sha = compute_sha256_hex(log1);
+        fs::write(step1.join("inspection.log"), log1)?;
+        let res1_sha = write_canonical_file(
+            &step1.join("result.json"),
+            &json!({"step": "step-1", "kind": "certificate", "status": "pass", "log_sha256": log1_sha}),
+            true,
+        )?;
+        let ptr1 = StepEvidencePointer {
+            step_dir: "step-1".into(),
+            result_sha256: res1_sha.clone(),
+            log_sha256: log1_sha,
+        };
+
+        let log2 = b"step 2 ok\n";
+        let log2_sha = compute_sha256_hex(log2);
+        fs::write(step2.join("inspection.log"), log2)?;
+        let res2_sha = write_canonical_file(
+            &step2.join("result.json"),
+            &json!({"step": "step-2", "kind": "certificate", "status": "pass", "log_sha256": log2_sha}),
+            true,
+        )?;
+        let ptr2 = StepEvidencePointer {
+            step_dir: "step-2".into(),
+            result_sha256: res2_sha,
+            log_sha256: log2_sha,
+        };
+
+        assert!(matches!(
+            verify_confined_step_evidence(
+                &attack_dir,
+                std::slice::from_ref(&res1_sha),
+                Some(&[ptr1.clone(), ptr1.clone()]),
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_duplicate_step_dir")
+        ));
+        assert!(matches!(
+            verify_confined_step_evidence(
+                &attack_dir,
+                std::slice::from_ref(&res1_sha),
+                Some(&[ptr1, ptr2]),
+            ),
+            Err(CoreError::Validation(ref msg)) if msg.contains("evidence_unexpected_artifact")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_attack = tmp.path().join("attack-link");
+            std::os::unix::fs::symlink(&attack_dir, &link_attack)?;
+            assert!(matches!(
+                canonicalize_deterministic_root(&link_attack),
+                Err(CoreError::Validation(ref msg)) if msg.contains("evidence_symlink_refused")
+            ));
+        }
+        Ok(())
+    }
 }

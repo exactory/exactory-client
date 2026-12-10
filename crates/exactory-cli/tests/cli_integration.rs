@@ -730,7 +730,12 @@ fn exercises_stage3_review_and_problem_cli_commands() -> Result<(), Box<dyn std:
                 "fork_resume"
             ],
             "excluded_controls": [],
-            "request": {"tools": [], "store": false}
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "details": {}
+            }
         }))?,
     )?;
     make_cli()?

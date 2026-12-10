@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use exactory_agent::provider::{
-    ProviderKind, build_provider_for_route, build_provider_from_settings,
+    ProviderKind, RouteBuildRequest, build_provider_for_route, build_provider_from_settings,
     probe_model_providers_auth, resolve_requested_provider_for_route,
 };
 use exactory_agent::repl::{ReplLaunchOptions, run_interactive_repl};
@@ -73,7 +73,7 @@ use exactory_core::problem::{
     record_problem_attempt, record_problem_candidate, record_problem_candidate_transfer,
     record_problem_decision, record_problem_post_external, record_problem_post_fact,
     record_problem_posted, record_problem_report, record_problem_search_step, record_problem_slate,
-    record_problem_statement, record_problem_value,
+    record_problem_statement, record_problem_value, validate_pinned_github_proof_url,
 };
 use exactory_core::research::{
     check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
@@ -121,6 +121,7 @@ use crate::{write_stdout, write_stdout_line};
 
 const CHECK_PLACEHOLDER_REQUEST_ID: &str = "__check__";
 const MAX_DRY_RUN_DIR_ATTEMPTS_COUNT: u32 = 64;
+const MAX_PROBLEM_GITHUB_LINK_ARGS_COUNT: usize = 20;
 
 pub struct RuntimeContext {
     pub base_url: ApiBaseUrl,
@@ -1730,6 +1731,7 @@ fn resolve_live_review_route_provider(
     route_id: &str,
     requested_provider: Option<&str>,
     requested_model: Option<&str>,
+    vault_path: Option<&Path>,
 ) -> CoreResult<Box<dyn exactory_agent::provider::ModelProvider>> {
     let snap = ResearchStore::open(workspace, false)?.load_snapshot()?;
     let route = snap
@@ -1744,6 +1746,41 @@ fn resolve_live_review_route_provider(
         })?;
     let route_model = route.get("model").and_then(Value::as_str);
     let route_endpoint = route.get("endpoint").and_then(Value::as_str);
+    let configuration = match route.get("configuration") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "review_route '{route_id}' field 'configuration' must be a JSON object"
+            )));
+        }
+    };
+    let thinking_level = match configuration.and_then(|cfg| cfg.get("thinking_level")) {
+        None | Some(Value::Null) => ThinkingLevel::Off,
+        Some(Value::String(raw)) => ThinkingLevel::parse_label(raw)?,
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "review_route '{route_id}' field 'configuration.thinking_level' must be a string"
+            )));
+        }
+    };
+    let binary_path = match configuration.and_then(|cfg| cfg.get("binary_path")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "review_route '{route_id}' field 'configuration.binary_path' must not be empty"
+                )));
+            }
+            Some(Path::new(trimmed))
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "review_route '{route_id}' field 'configuration.binary_path' must be a string"
+            )));
+        }
+    };
     let kind = requested_provider
         .map(|raw| resolve_requested_provider_for_route(adapter, raw))
         .transpose()
@@ -1751,12 +1788,20 @@ fn resolve_live_review_route_provider(
             exactory_agent::AgentError::InvalidResponse(msg) => CoreError::Validation(msg),
             other => CoreError::Usage(other.to_string()),
         })?;
-    build_provider_for_route(adapter, route_model, route_endpoint, kind, requested_model).map_err(
-        |err| match err {
-            exactory_agent::AgentError::InvalidResponse(msg) => CoreError::Validation(msg),
-            other => CoreError::AuthMissing(other.to_string()),
-        },
-    )
+    build_provider_for_route(RouteBuildRequest {
+        adapter_id: adapter,
+        route_model,
+        route_endpoint,
+        thinking_level,
+        binary_path,
+        vault_path,
+        requested_kind: kind,
+        model_override: requested_model,
+    })
+    .map_err(|err| match err {
+        exactory_agent::AgentError::InvalidResponse(msg) => CoreError::Validation(msg),
+        other => CoreError::AuthMissing(other.to_string()),
+    })
 }
 
 async fn dispatch_review(
@@ -1823,8 +1868,40 @@ async fn dispatch_review(
             print_json(&out)?;
             Ok(EXIT_CODE_OK)
         }
-        ReviewCommand::Route(args) => {
-            execute_json_mutation(&ws, "review route", args, register_review_route)
+        ReviewCommand::Route {
+            mutation,
+            thinking_level,
+            binary_path,
+        } => {
+            let binary_path_str = binary_path
+                .map(|path| {
+                    path.into_os_string().into_string().map_err(|_| {
+                        CoreError::Validation("binary-path must be valid UTF-8".into())
+                    })
+                })
+                .transpose()?;
+            execute_json_mutation(
+                &ws,
+                "review route",
+                mutation,
+                |target_ws, mut payload, rev, req_id| {
+                    if (thinking_level.is_some() || binary_path_str.is_some())
+                        && let Some(root_obj) = payload.as_object_mut()
+                        && let Some(config_obj) = root_obj
+                            .entry("configuration")
+                            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                            .as_object_mut()
+                    {
+                        if let Some(level) = thinking_level {
+                            config_obj.insert("thinking_level".into(), Value::String(level));
+                        }
+                        if let Some(path) = binary_path_str {
+                            config_obj.insert("binary_path".into(), Value::String(path));
+                        }
+                    }
+                    register_review_route(target_ws, payload, rev, req_id)
+                },
+            )
         }
         ReviewCommand::Probe(args) => {
             let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
@@ -1845,6 +1922,7 @@ async fn dispatch_review(
                     &route_id,
                     requested_provider.as_deref(),
                     requested_model.as_deref(),
+                    Some(&ctx.secrets_path),
                 )?;
                 probe_review_route_live(
                     &ws,
@@ -1930,6 +2008,7 @@ async fn dispatch_review(
                     route_id,
                     requested_provider.as_deref(),
                     requested_model.as_deref(),
+                    Some(&ctx.secrets_path),
                 )?;
                 run_review_assignment_live(
                     &ws,
@@ -2648,8 +2727,13 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
             problem_id,
             url,
             label,
+            proof,
         } => {
-            let checked_url = validate_posted_github_url("url", &url)?;
+            let checked_url = if proof {
+                validate_pinned_github_proof_url(&url)?
+            } else {
+                validate_posted_github_url("url", &url)?
+            };
             let checked_label = validate_plain_text_bounds("label", &label, 1, 100, true)?;
             let resp = client
                 .post_problem_link(
@@ -2972,9 +3056,17 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
             "at most 10 --paper values are allowed".into(),
         ));
     }
-    if args.github_links.len() > 20 || !args.github_links.len().is_multiple_of(2) {
+    if !args.github_links.len().is_multiple_of(2)
+        || !args.proof_github_links.len().is_multiple_of(2)
+        || args
+            .github_links
+            .len()
+            .saturating_add(args.proof_github_links.len())
+            > MAX_PROBLEM_GITHUB_LINK_ARGS_COUNT
+    {
         return Err(CoreError::Usage(
-            "at most 10 --github-link URL LABEL pairs are allowed".into(),
+            "at most 10 combined --github-link and --proof-github-link URL LABEL pairs are allowed"
+                .into(),
         ));
     }
 
@@ -3044,12 +3136,18 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
         if !args.papers.is_empty() {
             obj.insert("paperIdentifiers".into(), json!(args.papers));
         }
-        if !args.github_links.is_empty() {
+        if !args.github_links.is_empty() || !args.proof_github_links.is_empty() {
             let mut links = Vec::new();
             for pair in args.github_links.as_chunks::<2>().0 {
                 let url = validate_posted_github_url("github-link url", &pair[0])?;
                 let label =
                     validate_plain_text_bounds("github-link label", &pair[1], 1, 100, true)?;
+                links.push(json!({ "url": url, "label": label }));
+            }
+            for pair in args.proof_github_links.as_chunks::<2>().0 {
+                let url = validate_pinned_github_proof_url(&pair[0])?;
+                let label =
+                    validate_plain_text_bounds("proof-github-link label", &pair[1], 1, 100, true)?;
                 links.push(json!({ "url": url, "label": label }));
             }
             obj.insert("githubLinks".into(), Value::Array(links));

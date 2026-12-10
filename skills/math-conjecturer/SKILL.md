@@ -923,9 +923,9 @@ refusals.
    paragraph (`exactory-problem-areas-v1`) for this, and so does the result prompt.
 3. Add an area later only while no slate review and no result review has been assigned in the
    record. A bar that was given before the area was recorded states no standard for it.
-   `problem-slate`, a slate assignment and a result assignment then refuse with
-   `problem_bar_calibration_required`, which names the bar and, in `area_ids`, the areas that it
-   lacks. Assign each such bar again to the same reviewer with an empty `context`. The harness
+   Under the `v6` area refresh convention (the live gate checks `problem_bar_pending` for the
+   bar pair rather than emitting a separate calibration code), assign each earlier bar again
+   to the same reviewer with an empty `context` before running the slate review. The harness
    continues the bar in the same session and slot, and the continued bar states every standard
    in full. Record the continued bar with `value-review`, and record a slate that names the
    continued bars in `bar_review_ids`. A result review needs that slate. In this way the
@@ -1466,9 +1466,9 @@ significance.
    OCR can lose exponents, signs and formulas. Compare every passage used in your notes with
    the original page image and record a pdf inspection beside its text span.
    A text-only reviewer has not inspected an image merely because the author inspected it.
-5. When `problem-slate` returns `problem_bar_calibration_required`, the named bar was recorded
-   on the version 1 prompt, or it was given before a further area was recorded; the second
-   case carries `area_ids`. Assign the bar again to the same reviewer with an empty `context`;
+5. Under `v6`, when `problem-slate` returns `problem_bar_pending` for an outdated bar pair, or
+   under the area refresh convention when a bar predates a version 1 upgrade or a newly recorded
+   further area, assign that bar again to the same reviewer with an empty `context`;
    the harness refreshes it on the current prompt in the same session and slot, with every
    further area. The refreshed bar gives a finding on every objection that the earlier bar
    stated; until it is recorded, those objections stay in force. Name the refreshed bar in
@@ -3177,9 +3177,9 @@ existing result-pair or focused-adjudication procedure for material objections t
 2. Assign one result review to each of the two bar reviewers. Each result review continues that
    reviewer's bar session; the harness refuses a reviewer without that session
    (`review_bar_continuity`), except a replacement that a validated context repair installed in
-   the preserved slot, and refuses the assignment while a bar is still on the version 1 prompt,
-   or while a bar of the latest slate was given before a further area was recorded
-   (`problem_bar_calibration_required`; "Further areas", step 3, in "Exploration"). When a
+   the preserved slot. Follow `problem_bar_pending` and the `v6` area refresh convention by
+   refreshing any bar from the version 1 prompt or recorded before a further area was added
+   before result dispatch ("Further areas", step 3, in "Exploration"). When a
    route is not yet verified, register and test it
    first with `review-route` and `review-probe`. When a route becomes unavailable (an account
    closes, a model is withdrawn, or the user forbids it), record `review-context` with kind
@@ -3416,9 +3416,9 @@ existing result-pair or focused-adjudication procedure for material objections t
    self-assessment or a result review graded without A7 on the items that the record grades and
    lists the shortfalls as `problem_rubric_below_threshold`. Bars on
    `exactory-problem-review-v2/bar` and slate reviews on `exactory-problem-review-v2/slate` stay
-   valid and are not reassigned for A7 alone (`review_resampling_forbidden`); a version 1 bar
-   still needs its calibration refresh (`problem_bar_calibration_required`), a slate review is
-   refreshed when its candidates or bars change, and a bar or a slate review is refreshed to
+   valid and are not reassigned for A7 alone (`review_resampling_forbidden`); a version 1 or
+   pre-area bar still follows `problem_bar_pending` and the area refresh convention, a slate
+   review is refreshed when its candidates or bars change, and either is refreshed to
    repair `review_evidence_undelivered`.
 4. `review-series` answers a reviewer's source request with a continuation assignment of the
    same role, route and reviewer (state `continue`). One continuation delivers at most 120,000
@@ -3785,6 +3785,70 @@ record.
 Optional at creation: `--paper <arxiv-id-or-doi>` (repeat, at most 10) and
 `--github-link <url> "<label>"` (repeat, at most 10). Report the returned `id` and the page
 `<EXACTORY_API_URL>/math/<id>` (https://www.exactory.ai/math/<id> by default) to the user.
+
+## Wave A1 workflow conventions
+
+### Extended openness and prior-work searches
+
+1. Check `hexagonmath.org` when screening open-problem catalogs and prior work. Respect
+   Cloudflare D1's 50-byte UTF-8 SQL `LIKE` pattern-matching filter limit on both `/api/v1/works`
+   filters and individual `search_query` terms sent to `/api/query`, shortening or splitting
+   longer phrases by UTF-8 byte count rather than character count. Read metadata and catalog
+   records only, with zero automated PDF or source fetching.
+2. Cover `IACR` ePrint (`CC-0` metadata only; never fetch PDFs for automated training), zbMATH
+   Open, and MathOverflow manually whenever the topic intersects those venues, and record the
+   queries, dates, and public locators under the workspace source rules.
+
+### Qualitative domain-sparsity calibration
+
+During bar setting, have each blind bar describe the area's qualitative baseline supply of hard
+open questions (domain sparsity baseline) alongside active lines, nearest problems, and the
+meaning of levels 2 and 3. Interpret raw problem counts relative to what the subfield normally
+sustains rather than on an absolute scale.
+
+### Nearest-classical-theorem contrast before hashing
+
+As a Wave A1 author convention, place a single-sentence contrast with the nearest classical
+theorem inside `statement_details` before running `problem statement` so the contrast is committed
+prior to statement hashing. Name the closest classical result, the changed hypothesis, and the
+smallest concrete instance.
+
+### Auxiliary-claim weakening and perturbation pass
+
+Before finalizing a statement, attempt, or value record (and before dispatching result or native
+math reviews), run an auxiliary-claim weakening and perturbation pass:
+
+1. List every supporting equality, equivalence, invariance, characterization, uniqueness claim,
+   and sharp constant that the statement, attempt, or value account relies on.
+2. Check whether a weaker one-sided inequality or bound suffices for every downstream step that
+   uses each claim, removing avoidable sharpness where a weaker bound carries the argument.
+3. Test targeted perturbation, boundary, scaling, and converse counterexamples against each
+   listed claim and record the verified scope honestly.
+
+### Explicit forming-call scoping on `problem value`
+
+When recording a value record with `problem value`, scope the referenced forming history
+explicitly by setting the JSON payload field `forming_call_ids` whenever a subset of recorded
+forming calls supports the candidate. Confirm every listed identifier matches the current
+snapshot during the `--check` pass.
+
+### Companion unrefereed notes and partial proofs
+
+Attach companion unrefereed notes with `--proof-github-link URL LABEL` at posting time or
+`link-problem-github --proof` afterward. Each URL must point to a 40-character lowercase
+hexadecimal commit SHA-1 under `/blob/` or `/tree/`, and companion links share the 10-link inline
+cap with repository links. Publish archived write-ups and formal Lean proofs separately via
+`post-proof --claim partial` so claim status and provenance stay explicit.
+
+### Append-only post-publication errata and attribution
+
+Keep posted problems append-only when corrections, later literature, or partial results emerge.
+Record the event locally with `exactory problem post-fact`, then issue the matching public update
+through `post-discussion` for errata or context, `post-proof --claim partial --supersedes` when
+replacing an earlier partial proof or write-up, or `declare-status` when the problem's status
+changes. Cite verified mathematics and public locators only. Name a private correspondent solely
+after recorded explicit consent in outreach `recipients.md`; otherwise credit independent technical
+feedback without identifying the correspondent or quoting private messages.
 
 ## What not to do
 

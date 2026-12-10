@@ -9,6 +9,14 @@ use exactory_core::store::ResearchStore;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+fn make_verified_http_context_evidence() -> Value {
+    json!({
+        "input_verified": true,
+        "isolation_assurance_tier": "harness_constructed_http_wire",
+        "details": {}
+    })
+}
+
 fn make_verified_probe_payload(id: &str, route_id: &str, leaked: Option<&str>) -> Value {
     let excluded_controls: Vec<String> = leaked.into_iter().map(str::to_string).collect();
     json!({
@@ -23,7 +31,8 @@ fn make_verified_probe_payload(id: &str, route_id: &str, leaked: Option<&str>) -
         },
         "excluded_sources_checked": EXCLUDED_SOURCES,
         "excluded_controls": excluded_controls,
-        "request": {"tools": [], "store": false}
+        "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+        "context_evidence": make_verified_http_context_evidence()
     })
 }
 
@@ -189,7 +198,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     rev = rev_of(&upgraded)?;
     let stop_err = record_review_run(
         ws.path(),
-        json!({"id": "inv-blocked", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-blocked", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-blk",
     )
@@ -209,7 +218,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     )?)?;
     rev = rev_of(&record_review_run(
         ws.path(),
-        json!({"id": "inv-1", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {"input_tokens": 20, "output_tokens": 12}}),
+        json!({"id": "inv-1", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {"input_tokens": 20, "output_tokens": 12}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-1",
     )?)?;
@@ -221,7 +230,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     // Resampling an unrefused completed attempt is forbidden.
     let resamp = record_review_run(
         ws.path(),
-        json!({"id": "inv-2", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-2", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-2",
     )
@@ -238,7 +247,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     )?)?;
     rev = rev_of(&record_review_run(
         ws.path(),
-        json!({"id": "inv-2", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-2", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-2b",
     )?)?;
@@ -255,7 +264,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     )?)?;
     let exhaust = record_review_run(
         ws.path(),
-        json!({"id": "inv-3", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-3", "assignment_id": "asg-1", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-3",
     )
@@ -267,7 +276,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     assert!(
         record_output_correction(
             ws.path(),
-            json!({"id": "cor-1", "assignment_id": "asg-1", "route_id": "r2", "output": out_ref}),
+            json!({"id": "cor-1", "assignment_id": "asg-1", "route_id": "r2", "output": out_ref, "context_evidence": make_verified_http_context_evidence()}),
             rev,
             "cor-fail",
         )
@@ -283,7 +292,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     )?)?;
     rev = rev_of(&record_output_correction(
         ws.path(),
-        json!({"id": "cor-1", "assignment_id": "asg-1", "route_id": "r2", "output": out_ref}),
+        json!({"id": "cor-1", "assignment_id": "asg-1", "route_id": "r2", "output": out_ref, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "cor-1",
     )?)?;
@@ -301,7 +310,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     )?)?;
     rev = rev_of(&record_review_run(
         ws.path(),
-        json!({"id": "inv-b1", "assignment_id": "asg-2", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-b1", "assignment_id": "asg-2", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-b1",
     )?)?;
@@ -334,7 +343,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     // Fresh attempt on asg-2 succeeds, then test valid value reviews and adjudicator independence.
     rev = rev_of(&record_review_run(
         ws.path(),
-        json!({"id": "inv-b2", "assignment_id": "asg-2", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-b2", "assignment_id": "asg-2", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-b2",
     )?)?;
@@ -408,7 +417,7 @@ fn enforces_route_isolation_budget_anti_resampling_and_stops()
     )?)?;
     rev = rev_of(&record_review_run(
         ws.path(),
-        json!({"id": "inv-adj", "assignment_id": "asg-adj", "status": "completed", "output": out_ref, "usage": {}}),
+        json!({"id": "inv-adj", "assignment_id": "asg-adj", "status": "completed", "output": out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "run-adj",
     )?)?;

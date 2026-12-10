@@ -721,7 +721,7 @@ fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<()
             "url": "https://www.exactory.ai/math/00000000-0000-0000-0000-000000000001",
             "posted_at": "2026-12-09T19:00:00Z",
             "reason": "owner override test",
-            "evidence": []
+            "evidence": [{"kind": "record", "record_kind": "reading", "id": "rd-1"}]
         }),
         rev,
         "req-post-1",

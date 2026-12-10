@@ -12,6 +12,10 @@ use async_trait::async_trait;
 use exactory_core::CLI_VERSION_STR;
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::http_guard::{DEFAULT_ERROR_BODY_MAX_CHARS, truncate_error_body};
+use exactory_core::review::{
+    ContextEvidence, IsolationAssuranceTier, ObservedRequest, RetentionControl,
+    find_review_adapter_spec, validate_route_binary_path,
+};
 use exactory_core::secret::SecretString;
 pub use exactory_core::settings::{
     ApprovalMode, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_VERSION,
@@ -25,7 +29,7 @@ use exactory_core::vault::{SecretSource, resolve_secret_with_source};
 use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::debug;
@@ -76,6 +80,13 @@ const SEVERE_AUTH_OR_QUOTA_TOKENS: &[&str] = &[
     "subscription",
 ];
 const SECRET_TOKEN_PREFIXES: &[&str] = &["sk-", "exk_"];
+const ANTHROPIC_RETENTION_NOTE: &str =
+    "no_wire_store_flag_30d_default_or_org_zdr_covered_models_30d";
+const GEMINI_OPENAI_COMPAT_RETENTION_NOTE: &str = "openai_compat_store_flag_undocumented_paid_tier_developer_logs_default_store_true_since_2026_10_26";
+const ISOLATED_REVIEW_UNSUPPORTED_ERR_MSG: &str =
+    "isolated_review_unsupported: provider does not implement isolated review attestation";
+const ISOLATED_REVIEW_FAILOVER_ERR_MSG: &str =
+    "isolated_review_requires_single_route: failover provider is not allowed for isolated review";
 const SECRET_ASSIGNMENT_KEYS: &[&str] = &[
     "OPENAI_API_KEY=",
     "ANTHROPIC_API_KEY=",
@@ -129,7 +140,8 @@ pub struct ProviderTurn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewTurn {
     pub turn: ProviderTurn,
-    pub context_evidence: Option<Value>,
+    pub observed_request: ObservedRequest,
+    pub context_evidence: ContextEvidence,
 }
 
 #[async_trait]
@@ -151,30 +163,95 @@ pub trait ModelProvider: Send + Sync {
 
     async fn generate_isolated_review_turn(
         &self,
-        system_prompt: &str,
-        user_packet: &str,
+        _system_prompt: &str,
+        _user_packet: &str,
         _excluded_controls: &[String],
     ) -> AgentResult<ReviewTurn> {
-        let turn = self
-            .generate_turn(
-                system_prompt,
-                &[ChatMessage::User(user_packet.to_string())],
-                &[],
-            )
-            .await?;
-        Ok(ReviewTurn {
-            turn,
-            context_evidence: None,
-        })
+        Err(AgentError::NotConfigured(
+            ISOLATED_REVIEW_UNSUPPORTED_ERR_MSG.into(),
+        ))
     }
 }
 
-fn build_provider_http_client() -> AgentResult<Client> {
-    Client::builder()
+fn extract_endpoint_origin(endpoint: &str) -> Option<String> {
+    Url::parse(endpoint)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+}
+
+fn serialize_json_request_body(payload: &Value) -> AgentResult<Vec<u8>> {
+    serde_json::to_vec(payload)
+        .map_err(|e| AgentError::InvalidResponse(format!("failed to serialize request: {e}")))
+}
+
+fn count_payload_tools(payload: &Value) -> usize {
+    payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+fn has_excluded_control_leak(text: &str, excluded_controls: &[String]) -> bool {
+    excluded_controls
+        .iter()
+        .any(|control| !control.is_empty() && text.contains(control))
+}
+
+fn build_http_review_evidence(
+    endpoint_origin: Option<&str>,
+    tools_count: usize,
+    retention_control: RetentionControl,
+    serialized_request_sha256: &str,
+    packet_sha256: String,
+    vendor_note: Option<&str>,
+) -> ContextEvidence {
+    let mut details = Map::new();
+    details.insert("endpoint_origin".into(), json!(endpoint_origin));
+    details.insert("tools_count".into(), json!(tools_count));
+    details.insert("retention_control".into(), json!(retention_control));
+    details.insert("packet_sha256".into(), Value::String(packet_sha256));
+    if let Some(note) = vendor_note {
+        details.insert(
+            "vendor_retention_note".into(),
+            Value::String(note.to_string()),
+        );
+    }
+    ContextEvidence {
+        input_verified: true,
+        isolation_assurance_tier: IsolationAssuranceTier::HarnessConstructedHttpWire,
+        serialized_request_sha256: Some(serialized_request_sha256.to_string()),
+        rollout_verified: None,
+        fresh_temp_dir: None,
+        canary_clean: None,
+        email_leak_clean: None,
+        details,
+    }
+}
+
+fn build_provider_http_client(is_redirect_allowed: bool) -> AgentResult<Client> {
+    let mut builder = Client::builder()
         .user_agent(format!("exactory-cli/{CLI_VERSION_STR}"))
-        .timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(PROVIDER_TIMEOUT_SECS));
+    if !is_redirect_allowed {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| AgentError::Network(format!("failed to create provider HTTP client: {e}")))
+}
+
+fn resolve_request_client(
+    client: &Client,
+    is_redirect_allowed: bool,
+    is_isolated_review: bool,
+) -> AgentResult<Client> {
+    if is_isolated_review && is_redirect_allowed {
+        build_provider_http_client(false)
+    } else {
+        Ok(client.clone())
+    }
 }
 
 pub struct OpenAiProvider {
@@ -183,6 +260,7 @@ pub struct OpenAiProvider {
     thinking_level: Option<ThinkingLevel>,
     api_key: SecretString,
     client: Client,
+    is_redirect_allowed: bool,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -197,6 +275,15 @@ impl fmt::Debug for OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn build(base_url: String, model: String, api_key: SecretString) -> AgentResult<Self> {
+        Self::build_with_redirects(base_url, model, api_key, true)
+    }
+
+    fn build_with_redirects(
+        base_url: String,
+        model: String,
+        api_key: SecretString,
+        is_redirect_allowed: bool,
+    ) -> AgentResult<Self> {
         if api_key.is_empty() {
             return Err(AgentError::NotConfigured("OPENAI_API_KEY is empty".into()));
         }
@@ -205,7 +292,8 @@ impl OpenAiProvider {
             model,
             thinking_level: None,
             api_key,
-            client: build_provider_http_client()?,
+            client: build_provider_http_client(is_redirect_allowed)?,
+            is_redirect_allowed,
         })
     }
 
@@ -214,28 +302,14 @@ impl OpenAiProvider {
         self.thinking_level = Some(level);
         self
     }
-}
 
-#[async_trait]
-impl ModelProvider for OpenAiProvider {
-    fn provider_name(&self) -> &str {
-        "openai_responses"
-    }
-
-    fn model_name(&self) -> &str {
-        &self.model
-    }
-
-    fn thinking_level(&self) -> Option<ThinkingLevel> {
-        self.thinking_level
-    }
-
-    async fn generate_turn(
+    fn build_request_payload(
         &self,
         system_prompt: &str,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
-    ) -> AgentResult<ProviderTurn> {
+        is_isolated_review: bool,
+    ) -> Value {
         let mut input = Vec::new();
         for msg in messages {
             match msg {
@@ -269,17 +343,21 @@ impl ModelProvider for OpenAiProvider {
             }
         }
 
-        let tool_defs: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
+        let tool_defs: Vec<Value> = if is_isolated_review {
+            Vec::new()
+        } else {
+            tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
 
         let mut payload = json!({
             "model": self.model,
@@ -287,7 +365,9 @@ impl ModelProvider for OpenAiProvider {
             "input": input,
         });
         if let Some(obj) = payload.as_object_mut() {
-            if !tool_defs.is_empty() {
+            if is_isolated_review {
+                obj.insert("store".into(), Value::Bool(false));
+            } else if !tool_defs.is_empty() {
                 obj.insert("tools".into(), Value::Array(tool_defs));
             }
             if let Some(effort) = self
@@ -297,7 +377,15 @@ impl ModelProvider for OpenAiProvider {
                 obj.insert("reasoning".into(), json!({ "effort": effort }));
             }
         }
+        payload
+    }
 
+    async fn send_request_bytes(
+        &self,
+        endpoint: &str,
+        body_bytes: Vec<u8>,
+        is_isolated_review: bool,
+    ) -> AgentResult<ProviderTurn> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose_secret()))
@@ -306,13 +394,13 @@ impl ModelProvider for OpenAiProvider {
             })?;
         headers.insert(AUTHORIZATION, auth);
 
-        let endpoint = format!("{}/v1/responses", self.base_url);
+        let client =
+            resolve_request_client(&self.client, self.is_redirect_allowed, is_isolated_review)?;
         debug!(provider = "openai_responses", model = %self.model, "requesting model turn");
-        let resp = self
-            .client
-            .post(&endpoint)
+        let resp = client
+            .post(endpoint)
             .headers(headers)
-            .json(&payload)
+            .body(body_bytes)
             .send()
             .await
             .map_err(|e| AgentError::Network(format!("OpenAI Responses request failed: {e}")))?;
@@ -404,6 +492,72 @@ impl ModelProvider for OpenAiProvider {
     }
 }
 
+#[async_trait]
+impl ModelProvider for OpenAiProvider {
+    fn provider_name(&self) -> &str {
+        "openai_responses"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let payload = self.build_request_payload(system_prompt, messages, tools, false);
+        let body_bytes = serialize_json_request_body(&payload)?;
+        let endpoint = format!("{}/v1/responses", self.base_url);
+        self.send_request_bytes(&endpoint, body_bytes, false).await
+    }
+
+    async fn generate_isolated_review_turn(
+        &self,
+        system_prompt: &str,
+        user_packet: &str,
+        _excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
+        let messages = [ChatMessage::User(user_packet.to_string())];
+        let payload = self.build_request_payload(system_prompt, &messages, &[], true);
+        let tools_count = count_payload_tools(&payload);
+        let body_bytes = serialize_json_request_body(&payload)?;
+        let serialized_request_sha256 = compute_sha256_hex(&body_bytes);
+        let endpoint = format!("{}/v1/responses", self.base_url);
+        let endpoint_origin = extract_endpoint_origin(&endpoint);
+        let turn = self.send_request_bytes(&endpoint, body_bytes, true).await?;
+        let context_evidence = build_http_review_evidence(
+            endpoint_origin.as_deref(),
+            tools_count,
+            RetentionControl::SentStoreFalse,
+            &serialized_request_sha256,
+            compute_sha256_hex(user_packet.as_bytes()),
+            None,
+        );
+        let observed_request = ObservedRequest {
+            provider: self.provider_name().to_string(),
+            model: self.model.clone(),
+            endpoint_origin,
+            tools_count,
+            retention_control: RetentionControl::SentStoreFalse,
+            serialized_request_sha256: Some(serialized_request_sha256),
+            command_argv: None,
+            allowlisted_env_keys: None,
+        };
+        Ok(ReviewTurn {
+            turn,
+            observed_request,
+            context_evidence,
+        })
+    }
+}
+
 pub struct AnthropicProvider {
     base_url: String,
     model: String,
@@ -411,6 +565,7 @@ pub struct AnthropicProvider {
     thinking_level: Option<ThinkingLevel>,
     api_key: SecretString,
     client: Client,
+    is_redirect_allowed: bool,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -431,6 +586,16 @@ impl AnthropicProvider {
         api_version: String,
         api_key: SecretString,
     ) -> AgentResult<Self> {
+        Self::build_with_redirects(base_url, model, api_version, api_key, true)
+    }
+
+    fn build_with_redirects(
+        base_url: String,
+        model: String,
+        api_version: String,
+        api_key: SecretString,
+        is_redirect_allowed: bool,
+    ) -> AgentResult<Self> {
         if api_key.is_empty() {
             return Err(AgentError::NotConfigured(
                 "ANTHROPIC_API_KEY is empty".into(),
@@ -442,7 +607,8 @@ impl AnthropicProvider {
             api_version,
             thinking_level: None,
             api_key,
-            client: build_provider_http_client()?,
+            client: build_provider_http_client(is_redirect_allowed)?,
+            is_redirect_allowed,
         })
     }
 
@@ -451,28 +617,13 @@ impl AnthropicProvider {
         self.thinking_level = Some(level);
         self
     }
-}
 
-#[async_trait]
-impl ModelProvider for AnthropicProvider {
-    fn provider_name(&self) -> &str {
-        "anthropic_messages"
-    }
-
-    fn model_name(&self) -> &str {
-        &self.model
-    }
-
-    fn thinking_level(&self) -> Option<ThinkingLevel> {
-        self.thinking_level
-    }
-
-    async fn generate_turn(
+    fn build_request_payload(
         &self,
         system_prompt: &str,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
-    ) -> AgentResult<ProviderTurn> {
+    ) -> Value {
         let mut wire_messages: Vec<Value> = Vec::new();
         let mut pending_tool_results: Vec<Value> = Vec::new();
 
@@ -558,7 +709,15 @@ impl ModelProvider for AnthropicProvider {
                 );
             }
         }
+        payload
+    }
 
+    async fn send_request_bytes(
+        &self,
+        endpoint: &str,
+        body_bytes: Vec<u8>,
+        is_isolated_review: bool,
+    ) -> AgentResult<ProviderTurn> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let key_hv = HeaderValue::from_str(self.api_key.expose_secret()).map_err(|_| {
@@ -570,13 +729,13 @@ impl ModelProvider for AnthropicProvider {
         })?;
         headers.insert("anthropic-version", ver_hv);
 
-        let endpoint = format!("{}/v1/messages", self.base_url);
+        let client =
+            resolve_request_client(&self.client, self.is_redirect_allowed, is_isolated_review)?;
         debug!(provider = "anthropic_messages", model = %self.model, "requesting model turn");
-        let resp = self
-            .client
-            .post(&endpoint)
+        let resp = client
+            .post(endpoint)
             .headers(headers)
-            .json(&payload)
+            .body(body_bytes)
             .send()
             .await
             .map_err(|e| AgentError::Network(format!("Anthropic Messages request failed: {e}")))?;
@@ -651,6 +810,72 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
+#[async_trait]
+impl ModelProvider for AnthropicProvider {
+    fn provider_name(&self) -> &str {
+        "anthropic_messages"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let payload = self.build_request_payload(system_prompt, messages, tools);
+        let body_bytes = serialize_json_request_body(&payload)?;
+        let endpoint = format!("{}/v1/messages", self.base_url);
+        self.send_request_bytes(&endpoint, body_bytes, false).await
+    }
+
+    async fn generate_isolated_review_turn(
+        &self,
+        system_prompt: &str,
+        user_packet: &str,
+        _excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
+        let messages = [ChatMessage::User(user_packet.to_string())];
+        let payload = self.build_request_payload(system_prompt, &messages, &[]);
+        let tools_count = count_payload_tools(&payload);
+        let body_bytes = serialize_json_request_body(&payload)?;
+        let serialized_request_sha256 = compute_sha256_hex(&body_bytes);
+        let endpoint = format!("{}/v1/messages", self.base_url);
+        let endpoint_origin = extract_endpoint_origin(&endpoint);
+        let turn = self.send_request_bytes(&endpoint, body_bytes, true).await?;
+        let context_evidence = build_http_review_evidence(
+            endpoint_origin.as_deref(),
+            tools_count,
+            RetentionControl::StatelessByProtocol,
+            &serialized_request_sha256,
+            compute_sha256_hex(user_packet.as_bytes()),
+            Some(ANTHROPIC_RETENTION_NOTE),
+        );
+        let observed_request = ObservedRequest {
+            provider: self.provider_name().to_string(),
+            model: self.model.clone(),
+            endpoint_origin,
+            tools_count,
+            retention_control: RetentionControl::StatelessByProtocol,
+            serialized_request_sha256: Some(serialized_request_sha256),
+            command_argv: None,
+            allowlisted_env_keys: None,
+        };
+        Ok(ReviewTurn {
+            turn,
+            observed_request,
+            context_evidence,
+        })
+    }
+}
+
 #[must_use]
 pub fn is_loopback_base_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
@@ -669,6 +894,7 @@ pub struct OpenAiCompatibleProvider {
     thinking_level: Option<ThinkingLevel>,
     api_key: Option<SecretString>,
     client: Client,
+    is_redirect_allowed: bool,
 }
 
 impl fmt::Debug for OpenAiCompatibleProvider {
@@ -689,6 +915,16 @@ impl OpenAiCompatibleProvider {
         base_url: String,
         model: String,
         api_key: Option<SecretString>,
+    ) -> AgentResult<Self> {
+        Self::build_with_redirects(kind, base_url, model, api_key, true)
+    }
+
+    fn build_with_redirects(
+        kind: ProviderKind,
+        base_url: String,
+        model: String,
+        api_key: Option<SecretString>,
+        is_redirect_allowed: bool,
     ) -> AgentResult<Self> {
         let trimmed_url = base_url.trim().trim_end_matches('/').to_string();
         if trimmed_url.is_empty() {
@@ -711,7 +947,8 @@ impl OpenAiCompatibleProvider {
             model,
             thinking_level: None,
             api_key: non_empty_key,
-            client: build_provider_http_client()?,
+            client: build_provider_http_client(is_redirect_allowed)?,
+            is_redirect_allowed,
         })
     }
 
@@ -720,28 +957,13 @@ impl OpenAiCompatibleProvider {
         self.thinking_level = Some(level);
         self
     }
-}
 
-#[async_trait]
-impl ModelProvider for OpenAiCompatibleProvider {
-    fn provider_name(&self) -> &str {
-        self.kind.runtime_name()
-    }
-
-    fn model_name(&self) -> &str {
-        &self.model
-    }
-
-    fn thinking_level(&self) -> Option<ThinkingLevel> {
-        self.thinking_level
-    }
-
-    async fn generate_turn(
+    fn build_request_payload(
         &self,
         system_prompt: &str,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
-    ) -> AgentResult<ProviderTurn> {
+    ) -> Value {
         let mut wire_messages = vec![json!({ "role": "system", "content": system_prompt })];
         for msg in messages {
             match msg {
@@ -818,7 +1040,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 obj.insert("reasoning_effort".into(), Value::String(effort.into()));
             }
         }
+        payload
+    }
 
+    async fn send_request_bytes(
+        &self,
+        endpoint: &str,
+        body_bytes: Vec<u8>,
+        is_isolated_review: bool,
+    ) -> AgentResult<ProviderTurn> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(ref key) = self.api_key {
@@ -833,13 +1063,13 @@ impl ModelProvider for OpenAiCompatibleProvider {
             headers.insert(AUTHORIZATION, auth);
         }
 
-        let endpoint = format!("{}/chat/completions", self.base_url);
+        let client =
+            resolve_request_client(&self.client, self.is_redirect_allowed, is_isolated_review)?;
         debug!(provider = self.kind.runtime_name(), model = %self.model, "requesting chat completion");
-        let resp = self
-            .client
-            .post(&endpoint)
+        let resp = client
+            .post(endpoint)
             .headers(headers)
-            .json(&payload)
+            .body(body_bytes)
             .send()
             .await
             .map_err(|e| {
@@ -888,8 +1118,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 let id = item
                     .get("id")
                     .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("call_{idx}"));
+                    .map_or_else(|| format!("call_{idx}"), str::to_string);
                 let func = item.get("function").unwrap_or(&Value::Null);
                 let name = func
                     .get("name")
@@ -930,6 +1159,78 @@ impl ModelProvider for OpenAiCompatibleProvider {
             tool_calls,
             usage,
             stop_reason,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiCompatibleProvider {
+    fn provider_name(&self) -> &str {
+        self.kind.runtime_name()
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let payload = self.build_request_payload(system_prompt, messages, tools);
+        let body_bytes = serialize_json_request_body(&payload)?;
+        let endpoint = format!("{}/chat/completions", self.base_url);
+        self.send_request_bytes(&endpoint, body_bytes, false).await
+    }
+
+    async fn generate_isolated_review_turn(
+        &self,
+        system_prompt: &str,
+        user_packet: &str,
+        _excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
+        if self.kind != ProviderKind::Gemini {
+            return Err(AgentError::NotConfigured(
+                ISOLATED_REVIEW_UNSUPPORTED_ERR_MSG.into(),
+            ));
+        }
+        let messages = [ChatMessage::User(user_packet.to_string())];
+        let payload = self.build_request_payload(system_prompt, &messages, &[]);
+        let tools_count = count_payload_tools(&payload);
+        let body_bytes = serialize_json_request_body(&payload)?;
+        let serialized_request_sha256 = compute_sha256_hex(&body_bytes);
+        let endpoint = format!("{}/chat/completions", self.base_url);
+        let endpoint_origin = extract_endpoint_origin(&endpoint);
+        let turn = self.send_request_bytes(&endpoint, body_bytes, true).await?;
+        // OpenAI-compatible chat completions endpoints do not universally honor a wire `store` flag.
+        let context_evidence = build_http_review_evidence(
+            endpoint_origin.as_deref(),
+            tools_count,
+            RetentionControl::UnsupportedByWire,
+            &serialized_request_sha256,
+            compute_sha256_hex(user_packet.as_bytes()),
+            Some(GEMINI_OPENAI_COMPAT_RETENTION_NOTE),
+        );
+        let observed_request = ObservedRequest {
+            provider: self.provider_name().to_string(),
+            model: self.model.clone(),
+            endpoint_origin,
+            tools_count,
+            retention_control: RetentionControl::UnsupportedByWire,
+            serialized_request_sha256: Some(serialized_request_sha256),
+            command_argv: None,
+            allowlisted_env_keys: None,
+        };
+        Ok(ReviewTurn {
+            turn,
+            observed_request,
+            context_evidence,
         })
     }
 }
@@ -1430,12 +1731,33 @@ async fn run_subprocess_with_stdin(
     Ok(output)
 }
 
-fn apply_clean_env(cmd: &mut Command, keys: &[&str]) {
+fn apply_clean_env(cmd: &mut Command, keys: &[&str]) -> Vec<String> {
     cmd.env_clear();
+    let mut applied = Vec::new();
     for key in keys {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
+            applied.push((*key).to_string());
         }
+    }
+    applied
+}
+
+fn build_command_argv(binary: &str, args: &[String]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(binary.to_string());
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+pub(crate) fn append_unique_issue(details: &mut Map<String, Value>, issue: &str) {
+    let issues_val = details
+        .entry("issues")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = issues_val.as_array_mut()
+        && !arr.iter().any(|v| v.as_str() == Some(issue))
+    {
+        arr.push(Value::String(issue.to_string()));
     }
 }
 
@@ -1616,18 +1938,21 @@ impl ModelProvider for SubprocessCliProvider {
                     .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
 
                 let mut cmd = Command::new(&self.binary);
-                apply_clean_env(&mut cmd, CODEX_CLEAN_ENV_KEYS);
+                let mut allowlisted_env_keys = apply_clean_env(&mut cmd, CODEX_CLEAN_ENV_KEYS);
                 let home_dir = std::env::var_os("HOME").map(PathBuf::from);
                 let codex_home = if let Some(ref custom) = self.codex_home_override {
                     cmd.env("CODEX_HOME", custom);
+                    allowlisted_env_keys.push("CODEX_HOME".to_string());
                     Some(custom.clone())
                 } else if let Some(env_ch) = std::env::var_os("CODEX_HOME") {
                     Some(PathBuf::from(env_ch))
                 } else {
                     home_dir.as_ref().map(|h| h.join(".codex"))
                 };
+                allowlisted_env_keys.sort();
+                allowlisted_env_keys.dedup();
 
-                cmd.current_dir(work_dir.path()).args([
+                let mut args: Vec<String> = [
                     "exec",
                     "--ignore-user-config",
                     "--ignore-rules",
@@ -1639,15 +1964,27 @@ impl ModelProvider for SubprocessCliProvider {
                     "read-only",
                     "-m",
                     &self.model,
-                ]);
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
                 for control in CODEX_EXEC_CONTROLS {
-                    cmd.args(["-c", control]);
+                    args.push("-c".to_string());
+                    args.push((*control).to_string());
                 }
-                cmd.args([
-                    "-c",
-                    &format!("model_instructions_file={instructions_json}"),
-                    "-",
-                ]);
+                if let Some(effort) = self
+                    .thinking_level
+                    .filter(|level| *level != ThinkingLevel::Off)
+                    .and_then(ThinkingLevel::as_codex_effort)
+                {
+                    args.push("-c".to_string());
+                    args.push(format!("model_reasoning_effort=\"{effort}\""));
+                }
+                args.push("-c".to_string());
+                args.push(format!("model_instructions_file={instructions_json}"));
+                args.push("-".to_string());
+                let command_argv = build_command_argv(&self.binary, &args);
+                cmd.current_dir(work_dir.path()).args(&args);
                 let output =
                     run_subprocess_with_stdin(&self.binary, cmd, user_packet.as_bytes()).await?;
 
@@ -1656,10 +1993,11 @@ impl ModelProvider for SubprocessCliProvider {
                 let is_strictly_completed = !parsed.has_malformed_lines
                     && parsed.messages.len() == 1
                     && parsed.usage_count == 1;
+                let output_text = parsed.messages.join("\n").trim().to_string();
                 let mut all_excluded = excluded_controls.to_vec();
-                all_excluded.push(canary);
+                all_excluded.push(canary.clone());
 
-                let mut context_evidence = match (parsed.thread_id, codex_home) {
+                let (is_rollout_verified, evidence_value) = match (parsed.thread_id, codex_home) {
                     (Some(thread_id), Some(ch_path)) => {
                         match find_and_read_rollout(&thread_id, &ch_path) {
                             Ok(events) => {
@@ -1689,34 +2027,87 @@ impl ModelProvider for SubprocessCliProvider {
                                         inspection.issues.sort();
                                     }
                                 }
-                                inspection.into_evidence_value()
+                                (inspection.input_verified, inspection.into_evidence_value())
                             }
-                            Err(_) => build_unavailable_context_evidence(
-                                &all_excluded,
-                                "input_record_unavailable",
+                            Err(_) => (
+                                false,
+                                build_unavailable_context_evidence(
+                                    &all_excluded,
+                                    "input_record_unavailable",
+                                ),
                             ),
                         }
                     }
-                    _ => build_unavailable_context_evidence(
-                        &all_excluded,
-                        "input_record_unavailable",
+                    _ => (
+                        false,
+                        build_unavailable_context_evidence(
+                            &all_excluded,
+                            "input_record_unavailable",
+                        ),
                     ),
                 };
-                if !is_strictly_completed && let Some(obj) = context_evidence.as_object_mut() {
-                    obj.insert("input_verified".into(), Value::Bool(false));
-                    let issues_val = obj
-                        .entry("issues")
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    if let Some(arr) = issues_val.as_array_mut()
-                        && !arr.iter().any(|v| v.as_str() == Some("incomplete_turn"))
-                    {
-                        arr.push(Value::String("incomplete_turn".into()));
-                    }
+                let mut details = if let Value::Object(map) = evidence_value {
+                    map
+                } else {
+                    Map::new()
+                };
+                let is_excluded_leaked_in_rollout = details
+                    .get("issues")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| v.as_str() == Some("excluded_control_exposed"))
+                    });
+                let is_canary_leaked_in_output = output_text.contains(&canary);
+                let is_excluded_leaked_in_output =
+                    has_excluded_control_leak(&output_text, excluded_controls);
+                let is_any_control_leaked = is_excluded_leaked_in_rollout
+                    || is_canary_leaked_in_output
+                    || is_excluded_leaked_in_output;
+                if is_canary_leaked_in_output {
+                    append_unique_issue(&mut details, "canary_leak");
                 }
+                if is_excluded_leaked_in_output {
+                    append_unique_issue(&mut details, "excluded_source_leak");
+                }
+                if !is_strictly_completed {
+                    append_unique_issue(&mut details, "incomplete_turn");
+                }
+                let canary_clean = if is_any_control_leaked {
+                    Some(false)
+                } else if is_rollout_verified {
+                    Some(true)
+                } else {
+                    None
+                };
+                let is_input_verified =
+                    is_rollout_verified && is_strictly_completed && !is_any_control_leaked;
+                details.insert("input_verified".into(), Value::Bool(is_input_verified));
+
+                let observed_request = ObservedRequest {
+                    provider: "codex_cli_v1".into(),
+                    model: self.model.clone(),
+                    endpoint_origin: None,
+                    tools_count: 0,
+                    retention_control: RetentionControl::UnsupportedByWire,
+                    serialized_request_sha256: None,
+                    command_argv: Some(command_argv),
+                    allowlisted_env_keys: Some(allowlisted_env_keys),
+                };
+                let context_evidence = ContextEvidence {
+                    input_verified: is_input_verified,
+                    isolation_assurance_tier: IsolationAssuranceTier::ObservedRuntimeRollout,
+                    serialized_request_sha256: None,
+                    rollout_verified: Some(is_rollout_verified),
+                    fresh_temp_dir: Some(true),
+                    canary_clean,
+                    email_leak_clean: None,
+                    details,
+                };
 
                 Ok(ReviewTurn {
                     turn: ProviderTurn {
-                        text: parsed.messages.join("\n").trim().to_string(),
+                        text: output_text,
                         tool_calls: Vec::new(),
                         usage: parsed.usage,
                         stop_reason: if is_strictly_completed {
@@ -1725,26 +2116,75 @@ impl ModelProvider for SubprocessCliProvider {
                             "incomplete".into()
                         },
                     },
-                    context_evidence: Some(context_evidence),
+                    observed_request,
+                    context_evidence,
                 })
             }
             ProviderKind::ClaudeCli => {
+                let canary = build_canary_nonce();
+                fs::write(work_dir.path().join("CLAUDE.md"), format!("{canary}\n")).map_err(
+                    |e| AgentError::Io(format!("failed to write canary CLAUDE.md: {e}")),
+                )?;
                 let transcript = format!("{system_prompt}\n\nUser:\n{user_packet}\n\n");
                 let mut cmd = Command::new(&self.binary);
-                apply_clean_env(&mut cmd, CLAUDE_CLEAN_ENV_KEYS);
-                cmd.current_dir(work_dir.path())
-                    .args(CLAUDE_ISOLATION_FLAGS)
-                    .args(["--model", &self.model]);
+                let mut allowlisted_env_keys = apply_clean_env(&mut cmd, CLAUDE_CLEAN_ENV_KEYS);
+                allowlisted_env_keys.sort();
+                allowlisted_env_keys.dedup();
+                let mut args: Vec<String> = CLAUDE_ISOLATION_FLAGS
+                    .iter()
+                    .map(|flag| (*flag).to_string())
+                    .collect();
+                args.push("--model".to_string());
+                args.push(self.model.clone());
+                if let Some(effort) = self
+                    .thinking_level
+                    .filter(|level| *level != ThinkingLevel::Off)
+                    .and_then(ThinkingLevel::as_claude_effort)
+                {
+                    args.push("--effort".to_string());
+                    args.push(effort.to_string());
+                }
+                let command_argv = build_command_argv(&self.binary, &args);
+                cmd.current_dir(work_dir.path()).args(&args);
                 let output =
                     run_subprocess_with_stdin(&self.binary, cmd, transcript.as_bytes()).await?;
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let is_canary_clean =
+                    !text.contains(&canary) && !has_excluded_control_leak(&text, excluded_controls);
+                let mut details = Map::new();
+                details.insert("isolation_flags".into(), json!(CLAUDE_ISOLATION_FLAGS));
+                if !is_canary_clean {
+                    append_unique_issue(&mut details, "canary_leak");
+                }
+                let observed_request = ObservedRequest {
+                    provider: "claude_cli_v1".into(),
+                    model: self.model.clone(),
+                    endpoint_origin: None,
+                    tools_count: 0,
+                    retention_control: RetentionControl::UnsupportedByWire,
+                    serialized_request_sha256: None,
+                    command_argv: Some(command_argv),
+                    allowlisted_env_keys: Some(allowlisted_env_keys),
+                };
+                let context_evidence = ContextEvidence {
+                    input_verified: is_canary_clean,
+                    isolation_assurance_tier: IsolationAssuranceTier::CliFlagsAndCanaryOnly,
+                    serialized_request_sha256: None,
+                    rollout_verified: None,
+                    fresh_temp_dir: Some(true),
+                    canary_clean: Some(is_canary_clean),
+                    email_leak_clean: None,
+                    details,
+                };
                 Ok(ReviewTurn {
                     turn: ProviderTurn {
-                        text: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+                        text,
                         tool_calls: Vec::new(),
                         usage: None,
                         stop_reason: "completed".into(),
                     },
-                    context_evidence: None,
+                    observed_request,
+                    context_evidence,
                 })
             }
             ProviderKind::OpenAi
@@ -1899,6 +2339,17 @@ impl ModelProvider for FailoverProvider {
             AgentError::NotConfigured("all configured model routes failed".into())
         }))
     }
+
+    async fn generate_isolated_review_turn(
+        &self,
+        _system_prompt: &str,
+        _user_packet: &str,
+        _excluded_controls: &[String],
+    ) -> AgentResult<ReviewTurn> {
+        Err(AgentError::NotConfigured(
+            ISOLATED_REVIEW_FAILOVER_ERR_MSG.into(),
+        ))
+    }
 }
 
 pub fn build_provider_from_settings(
@@ -1939,7 +2390,12 @@ pub fn build_provider_from_settings(
                 api_version: prov_cfg.and_then(|p| p.api_version.clone()),
                 provider_settings: std::collections::BTreeMap::new(),
             };
-            match build_provider_instance(route.provider, Some(&route_resolved), Some(vault_path)) {
+            match build_provider_instance(
+                route.provider,
+                Some(&route_resolved),
+                Some(vault_path),
+                false,
+            ) {
                 Ok((provider, kind, source)) => {
                     if first_meta.is_none() {
                         first_meta = Some((kind, source));
@@ -1971,7 +2427,7 @@ pub fn build_provider_from_settings(
                 "no model provider configured; run `exactory setup`, store an API key, or pass --provider codex-cli / claude-cli".into(),
             )
         })?;
-    build_provider_instance(kind, Some(resolved), Some(vault_path))
+    build_provider_instance(kind, Some(resolved), Some(vault_path), false)
 }
 
 fn detect_available_provider(
@@ -2000,20 +2456,78 @@ fn detect_available_provider(
     None
 }
 
+fn resolve_effective_base_url(
+    kind: ProviderKind,
+    env_override: Option<String>,
+    route_base_url: Option<String>,
+    is_endpoint_pinned: bool,
+) -> Option<String> {
+    let default_url = || kind.default_base_url().map(str::to_string);
+    if is_endpoint_pinned {
+        route_base_url.or_else(default_url)
+    } else {
+        env_override.or(route_base_url).or_else(default_url)
+    }
+}
+
+fn resolve_effective_model(
+    kind: ProviderKind,
+    env_override: Option<String>,
+    configured_model: Option<String>,
+    is_endpoint_pinned: bool,
+) -> String {
+    let default_model = || kind.default_model().to_string();
+    if is_endpoint_pinned {
+        configured_model.unwrap_or_else(default_model)
+    } else {
+        configured_model
+            .or(env_override)
+            .unwrap_or_else(default_model)
+    }
+}
+
+fn resolve_effective_anthropic_version(
+    env_override: Option<String>,
+    configured_version: Option<String>,
+    is_endpoint_pinned: bool,
+) -> String {
+    let default_version = || DEFAULT_ANTHROPIC_VERSION.to_string();
+    if is_endpoint_pinned {
+        configured_version.unwrap_or_else(default_version)
+    } else {
+        env_override
+            .or(configured_version)
+            .unwrap_or_else(default_version)
+    }
+}
+
 fn build_provider_instance(
     kind: ProviderKind,
     resolved: Option<&ResolvedAgentSettings>,
     vault_path: Option<&Path>,
+    is_endpoint_pinned: bool,
 ) -> AgentResult<(Box<dyn ModelProvider>, ProviderKind, SecretSource)> {
-    let model = resolved
-        .and_then(|r| r.model.clone())
-        .or_else(|| resolve_provider_model_env(kind))
-        .unwrap_or_else(|| kind.default_model().to_string());
+    let is_redirect_allowed = !is_endpoint_pinned;
+    let model_env = (!is_endpoint_pinned)
+        .then(|| resolve_provider_model_env(kind))
+        .flatten();
+    let model = resolve_effective_model(
+        kind,
+        model_env,
+        resolved.and_then(|r| r.model.clone()),
+        is_endpoint_pinned,
+    );
     let thinking = resolved.map(|r| r.thinking_level);
     let approval = resolved.map_or(ApprovalMode::ReadOnly, |r| r.approval_mode);
-    let base_url = resolve_provider_base_url_env(kind)
-        .or_else(|| resolved.and_then(|r| r.base_url.clone()))
-        .or_else(|| kind.default_base_url().map(str::to_string));
+    let base_url_env = (!is_endpoint_pinned)
+        .then(|| resolve_provider_base_url_env(kind))
+        .flatten();
+    let base_url = resolve_effective_base_url(
+        kind,
+        base_url_env,
+        resolved.and_then(|r| r.base_url.clone()),
+        is_endpoint_pinned,
+    );
     let (secret, source) = resolve_provider_secret(kind, vault_path)?;
 
     let provider: Box<dyn ModelProvider> = match kind {
@@ -2021,10 +2535,11 @@ fn build_provider_instance(
             let key = secret.ok_or_else(|| {
                 AgentError::NotConfigured("OPENAI_API_KEY is required for openai provider".into())
             })?;
-            let mut client = OpenAiProvider::build(
+            let mut client = OpenAiProvider::build_with_redirects(
                 base_url.unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into()),
                 model,
                 key,
+                is_redirect_allowed,
             )?;
             if let Some(level) = thinking {
                 client = client.with_thinking_level(level);
@@ -2037,14 +2552,20 @@ fn build_provider_instance(
                     "ANTHROPIC_API_KEY is required for anthropic provider".into(),
                 )
             })?;
-            let version = read_non_empty_env("EXACTORY_ANTHROPIC_VERSION")
-                .or_else(|| resolved.and_then(|r| r.api_version.clone()))
-                .unwrap_or_else(|| DEFAULT_ANTHROPIC_VERSION.into());
-            let mut client = AnthropicProvider::build(
+            let version_env = (!is_endpoint_pinned)
+                .then(|| read_non_empty_env("EXACTORY_ANTHROPIC_VERSION"))
+                .flatten();
+            let version = resolve_effective_anthropic_version(
+                version_env,
+                resolved.and_then(|r| r.api_version.clone()),
+                is_endpoint_pinned,
+            );
+            let mut client = AnthropicProvider::build_with_redirects(
                 base_url.unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.into()),
                 model,
                 version,
                 key,
+                is_redirect_allowed,
             )?;
             if let Some(level) = thinking {
                 client = client.with_thinking_level(level);
@@ -2059,7 +2580,13 @@ fn build_provider_instance(
                     kind.as_str()
                 ))
             })?;
-            let mut client = OpenAiCompatibleProvider::build(kind, url, model, secret)?;
+            let mut client = OpenAiCompatibleProvider::build_with_redirects(
+                kind,
+                url,
+                model,
+                secret,
+                is_redirect_allowed,
+            )?;
             if let Some(level) = thinking {
                 client = client.with_thinking_level(level);
             }
@@ -2090,28 +2617,37 @@ fn build_provider_instance(
 }
 
 pub fn resolve_provider_kind_for_route_adapter(adapter: &str) -> AgentResult<ProviderKind> {
-    match adapter.trim() {
+    let trimmed = adapter.trim();
+    let Some(spec) = find_review_adapter_spec(trimmed) else {
+        return Err(AgentError::NotConfigured(format!(
+            "unsupported_adapter: review route adapter '{trimmed}' does not support live execution"
+        )));
+    };
+    match spec.adapter_id {
         "openai_responses" | "openai_responses_v1" => Ok(ProviderKind::OpenAi),
         "anthropic_messages" => Ok(ProviderKind::Anthropic),
+        "gemini_openai_compat" => Ok(ProviderKind::Gemini),
         "claude_cli_v1" => Ok(ProviderKind::ClaudeCli),
         "codex_cli_v1" | "codex_cli_framed_v1" | "codex_cli_visual_v1" => {
             Ok(ProviderKind::CodexCli)
         }
-        other => Err(AgentError::NotConfigured(format!(
-            "unsupported_adapter: review route adapter '{other}' does not support live execution"
+        _ => Err(AgentError::NotConfigured(format!(
+            "unsupported_adapter: review route adapter '{trimmed}' does not support live execution"
         ))),
     }
 }
 
 fn resolve_http_route_base_url(
-    kind: ProviderKind,
     adapter: &str,
     endpoint: Option<&str>,
 ) -> AgentResult<Option<String>> {
     let Some(raw) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if !matches!(kind, ProviderKind::OpenAi | ProviderKind::Anthropic) {
+    let Some(spec) = find_review_adapter_spec(adapter.trim()) else {
+        return Ok(None);
+    };
+    if !spec.is_http {
         return Ok(None);
     }
     if !raw.starts_with("http://") && !raw.starts_with("https://") {
@@ -2120,14 +2656,10 @@ fn resolve_http_route_base_url(
         )));
     }
     let trimmed = raw.trim_end_matches('/');
-    let suffixes: &[&str] = match kind {
-        ProviderKind::OpenAi => &["/v1/responses", "/responses"],
-        ProviderKind::Anthropic => &["/v1/messages", "/messages"],
-        _ => &[],
-    };
-    let base = suffixes
+    let base = spec
+        .stripped_endpoint_suffixes
         .iter()
-        .find_map(|suffix| trimmed.strip_suffix(suffix))
+        .find_map(|suffix| trimmed.strip_suffix(*suffix))
         .unwrap_or(trimmed);
     Ok(Some(base.to_string()))
 }
@@ -2157,25 +2689,32 @@ pub fn resolve_requested_provider_for_route(
     Ok(parsed)
 }
 
-pub fn build_provider_for_route(
-    adapter: &str,
-    route_model: Option<&str>,
-    route_endpoint: Option<&str>,
-    requested_kind: Option<ProviderKind>,
-    model_override: Option<&str>,
-) -> AgentResult<Box<dyn ModelProvider>> {
-    let route_kind = resolve_provider_kind_for_route_adapter(adapter)?;
-    if let Some(req_kind) = requested_kind
+#[derive(Debug, Clone, Copy)]
+pub struct RouteBuildRequest<'a> {
+    pub adapter_id: &'a str,
+    pub route_model: Option<&'a str>,
+    pub route_endpoint: Option<&'a str>,
+    pub thinking_level: ThinkingLevel,
+    pub binary_path: Option<&'a Path>,
+    pub vault_path: Option<&'a Path>,
+    pub requested_kind: Option<ProviderKind>,
+    pub model_override: Option<&'a str>,
+}
+
+pub fn build_provider_for_route(req: RouteBuildRequest<'_>) -> AgentResult<Box<dyn ModelProvider>> {
+    let route_kind = resolve_provider_kind_for_route_adapter(req.adapter_id)?;
+    if let Some(req_kind) = req.requested_kind
         && req_kind != route_kind
     {
         return Err(AgentError::InvalidResponse(format!(
-            "route_provider_mismatch: route adapter '{adapter}' resolves to provider '{}', which conflicts with --provider '{}'",
+            "route_provider_mismatch: route adapter '{}' resolves to provider '{}', which conflicts with --provider '{}'",
+            req.adapter_id,
             route_kind.as_str(),
             req_kind.as_str()
         )));
     }
-    let norm_route_model = route_model.map(str::trim).filter(|s| !s.is_empty());
-    let norm_override = model_override.map(str::trim).filter(|s| !s.is_empty());
+    let norm_route_model = req.route_model.map(str::trim).filter(|s| !s.is_empty());
+    let norm_override = req.model_override.map(str::trim).filter(|s| !s.is_empty());
     if let (Some(rm), Some(om)) = (norm_route_model, norm_override)
         && rm != om
     {
@@ -2183,21 +2722,37 @@ pub fn build_provider_for_route(
             "route_model_mismatch: route specifies model '{rm}', which conflicts with --model '{om}'"
         )));
     }
-    let base_url = resolve_http_route_base_url(route_kind, adapter, route_endpoint)?;
+    let binary = match req.binary_path {
+        Some(path) => {
+            let raw = path.to_str().ok_or_else(|| {
+                AgentError::InvalidResponse("provider binary path is not valid UTF-8".into())
+            })?;
+            let validated = validate_route_binary_path(raw)
+                .map_err(|e| AgentError::InvalidResponse(e.to_string()))?;
+            let validated_str = validated.to_str().ok_or_else(|| {
+                AgentError::InvalidResponse(
+                    "validated provider binary path is not valid UTF-8".into(),
+                )
+            })?;
+            Some(validated_str.to_string())
+        }
+        None => None,
+    };
+    let base_url = resolve_http_route_base_url(req.adapter_id, req.route_endpoint)?;
     let stub = ResolvedAgentSettings {
         agent_name: "default".into(),
         transport: Some(route_kind.transport()),
         provider: Some(route_kind),
         model: norm_override.or(norm_route_model).map(str::to_string),
-        thinking_level: ThinkingLevel::Off,
+        thinking_level: req.thinking_level,
         approval_mode: ApprovalMode::ReadOnly,
         routes: Vec::new(),
         base_url,
-        binary: None,
+        binary,
         api_version: None,
         provider_settings: std::collections::BTreeMap::new(),
     };
-    let (provider, _, _) = build_provider_instance(route_kind, Some(&stub), None)?;
+    let (provider, _, _) = build_provider_instance(route_kind, Some(&stub), req.vault_path, true)?;
     Ok(provider)
 }
 
@@ -2233,7 +2788,7 @@ pub fn build_provider_from_env(
         api_version: None,
         provider_settings: std::collections::BTreeMap::new(),
     };
-    let (provider, _, _) = build_provider_instance(kind, Some(&stub), None)?;
+    let (provider, _, _) = build_provider_instance(kind, Some(&stub), None, false)?;
     Ok(provider)
 }
 
@@ -2456,4 +3011,277 @@ pub async fn probe_model_providers_auth(has_codex_cli: bool, has_claude_cli: boo
         "claude_cli": claude_check,
         "codex_cli": codex_check,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BareProvider;
+
+    #[async_trait]
+    impl ModelProvider for BareProvider {
+        fn provider_name(&self) -> &str {
+            "bare"
+        }
+
+        fn model_name(&self) -> &str {
+            "bare-1"
+        }
+
+        async fn generate_turn(
+            &self,
+            _system_prompt: &str,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> AgentResult<ProviderTurn> {
+            Ok(ProviderTurn {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                stop_reason: "completed".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn resolve_effective_base_url_respects_endpoint_pinning() {
+        let env_url = Some("https://env.example".to_string());
+        let route_url = Some("https://route.example".to_string());
+        assert_eq!(
+            resolve_effective_base_url(
+                ProviderKind::OpenAi,
+                env_url.clone(),
+                route_url.clone(),
+                true
+            ),
+            route_url
+        );
+        assert_eq!(
+            resolve_effective_base_url(ProviderKind::OpenAi, env_url.clone(), route_url, false),
+            env_url
+        );
+        assert_eq!(
+            resolve_effective_base_url(ProviderKind::OpenAi, env_url.clone(), None, true)
+                .as_deref(),
+            Some(DEFAULT_OPENAI_BASE_URL)
+        );
+        assert_eq!(
+            resolve_effective_base_url(ProviderKind::OpenAi, None, None, true).as_deref(),
+            Some(DEFAULT_OPENAI_BASE_URL)
+        );
+    }
+
+    #[test]
+    fn resolve_effective_model_and_anthropic_version_ignore_env_when_pinned() {
+        let env_model = Some("env-model".to_string());
+        let route_model = Some("route-model".to_string());
+        assert_eq!(
+            resolve_effective_model(ProviderKind::OpenAi, env_model.clone(), None, true),
+            DEFAULT_OPENAI_MODEL
+        );
+        assert_eq!(
+            resolve_effective_model(
+                ProviderKind::OpenAi,
+                env_model.clone(),
+                route_model.clone(),
+                true
+            ),
+            "route-model"
+        );
+        assert_eq!(
+            resolve_effective_model(ProviderKind::OpenAi, env_model, None, false),
+            "env-model"
+        );
+
+        let env_ver = Some("2099-01-01".to_string());
+        let cfg_ver = Some("2026-11-01".to_string());
+        assert_eq!(
+            resolve_effective_anthropic_version(env_ver.clone(), None, true),
+            DEFAULT_ANTHROPIC_VERSION
+        );
+        assert_eq!(
+            resolve_effective_anthropic_version(env_ver.clone(), cfg_ver.clone(), true),
+            "2026-11-01"
+        );
+        assert_eq!(
+            resolve_effective_anthropic_version(env_ver, cfg_ver, false),
+            "2099-01-01"
+        );
+    }
+
+    #[test]
+    fn count_payload_tools_reflects_serialized_tools_array() {
+        assert_eq!(count_payload_tools(&json!({})), 0);
+        assert_eq!(count_payload_tools(&json!({ "tools": [] })), 0);
+        assert_eq!(count_payload_tools(&json!({ "tools": [{}, {}] })), 2);
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_rejects_non_gemini_isolated_review()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for kind in [ProviderKind::OpenRouter, ProviderKind::Custom] {
+            let provider = OpenAiCompatibleProvider::build(
+                kind,
+                "http://127.0.0.1:9".into(),
+                "test-model".into(),
+                None,
+            )?;
+            let err = provider
+                .generate_isolated_review_turn("sys", "packet", &[])
+                .await
+                .err()
+                .ok_or("expected non-Gemini provider to reject isolated review")?;
+            assert!(
+                err.to_string()
+                    .contains(ISOLATED_REVIEW_UNSUPPORTED_ERR_MSG)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_http_review_refuses_redirects() -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let origin = MockServer::start().await;
+        let redirect_target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/stolen", redirect_target.uri())),
+            )
+            .mount(&origin)
+            .await;
+
+        for is_redirect_allowed in [false, true] {
+            let provider = OpenAiProvider::build_with_redirects(
+                origin.uri(),
+                "gpt-6-astra".into(),
+                SecretString::new("sk-test-redirect"),
+                is_redirect_allowed,
+            )?;
+            let err = provider
+                .generate_isolated_review_turn("sys", "packet", &[])
+                .await
+                .err()
+                .ok_or("expected redirect response to return HTTP error")?;
+            assert!(matches!(err, AgentError::ProviderHttp { status: 307, .. }));
+        }
+        let redirected = redirect_target
+            .received_requests()
+            .await
+            .ok_or("missing recorded requests on redirect target")?;
+        assert!(redirected.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_isolated_turn_sets_canary_clean_without_rollout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let codex_home = dir.path().join("codex-home");
+        fs::create_dir_all(codex_home.join("sessions"))?;
+
+        let clean_bin = dir.path().join("codex-clean.sh");
+        fs::write(
+            &clean_bin,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"th-clean\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}'\n",
+        )?;
+        fs::set_permissions(&clean_bin, fs::Permissions::from_mode(0o755))?;
+        let clean_provider = SubprocessCliProvider::new_codex("gpt-6-astra".into())
+            .with_binary(clean_bin.display().to_string())
+            .with_codex_home(codex_home.clone());
+        let clean_turn = clean_provider
+            .generate_isolated_review_turn("sys", "packet", &["EXCL_SECRET".into()])
+            .await?;
+        assert!(!clean_turn.context_evidence.input_verified);
+        assert_eq!(clean_turn.context_evidence.canary_clean, None);
+        assert_eq!(clean_turn.context_evidence.email_leak_clean, None);
+
+        let leak_bin = dir.path().join("codex-leak.sh");
+        fs::write(
+            &leak_bin,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"th-leak\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"leaked EXCL_SECRET\"}}'\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}'\n",
+        )?;
+        fs::set_permissions(&leak_bin, fs::Permissions::from_mode(0o755))?;
+        let leak_provider = SubprocessCliProvider::new_codex("gpt-6-astra".into())
+            .with_binary(leak_bin.display().to_string())
+            .with_codex_home(codex_home);
+        let leak_turn = leak_provider
+            .generate_isolated_review_turn("sys", "packet", &["EXCL_SECRET".into()])
+            .await?;
+        assert!(!leak_turn.context_evidence.input_verified);
+        assert_eq!(leak_turn.context_evidence.canary_clean, Some(false));
+        assert_eq!(leak_turn.context_evidence.email_leak_clean, None);
+        let issues = leak_turn
+            .context_evidence
+            .details
+            .get("issues")
+            .and_then(Value::as_array)
+            .ok_or("expected issues array")?;
+        assert!(
+            issues
+                .iter()
+                .any(|v| v.as_str() == Some("excluded_source_leak"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_http_route_base_url_strips_gemini_suffixes() -> AgentResult<()> {
+        assert_eq!(
+            resolve_http_route_base_url(
+                "gemini_openai_compat",
+                Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions/"),
+            )?
+            .as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/openai")
+        );
+        assert_eq!(
+            resolve_http_route_base_url(
+                "gemini_openai_compat",
+                Some("https://proxy.example/v1/chat/completions"),
+            )?
+            .as_deref(),
+            Some("https://proxy.example")
+        );
+        assert_eq!(
+            resolve_http_route_base_url("codex_cli_v1", Some("codex://local"))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_and_failover_providers_reject_isolated_review() -> Result<(), &'static str> {
+        let bare_err = BareProvider
+            .generate_isolated_review_turn("sys", "packet", &[])
+            .await
+            .err()
+            .ok_or("expected bare provider to reject isolated review")?;
+        assert!(bare_err.to_string().contains("isolated_review_unsupported"));
+
+        let failover = FailoverProvider::new(vec![RouteCandidate {
+            priority_label: "Primary".into(),
+            kind: ProviderKind::OpenAi,
+            transport: ExecutionTransport::ApiKey,
+            provider: Box::new(BareProvider),
+        }])
+        .map_err(|_| "failed to construct failover provider")?;
+        let failover_err = failover
+            .generate_isolated_review_turn("sys", "packet", &[])
+            .await
+            .err()
+            .ok_or("expected failover provider to reject isolated review")?;
+        assert!(
+            failover_err
+                .to_string()
+                .contains("isolated_review_requires_single_route")
+        );
+        Ok(())
+    }
 }

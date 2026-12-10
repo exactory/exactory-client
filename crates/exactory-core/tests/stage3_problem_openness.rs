@@ -22,6 +22,14 @@ fn rev_of(receipt: &Value) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(receipt["revision"].as_u64().ok_or("missing revision")?)
 }
 
+fn make_verified_http_context_evidence() -> Value {
+    json!({
+        "input_verified": true,
+        "isolation_assurance_tier": "harness_constructed_http_wire",
+        "details": {}
+    })
+}
+
 fn make_seven_notes() -> Value {
     json!({
         "problem": {"text": "extremal graph constant", "status": "present"},
@@ -233,7 +241,8 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
             "observed_text": "a e",
             "excluded_sources_checked": EXCLUDED_SOURCES,
             "excluded_controls": [],
-            "request": {"tools": [], "store": false}
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": make_verified_http_context_evidence()
         }),
         rev,
         "pr-1",
@@ -269,7 +278,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
         )?)?;
         rev = rev_of(&record_review_run(
             root,
-            json!({"id": iid, "assignment_id": aid, "status": "completed", "output": ev_ref, "usage": {}}),
+            json!({"id": iid, "assignment_id": aid, "status": "completed", "output": ev_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
             rev,
             &format!("req-{iid}"),
         )?)?;
@@ -311,7 +320,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
     )?)?;
     frev = rev_of(&record_route_probe(
         foreign.path(),
-        json!({"id": "fp1", "route_id": "fr1", "status": "completed", "allowed_control": "a", "evidence_control": "e", "observed_text": "a e", "excluded_sources_checked": EXCLUDED_SOURCES, "excluded_controls": [], "request": {"tools": [], "store": false}}),
+        json!({"id": "fp1", "route_id": "fr1", "status": "completed", "allowed_control": "a", "evidence_control": "e", "observed_text": "a e", "excluded_sources_checked": EXCLUDED_SOURCES, "excluded_controls": [], "request": {"tools": [], "store": false, "retention_control": "sent_store_false"}, "context_evidence": make_verified_http_context_evidence()}),
         frev,
         "f-pr",
     )?)?;
@@ -323,7 +332,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
     )?)?;
     frev = rev_of(&record_review_run(
         foreign.path(),
-        json!({"id": "fi1", "assignment_id": "fa1", "status": "completed", "output": fev, "usage": {}}),
+        json!({"id": "fi1", "assignment_id": "fa1", "status": "completed", "output": fev, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         frev,
         "f-i1",
     )?)?;
@@ -404,7 +413,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
     );
     rev = rev_of(&record_review_run(
         root,
-        json!({"id": "inv-sl-1", "assignment_id": "asg-sl-1", "status": "completed", "output": ev_ref, "usage": {}}),
+        json!({"id": "inv-sl-1", "assignment_id": "asg-sl-1", "status": "completed", "output": ev_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "req-inv-sl",
     )?)?;
@@ -645,7 +654,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
     )?)?;
     rev = rev_of(&record_review_run(
         root,
-        json!({"id": "inv-open-1", "assignment_id": "asg-open-1", "status": "completed", "output": native_out_ref, "usage": {}}),
+        json!({"id": "inv-open-1", "assignment_id": "asg-open-1", "status": "completed", "output": native_out_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
         rev,
         "req-inv-open",
     )?)?;
@@ -755,7 +764,7 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
         )?)?;
         rev = rev_of(&record_review_run(
             root,
-            json!({"id": iid, "assignment_id": aid, "status": "completed", "output": ev_ref, "usage": {}}),
+            json!({"id": iid, "assignment_id": aid, "status": "completed", "output": ev_ref, "usage": {}, "context_evidence": make_verified_http_context_evidence()}),
             rev,
             &format!("req-{iid}"),
         )?)?;

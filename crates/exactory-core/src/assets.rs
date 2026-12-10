@@ -2,9 +2,28 @@ use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::compute_sha256_hex;
+use crate::problem::{
+    ADMISSION_ITEMS, NON_ADMISSION_ITEMS, PROBLEM_CHECKS, RUBRIC_CRITERIA, RUBRIC_GROUNDS,
+};
+use crate::review::{ACCOUNT_CONTEXT_NOTICE, ADJUDICATION_DISPOSITIONS, REVIEW_ROLES};
 
 const RESEARCH_CLI_EXAMPLES_RAW_JSON: &str =
     include_str!("../../../docs/research-cli-examples.json");
+
+const BAR_TEMPLATE_TEXT: &str = include_str!("../prompts/review/bar.txt");
+const SLATE_TEMPLATE_TEXT: &str = include_str!("../prompts/review/slate.txt");
+const NATIVE_MATH_TEMPLATE_TEXT: &str = include_str!("../prompts/review/native_math.txt");
+const RESULT_TEMPLATE_TEXT: &str = include_str!("../prompts/review/result.txt");
+const ADJUDICATOR_TEMPLATE_TEXT: &str = include_str!("../prompts/review/adjudicator.txt");
+
+const GENERIC_NON_MATH_REVIEW_PROMPT_TEXT: &str = "You are an independent blind reviewer. Assess strictly the supplied JSON review packet without referencing outside files, author history, or prior assessments. Return concise JSON matching the packet contract.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedReviewPrompt {
+    pub template_id: &'static str,
+    pub text: String,
+    pub sha256: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddedSkill {
@@ -91,6 +110,43 @@ pub fn get_constitution_text() -> &'static str {
 #[must_use]
 pub fn compute_constitution_sha256() -> String {
     compute_sha256_hex(get_constitution_text().as_bytes())
+}
+
+pub fn build_review_role_prompt(role: &str) -> CoreResult<RenderedReviewPrompt> {
+    let trimmed = role.trim();
+    let (template_id, template) = match trimmed {
+        "bar" => ("math-review-bar-v1", BAR_TEMPLATE_TEXT),
+        "slate" => ("math-review-slate-v1", SLATE_TEMPLATE_TEXT),
+        "native_math" => ("math-review-native-math-v1", NATIVE_MATH_TEMPLATE_TEXT),
+        "result" => ("math-review-result-v1", RESULT_TEMPLATE_TEXT),
+        "adjudicator" => ("math-review-adjudicator-v1", ADJUDICATOR_TEMPLATE_TEXT),
+        "manuscript" | "standalone" | "verification" => {
+            ("generic-non-math-v1", GENERIC_NON_MATH_REVIEW_PROMPT_TEXT)
+        }
+        _ => {
+            return Err(CoreError::Usage(format!(
+                "unknown review role '{trimmed}' (expected one of: {})",
+                REVIEW_ROLES.join(", ")
+            )));
+        }
+    };
+    let rendered = template
+        .replace("{{ADMISSION_ITEMS}}", &ADMISSION_ITEMS.join(", "))
+        .replace("{{NON_ADMISSION_ITEMS}}", &NON_ADMISSION_ITEMS.join(", "))
+        .replace("{{RUBRIC_GROUNDS}}", &RUBRIC_GROUNDS.join(", "))
+        .replace("{{RUBRIC_CRITERIA}}", &RUBRIC_CRITERIA.join(", "))
+        .replace("{{PROBLEM_CHECKS}}", &PROBLEM_CHECKS.join(", "))
+        .replace(
+            "{{ADJUDICATION_DISPOSITIONS}}",
+            &ADJUDICATION_DISPOSITIONS.join(", "),
+        );
+    let text = format!("{}{ACCOUNT_CONTEXT_NOTICE}", rendered.trim_end());
+    let sha256 = compute_sha256_hex(text.as_bytes());
+    Ok(RenderedReviewPrompt {
+        template_id,
+        text,
+        sha256,
+    })
 }
 
 #[must_use]
@@ -181,6 +237,91 @@ mod tests {
                 skill.content.contains(phrase),
                 "math-conjecturer skill missing expected phrase: {phrase}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_review_role_prompt_renders_all_eight_review_roles_and_rejects_unknown()
+    -> CoreResult<()> {
+        let expected = [
+            ("bar", "math-review-bar-v1"),
+            ("slate", "math-review-slate-v1"),
+            ("native_math", "math-review-native-math-v1"),
+            ("result", "math-review-result-v1"),
+            ("adjudicator", "math-review-adjudicator-v1"),
+            ("manuscript", "generic-non-math-v1"),
+            ("standalone", "generic-non-math-v1"),
+            ("verification", "generic-non-math-v1"),
+        ];
+        assert_eq!(REVIEW_ROLES.len(), expected.len());
+        for (role, expected_template_id) in expected {
+            assert!(REVIEW_ROLES.contains(&role));
+            let rendered = build_review_role_prompt(role)?;
+            assert_eq!(rendered.template_id, expected_template_id);
+            assert!(!rendered.text.contains("{{"));
+            assert!(!rendered.text.contains("}}"));
+            assert!(rendered.text.ends_with(ACCOUNT_CONTEXT_NOTICE));
+            assert_eq!(rendered.sha256.len(), 64);
+            assert!(
+                rendered
+                    .sha256
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            );
+            assert_eq!(
+                rendered.sha256,
+                compute_sha256_hex(rendered.text.as_bytes())
+            );
+        }
+        assert_eq!(
+            build_review_role_prompt("  bar  ")?,
+            build_review_role_prompt("bar")?
+        );
+
+        let bar_prompt = build_review_role_prompt("bar")?;
+        for token in RUBRIC_GROUNDS.iter().chain(RUBRIC_CRITERIA.iter()) {
+            assert!(
+                bar_prompt.text.contains(token),
+                "bar prompt missing spliced token: {token}"
+            );
+        }
+
+        let adjudicator_prompt = build_review_role_prompt("adjudicator")?;
+        for token in ADMISSION_ITEMS
+            .iter()
+            .chain(ADJUDICATION_DISPOSITIONS.iter())
+        {
+            assert!(
+                adjudicator_prompt.text.contains(token),
+                "adjudicator prompt missing spliced token: {token}"
+            );
+        }
+
+        let result_prompt = build_review_role_prompt("result")?;
+        for token in ADMISSION_ITEMS
+            .iter()
+            .chain(NON_ADMISSION_ITEMS.iter())
+            .chain(RUBRIC_CRITERIA.iter())
+            .chain(PROBLEM_CHECKS.iter())
+        {
+            assert!(
+                result_prompt.text.contains(token),
+                "result prompt missing spliced token: {token}"
+            );
+        }
+
+        for invalid in ["", "   ", "unknown_role"] {
+            match build_review_role_prompt(invalid) {
+                Err(CoreError::Usage(msg)) => {
+                    assert!(msg.contains("unknown review role"));
+                }
+                other => {
+                    return Err(CoreError::Validation(format!(
+                        "expected Usage error for role '{invalid}', got: {other:?}"
+                    )));
+                }
+            }
         }
         Ok(())
     }

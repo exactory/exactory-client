@@ -5273,14 +5273,26 @@ cited by `source.evidence`, `nearest[].evidence`, `open_item.evidence` and
 `open_item.tie.evidence` are delivered through authenticated source paths.
 A required full text takes precedence over an abstract of the same version.
 
-The v6 slate response retains the existing members and adds
-`value.first_question`, keyed by exactly the candidate IDs. Each entry is
-`{nearest, held, grounds, carried_findings, decided_case, reason}`.
-Comparisons preserve property, count, hypotheses, source and candidate domains,
-and parameter scope. Grounds distinguish `stated`, `pursued` and `routine`.
-Documentary grounds quote delivered works. Routine grounds use
-`named_statement` or `both_blind_bars`, under the shared contract.
-`decided_case` is an integer from 1 to 19 with an explained comparison.
+In the live v6 contract (`validate_v6_slate_first_questions`), each slate
+`value_review` retains the existing members and adds a flat, nonempty top-level
+`first_question` object (from the same two reviewers as the recorded bar pair).
+That object declares explicit clearance (`field_has_question: false`, or
+`status` or `verdict` set to `"ok"`, `"clear"`, or `"no_existing_question"`), a
+field-already-has-question refusal (`field_has_question: true`, or `status` or
+`verdict` set to `"field_has_question"`), or a routine refusal
+(`within_specialist_routine: true`, `status` or `verdict` set to
+`"within_specialist_routine"`, or `refusal_reason: "within_specialist_routine"`,
+optionally carrying `objection_id` matching an entry in `objections`). A
+missing payload or missing explicit clearance returns
+`problem_slate_first_question_unreviewed`; a `field_has_question` refusal, two
+`within_specialist_routine` refusals, or a single `within_specialist_routine`
+refusal without a clearing independent `review_adjudication` returns
+`problem_slate_field_has_question`. Comparisons preserve property, count,
+hypotheses, source and candidate domains, and parameter scope, distinguishing
+`stated`, `pursued`, and `routine` grounds. Documentary grounds quote delivered
+works. Routine grounds use `named_statement` or `both_blind_bars`, under the
+shared contract, and `decided_case` (when included) is an integer from 1 to 19
+with an explained comparison.
 
 A refusal derives `first_question:<review-id>:<candidate-id>` with every
 supporting ground. Carried findings address each applicable objection version
@@ -5383,10 +5395,10 @@ A slate that selects no candidate is the no-post outcome and needs a nonempty
 `reason` (`problem_slate_reason_missing`); with a selection, `reason` is a string
 and can be empty. `bar_review_ids` names two observed problem bars from distinct
 reviewers and slots. A missing or invalid pair returns `problem_bar_pending` with
-`{bar_review_ids}`, a bar recorded on the version 1 template returns
-`problem_bar_calibration_required` with `{review_id}`, a bar that was given
-before a further area was recorded returns the same code with `{review_id,
-area_ids}` ([Further areas](#further-areas)), a bar for another area or
+`{bar_review_ids}`. A bar recorded on the version 1 template or before a further
+area was recorded should be refreshed in the same session and slot under the area
+refresh convention so the current pair satisfies `problem_bar_pending`
+([Further areas](#further-areas)). A bar for another area or
 field returns `review_bar_mismatch`, and a bar whose observed context no longer
 qualifies returns the code of its first assignment obligation. Selection
 authorizes further research expenditure; it establishes neither openness nor
@@ -7691,12 +7703,11 @@ class requires a new problem record and its own bars. A record that names
 further areas keeps its one subject class: its problem packets carry
 `problem_areas`, and each bar states the standard of each area
 ([Further areas](#further-areas)). Two observed bars are
-required before a result packet, and a result assignment, its source-request
-continuations, refreshes and context repairs are refused before dispatch while a
-current bar or a bar that the latest slate cites was recorded on the version 1
-template (`problem_bar_calibration_required` naming `review_id`), or while
-such a bar was given before a further area was recorded (the same code, naming
-`review_id` and `area_ids`). Every result
+required before a result packet. A missing or invalid bar pair is gated by
+`problem_bar_pending`, and a bar for another field or area returns
+`review_bar_mismatch`. Before dispatching slate or result reviews, refresh any
+bar that was recorded on the version 1 template or before a further area was
+added ([Further areas](#further-areas)). Every result
 packet, including a continuation, a refresh or a context repair, carries the
 current `bar_ids`, `bars` and `own_bars`: the reviewer's own bar, or for a
 reviewer that holds the slot through a context repair, the current bar of that
@@ -7803,20 +7814,20 @@ name. The refusal lists those authors in its details, under `authors`.
 Existing route probes, source-request
 continuations, assignment currency and independence checks apply.
 The blind bar also states the specialist's meaning of levels 2 and 3 of B1,
-B2 and comparative priority for the field and line. A result review on a
-template that carries the rubric (`exactory-problem-review-v2/result` and the
-later result templates through `exactory-problem-review-v5/result`) adds
-`value.rubric` with the same full grades shape and `value.rubric_evidence` with
-nonempty evidence-and-reasoning text for exactly its graded items; a review on
-the current template grades `A1` through `A7`, and a review recorded on one of
-the earlier ones with `A1` through `A6` is read as recorded. Both result reviews
-must meet the thresholds after any focused adjudication. Recorded problem
-assignments on the earlier templates, the version 1 ones included, retain their
-exact authenticated prompt and remain verified. For a statement not yet posted,
-the post gate requires both result reviews to grade every rubric item, A7
-included: a version 1 result review, which has no rubric grades, gives
-`problem_rubric_review_required`, and a result review graded with `A1` through
-`A6` gives `problem_rubric_regrade_required`.
+B2 and comparative priority for the field and line. In the live v6 contract
+(`exactory-problem-review-v6/result`), each active `result` `value_review`
+carries a top-level `grades` object matching `assess_rubric_grades` (grading
+admission items `A1` through `A7`, `significance` with `B1` and `B2`,
+`priority`, `attempt`, `accessibility`, and `calibration`). Earlier rubric result
+templates (`exactory-problem-review-v2/result` through
+`exactory-problem-review-v5/result`) stored `value.rubric` and
+`value.rubric_evidence`; recorded reviews on earlier templates remain readable as
+recorded, and recorded problem assignments retain their exact authenticated
+prompt and remain verified. Both result reviews must meet the thresholds after
+any focused adjudication. For a statement not yet posted, the post gate checks
+top-level `grades` on each active v6 `result` review: missing top-level `grades`
+returns `problem_rubric_review_required`, and invalid top-level `grades` that
+fail `assess_rubric_grades` return `problem_rubric_regrade_required`.
 
 Material objections from both bars and both observed result histories remain
 post obligations (`research_objection_unresolved`), including predecessor
@@ -8076,8 +8087,8 @@ example the population of the cohort tool. The post decision is
 | `problem_assessment_evidence_missing` | Supply item evidence with the exact stored record digest at recording and projection, or at least one matching full source reading at projection; names `item` and the record ids or `link`. Re-record an assessment after a mutable record changes. |
 | `problem_assessment_stale` | Record a new assessment for the current statement; the obligation names both ids. |
 | `problem_rubric_below_threshold` | Repair self-assessment shortfalls, or repair or independently adjudicate the named review shortfalls. `source` distinguishes `self` and `review`; ids and `{item, required, graded}` shortfalls identify the judgment. |
-| `problem_rubric_review_required` | The named result review was recorded on the version 1 result template, which has no rubric grades. Assign the result role again to the same reviewer: the harness continues the review on the current result template, which grades every rubric item. |
-| `problem_rubric_regrade_required` | The current self-assessment (`assessment_id`, null when it grades A7) or the named result reviews (`review_ids`, possibly empty) were graded with exactly `A1` through `A6`, before A7, and the statement is not posted. Record a new self-assessment that grades A7 when `assessment_id` is not null, and assign the result role again to the reviewer of each review in `review_ids`: the harness continues that review in the same session and slot on the current result template, and its packet carries `problem_refresh` with the previous and the current template, under the reason `prompt_contract_changed`, or `evidence_undelivered` when that review also cites content its packets did not deliver. The earlier records are read without error and stay unchanged; while this obligation is listed, their below-threshold shortfalls are not listed. Bars on `exactory-problem-review-v2/bar` and slate reviews on `exactory-problem-review-v2/slate` stay valid and are not reassigned for A7 alone (`review_resampling_forbidden`); a version 1 bar still needs its calibration refresh (`problem_bar_calibration_required`), a slate review is refreshed when its candidates or bars change, and a bar or a slate review is refreshed to repair `review_evidence_undelivered`. |
+| `problem_rubric_review_required` | An active v6 `result` `value_review` (or a legacy version 1 result review) is missing top-level `grades`. Assign the result role again to the same reviewer so the continuation records complete top-level `grades` on the current result template. |
+| `problem_rubric_regrade_required` | An active v6 `result` `value_review` has invalid top-level `grades` that fail `assess_rubric_grades` (or, for pre-A7 records, grades only `A1` through `A6`). Record a new self-assessment with valid grades when needed, and assign the result role again to the reviewer of each named review so it records valid top-level `grades` covering `A1` through `A7`, `significance` (`B1`, `B2`), `priority`, `attempt`, `accessibility`, and `calibration`. Earlier records remain readable and unchanged. Current bars and slate reviews matching `problem_bar_pending` and the record scope (`review_bar_mismatch`) are not reassigned for A7 alone (`review_resampling_forbidden`); a version 1 bar or a bar predating a further area follows the bar area refresh convention, a slate review is refreshed when its candidates or bars change, and a bar or slate review is refreshed to repair `review_evidence_undelivered`. |
 | `exploratory_evidence` | Preserve the probe observation and obtain admissible support for the claim. |
 | `problem_formal_check_missing`, `problem_formal_check_stale` | Bind the requested check for the current value evidence to its authenticated native completion. |
 | `problem_citation_locator_missing` | Record a DOI, arXiv id or read-version bundle HTTPS locator for the cited work. For a read work that has none of them, record the HTTPS location of its retained original with `problem-citation-locator` (the table under [Problem creation](#problem-creation)). In a problem record, `bundle` returns this code as a warning when the bundle's work has none of them, before a full reading binds the bundle. |
@@ -8177,8 +8188,9 @@ verified export bundles match, pass `export_digest` or `export_directory`.
 
 Without `--destination` the export writes to
 `final/problem/exports/<export digest>/` under the workspace root, where the
-export digest is the digest of every exported file, `problem-export.json`
-included, the value that `problem-posted` records as `export_digest`; the result
+export digest is the SHA-256 of canonical `manifest.json` (covering every
+exported file, including `statement.json`), the value that `problem-posted`
+records as `export_digest`; the result
 is the manifest with the directory under `destination`. A destination, default or
 given, that already holds exactly the exported files is returned as it is; one
 that holds other files is refused with `review_destination_exists`
@@ -8196,9 +8208,10 @@ its `citation`, and `problem_citation_locator_character`,
 `locator`, with `field` and `index`, the number of the entry counted from 1,
 in the details (the table of codes, below).
 The deterministic projection is
-`title.txt`, `statement.md`, `motivation.md`, `state.md`, `criteria.md`,
-`citations.json`, `citation-refs.json`, optional `formal-statement.txt`, and
-`problem-export.json`. Since 0.91.6 it also holds `changes-if-resolved.md` when
+`title.txt`, `statement.json`, `statement.md`, `motivation.md`,
+`current-state.md`, `resolution-criteria.md`, `citations.json`,
+`citation-refs.json`, optional `formal-statement.txt`, and `manifest.json`.
+Since 0.91.6 it also holds `changes-if-resolved.md` when
 the value record holds `changes_if_resolved`: the texts of its paragraphs, with
 one empty line between them. An export of a value record without that part
 keeps its file set and its digest.
@@ -9652,19 +9665,19 @@ by the standard of the record's subject class. The thresholds for posting read
 those grades, so no item, level, threshold or response shape changes. A record
 without an area record keeps its packets and its prompt bytes.
 
-A bar that was given before an area was recorded. `problem-slate`, a slate
-assignment and a result assignment validate that the packet of each bar
-delivered every area record. A bar whose packet lacks one is refused with
-`problem_bar_calibration_required`, with `review_id` and `area_ids`. Assign
+A bar that was given before an area was recorded. Follow the v6 area refresh
+convention when a new area is recorded after an initial bar (the live gate
+enforces `problem_bar_pending` for a missing or invalid bar pair and
+`review_bar_mismatch` when a bar targets another field or area, rather than
+emitting a separate calibration error code). Assign
 the bar again to the same reviewer with an empty `context`. The assignment
 continues that reviewer's bar session and slot, as the calibration refresh of
-a version 1 bar does: the packet carries every area and `problem_refresh`, the
+a version 1 bar does: the packet carries every area in `problem_areas`, the
 earlier bar stays in the history, and the continued bar is the current bar of
 its slot. A bar on the version 1 template that also lacks an area needs one
 continuation for both. A source-request continuation of a pending bar receives
 the areas that were recorded between its turns. Record a slate that names the
-continued bars in `bar_review_ids`: a result assignment is refused with the
-same code while the latest slate cites a bar that lacks an area. A reviewer
+continued bars in `bar_review_ids` before running result reviews. A reviewer
 whose current bar covers every area cannot be assigned another bar
 (`review_resampling_forbidden`).
 
