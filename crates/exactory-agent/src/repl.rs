@@ -1113,3 +1113,24 @@ async fn handle_zenodo_slash(rest: &str, state: &mut InteractiveState) {
 fn print_err(err: &impl std::fmt::Display) {
     eprintln!("  {} {err}", Style::new().red().bold().apply_to("error:"));
 }
+
+#[cfg(test)]
+mod update_repl_tests {
+    use super::*;
+
+    #[test]
+    fn completes_update_slash_command_and_modes() {
+        let helper = ReplHelper::build(&AppConfig::default(), None);
+        let (_, root_matches) = helper.compute_candidates("/up");
+        assert_eq!(root_matches, vec!["/update"]);
+
+        let (_, sub_matches) = helper.compute_candidates("/update ");
+        assert_eq!(sub_matches, vec!["check", "mode"]);
+
+        let (_, mode_matches) = helper.compute_candidates("/update mode ");
+        assert_eq!(mode_matches, vec!["auto", "ask", "off"]);
+
+        let (_, ask_matches) = helper.compute_candidates("/update mode a");
+        assert_eq!(ask_matches, vec!["auto", "ask"]);
+    }
+}

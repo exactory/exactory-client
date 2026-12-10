@@ -885,3 +885,42 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let prefix: String = text.chars().take(keep).collect();
     format!("{prefix}...")
 }
+
+#[cfg(test)]
+mod update_ui_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn renders_update_row_notice_and_help_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = AppConfig::default();
+        let api_url = ApiBaseUrl::parse("https://www.exactory.ai")?;
+        let cwd = PathBuf::from("/tmp/ws");
+        let banner = render_startup_banner(&BannerState {
+            cwd: &cwd,
+            api_base_url: &api_url,
+            config: &cfg,
+            credentials_path: &cwd.join("credentials.json"),
+            secrets_path: &cwd.join("secrets.json"),
+            active_agent: "default",
+            active_provider: None,
+            active_model: None,
+            active_source: SecretSource::None,
+            thinking_level: ThinkingLevel::Medium,
+            approval_mode: ApprovalMode::Ask,
+            update_mode: UpdateMode::Ask,
+            update_notice: Some("updated to v0.95.0-alpha.5"),
+            active_routes: &[],
+            active_skill: None,
+        });
+        let plain = console::strip_ansi_codes(&banner);
+        assert!(plain.contains("updated to v0.95.0-alpha.5"));
+        assert!(plain.contains("update"));
+        assert!(plain.contains("ASK"));
+        assert!(plain.contains("/update"));
+
+        let help = console::strip_ansi_codes(&render_help_text());
+        assert!(help.contains("/update"));
+        Ok(())
+    }
+}
