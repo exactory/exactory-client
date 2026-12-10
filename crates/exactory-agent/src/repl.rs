@@ -8,8 +8,8 @@ use exactory_core::credentials::{WhoamiStatus, inspect_whoami, remove_credential
 use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::settings::{
-    AppConfig, ApprovalMode, ProviderId, ThinkingLevel, load_app_config, resolve_agent_settings,
-    validate_agent_name,
+    AppConfig, ApprovalMode, ModelRoute, ProviderId, ThinkingLevel, load_app_config,
+    resolve_agent_settings, validate_agent_name,
 };
 use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
 use rustyline::completion::{Completer, Pair};
@@ -29,16 +29,16 @@ use crate::session::AgentSession;
 use crate::tools::{ApprovalReply, WorkspaceToolbox};
 use crate::ui::{
     BannerState, format_approval_badge, prompt_cli_exec_approval, prompt_terminal_approval,
-    render_agents_table, render_help_text, render_probe_table, render_secrets_table,
-    render_startup_banner, render_zenodo_summary, shorten_home_path,
+    render_agent_routes_table, render_agents_table, render_help_text, render_probe_table,
+    render_secrets_table, render_startup_banner, render_zenodo_summary, shorten_home_path,
 };
 use crate::wizard::{
-    CliStoragePaths, format_agent_list_names, pick_approval_interactive, pick_model_interactive,
-    pick_provider_interactive, pick_thinking_interactive, prompt_masked_secret,
-    remove_named_secret, run_agent_config_interactive, run_exactory_auth_menu,
-    run_exactory_code_exchange, run_exactory_code_request, run_exactory_password_login,
-    run_exactory_password_signup, run_secret_set_interactive, run_setup_wizard,
-    run_zenodo_setup_interactive,
+    CliStoragePaths, ModelPickOutcome, format_agent_list_names, pick_approval_interactive,
+    pick_backend_interactive, pick_model_or_route_interactive, pick_thinking_interactive,
+    prompt_masked_secret, remove_named_secret, run_agent_config_interactive,
+    run_exactory_auth_menu, run_exactory_code_exchange, run_exactory_code_request,
+    run_exactory_password_login, run_exactory_password_signup, run_secret_set_interactive,
+    run_setup_wizard, run_zenodo_setup_interactive,
 };
 use crate::{AgentError, AgentResult};
 
@@ -59,6 +59,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/model",
     "/provider",
     "/quit",
+    "/routes",
     "/setup",
     "/skill",
     "/skills",
@@ -132,6 +133,11 @@ impl ReplHelper {
             "/model" => self.model_names.iter().map(String::as_str).collect(),
             "/agent" => {
                 let mut v = vec!["list", "set"];
+                v.extend(self.agent_names.iter().map(String::as_str));
+                v
+            }
+            "/routes" => {
+                let mut v = vec!["list"];
                 v.extend(self.agent_names.iter().map(String::as_str));
                 v
             }
@@ -220,6 +226,7 @@ struct InteractiveState {
     active_binary: Option<String>,
     active_source: SecretSource,
     active_thinking: ThinkingLevel,
+    active_routes: Vec<ModelRoute>,
     session: Option<AgentSession>,
 }
 
@@ -247,6 +254,7 @@ impl InteractiveState {
             active_binary: None,
             active_source: SecretSource::None,
             active_thinking: resolved.thinking_level,
+            active_routes: resolved.routes,
             session: None,
         };
         state.rebuild_session();
@@ -298,6 +306,7 @@ impl InteractiveState {
         );
         self.active_thinking = resolved.thinking_level;
         self.active_binary = resolved.binary.clone();
+        self.active_routes = resolved.routes.clone();
 
         match build_provider_from_settings(&resolved, &self.paths.secrets_path) {
             Ok((provider, kind, source)) => {
@@ -340,6 +349,7 @@ impl InteractiveState {
             active_source: self.active_source,
             thinking_level: self.active_thinking,
             approval_mode: self.approval_mode,
+            active_routes: &self.active_routes,
             active_skill: skill,
         };
         print!("{}", render_startup_banner(&banner));
@@ -508,6 +518,7 @@ async fn handle_slash_command(line: &str, state: &mut InteractiveState) -> bool 
         "/keys" => handle_keys_slash(rest, state),
         "/provider" => handle_provider_slash(rest, state),
         "/model" => handle_model_slash(rest, state),
+        "/routes" => handle_routes_slash(rest, state),
         "/thinking" => handle_thinking_slash(rest, state),
         "/agent" => handle_agent_slash(rest, state),
         "/mode" => handle_mode_slash(rest, state),
@@ -755,7 +766,7 @@ fn handle_keys_slash(rest: &str, state: &mut InteractiveState) {
 
 fn handle_provider_slash(rest: &str, state: &mut InteractiveState) {
     let chosen = if rest.is_empty() {
-        match pick_provider_interactive(state.active_provider) {
+        match pick_backend_interactive(&state.paths, state.active_provider) {
             Ok(Some(k)) => k,
             Ok(None) => return,
             Err(err) => {
@@ -777,14 +788,16 @@ fn handle_provider_slash(rest: &str, state: &mut InteractiveState) {
     state.rebuild_session();
     match &state.active_model {
         Some(model) => println!(
-            "  active provider: {} · {} (thinking: {})",
+            "  active: {} · {} (thinking: {}) [{}]",
             chosen.as_str(),
             model,
-            state.active_thinking.as_str()
+            state.active_thinking.as_str(),
+            chosen.transport().as_str()
         ),
         None => println!(
-            "  selected {}, but it is not ready yet. Run `/keys set {}` or `/setup`.",
+            "  selected {} [{}], not ready yet. Run `/keys set {}` or `/setup`.",
             chosen.as_str(),
+            chosen.transport().as_str(),
             chosen.as_str()
         ),
     }
@@ -792,24 +805,97 @@ fn handle_provider_slash(rest: &str, state: &mut InteractiveState) {
 
 fn handle_model_slash(rest: &str, state: &mut InteractiveState) {
     let Some(kind) = state.active_provider.or(state.provider_override) else {
-        println!("  Select a provider first with /provider or /setup.");
-        return;
-    };
-    let chosen = if rest.is_empty() {
-        match pick_model_interactive(kind, state.active_model.as_deref()) {
-            Ok(Some(m)) => m,
+        let chosen = match pick_backend_interactive(&state.paths, None) {
+            Ok(Some(k)) => k,
             Ok(None) => return,
             Err(err) => {
                 print_err(&err);
                 return;
             }
-        }
-    } else {
-        rest.to_string()
+        };
+        state.provider_override = Some(chosen);
+        state.rebuild_session();
+        apply_model_picker(chosen, state);
+        return;
     };
-    state.model_override = Some(chosen.clone());
+    if rest.is_empty() {
+        apply_model_picker(kind, state);
+        return;
+    }
+    state.model_override = Some(rest.to_string());
     state.rebuild_session();
-    println!("  active model: {} · {chosen}", kind.as_str());
+    println!(
+        "  active: {} · {rest} [{}]",
+        kind.as_str(),
+        kind.transport().as_str()
+    );
+}
+
+fn apply_model_picker(kind: ProviderId, state: &mut InteractiveState) {
+    match pick_model_or_route_interactive(
+        &state.paths,
+        kind,
+        state.active_model.as_deref(),
+        state.active_thinking,
+    ) {
+        Ok(ModelPickOutcome::SelectedModel(chosen)) => {
+            state.model_override = Some(chosen.clone());
+            state.rebuild_session();
+            println!(
+                "  active: {} · {chosen} [{}]",
+                kind.as_str(),
+                kind.transport().as_str()
+            );
+        }
+        Ok(ModelPickOutcome::SwitchRoute(route)) => {
+            state.provider_override = Some(route.provider);
+            state.model_override = Some(route.model.clone());
+            state.thinking_override = Some(route.thinking_level);
+            state.rebuild_session();
+            println!(
+                "  active: {} · {} (thinking: {}) [{}]",
+                route.provider.as_str(),
+                route.model,
+                route.thinking_level.as_str(),
+                route.transport.as_str()
+            );
+        }
+        Ok(ModelPickOutcome::Back) => {}
+        Err(err) => print_err(&err),
+    }
+}
+
+fn handle_routes_slash(rest: &str, state: &mut InteractiveState) {
+    let target = rest.trim();
+    if target == "list" {
+        println!(
+            "\n{}",
+            render_agent_routes_table(
+                &state.config,
+                &state.active_agent,
+                &state.paths.secrets_path
+            )
+        );
+        return;
+    }
+    let agent = if target.is_empty() {
+        state.active_agent.clone()
+    } else {
+        match validate_agent_name(target) {
+            Ok(name) => name,
+            Err(err) => {
+                print_err(&err);
+                return;
+            }
+        }
+    };
+    match run_agent_config_interactive(&state.paths, Some(&agent)) {
+        Ok(Some(saved)) => {
+            state.reload_config(saved == state.active_agent);
+        }
+        Ok(None) => {}
+        Err(err) => print_err(&err),
+    }
 }
 
 fn handle_thinking_slash(rest: &str, state: &mut InteractiveState) {

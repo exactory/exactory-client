@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use exactory_agent::probe::{ProbeStatus, ProbeTarget, inspect_quick_status, run_live_probe};
 use exactory_agent::ui::{
-    format_logo, render_agents_table, render_probe_table, render_secrets_table,
-    render_zenodo_summary,
+    format_logo, render_agent_routes_table, render_agents_table, render_probe_table,
+    render_secrets_table, render_zenodo_summary,
 };
 use exactory_agent::wizard::{
     CliStoragePaths, prompt_masked_secret, remove_named_secret, run_agent_config_interactive,
@@ -17,8 +17,10 @@ use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    ApprovalMode, ProviderId, ThinkingLevel, ZenodoCreator, load_app_config,
-    resolve_agent_settings, save_app_config, validate_agent_name,
+    ApprovalMode, ExecutionTransport, ModelRoute, ProviderId, ThinkingLevel, ZenodoCreator,
+    effective_agent_routes, format_priority_label, load_app_config, move_agent_route,
+    parse_priority_index, remove_agent_route, resolve_agent_settings, save_app_config,
+    upsert_agent_route, validate_agent_name,
 };
 use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
 use exactory_core::{PRIVACY_URL, TERMS_URL};
@@ -26,8 +28,8 @@ use serde_json::{Value, json};
 use zeroize::Zeroize;
 
 use crate::cli::{
-    AgentConfigCommand, ConfigCommand, KeysCommand, ProviderConfigCommand, ZenodoCommand,
-    ZenodoEnvArg, ZenodoSetArgs, ZenodoTokenCommand,
+    AgentConfigCommand, AgentRouteCommand, ConfigCommand, KeysCommand, ProviderConfigCommand,
+    ZenodoCommand, ZenodoEnvArg, ZenodoSetArgs, ZenodoTokenCommand,
 };
 
 const MAX_STDIN_SECRET_BYTES: u64 = 16 * 1024;
@@ -318,13 +320,15 @@ pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreRe
             }
             AgentConfigCommand::Set {
                 name,
+                transport,
                 provider,
                 model,
                 thinking,
                 approval,
             } => {
                 let clean = validate_agent_name(&name)?;
-                let has_flags = provider.is_some()
+                let has_flags = transport.is_some()
+                    || provider.is_some()
                     || model.is_some()
                     || thinking.is_some()
                     || approval.is_some();
@@ -333,18 +337,62 @@ pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreRe
                     return Ok(EXIT_CODE_OK);
                 }
                 let mut config = load_app_config(&paths.config_path)?;
-                let entry = config.agents.entry(clean.clone()).or_default();
-                if let Some(p) = provider {
-                    entry.provider = Some(ProviderId::parse_label(&p)?);
-                }
-                if let Some(m) = model {
-                    entry.model = non_empty_trimmed(&m);
-                }
-                if let Some(t) = thinking {
-                    entry.thinking_level = Some(ThinkingLevel::parse_label(&t)?);
+                let parsed_transport = transport
+                    .as_deref()
+                    .map(ExecutionTransport::parse_label)
+                    .transpose()?;
+                let parsed_provider = provider
+                    .as_deref()
+                    .map(ProviderId::parse_label)
+                    .transpose()?;
+                let parsed_thinking = thinking
+                    .as_deref()
+                    .map(ThinkingLevel::parse_label)
+                    .transpose()?;
+                if let (Some(t), Some(p)) = (parsed_transport, parsed_provider)
+                    && p.transport() != t
+                {
+                    return Err(CoreError::Usage(format!(
+                        "provider '{}' uses transport '{}', not '{}'",
+                        p.as_str(),
+                        p.transport().as_str(),
+                        t.as_str()
+                    )));
                 }
                 if let Some(a) = approval {
-                    entry.approval_mode = Some(ApprovalMode::parse_label(&a)?);
+                    config
+                        .agents
+                        .entry(clean.clone())
+                        .or_default()
+                        .approval_mode = Some(ApprovalMode::parse_label(&a)?);
+                }
+                let current = resolve_agent_settings(&config, Some(&clean), None, None, None, None);
+                if parsed_provider.is_some() || model.is_some() || parsed_thinking.is_some() {
+                    if let Some(active_provider) = parsed_provider.or(current.provider) {
+                        let chosen_transport =
+                            parsed_transport.unwrap_or_else(|| active_provider.transport());
+                        let chosen_model = model
+                            .as_deref()
+                            .and_then(non_empty_trimmed)
+                            .or(current.model)
+                            .unwrap_or_else(|| active_provider.default_model().to_string());
+                        let chosen_thinking = parsed_thinking.unwrap_or(current.thinking_level);
+                        let primary = ModelRoute::new(
+                            chosen_transport,
+                            active_provider,
+                            chosen_model,
+                            chosen_thinking,
+                        )?;
+                        let _ = upsert_agent_route(&mut config, &clean, Some(0), primary)?;
+                    } else {
+                        let entry = config.agents.entry(clean.clone()).or_default();
+                        if let Some(m) = model {
+                            entry.model = non_empty_trimmed(&m);
+                        }
+                        if let Some(t) = parsed_thinking {
+                            entry.thinking_level = Some(t);
+                        }
+                    }
                 }
                 save_app_config(&paths.config_path, &config)?;
                 let resolved =
@@ -352,6 +400,9 @@ pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreRe
                 let val =
                     serde_json::to_value(&resolved).map_err(|e| CoreError::Json(e.to_string()))?;
                 print_json(&val)?;
+            }
+            AgentConfigCommand::Route { action: route_cmd } => {
+                dispatch_agent_route(paths, route_cmd)?;
             }
             AgentConfigCommand::Remove { name } => {
                 let clean = validate_agent_name(&name)?;
@@ -626,6 +677,115 @@ pub async fn dispatch_login(
         print_json(&json!({ "email": email_str, "status": "code_sent" }))?;
     }
     Ok(EXIT_CODE_OK)
+}
+
+fn dispatch_agent_route(paths: &CliStoragePaths, action: AgentRouteCommand) -> CoreResult<()> {
+    match action {
+        AgentRouteCommand::List {
+            agent,
+            json: as_json,
+        } => {
+            let clean = validate_agent_name(&agent)?;
+            let config = load_app_config(&paths.config_path)?;
+            if as_json {
+                let items: Vec<Value> = effective_agent_routes(&config, &clean)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, route)| {
+                        json!({
+                            "priority": idx + 1,
+                            "label": format_priority_label(idx),
+                            "transport": route.transport,
+                            "provider": route.provider,
+                            "model": route.model,
+                            "thinking_level": route.thinking_level,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({ "agent": clean, "routes": items }))?;
+            } else {
+                println!(
+                    "\n{}",
+                    render_agent_routes_table(&config, &clean, &paths.secrets_path)
+                );
+            }
+        }
+        AgentRouteCommand::Set {
+            agent,
+            priority,
+            transport,
+            provider,
+            model,
+            thinking,
+        } => {
+            let idx = parse_priority_index(&priority)?;
+            let route = ModelRoute::new(
+                ExecutionTransport::parse_label(&transport)?,
+                ProviderId::parse_label(&provider)?,
+                model,
+                ThinkingLevel::parse_label(&thinking)?,
+            )?;
+            let mut config = load_app_config(&paths.config_path)?;
+            let placed = upsert_agent_route(&mut config, &agent, Some(idx), route)?;
+            save_app_config(&paths.config_path, &config)?;
+            let clean = validate_agent_name(&agent)?;
+            print_json(&json!({
+                "agent": clean,
+                "priority": placed + 1,
+                "label": format_priority_label(placed),
+                "routes": effective_agent_routes(&config, &clean),
+            }))?;
+        }
+        AgentRouteCommand::Add {
+            agent,
+            transport,
+            provider,
+            model,
+            thinking,
+        } => {
+            let route = ModelRoute::new(
+                ExecutionTransport::parse_label(&transport)?,
+                ProviderId::parse_label(&provider)?,
+                model,
+                ThinkingLevel::parse_label(&thinking)?,
+            )?;
+            let mut config = load_app_config(&paths.config_path)?;
+            let placed = upsert_agent_route(&mut config, &agent, None, route)?;
+            save_app_config(&paths.config_path, &config)?;
+            let clean = validate_agent_name(&agent)?;
+            print_json(&json!({
+                "agent": clean,
+                "priority": placed + 1,
+                "label": format_priority_label(placed),
+                "routes": effective_agent_routes(&config, &clean),
+            }))?;
+        }
+        AgentRouteCommand::Move { agent, from, to } => {
+            let from_idx = parse_priority_index(&from)?;
+            let to_idx = parse_priority_index(&to)?;
+            let mut config = load_app_config(&paths.config_path)?;
+            move_agent_route(&mut config, &agent, from_idx, to_idx)?;
+            save_app_config(&paths.config_path, &config)?;
+            let clean = validate_agent_name(&agent)?;
+            print_json(&json!({
+                "agent": clean,
+                "routes": effective_agent_routes(&config, &clean),
+            }))?;
+        }
+        AgentRouteCommand::Remove { agent, priority } => {
+            let idx = parse_priority_index(&priority)?;
+            let mut config = load_app_config(&paths.config_path)?;
+            let removed = remove_agent_route(&mut config, &agent, idx)?;
+            save_app_config(&paths.config_path, &config)?;
+            let clean = validate_agent_name(&agent)?;
+            print_json(&json!({
+                "agent": clean,
+                "removed": removed,
+                "routes": effective_agent_routes(&config, &clean),
+            }))?;
+        }
+    }
+    Ok(())
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<String> {

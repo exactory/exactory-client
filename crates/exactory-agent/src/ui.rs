@@ -9,15 +9,18 @@ use exactory_core::config::ApiBaseUrl;
 use exactory_core::credentials::{WhoamiStatus, inspect_whoami};
 use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::settings::{
-    AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, ProviderId, ThinkingLevel, ZenodoSettings,
-    describe_agent_role, resolve_agent_settings,
+    AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, ModelRoute, ProviderId, ThinkingLevel,
+    ZenodoSettings, describe_agent_role, effective_agent_routes, format_priority_label,
+    resolve_agent_settings,
 };
 use exactory_core::vault::{SecretSource, SecretStatus};
 
 use crate::probe::{
     ConnectionProbeReport, ProbeStatus, ProbeTarget, ProbeTransport, inspect_quick_status,
 };
-use crate::provider::ToolCall;
+use crate::provider::{
+    ToolCall, is_loopback_base_url, resolve_executable_path, resolve_provider_secret,
+};
 use crate::tools::ApprovalReply;
 
 const LOGO_LINES: &[&str] = &[
@@ -41,6 +44,7 @@ pub struct BannerState<'a> {
     pub active_source: SecretSource,
     pub thinking_level: ThinkingLevel,
     pub approval_mode: ApprovalMode,
+    pub active_routes: &'a [ModelRoute],
     pub active_skill: Option<&'a str>,
 }
 
@@ -124,6 +128,45 @@ pub fn format_status_tag(status: ProbeStatus) -> String {
 }
 
 #[must_use]
+pub fn describe_provider_readiness(
+    kind: ProviderId,
+    config: &AppConfig,
+    vault_path: &Path,
+) -> (bool, String) {
+    if kind.is_cli_exec() {
+        let binary = config
+            .providers
+            .get(kind.as_str())
+            .and_then(|p| p.binary.as_deref())
+            .or_else(|| kind.default_binary())
+            .unwrap_or(kind.as_str());
+        return if resolve_executable_path(binary).is_some() {
+            (true, "installed".into())
+        } else {
+            (false, format!("missing '{binary}'"))
+        };
+    }
+    let base_url = config
+        .providers
+        .get(kind.as_str())
+        .and_then(|p| p.base_url.as_deref())
+        .or_else(|| kind.default_base_url());
+    match resolve_provider_secret(kind, Some(vault_path)) {
+        Ok((Some(_), src)) => (true, format!("key: {}", src.as_str())),
+        Ok((None, _)) => {
+            if base_url.is_some_and(is_loopback_base_url) {
+                (true, "local loopback".into())
+            } else if base_url.is_none() {
+                (false, "no base_url".into())
+            } else {
+                (false, "key unset".into())
+            }
+        }
+        Err(_) => (false, "vault error".into()),
+    }
+}
+
+#[must_use]
 pub fn render_startup_banner(state: &BannerState<'_>) -> String {
     let dim = Style::new().dim();
     let label = Style::new().white().dim();
@@ -156,10 +199,14 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
 
     let model_text = match (state.active_provider, state.active_model) {
         (Some(kind), Some(model)) => {
-            let src_label = if kind.is_cli_exec() {
-                "cli-exec"
+            let transport_tag = if kind.is_cli_exec() {
+                kind.transport().as_str().to_string()
             } else {
-                state.active_source.as_str()
+                format!(
+                    "{} · {}",
+                    kind.transport().as_str(),
+                    state.active_source.as_str()
+                )
             };
             format!(
                 "{} {} {} {} {} {}",
@@ -170,15 +217,34 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
                 Style::new()
                     .magenta()
                     .apply_to(format!("thinking:{}", state.thinking_level.as_str())),
-                dim.apply_to(format!("({src_label})")),
+                Style::new().cyan().apply_to(format!("[{transport_tag}]")),
             )
         }
         _ => Style::new()
             .yellow()
-            .apply_to(
-                "unconfigured  (run /setup to add an API key or select codex-cli / claude-cli)",
-            )
+            .apply_to("unconfigured  (run /setup or /routes to configure API key or harness exec)")
             .to_string(),
+    };
+
+    let routes_text = if state.active_routes.len() > 1 {
+        let chain: Vec<String> = state
+            .active_routes
+            .iter()
+            .enumerate()
+            .map(|(idx, route)| {
+                format!(
+                    "{}: {}/{} ({}, {})",
+                    format_priority_label(idx),
+                    route.provider.as_str(),
+                    route.model,
+                    route.thinking_level.as_str(),
+                    route.transport.as_str()
+                )
+            })
+            .collect();
+        Some(chain.join(" -> "))
+    } else {
+        None
     };
 
     let agent_text = match state.active_skill {
@@ -277,6 +343,13 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
         "  {bar} {:<11} {model_text}\n",
         label.apply_to("model")
     ));
+    if let Some(chain) = routes_text {
+        out.push_str(&format!(
+            "  {bar} {:<11} {}\n",
+            label.apply_to("routes"),
+            dim.apply_to(chain)
+        ));
+    }
     out.push_str(&format!(
         "  {bar} {:<11} {}\n",
         label.apply_to("approval"),
@@ -299,9 +372,63 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
     out.push_str(&format!(
         "  {}\n\n",
         dim.apply_to(
-            "/setup  /connect  /keys  /provider  /model  /thinking  /agent  /mode  /auto  /exactory  /zenodo  /help"
+            "/setup  /routes  /connect  /keys  /provider  /model  /thinking  /agent  /mode  /auto  /exactory  /zenodo  /help"
         )
     ));
+    out
+}
+
+#[must_use]
+pub fn render_agent_routes_table(
+    config: &AppConfig,
+    agent_name: &str,
+    vault_path: &Path,
+) -> String {
+    let dim = Style::new().dim();
+    let header = Style::new().white().bright().bold();
+    let routes = effective_agent_routes(config, agent_name);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "  {:<11} {:<14} {:<12} {:<24} {:<10} {}\n",
+        header.apply_to("PRIORITY"),
+        header.apply_to("TRANSPORT"),
+        header.apply_to("PROVIDER"),
+        header.apply_to("MODEL"),
+        header.apply_to("THINKING"),
+        header.apply_to("STATE")
+    ));
+    out.push_str(&format!("  {}\n", dim.apply_to("─".repeat(92))));
+    if routes.is_empty() {
+        out.push_str(&format!(
+            "  {}\n",
+            dim.apply_to("(no routes configured; falls back to auto-detection)")
+        ));
+        return out;
+    }
+    for (idx, route) in routes.iter().enumerate() {
+        let (ready, detail) = describe_provider_readiness(route.provider, config, vault_path);
+        let state = if ready {
+            format!(
+                "{} {}",
+                Style::new().green().bold().apply_to("●"),
+                dim.apply_to(detail)
+            )
+        } else {
+            format!(
+                "{} {}",
+                Style::new().yellow().apply_to("○"),
+                dim.apply_to(detail)
+            )
+        };
+        out.push_str(&format!(
+            "  {:<11} {:<14} {:<12} {:<24} {:<10} {state}\n",
+            format_priority_label(idx),
+            Style::new().cyan().apply_to(route.transport.as_str()),
+            route.provider.as_str(),
+            truncate_chars(&route.model, 24),
+            route.thinking_level.as_str(),
+        ));
+    }
     out
 }
 
@@ -311,20 +438,20 @@ pub fn render_probe_table(reports: &[ConnectionProbeReport]) -> String {
     let header = Style::new().white().bright().bold();
     let mut out = String::new();
     out.push_str(&format!(
-        "  {:<18} {:<15} {:<9} {:<26} {:<11} {:>7}  {}\n",
+        "  {:<18} {:<15} {:<13} {:<26} {:<11} {:>7}  {}\n",
         header.apply_to("TARGET"),
         header.apply_to("STATUS"),
-        header.apply_to("VIA"),
+        header.apply_to("TRANSPORT"),
         header.apply_to("MODEL / THINKING"),
         header.apply_to("SOURCE"),
         header.apply_to("TIME"),
         header.apply_to("DETAIL")
     ));
-    out.push_str(&format!("  {}\n", dim.apply_to("─".repeat(110))));
+    out.push_str(&format!("  {}\n", dim.apply_to("─".repeat(114))));
     for report in reports {
         let via = match report.transport {
-            ProbeTransport::HttpApi => "http",
-            ProbeTransport::CliExec => "cli-exec",
+            ProbeTransport::HttpApi => "api-key",
+            ProbeTransport::CliExec => "harness-exec",
         };
         let model_col = match (&report.model, &report.thinking_level) {
             (Some(m), Some(t)) => format!("{m} ({t})"),
@@ -342,7 +469,7 @@ pub fn render_probe_table(reports: &[ConnectionProbeReport]) -> String {
             other => other,
         };
         out.push_str(&format!(
-            "  {:<18} {} {:<9} {:<26} {:<11} {:>7}  {}\n",
+            "  {:<18} {} {:<13} {:<26} {:<11} {:>7}  {}\n",
             report.target,
             format_status_tag(report.status),
             dim.apply_to(via),
@@ -433,15 +560,16 @@ pub fn render_agents_table(config: &AppConfig, active_agent: &str) -> String {
 
     let mut out = String::new();
     out.push_str(&format!(
-        "    {:<13} {:<12} {:<20} {:<10} {:<11} {}\n",
+        "    {:<12} {:<13} {:<11} {:<20} {:<9} {:<9} {}\n",
         header.apply_to("AGENT"),
-        header.apply_to("PROVIDER"),
+        header.apply_to("TRANSPORT"),
+        header.apply_to("PRIMARY"),
         header.apply_to("MODEL"),
         header.apply_to("THINKING"),
-        header.apply_to("APPROVAL"),
-        header.apply_to("ROLE")
+        header.apply_to("ROUTES"),
+        header.apply_to("APPROVAL")
     ));
-    out.push_str(&format!("  {}\n", dim.apply_to("─".repeat(104))));
+    out.push_str(&format!("  {}\n", dim.apply_to("─".repeat(94))));
     for name in names {
         let resolved = resolve_agent_settings(config, Some(&name), None, None, None, None);
         let marker = if name == active_agent {
@@ -449,19 +577,26 @@ pub fn render_agents_table(config: &AppConfig, active_agent: &str) -> String {
         } else {
             " ".into()
         };
+        let transport_str = resolved.transport.map_or("auto", |t| t.as_str());
         let provider_str = resolved.provider.map_or("auto", ProviderId::as_str);
         let model_str = resolved
             .model
             .or_else(|| resolved.provider.map(|p| p.default_model().to_string()))
             .unwrap_or_else(|| "default".into());
+        let route_count = if resolved.routes.is_empty() {
+            "-".into()
+        } else {
+            format!("{}", resolved.routes.len())
+        };
         out.push_str(&format!(
-            "  {marker} {:<13} {:<12} {:<20} {:<10} {:<11} {}\n",
+            "  {marker} {:<12} {:<13} {:<11} {:<20} {:<9} {:<9} {}\n",
             name,
+            dim.apply_to(transport_str),
             provider_str,
             truncate_chars(&model_str, 20),
             resolved.thinking_level.as_str(),
+            route_count,
             resolved.approval_mode.as_str(),
-            dim.apply_to(describe_agent_role(&name)),
         ));
     }
     out
@@ -644,7 +779,7 @@ pub fn prompt_cli_exec_approval(command_preview: &str) -> ApprovalReply {
     let border = Style::new().yellow();
     eprintln!(
         "\n  {}\n  {} {}\n  {}",
-        border.apply_to("╭─ cli-exec invocation (ask mode) ────────────────────────"),
+        border.apply_to("╭─ harness-exec invocation (ask mode) ────────────────────"),
         border.apply_to("│"),
         command_preview,
         border.apply_to("╰─────────────────────────────────────────────────────────"),
@@ -684,6 +819,7 @@ pub fn render_help_text() -> String {
          \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\
+         \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\n\
          {}\n\
          \x20 {:<28} {}\n\
@@ -691,33 +827,36 @@ pub fn render_help_text() -> String {
          \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\
          \x20 {:<28} {}\n\
-         \x20 {:<28} {}\n",
+         \x20 {:<28} {}\n\n\
+         \x20 {}\n",
         section.apply_to("  Setup, Credentials & Connections"),
         "/setup",
         dim.apply_to("Launch the guided interactive setup wizard"),
         "/connect [target|all|--quick]",
-        dim.apply_to("Inspect or run live API and CLI-exec probes (codex exec, claude -p)"),
+        dim.apply_to("Inspect or run live api-key and harness-exec probes"),
         "/keys [list|set|remove]",
-        dim.apply_to("Manage API keys and tokens in the 0600 vault (never prints values)"),
+        dim.apply_to("Manage API keys and tokens in the 0600 vault"),
         "/exactory [status|login|...]",
-        dim.apply_to("Register or sign in (email + password or email code) and save API key"),
+        dim.apply_to("Register or sign in (email + password or email code)"),
         "/zenodo [status|setup|verify]",
-        dim.apply_to("Configure Zenodo tokens and deposit metadata, or test API tokens"),
+        dim.apply_to("Configure Zenodo tokens and metadata, or verify access"),
         "/config [show|path]",
         dim.apply_to("Show non-secret config JSON and file locations"),
-        section.apply_to("  Models, Agents & Execution Control"),
-        "/provider [name]",
+        section.apply_to("  Models, Priority Routes & Approval"),
+        "/routes [agent|list]",
         dim.apply_to(
-            "Switch provider (openai, anthropic, gemini, openrouter, custom, codex-cli, claude-cli)"
+            "View or edit prioritized Primary/Secondary routes (transport, model, thinking)"
         ),
+        "/provider [name]",
+        dim.apply_to("Pick transport (api-key vs harness-exec) and provider"),
         "/model [model-id]",
-        dim.apply_to("Switch active model (opens picker when omitted)"),
+        dim.apply_to("Switch model or jump to transport/provider picker"),
         "/thinking [level]",
         dim.apply_to("Set thinking level: off, minimal, low, medium, high, xhigh, max"),
         "/agent [name|list|set]",
-        dim.apply_to("Switch agent profile or save per-agent default model and thinking level"),
+        dim.apply_to("Switch agent profile or edit its priority routes and approval mode"),
         "/mode [read-only|ask|auto]",
-        dim.apply_to("Switch file-edit and bash execution approval mode"),
+        dim.apply_to("Switch file-edit and bash approval mode"),
         "/auto",
         dim.apply_to("Toggle between auto mode (safety gates active) and ask mode"),
         section.apply_to("  Research & Session"),
@@ -733,6 +872,7 @@ pub fn render_help_text() -> String {
         dim.apply_to("Clear conversation history"),
         "/exit",
         dim.apply_to("Quit interactive session"),
+        dim.apply_to("Tip: press Esc or q inside interactive pickers to go back."),
     )
 }
 

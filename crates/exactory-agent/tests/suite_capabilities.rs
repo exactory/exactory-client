@@ -18,7 +18,8 @@ use exactory_core::credentials::save_api_key;
 use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    AppConfig, ApprovalMode, ProviderSettings, ThinkingLevel, resolve_agent_settings,
+    AppConfig, ApprovalMode, ExecutionTransport, ModelRoute, ProviderSettings, ThinkingLevel,
+    resolve_agent_settings, upsert_agent_route,
 };
 use exactory_core::vault::{SecretSource, set_vault_secret};
 use serde_json::json;
@@ -379,5 +380,84 @@ async fn probes_http_services_and_fake_cli_exec_subprocess()
         assert_eq!(fail_report.status, ProbeStatus::Failed);
         assert!(fail_report.detail.contains("quota exceeded"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fails_over_from_primary_route_to_secondary_route() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("usage limit reached"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(json!({ "reasoning_effort": "medium" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "answered by secondary" }
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempdir()?;
+    let vault_path = dir.path().join("secrets.json");
+    set_vault_secret(&vault_path, "OPENAI_API_KEY", &SecretString::new("sk_p"))?;
+    set_vault_secret(
+        &vault_path,
+        "OPENROUTER_API_KEY",
+        &SecretString::new("or_s"),
+    )?;
+
+    let mut cfg = AppConfig::default();
+    cfg.providers.insert(
+        "openai".into(),
+        ProviderSettings {
+            base_url: Some(server.uri()),
+            ..Default::default()
+        },
+    );
+    cfg.providers.insert(
+        "openrouter".into(),
+        ProviderSettings {
+            base_url: Some(server.uri()),
+            ..Default::default()
+        },
+    );
+    upsert_agent_route(
+        &mut cfg,
+        "math",
+        Some(0),
+        ModelRoute::new(
+            ExecutionTransport::ApiKey,
+            ProviderKind::OpenAi,
+            "gpt-6-astra".into(),
+            ThinkingLevel::Xhigh,
+        )?,
+    )?;
+    upsert_agent_route(
+        &mut cfg,
+        "math",
+        None,
+        ModelRoute::new(
+            ExecutionTransport::ApiKey,
+            ProviderKind::OpenRouter,
+            "openai/gpt-6.1-sol".into(),
+            ThinkingLevel::Medium,
+        )?,
+    )?;
+
+    let resolved = resolve_agent_settings(&cfg, Some("math"), None, None, None, None);
+    let (provider, kind, _) = build_provider_from_settings(&resolved, &vault_path)?;
+    assert_eq!(kind, ProviderKind::OpenAi);
+    let turn = provider
+        .generate_turn("sys", &[ChatMessage::User("solve".into())], &[])
+        .await?;
+    assert_eq!(turn.text, "answered by secondary");
     Ok(())
 }

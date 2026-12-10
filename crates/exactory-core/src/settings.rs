@@ -167,6 +167,145 @@ impl ProviderId {
     pub const fn is_cli_exec(self) -> bool {
         matches!(self, Self::ClaudeCli | Self::CodexCli)
     }
+
+    #[must_use]
+    pub const fn transport(self) -> ExecutionTransport {
+        if self.is_cli_exec() {
+            ExecutionTransport::HarnessExec
+        } else {
+            ExecutionTransport::ApiKey
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionTransport {
+    ApiKey,
+    HarnessExec,
+}
+
+impl ExecutionTransport {
+    pub const ALL: &'static [Self] = &[Self::ApiKey, Self::HarnessExec];
+
+    pub const API_KEY_PROVIDERS: &'static [ProviderId] = &[
+        ProviderId::OpenAi,
+        ProviderId::Anthropic,
+        ProviderId::Gemini,
+        ProviderId::OpenRouter,
+        ProviderId::Custom,
+    ];
+
+    pub const HARNESS_EXEC_PROVIDERS: &'static [ProviderId] =
+        &[ProviderId::CodexCli, ProviderId::ClaudeCli];
+
+    pub fn parse_label(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "api-key" | "api_key" | "apikey" | "api" | "http" => Ok(Self::ApiKey),
+            "harness-exec" | "harness_exec" | "harness" | "cli-exec" | "cli_exec" | "cli"
+            | "exec" => Ok(Self::HarnessExec),
+            other => Err(CoreError::Usage(format!(
+                "unknown transport '{other}'; choose api-key or harness-exec"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api-key",
+            Self::HarnessExec => "harness-exec",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::ApiKey => "API key (direct HTTP API)",
+            Self::HarnessExec => "Harness CLI exec (codex exec / claude -p)",
+        }
+    }
+
+    #[must_use]
+    pub const fn providers(self) -> &'static [ProviderId] {
+        match self {
+            Self::ApiKey => Self::API_KEY_PROVIDERS,
+            Self::HarnessExec => Self::HARNESS_EXEC_PROVIDERS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    pub transport: ExecutionTransport,
+    pub provider: ProviderId,
+    pub model: String,
+    #[serde(default)]
+    pub thinking_level: ThinkingLevel,
+}
+
+impl ModelRoute {
+    pub fn new(
+        transport: ExecutionTransport,
+        provider: ProviderId,
+        model: String,
+        thinking_level: ThinkingLevel,
+    ) -> CoreResult<Self> {
+        let route = Self {
+            transport,
+            provider,
+            model: model.trim().to_string(),
+            thinking_level,
+        };
+        route.validate()?;
+        Ok(route)
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.model.trim().is_empty() {
+            return Err(CoreError::Usage("route model must not be empty".into()));
+        }
+        let expected = self.provider.transport();
+        if self.transport != expected {
+            return Err(CoreError::Usage(format!(
+                "provider '{}' uses transport '{}', not '{}'",
+                self.provider.as_str(),
+                expected.as_str(),
+                self.transport.as_str()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[must_use]
+pub fn format_priority_label(index: usize) -> String {
+    match index {
+        0 => "Primary".into(),
+        1 => "Secondary".into(),
+        2 => "Tertiary".into(),
+        other => format!("#{}", other + 1),
+    }
+}
+
+pub fn parse_priority_index(raw: &str) -> CoreResult<usize> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let stripped = normalized.strip_prefix('#').unwrap_or(&normalized);
+    match stripped {
+        "primary" => Ok(0),
+        "secondary" => Ok(1),
+        "tertiary" => Ok(2),
+        digits => {
+            let one_based = digits.parse::<usize>().map_err(|_| {
+                CoreError::Usage(format!(
+                    "invalid priority '{raw}'; use primary, secondary, tertiary, or a positive integer (1, 2, 3, ...)"
+                ))
+            })?;
+            one_based
+                .checked_sub(1)
+                .ok_or_else(|| CoreError::Usage("priority must be at least 1 (Primary)".into()))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +490,8 @@ pub struct AgentProfile {
     pub thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<ApprovalMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<ModelRoute>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,13 +575,18 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedAgentSettings {
     pub agent_name: String,
+    pub transport: Option<ExecutionTransport>,
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub thinking_level: ThinkingLevel,
     pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<ModelRoute>,
     pub base_url: Option<String>,
     pub binary: Option<String>,
     pub api_version: Option<String>,
+    #[serde(skip_serializing)]
+    pub provider_settings: BTreeMap<String, ProviderSettings>,
 }
 
 pub fn validate_agent_name(raw: &str) -> CoreResult<String> {
@@ -498,8 +644,11 @@ pub fn validate_app_config(config: &AppConfig) -> CoreResult<()> {
             entry.base_url.as_deref(),
         )?;
     }
-    for agent_name in config.agents.keys() {
+    for (agent_name, profile) in &config.agents {
         validate_agent_name(agent_name)?;
+        for route in &profile.routes {
+            route.validate()?;
+        }
     }
     Ok(())
 }
@@ -531,6 +680,190 @@ pub fn save_app_config(path: &Path, config: &AppConfig) -> CoreResult<()> {
     write_atomic_bytes(path, rendered.as_bytes(), true)
 }
 
+fn sync_legacy_agent_fields(config: &mut AppConfig, agent_name: &str) {
+    let first = config
+        .agents
+        .get(agent_name)
+        .and_then(|profile| profile.routes.first().cloned());
+    if let Some(profile) = config.agents.get_mut(agent_name) {
+        if let Some(ref primary) = first {
+            profile.provider = Some(primary.provider);
+            profile.model = Some(primary.model.clone());
+            profile.thinking_level = Some(primary.thinking_level);
+        } else {
+            profile.provider = None;
+            profile.model = None;
+            profile.thinking_level = None;
+        }
+    }
+    if agent_name == DEFAULT_AGENT_NAME {
+        config.default_provider = first.map(|route| route.provider);
+    }
+}
+
+fn ensure_legacy_route_seeded(config: &mut AppConfig, agent_name: &str) {
+    let existing_legacy = config.agents.get(agent_name).and_then(|profile| {
+        if !profile.routes.is_empty() {
+            return None;
+        }
+        let provider = profile.provider?;
+        let provider_cfg = config.providers.get(provider.as_str());
+        let model = profile
+            .model
+            .clone()
+            .or_else(|| provider_cfg.and_then(|p| p.default_model.clone()))
+            .unwrap_or_else(|| provider.default_model().to_string());
+        let thinking = profile
+            .thinking_level
+            .or_else(|| provider_cfg.and_then(|p| p.thinking_level))
+            .unwrap_or_default();
+        Some(ModelRoute {
+            transport: provider.transport(),
+            provider,
+            model,
+            thinking_level: thinking,
+        })
+    });
+    if let Some(route) = existing_legacy
+        && let Some(profile) = config.agents.get_mut(agent_name)
+    {
+        profile.routes.push(route);
+    }
+}
+
+pub fn upsert_agent_route(
+    config: &mut AppConfig,
+    raw_agent: &str,
+    index: Option<usize>,
+    route: ModelRoute,
+) -> CoreResult<usize> {
+    let agent_name = validate_agent_name(raw_agent)?;
+    route.validate()?;
+    ensure_legacy_route_seeded(config, &agent_name);
+    let profile = config.agents.entry(agent_name.clone()).or_default();
+    let placed_at = match index {
+        None => {
+            profile.routes.push(route);
+            profile.routes.len() - 1
+        }
+        Some(idx) if idx < profile.routes.len() => {
+            profile.routes[idx] = route;
+            idx
+        }
+        Some(idx) if idx == profile.routes.len() => {
+            profile.routes.push(route);
+            idx
+        }
+        Some(idx) => {
+            return Err(CoreError::Usage(format!(
+                "priority {} skips empty slot(s); agent '{}' currently has {} route(s) (next valid slot is {})",
+                idx + 1,
+                agent_name,
+                profile.routes.len(),
+                profile.routes.len() + 1
+            )));
+        }
+    };
+    sync_legacy_agent_fields(config, &agent_name);
+    Ok(placed_at)
+}
+
+pub fn move_agent_route(
+    config: &mut AppConfig,
+    raw_agent: &str,
+    from: usize,
+    to: usize,
+) -> CoreResult<()> {
+    let agent_name = validate_agent_name(raw_agent)?;
+    ensure_legacy_route_seeded(config, &agent_name);
+    let len = config
+        .agents
+        .get(&agent_name)
+        .map_or(0, |profile| profile.routes.len());
+    if len == 0 || from >= len || to >= len {
+        return Err(CoreError::Usage(format!(
+            "priority out of range for agent '{}' ({len} configured route(s))",
+            agent_name
+        )));
+    }
+    if let Some(profile) = config.agents.get_mut(&agent_name) {
+        let item = profile.routes.remove(from);
+        profile.routes.insert(to, item);
+    }
+    sync_legacy_agent_fields(config, &agent_name);
+    Ok(())
+}
+
+pub fn remove_agent_route(
+    config: &mut AppConfig,
+    raw_agent: &str,
+    index: usize,
+) -> CoreResult<ModelRoute> {
+    let agent_name = validate_agent_name(raw_agent)?;
+    ensure_legacy_route_seeded(config, &agent_name);
+    let len = config
+        .agents
+        .get(&agent_name)
+        .map_or(0, |profile| profile.routes.len());
+    if index >= len {
+        return Err(CoreError::Usage(format!(
+            "no route at priority {} for agent '{}' ({len} configured route(s))",
+            index + 1,
+            agent_name
+        )));
+    }
+    let removed = config
+        .agents
+        .get_mut(&agent_name)
+        .map(|profile| profile.routes.remove(index))
+        .ok_or_else(|| CoreError::Usage(format!("agent '{agent_name}' not found")))?;
+    sync_legacy_agent_fields(config, &agent_name);
+    Ok(removed)
+}
+
+#[must_use]
+pub fn effective_agent_routes(config: &AppConfig, agent_name: &str) -> Vec<ModelRoute> {
+    let profile = config.agents.get(agent_name);
+    if let Some(prof) = profile
+        && !prof.routes.is_empty()
+    {
+        return prof.routes.clone();
+    }
+    let fallback_provider = profile
+        .and_then(|p| p.provider)
+        .or_else(|| {
+            config
+                .agents
+                .get(DEFAULT_AGENT_NAME)
+                .and_then(|p| p.routes.first().map(|r| r.provider).or(p.provider))
+        })
+        .or(config.default_provider);
+    if profile.is_none_or(|p| p.provider.is_none())
+        && let Some(default_prof) = config.agents.get(DEFAULT_AGENT_NAME)
+        && !default_prof.routes.is_empty()
+    {
+        return default_prof.routes.clone();
+    }
+    let Some(provider) = fallback_provider else {
+        return Vec::new();
+    };
+    let provider_cfg = config.providers.get(provider.as_str());
+    let model = profile
+        .and_then(|p| p.model.clone())
+        .or_else(|| provider_cfg.and_then(|p| p.default_model.clone()))
+        .unwrap_or_else(|| provider.default_model().to_string());
+    let thinking_level = profile
+        .and_then(|p| p.thinking_level)
+        .or_else(|| provider_cfg.and_then(|p| p.thinking_level))
+        .unwrap_or_default();
+    vec![ModelRoute {
+        transport: provider.transport(),
+        provider,
+        model,
+        thinking_level,
+    }]
+}
+
 #[must_use]
 pub fn resolve_agent_settings(
     config: &AppConfig,
@@ -545,34 +878,68 @@ pub fn resolve_agent_settings(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| config.default_agent.clone());
     let profile = config.agents.get(&agent_name);
-    let provider = provider_override
-        .or_else(|| profile.and_then(|p| p.provider))
-        .or(config.default_provider);
+    let mut routes = effective_agent_routes(config, &agent_name);
+    let has_model_override = model_override.is_some_and(|s| !s.trim().is_empty());
+
+    let primary_from_routes = routes.first().cloned();
+    let provider = provider_override.or_else(|| primary_from_routes.as_ref().map(|r| r.provider));
     let provider_cfg = provider.and_then(|p| config.providers.get(p.as_str()));
 
     let model = model_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.model.clone()))
-        .or_else(|| provider_cfg.and_then(|p| p.default_model.clone()));
+        .or_else(|| {
+            if provider_override.is_some()
+                && primary_from_routes
+                    .as_ref()
+                    .is_some_and(|r| Some(r.provider) != provider_override)
+            {
+                provider_cfg.and_then(|p| p.default_model.clone())
+            } else {
+                primary_from_routes.as_ref().map(|r| r.model.clone())
+            }
+        });
     let thinking_level = thinking_override
-        .or_else(|| profile.and_then(|p| p.thinking_level))
+        .or_else(|| primary_from_routes.as_ref().map(|r| r.thinking_level))
         .or_else(|| provider_cfg.and_then(|p| p.thinking_level))
         .unwrap_or_default();
     let approval_mode = approval_override
         .or_else(|| profile.and_then(|p| p.approval_mode))
         .unwrap_or(config.approval_mode);
 
+    if let Some(active_provider) = provider
+        && (provider_override.is_some() || has_model_override || thinking_override.is_some())
+    {
+        let override_route = ModelRoute {
+            transport: active_provider.transport(),
+            provider: active_provider,
+            model: model
+                .clone()
+                .unwrap_or_else(|| active_provider.default_model().to_string()),
+            thinking_level,
+        };
+        if let Some(first) = routes.first_mut()
+            && first.provider == active_provider
+        {
+            *first = override_route;
+        } else {
+            routes.insert(0, override_route);
+        }
+    }
+
     ResolvedAgentSettings {
         agent_name,
+        transport: provider.map(ProviderId::transport),
         provider,
         model,
         thinking_level,
         approval_mode,
+        routes,
         base_url: provider_cfg.and_then(|p| p.base_url.clone()),
         binary: provider_cfg.and_then(|p| p.binary.clone()),
         api_version: provider_cfg.and_then(|p| p.api_version.clone()),
+        provider_settings: config.providers.clone(),
     }
 }
 

@@ -292,5 +292,108 @@ async fn manages_keys_agents_zenodo_password_auth_and_live_probes()
         .success()
         .stdout(predicate::str::contains("\"removed\": true"));
 
+    // 9. Prioritized agent routes: set, add, reject mismatched transport, move, list, remove.
+    make_isolated_cli(xdg.path())?
+        .current_dir(ws.path())
+        .args([
+            "config",
+            "agent",
+            "route",
+            "set",
+            "math",
+            "--priority",
+            "primary",
+            "--transport",
+            "api-key",
+            "--provider",
+            "codex-cli",
+            "--model",
+            "gpt-6-astra",
+        ])
+        .assert()
+        .code(2);
+
+    make_isolated_cli(xdg.path())?
+        .current_dir(ws.path())
+        .args([
+            "config",
+            "agent",
+            "route",
+            "set",
+            "math",
+            "--priority",
+            "primary",
+            "--transport",
+            "harness-exec",
+            "--provider",
+            "codex-cli",
+            "--model",
+            "gpt-6-astra",
+            "--thinking",
+            "xhigh",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"Primary\""));
+
+    make_isolated_cli(xdg.path())?
+        .current_dir(ws.path())
+        .args([
+            "config",
+            "agent",
+            "route",
+            "add",
+            "math",
+            "--transport",
+            "api-key",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-6.1-sol",
+            "--thinking",
+            "high",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"Secondary\""));
+
+    make_isolated_cli(xdg.path())?
+        .current_dir(ws.path())
+        .args([
+            "config",
+            "agent",
+            "route",
+            "move",
+            "math",
+            "--from",
+            "secondary",
+            "--to",
+            "primary",
+        ])
+        .assert()
+        .success();
+
+    make_isolated_cli(xdg.path())?
+        .current_dir(ws.path())
+        .args(["config", "agent", "route", "list", "math", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"gpt-6.1-sol\""))
+        .stdout(predicate::str::contains("\"harness-exec\""));
+
+    make_isolated_cli(xdg.path())?
+        .current_dir(ws.path())
+        .args([
+            "config",
+            "agent",
+            "route",
+            "remove",
+            "math",
+            "--priority",
+            "secondary",
+        ])
+        .assert()
+        .success();
+
     Ok(())
 }
