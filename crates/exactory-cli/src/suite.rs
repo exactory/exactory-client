@@ -1,10 +1,10 @@
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
 use exactory_agent::probe::{ProbeStatus, ProbeTarget, inspect_quick_status, run_live_probe};
 use exactory_agent::ui::{
-    format_logo, render_agent_routes_table, render_agents_table, render_probe_table,
-    render_secrets_table, render_zenodo_summary,
+    format_logo, prompt_update_confirmation, render_agent_routes_table, render_agents_table,
+    render_probe_table, render_secrets_table, render_zenodo_summary,
 };
 use exactory_agent::wizard::{
     CliStoragePaths, prompt_masked_secret, remove_named_secret, run_agent_config_interactive,
@@ -17,20 +17,29 @@ use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    ApprovalMode, ExecutionTransport, ModelRoute, ProviderId, ThinkingLevel, ZenodoCreator,
-    effective_agent_routes, format_priority_label, load_app_config, move_agent_route,
-    parse_priority_index, remove_agent_route, resolve_agent_settings, save_app_config,
-    upsert_agent_route, validate_agent_name,
+    ApprovalMode, ExecutionTransport, ModelRoute, ProviderId, ThinkingLevel, UpdateMode,
+    ZenodoCreator, effective_agent_routes, format_priority_label, load_app_config,
+    move_agent_route, parse_priority_index, remove_agent_route, resolve_agent_settings,
+    save_app_config, upsert_agent_route, validate_agent_name,
+};
+use exactory_core::update::{
+    FOREGROUND_LOCK_POLL_MS, FOREGROUND_LOCK_WAIT_MS, ForegroundUpdateRequest,
+    PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, UPDATE_MODE_ENV_NAME,
+    UpdateEndpoints, UpdateRuntimeOptions, execute_foreground_update, format_shadow_notice,
+    is_auto_update_eligible, parse_strict_update_mode, resolve_current_unix,
+    resolve_effective_update_mode, run_background_update,
 };
 use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
-use exactory_core::{PRIVACY_URL, TERMS_URL};
+use exactory_core::{CLI_VERSION_STR, PRIVACY_URL, TERMS_URL};
 use serde_json::{Value, json};
+use tracing::debug;
 use zeroize::Zeroize;
 
 use crate::cli::{
     AgentConfigCommand, AgentRouteCommand, ConfigCommand, KeysCommand, ProviderConfigCommand,
     ZenodoCommand, ZenodoEnvArg, ZenodoSetArgs, ZenodoTokenCommand,
 };
+use crate::dispatch::RuntimeContext;
 
 const MAX_STDIN_SECRET_BYTES: u64 = 16 * 1024;
 
@@ -239,6 +248,7 @@ pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreRe
             provider,
             agent,
             approval,
+            update_mode,
             api_url,
         } => {
             let mut config = load_app_config(&paths.config_path)?;
@@ -250,6 +260,9 @@ pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreRe
             }
             if let Some(raw_approval) = approval {
                 config.approval_mode = ApprovalMode::parse_label(&raw_approval)?;
+            }
+            if let Some(raw_update_mode) = update_mode {
+                config.update_mode = UpdateMode::parse_label(&raw_update_mode)?;
             }
             if let Some(raw_url) = api_url {
                 let parsed = ApiBaseUrl::parse(raw_url.trim())?;
@@ -786,6 +799,110 @@ fn dispatch_agent_route(paths: &CliStoragePaths, action: AgentRouteCommand) -> C
         }
     }
     Ok(())
+}
+
+pub struct UpdateCommandArgs {
+    pub check_only: bool,
+    pub version: Option<String>,
+    pub plugin_bin: bool,
+    pub assume_yes: bool,
+    pub as_json: bool,
+    pub background: bool,
+}
+
+pub async fn dispatch_update(ctx: &RuntimeContext, args: UpdateCommandArgs) -> CoreResult<i32> {
+    let config_mode = load_app_config(&ctx.config_path)
+        .map(|c| c.update_mode)
+        .unwrap_or_default();
+    let env_update_mode = std::env::var(UPDATE_MODE_ENV_NAME).ok();
+    let path_env = std::env::var_os("PATH");
+    let endpoints = UpdateEndpoints::production();
+
+    if args.background {
+        let (Some(state_dir), Some(current_exe)) =
+            (ctx.state_dir.as_deref(), ctx.current_exe.as_deref())
+        else {
+            return Ok(EXIT_CODE_OK);
+        };
+        let (effective_mode, _) =
+            resolve_effective_update_mode(config_mode, env_update_mode.as_deref());
+        let exactory_bin = std::env::var_os("EXACTORY_BIN");
+        let ci_env = std::env::var("CI").ok();
+        let eligible = is_auto_update_eligible(
+            cfg!(debug_assertions),
+            exactory_bin.as_deref(),
+            ci_env.as_deref(),
+            env_update_mode.as_deref(),
+            effective_mode,
+        );
+        let opts = UpdateRuntimeOptions {
+            state_dir,
+            current_version: CLI_VERSION_STR,
+            current_exe,
+            plugin_root: None,
+            path_env: path_env.as_deref(),
+            effective_mode,
+            endpoints: &endpoints,
+            now_unix: resolve_current_unix(),
+        };
+        if let Err(err) = run_background_update(&opts, eligible, false).await {
+            debug!(error = %err, "detached background update exited with error");
+        }
+        return Ok(EXIT_CODE_OK);
+    }
+
+    let effective_mode = parse_strict_update_mode(config_mode, env_update_mode.as_deref())?;
+    let state_dir = ctx
+        .state_dir
+        .as_deref()
+        .ok_or_else(|| CoreError::Validation("cannot resolve state directory for update".into()))?;
+    let current_exe = ctx.current_exe.as_deref().ok_or_else(|| {
+        CoreError::Validation("cannot resolve current executable path for update".into())
+    })?;
+    let opts = UpdateRuntimeOptions {
+        state_dir,
+        current_version: CLI_VERSION_STR,
+        current_exe,
+        plugin_root: ctx.plugin_root.as_deref(),
+        path_env: path_env.as_deref(),
+        effective_mode,
+        endpoints: &endpoints,
+        now_unix: resolve_current_unix(),
+    };
+    let is_interactive =
+        !args.as_json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let req = ForegroundUpdateRequest {
+        check_only: args.check_only,
+        plugin_bin: args.plugin_bin,
+        explicit_version: args.version.as_deref(),
+        assume_yes: args.assume_yes,
+        is_interactive,
+        checksum_timeout: Duration::from_secs(PLUGIN_CHECKSUM_TIMEOUT_SECS),
+        archive_timeout: Duration::from_secs(PLUGIN_ARCHIVE_TIMEOUT_SECS),
+        lock_wait: Duration::from_millis(FOREGROUND_LOCK_WAIT_MS),
+        lock_poll: Duration::from_millis(FOREGROUND_LOCK_POLL_MS),
+    };
+    let report = execute_foreground_update(&opts, &req, |current, target, is_plugin_bin| {
+        let prompt = if is_plugin_bin {
+            format!("Install exactory v{target} to plugin bin (running v{current})?")
+        } else {
+            format!("Update exactory from v{current} to v{target}?")
+        };
+        prompt_update_confirmation(&prompt, true)
+    })
+    .await?;
+
+    if args.as_json {
+        let val = serde_json::to_value(&report)
+            .map_err(|e| CoreError::Json(format!("failed encoding update report: {e}")))?;
+        print_json(&val)?;
+    } else {
+        println!("{}", report.message);
+        if let Some(shadow) = format_shadow_notice(&report.shadow_paths) {
+            eprintln!("{shadow}");
+        }
+    }
+    Ok(EXIT_CODE_OK)
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<String> {

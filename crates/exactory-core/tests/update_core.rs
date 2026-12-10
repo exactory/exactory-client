@@ -12,14 +12,15 @@ use exactory_core::error::{CoreError, CoreResult};
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::settings::UpdateMode;
 use exactory_core::update::{
-    BackgroundOutcome, GitHubReleaseEntry, ReleaseSource, ShadowPosition, UpdateEndpoints,
-    UpdateRuntimeOptions, acknowledge_running_version, acquire_update_lock_with_wait,
-    check_target_update, extract_verified_binary_from_targz, format_shadow_notice,
-    install_release_version, is_auto_update_eligible, load_update_state, parse_retry_after_secs,
-    parse_sha256sums_entry, parse_strict_update_mode, read_plugin_manifest_version,
-    resolve_current_target_triple, resolve_effective_update_mode, resolve_update_plan,
-    run_background_update, save_update_state, scan_shadow_binaries, select_next_release_version,
-    try_acquire_update_lock, validate_release_version,
+    BackgroundOutcome, ForegroundUpdateRequest, GitHubReleaseEntry, ReleaseSource, ShadowPosition,
+    UpdateEndpoints, UpdateRuntimeOptions, UpdateStatus, acknowledge_running_version,
+    acquire_update_lock_with_wait, check_target_update, execute_foreground_update,
+    extract_verified_binary_from_targz, format_shadow_notice, install_release_version,
+    is_auto_update_eligible, load_update_state, parse_retry_after_secs, parse_sha256sums_entry,
+    parse_strict_update_mode, read_plugin_manifest_version, resolve_current_target_triple,
+    resolve_effective_update_mode, resolve_update_plan, run_background_update, save_update_state,
+    scan_shadow_binaries, select_next_release_version, try_acquire_update_lock,
+    validate_release_version,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -726,5 +727,123 @@ async fn background_update_swaps_binary_in_auto_and_checks_only_in_ask()
     )
     .await?;
     assert_eq!(fs::read(&fresh_target)?, new_binary);
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreground_update_handles_up_to_date_ask_declined_skipped_and_installed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let target = resolve_current_target_triple()?;
+    let version = "0.95.0-alpha.5";
+    let archive_name = format!("exactory-{version}-{target}.tar.gz");
+    let new_binary = b"#!/bin/sh\necho 0.95.0-alpha.5\n";
+    let archive_bytes = build_targz(&[("exactory", tar::EntryType::Regular, new_binary, None)])?;
+    let sha = compute_sha256_hex(&archive_bytes);
+    let sums = format!("{sha}  {archive_name}\n");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/exactory/exactory-client/releases"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"tag_name": format!("exactory--v{version}"), "draft": false, "prerelease": true}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/exactory--v{version}/SHA256SUMS")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sums))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/exactory--v{version}/{archive_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive_bytes))
+        .mount(&server)
+        .await;
+
+    let endpoints = UpdateEndpoints::with_custom_bases(
+        &server.uri(),
+        &format!("{}/download", server.uri()),
+        vec!["127.0.0.1".into()],
+        false,
+    )?;
+    let dir = tempdir()?;
+    let state_dir = dir.path().join("state");
+    let exe_path = dir.path().join("exactory");
+    fs::write(&exe_path, b"old")?;
+    let exe_canon = fs::canonicalize(&exe_path)?;
+
+    let make_req = |assume_yes: bool, is_interactive: bool| ForegroundUpdateRequest {
+        check_only: false,
+        plugin_bin: false,
+        explicit_version: None,
+        assume_yes,
+        is_interactive,
+        checksum_timeout: Duration::from_secs(10),
+        archive_timeout: Duration::from_secs(10),
+        lock_wait: Duration::from_secs(1),
+        lock_poll: Duration::from_millis(50),
+    };
+
+    // Up to date serializes explicit null target_version.
+    let opts_current = UpdateRuntimeOptions {
+        state_dir: &state_dir,
+        current_version: version,
+        current_exe: &exe_canon,
+        plugin_root: None,
+        path_env: None,
+        effective_mode: UpdateMode::Auto,
+        endpoints: &endpoints,
+        now_unix: 1_000,
+    };
+    let up = execute_foreground_update(&opts_current, &make_req(false, false), |_, _, _| Ok(true))
+        .await?;
+    assert_eq!(up.status, UpdateStatus::UpToDate);
+    let up_json = serde_json::to_value(&up)?;
+    assert!(up_json.as_object().is_some_and(|m| m.get("target_version") == Some(&json!(null))));
+
+    // Ask mode non-interactive returns Available without replacing.
+    let opts_ask = UpdateRuntimeOptions {
+        current_version: "0.95.0-alpha.4",
+        effective_mode: UpdateMode::Ask,
+        ..opts_current
+    };
+    let avail =
+        execute_foreground_update(&opts_ask, &make_req(false, false), |_, _, _| Ok(true)).await?;
+    assert_eq!(avail.status, UpdateStatus::Available);
+    assert_eq!(avail.target_version.as_deref(), Some(version));
+    assert_eq!(fs::read(&exe_canon)?, b"old");
+
+    // Ask mode interactive declined returns Declined.
+    let declined =
+        execute_foreground_update(&opts_ask, &make_req(false, true), |_, _, _| Ok(false)).await?;
+    assert_eq!(declined.status, UpdateStatus::Declined);
+    assert_eq!(fs::read(&exe_canon)?, b"old");
+
+    // Ask mode with --yes installs atomically.
+    let installed =
+        execute_foreground_update(&opts_ask, &make_req(true, false), |_, _, _| Ok(false)).await?;
+    assert_eq!(installed.status, UpdateStatus::Installed);
+    assert_eq!(fs::read(&exe_canon)?, new_binary);
+
+    // Repeating track foreground update while still reporting 0.95.0-alpha.4 returns Skipped.
+    let skipped =
+        execute_foreground_update(&opts_ask, &make_req(true, false), |_, _, _| Ok(true)).await?;
+    assert_eq!(skipped.status, UpdateStatus::Skipped);
+    assert_eq!(skipped.target_version.as_deref(), Some(version));
+
+    // Off mode explicit update still installs when binary is not yet staged for a separate copy.
+    let exe_off = dir.path().join("exactory-off");
+    fs::write(&exe_off, b"old-off")?;
+    let exe_off_canon = fs::canonicalize(&exe_off)?;
+    let opts_off = UpdateRuntimeOptions {
+        current_exe: &exe_off_canon,
+        effective_mode: UpdateMode::Off,
+        ..opts_ask
+    };
+    let installed_off =
+        execute_foreground_update(&opts_off, &make_req(false, false), |_, _, _| Ok(false))
+            .await?;
+    assert_eq!(installed_off.status, UpdateStatus::Installed);
+    assert_eq!(fs::read(&exe_off_canon)?, new_binary);
     Ok(())
 }
