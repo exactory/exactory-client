@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,9 +17,10 @@ use exactory_core::market::{
 };
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    AgentProfile, AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, ProviderId, ThinkingLevel,
-    ZenodoCreator, describe_agent_role, load_app_config, resolve_agent_settings, save_app_config,
-    validate_agent_name,
+    AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, DEFAULT_AGENT_NAME, ExecutionTransport,
+    ModelRoute, ProviderId, ThinkingLevel, ZenodoCreator, describe_agent_role,
+    effective_agent_routes, format_priority_label, load_app_config, move_agent_route,
+    remove_agent_route, save_app_config, upsert_agent_route, validate_agent_name,
 };
 use exactory_core::vault::{
     EXACTORY_API_KEY_NAME, KNOWN_SECRETS, list_secret_statuses, normalize_secret_key,
@@ -31,7 +32,7 @@ use serde_json::json;
 use crate::probe::{
     DEFAULT_PROBE_TIMEOUT_SECS, ProbeStatus, ProbeTarget, inspect_quick_status, run_live_probe,
 };
-use crate::ui::render_probe_table;
+use crate::ui::{describe_provider_readiness, render_agent_routes_table, render_probe_table};
 
 #[derive(Debug, Clone)]
 pub struct CliStoragePaths {
@@ -40,6 +41,13 @@ pub struct CliStoragePaths {
     pub config_path: PathBuf,
     pub secrets_path: PathBuf,
     pub credentials_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPickOutcome {
+    SelectedModel(String),
+    SwitchRoute(ModelRoute),
+    Back,
 }
 
 fn require_interactive_tty(action: &str) -> CoreResult<()> {
@@ -51,8 +59,44 @@ fn require_interactive_tty(action: &str) -> CoreResult<()> {
     Ok(())
 }
 
+fn is_interrupted(err: &dialoguer::Error) -> bool {
+    matches!(err, dialoguer::Error::IO(io_err) if io_err.kind() == ErrorKind::Interrupted)
+}
+
 fn map_dialog_err(err: dialoguer::Error) -> CoreError {
     CoreError::Validation(format!("interactive prompt aborted: {err}"))
+}
+
+fn select_opt_index<T: std::fmt::Display>(
+    prompt: &str,
+    items: &[T],
+    default: usize,
+) -> CoreResult<Option<usize>> {
+    let theme = ColorfulTheme::default();
+    let bounded = default.min(items.len().saturating_sub(1));
+    match Select::with_theme(&theme)
+        .with_prompt(format!("{prompt} (Esc/q: back)"))
+        .items(items)
+        .default(bounded)
+        .interact_opt()
+    {
+        Ok(choice) => Ok(choice),
+        Err(err) if is_interrupted(&err) => Ok(None),
+        Err(err) => Err(map_dialog_err(err)),
+    }
+}
+
+fn confirm_opt(prompt: &str, default: bool) -> CoreResult<Option<bool>> {
+    let theme = ColorfulTheme::default();
+    match Confirm::with_theme(&theme)
+        .with_prompt(format!("{prompt} (Esc: back)"))
+        .default(default)
+        .interact_opt()
+    {
+        Ok(choice) => Ok(choice),
+        Err(err) if is_interrupted(&err) => Ok(None),
+        Err(err) => Err(map_dialog_err(err)),
+    }
 }
 
 pub fn prompt_masked_secret(prompt: &str, confirm: bool) -> CoreResult<SecretString> {
@@ -126,13 +170,11 @@ pub fn run_secret_set_interactive(
             })
             .collect();
         labels.push("Custom environment variable key...".into());
-        labels.push("Cancel".into());
-        let picked = Select::with_theme(&theme)
-            .with_prompt("Select credential to store securely (0600)")
-            .items(&labels)
-            .default(0)
-            .interact()
-            .map_err(map_dialog_err)?;
+        labels.push("Back".into());
+        let Some(picked) = select_opt_index("Select credential to store (0600)", &labels, 0)?
+        else {
+            return Ok(None);
+        };
         if picked == labels.len() - 1 {
             return Ok(None);
         }
@@ -290,15 +332,14 @@ pub async fn run_exactory_auth_menu(paths: &CliStoragePaths) -> CoreResult<()> {
         "Paste an existing EXACTORY_API_KEY",
         "Skip",
     ];
-    let picked = Select::with_theme(&theme)
-        .with_prompt(format!(
-            "Exactory account ({})",
-            paths.api_base_url.as_str()
-        ))
-        .items(choices)
-        .default(0)
-        .interact()
-        .map_err(map_dialog_err)?;
+    let Some(picked) = select_opt_index(
+        &format!("Exactory account ({})", paths.api_base_url.as_str()),
+        &choices,
+        0,
+    )?
+    else {
+        return Ok(());
+    };
 
     match picked {
         0 => {
@@ -338,12 +379,11 @@ pub async fn run_exactory_auth_menu(paths: &CliStoragePaths) -> CoreResult<()> {
                 Style::new().green().bold().apply_to("ok"),
                 email.trim()
             );
-            let now = Confirm::with_theme(&theme)
-                .with_prompt("Already confirmed your email and ready to issue the API key now?")
-                .default(false)
-                .interact()
-                .map_err(map_dialog_err)?;
-            if now {
+            if confirm_opt(
+                "Already confirmed your email and ready to issue the API key now?",
+                false,
+            )? == Some(true)
+            {
                 let label: String = Input::with_theme(&theme)
                     .with_prompt("API key label")
                     .default(build_default_key_label())
@@ -405,35 +445,72 @@ pub async fn run_exactory_auth_menu(paths: &CliStoragePaths) -> CoreResult<()> {
     Ok(())
 }
 
-pub fn pick_provider_interactive(current: Option<ProviderId>) -> CoreResult<Option<ProviderId>> {
+pub fn pick_transport_interactive(
+    current: Option<ExecutionTransport>,
+) -> CoreResult<Option<ExecutionTransport>> {
+    require_interactive_tty("transport selection")?;
+    let items: Vec<String> = ExecutionTransport::ALL
+        .iter()
+        .map(|t| format!("{:<13} {}", t.as_str(), t.display_label()))
+        .collect();
+    let default_idx = current
+        .and_then(|cur| ExecutionTransport::ALL.iter().position(|t| *t == cur))
+        .unwrap_or(0);
+    let Some(picked) = select_opt_index("Connection mode", &items, default_idx)? else {
+        return Ok(None);
+    };
+    Ok(ExecutionTransport::ALL.get(picked).copied())
+}
+
+pub fn pick_provider_for_transport(
+    paths: &CliStoragePaths,
+    transport: ExecutionTransport,
+    current: Option<ProviderId>,
+) -> CoreResult<Option<ProviderId>> {
     require_interactive_tty("provider selection")?;
-    let theme = ColorfulTheme::default();
-    let mut items: Vec<String> = ProviderId::ALL
+    let config = load_app_config(&paths.config_path).unwrap_or_default();
+    let pool = transport.providers();
+    let items: Vec<String> = pool
         .iter()
         .map(|kind| {
-            let tag = if kind.is_cli_exec() {
-                "cli-exec"
-            } else {
-                "http api"
-            };
+            let (ready, detail) = describe_provider_readiness(*kind, &config, &paths.secrets_path);
+            let dot = if ready { "●" } else { "○" };
             format!(
-                "{:<12} ({tag}, default: {})",
+                "{dot} {:<11} [{:<16}] default: {}",
                 kind.as_str(),
+                detail,
                 kind.default_model()
             )
         })
         .collect();
-    items.push("Cancel".into());
     let default_idx = current
-        .and_then(|cur| ProviderId::ALL.iter().position(|k| *k == cur))
+        .and_then(|cur| pool.iter().position(|k| *k == cur))
         .unwrap_or(0);
-    let picked = Select::with_theme(&theme)
-        .with_prompt("Select provider")
-        .items(&items)
-        .default(default_idx)
-        .interact()
-        .map_err(map_dialog_err)?;
-    Ok(ProviderId::ALL.get(picked).copied())
+    let Some(picked) = select_opt_index(
+        &format!("Select {} provider", transport.as_str()),
+        &items,
+        default_idx,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(pool.get(picked).copied())
+}
+
+pub fn pick_backend_interactive(
+    paths: &CliStoragePaths,
+    current: Option<ProviderId>,
+) -> CoreResult<Option<ProviderId>> {
+    let mut chosen_transport = current.map(ProviderId::transport);
+    loop {
+        let Some(transport) = pick_transport_interactive(chosen_transport)? else {
+            return Ok(None);
+        };
+        chosen_transport = Some(transport);
+        if let Some(provider) = pick_provider_for_transport(paths, transport, current)? {
+            return Ok(Some(provider));
+        }
+    }
 }
 
 pub fn pick_model_interactive(
@@ -442,31 +519,31 @@ pub fn pick_model_interactive(
 ) -> CoreResult<Option<String>> {
     require_interactive_tty("model selection")?;
     let theme = ColorfulTheme::default();
-    let suggestions = kind.suggested_models();
-    let mut items: Vec<String> = suggestions.iter().map(|s| (*s).to_string()).collect();
-    if let Some(cur) = current
-        && !cur.trim().is_empty()
-        && !items.iter().any(|s| s == cur)
-    {
-        items.insert(0, cur.to_string());
-    }
+    let mut items = build_model_items(kind, current);
     items.push("Enter custom model ID...".into());
-    items.push("Cancel".into());
+    items.push("Back".into());
     let default_idx = current
         .and_then(|cur| items.iter().position(|s| s == cur))
         .unwrap_or(0);
-    let picked = Select::with_theme(&theme)
-        .with_prompt(format!("Select model for {}", kind.as_str()))
-        .items(&items)
-        .default(default_idx)
-        .interact()
-        .map_err(map_dialog_err)?;
+    let Some(picked) = select_opt_index(
+        &format!(
+            "Select model ({} via {})",
+            kind.as_str(),
+            kind.transport().as_str()
+        ),
+        &items,
+        default_idx,
+    )?
+    else {
+        return Ok(None);
+    };
     if picked == items.len() - 1 {
         return Ok(None);
     }
     if picked == items.len() - 2 {
         let entered: String = Input::with_theme(&theme)
-            .with_prompt("Model ID")
+            .with_prompt("Model ID (blank to go back)")
+            .allow_empty(true)
             .default(current.unwrap_or(kind.default_model()).to_string())
             .interact_text()
             .map_err(map_dialog_err)?;
@@ -476,76 +553,218 @@ pub fn pick_model_interactive(
     Ok(Some(items[picked].clone()))
 }
 
+pub fn pick_model_or_route_interactive(
+    paths: &CliStoragePaths,
+    kind: ProviderId,
+    current_model: Option<&str>,
+    current_thinking: ThinkingLevel,
+) -> CoreResult<ModelPickOutcome> {
+    require_interactive_tty("model selection")?;
+    let theme = ColorfulTheme::default();
+    loop {
+        let mut items = build_model_items(kind, current_model);
+        let custom_idx = items.len();
+        items.push("Enter custom model ID...".into());
+        let switch_idx = items.len();
+        items.push("Switch transport / provider (api-key vs harness-exec)...".into());
+        let back_idx = items.len();
+        items.push("Back".into());
+        let default_idx = current_model
+            .and_then(|cur| items.iter().position(|s| s == cur))
+            .unwrap_or(0);
+        let Some(picked) = select_opt_index(
+            &format!(
+                "Select model ({} via {})",
+                kind.as_str(),
+                kind.transport().as_str()
+            ),
+            &items,
+            default_idx,
+        )?
+        else {
+            return Ok(ModelPickOutcome::Back);
+        };
+        if picked == back_idx {
+            return Ok(ModelPickOutcome::Back);
+        }
+        if picked == custom_idx {
+            let entered: String = Input::with_theme(&theme)
+                .with_prompt("Model ID (blank to go back)")
+                .allow_empty(true)
+                .default(current_model.unwrap_or(kind.default_model()).to_string())
+                .interact_text()
+                .map_err(map_dialog_err)?;
+            let trimmed = entered.trim();
+            if !trimmed.is_empty() {
+                return Ok(ModelPickOutcome::SelectedModel(trimmed.to_string()));
+            }
+            continue;
+        }
+        if picked == switch_idx {
+            let seed = ModelRoute {
+                transport: kind.transport(),
+                provider: kind,
+                model: current_model.unwrap_or(kind.default_model()).to_string(),
+                thinking_level: current_thinking,
+            };
+            if let Some(route) = pick_route_interactive(paths, "Session route", Some(&seed))? {
+                return Ok(ModelPickOutcome::SwitchRoute(route));
+            }
+            continue;
+        }
+        return Ok(ModelPickOutcome::SelectedModel(items[picked].clone()));
+    }
+}
+
+fn build_model_items(kind: ProviderId, current: Option<&str>) -> Vec<String> {
+    let mut items: Vec<String> = kind
+        .suggested_models()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(cur) = current
+        && !cur.trim().is_empty()
+        && !items.iter().any(|s| s == cur)
+    {
+        items.insert(0, cur.to_string());
+    }
+    items
+}
+
 pub fn pick_thinking_interactive(current: ThinkingLevel) -> CoreResult<Option<ThinkingLevel>> {
     require_interactive_tty("thinking level selection")?;
-    let theme = ColorfulTheme::default();
-    let mut items: Vec<&str> = ThinkingLevel::ALL.iter().map(|l| l.as_str()).collect();
-    items.push("cancel");
+    let items: Vec<&str> = ThinkingLevel::ALL.iter().map(|l| l.as_str()).collect();
     let default_idx = ThinkingLevel::ALL
         .iter()
         .position(|l| *l == current)
         .unwrap_or(3);
-    let picked = Select::with_theme(&theme)
-        .with_prompt("Select thinking level")
-        .items(&items)
-        .default(default_idx)
-        .interact()
-        .map_err(map_dialog_err)?;
+    let Some(picked) = select_opt_index("Select thinking level", &items, default_idx)? else {
+        return Ok(None);
+    };
     Ok(ThinkingLevel::ALL.get(picked).copied())
 }
 
 pub fn pick_approval_interactive(current: ApprovalMode) -> CoreResult<Option<ApprovalMode>> {
     require_interactive_tty("approval mode selection")?;
-    let theme = ColorfulTheme::default();
-    let mut items: Vec<String> = ApprovalMode::ALL
+    let items: Vec<String> = ApprovalMode::ALL
         .iter()
         .map(|mode| format!("{:<10}  {}", mode.as_str(), mode.describe()))
         .collect();
-    items.push("Cancel".into());
     let default_idx = ApprovalMode::ALL
         .iter()
         .position(|m| *m == current)
         .unwrap_or(1);
-    let picked = Select::with_theme(&theme)
-        .with_prompt("Select file-edit & bash approval mode")
-        .items(&items)
-        .default(default_idx)
-        .interact()
-        .map_err(map_dialog_err)?;
+    let Some(picked) =
+        select_opt_index("Select file-edit & bash approval mode", &items, default_idx)?
+    else {
+        return Ok(None);
+    };
     Ok(ApprovalMode::ALL.get(picked).copied())
+}
+
+pub fn pick_route_interactive(
+    paths: &CliStoragePaths,
+    slot_label: &str,
+    current: Option<&ModelRoute>,
+) -> CoreResult<Option<ModelRoute>> {
+    require_interactive_tty("route configuration")?;
+    let mut transport = current.map(|r| r.transport);
+    let mut provider = current.map(|r| r.provider);
+    let mut model = current.map(|r| r.model.clone());
+    let mut thinking = current.map_or(ThinkingLevel::Medium, |r| r.thinking_level);
+    let mut step: u8 = 0;
+
+    loop {
+        match step {
+            0 => {
+                println!(
+                    "  {}",
+                    Style::new()
+                        .cyan()
+                        .apply_to(format!("Configuring {slot_label}"))
+                );
+                let Some(chosen) = pick_transport_interactive(transport)? else {
+                    return Ok(None);
+                };
+                if transport != Some(chosen) {
+                    provider = None;
+                    model = None;
+                }
+                transport = Some(chosen);
+                step = 1;
+            }
+            1 => {
+                let active_transport = transport.unwrap_or(ExecutionTransport::ApiKey);
+                let Some(chosen) = pick_provider_for_transport(paths, active_transport, provider)?
+                else {
+                    step = 0;
+                    continue;
+                };
+                if provider != Some(chosen) {
+                    model = None;
+                }
+                provider = Some(chosen);
+                step = 2;
+            }
+            2 => {
+                let active_provider = provider.unwrap_or(ProviderId::OpenAi);
+                let Some(chosen) = pick_model_interactive(active_provider, model.as_deref())?
+                else {
+                    step = 1;
+                    continue;
+                };
+                model = Some(chosen);
+                step = 3;
+            }
+            _ => {
+                let Some(chosen) = pick_thinking_interactive(thinking)? else {
+                    step = 2;
+                    continue;
+                };
+                thinking = chosen;
+                let active_provider = provider.unwrap_or(ProviderId::OpenAi);
+                let active_transport = transport.unwrap_or_else(|| active_provider.transport());
+                let active_model = model.unwrap_or_else(|| active_provider.default_model().into());
+                return Ok(Some(ModelRoute::new(
+                    active_transport,
+                    active_provider,
+                    active_model,
+                    thinking,
+                )?));
+            }
+        }
+    }
 }
 
 pub fn run_agent_config_interactive(
     paths: &CliStoragePaths,
     initial_agent: Option<&str>,
 ) -> CoreResult<Option<String>> {
-    require_interactive_tty("agent profile configuration")?;
+    require_interactive_tty("agent route configuration")?;
     let theme = ColorfulTheme::default();
-    let mut config = load_app_config(&paths.config_path)?;
+    let config = load_app_config(&paths.config_path)?;
 
     let agent_name = if let Some(given) = initial_agent {
         validate_agent_name(given)?
     } else {
-        let mut names = BTreeSet::new();
-        for c in CANONICAL_AGENT_NAMES {
-            names.insert((*c).to_string());
-        }
-        for k in config.agents.keys() {
-            names.insert(k.clone());
-        }
-        let ordered: Vec<String> = names.into_iter().collect();
+        let ordered = format_agent_list_names(&config);
         let mut items: Vec<String> = ordered
             .iter()
-            .map(|n| format!("{:<12}  {}", n, describe_agent_role(n)))
+            .map(|n| {
+                let count = effective_agent_routes(&config, n).len();
+                let badge = if count == 0 {
+                    "auto".into()
+                } else {
+                    format!("{count} route(s)")
+                };
+                format!("{:<12} [{:<10}] {}", n, badge, describe_agent_role(n))
+            })
             .collect();
         items.push("Create custom agent profile...".into());
-        items.push("Done".into());
-        let picked = Select::with_theme(&theme)
-            .with_prompt("Select agent profile to configure")
-            .items(&items)
-            .default(0)
-            .interact()
-            .map_err(map_dialog_err)?;
+        items.push("Back".into());
+        let Some(picked) = select_opt_index("Select agent profile", &items, 0)? else {
+            return Ok(None);
+        };
         if picked == items.len() - 1 {
             return Ok(None);
         }
@@ -560,54 +779,175 @@ pub fn run_agent_config_interactive(
         }
     };
 
-    let current = resolve_agent_settings(&config, Some(&agent_name), None, None, None, None);
-    let Some(provider) = pick_provider_interactive(current.provider)? else {
-        return Ok(None);
-    };
-    let Some(model) = pick_model_interactive(provider, current.model.as_deref())? else {
-        return Ok(None);
-    };
-    let Some(thinking) = pick_thinking_interactive(current.thinking_level)? else {
-        return Ok(None);
-    };
-    let Some(approval) = pick_approval_interactive(current.approval_mode)? else {
-        return Ok(None);
-    };
+    let mut modified = false;
+    loop {
+        let mut cfg = load_app_config(&paths.config_path)?;
+        let routes = effective_agent_routes(&cfg, &agent_name);
+        let approval = cfg
+            .agents
+            .get(&agent_name)
+            .and_then(|p| p.approval_mode)
+            .unwrap_or(cfg.approval_mode);
+        let next_label = format_priority_label(routes.len());
 
-    config.agents.insert(
-        agent_name.clone(),
-        AgentProfile {
-            provider: Some(provider),
-            model: Some(model.clone()),
-            thinking_level: Some(thinking),
-            approval_mode: Some(approval),
-        },
-    );
-    if agent_name == "default" {
-        config.default_provider = Some(provider);
-        config.approval_mode = approval;
+        println!(
+            "\n  {} {}  {}",
+            Style::new().white().bright().bold().apply_to("Agent:"),
+            Style::new().cyan().bold().apply_to(&agent_name),
+            Style::new()
+                .dim()
+                .apply_to(format!("(approval: {})", approval.as_str()))
+        );
+        print!(
+            "{}",
+            render_agent_routes_table(&cfg, &agent_name, &paths.secrets_path)
+        );
+
+        let mut actions = vec![format!(
+            "Add {next_label} route (transport, model, thinking)"
+        )];
+        let has_routes = !routes.is_empty();
+        if has_routes {
+            actions.push("Edit an existing route".into());
+        }
+        let can_reorder = routes.len() > 1;
+        if can_reorder {
+            actions.push("Change route priority order".into());
+        }
+        if has_routes {
+            actions.push("Remove a route".into());
+        }
+        actions.push(format!("Change approval mode ({})", approval.as_str()));
+        actions.push("Done".into());
+
+        let Some(picked) = select_opt_index(&format!("Configure '{agent_name}'"), &actions, 0)?
+        else {
+            break;
+        };
+        let selected = actions[picked].as_str();
+        if selected == "Done" {
+            break;
+        }
+        let has_own_routes = cfg
+            .agents
+            .get(&agent_name)
+            .is_some_and(|p| !p.routes.is_empty() || p.provider.is_some());
+        if selected.starts_with("Add ") {
+            if !has_own_routes && !routes.is_empty() {
+                cfg.agents.entry(agent_name.clone()).or_default().routes = routes.clone();
+            }
+            let label = format_priority_label(routes.len());
+            if let Some(route) =
+                pick_route_interactive(paths, &format!("{agent_name} {label}"), None)?
+            {
+                let placed = upsert_agent_route(&mut cfg, &agent_name, None, route.clone())?;
+                save_app_config(&paths.config_path, &cfg)?;
+                modified = true;
+                println!(
+                    "  {} Set {} {} -> {} / {} ({}, {}).",
+                    Style::new().green().bold().apply_to("ok"),
+                    agent_name,
+                    format_priority_label(placed),
+                    route.provider.as_str(),
+                    route.model,
+                    route.thinking_level.as_str(),
+                    route.transport.as_str(),
+                );
+            }
+        } else if selected == "Edit an existing route" {
+            let labels = format_route_choice_labels(&routes);
+            if let Some(idx) = select_opt_index("Choose route to edit", &labels, 0)? {
+                let slot_label = format!("{agent_name} {}", format_priority_label(idx));
+                if let Some(route) = pick_route_interactive(paths, &slot_label, routes.get(idx))? {
+                    if !has_own_routes && !routes.is_empty() {
+                        cfg.agents.entry(agent_name.clone()).or_default().routes = routes.clone();
+                    }
+                    let placed =
+                        upsert_agent_route(&mut cfg, &agent_name, Some(idx), route.clone())?;
+                    save_app_config(&paths.config_path, &cfg)?;
+                    modified = true;
+                    println!(
+                        "  {} Updated {} {}.",
+                        Style::new().green().bold().apply_to("ok"),
+                        agent_name,
+                        format_priority_label(placed)
+                    );
+                }
+            }
+        } else if selected == "Change route priority order" {
+            let labels = format_route_choice_labels(&routes);
+            if let Some(from) = select_opt_index("Move which route?", &labels, 0)? {
+                let targets: Vec<String> = (0..routes.len()).map(format_priority_label).collect();
+                if let Some(to) = select_opt_index("Move to priority slot", &targets, from)?
+                    && from != to
+                {
+                    if !has_own_routes && !routes.is_empty() {
+                        cfg.agents.entry(agent_name.clone()).or_default().routes = routes.clone();
+                    }
+                    move_agent_route(&mut cfg, &agent_name, from, to)?;
+                    save_app_config(&paths.config_path, &cfg)?;
+                    modified = true;
+                    println!(
+                        "  {} Moved route to {}.",
+                        Style::new().green().bold().apply_to("ok"),
+                        format_priority_label(to)
+                    );
+                }
+            }
+        } else if selected == "Remove a route" {
+            let labels = format_route_choice_labels(&routes);
+            if let Some(idx) = select_opt_index("Remove which route?", &labels, 0)? {
+                if !has_own_routes && !routes.is_empty() {
+                    cfg.agents.entry(agent_name.clone()).or_default().routes = routes.clone();
+                }
+                let removed = remove_agent_route(&mut cfg, &agent_name, idx)?;
+                save_app_config(&paths.config_path, &cfg)?;
+                modified = true;
+                println!(
+                    "  {} Removed {} ({} / {}).",
+                    Style::new().green().bold().apply_to("ok"),
+                    format_priority_label(idx),
+                    removed.provider.as_str(),
+                    removed.model
+                );
+            }
+        } else if let Some(mode) = pick_approval_interactive(approval)? {
+            cfg.agents
+                .entry(agent_name.clone())
+                .or_default()
+                .approval_mode = Some(mode);
+            if agent_name == DEFAULT_AGENT_NAME {
+                cfg.approval_mode = mode;
+            }
+            save_app_config(&paths.config_path, &cfg)?;
+            modified = true;
+            println!(
+                "  {} Set approval mode for '{}' to {}.",
+                Style::new().green().bold().apply_to("ok"),
+                agent_name,
+                mode.as_str()
+            );
+        }
     }
-    let prov_entry = config
-        .providers
-        .entry(provider.as_str().into())
-        .or_default();
-    if prov_entry.default_model.is_none() {
-        prov_entry.default_model = Some(model.clone());
-    }
-    if prov_entry.thinking_level.is_none() {
-        prov_entry.thinking_level = Some(thinking);
-    }
-    save_app_config(&paths.config_path, &config)?;
-    println!(
-        "  {} Saved agent '{}' -> {} / {} (thinking: {}, approval: {}).",
-        Style::new().green().bold().apply_to("ok"),
-        agent_name,
-        provider.as_str(),
-        model,
-        thinking.as_str(),
-        approval.as_str()
-    );
-    Ok(Some(agent_name))
+
+    Ok(modified.then_some(agent_name))
+}
+
+fn format_route_choice_labels(routes: &[ModelRoute]) -> Vec<String> {
+    routes
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            format!(
+                "{:<10} [{}] {} / {} (thinking: {})",
+                format_priority_label(idx),
+                r.transport.as_str(),
+                r.provider.as_str(),
+                r.model,
+                r.thinking_level.as_str()
+            )
+        })
+        .collect()
 }
 
 pub fn run_zenodo_setup_interactive(paths: &CliStoragePaths) -> CoreResult<()> {
@@ -615,34 +955,28 @@ pub fn run_zenodo_setup_interactive(paths: &CliStoragePaths) -> CoreResult<()> {
     let theme = ColorfulTheme::default();
     let mut config = load_app_config(&paths.config_path)?;
 
-    if Confirm::with_theme(&theme)
-        .with_prompt("Save or update ZENODO_SANDBOX_TOKEN (0600 vault)?")
-        .default(false)
-        .interact()
-        .map_err(map_dialog_err)?
-    {
+    if confirm_opt("Save or update ZENODO_SANDBOX_TOKEN (0600 vault)?", false)? == Some(true) {
         let tok = prompt_masked_secret("ZENODO_SANDBOX_TOKEN", false)?;
         let _ = set_vault_secret(&paths.secrets_path, "ZENODO_SANDBOX_TOKEN", &tok)?;
     }
 
-    if Confirm::with_theme(&theme)
-        .with_prompt("Save or update ZENODO_TOKEN (production, 0600 vault)?")
-        .default(false)
-        .interact()
-        .map_err(map_dialog_err)?
+    if confirm_opt(
+        "Save or update ZENODO_TOKEN (production, 0600 vault)?",
+        false,
+    )? == Some(true)
     {
         let tok = prompt_masked_secret("ZENODO_TOKEN", false)?;
         let _ = set_vault_secret(&paths.secrets_path, "ZENODO_TOKEN", &tok)?;
     }
 
-    let env_idx = Select::with_theme(&theme)
-        .with_prompt("Default Zenodo environment")
-        .items(["sandbox", "production"])
-        .default(usize::from(
-            config.zenodo.default_environment == ZenodoEnvironment::Production,
-        ))
-        .interact()
-        .map_err(map_dialog_err)?;
+    let Some(env_idx) = select_opt_index(
+        "Default Zenodo environment",
+        &["sandbox", "production"],
+        usize::from(config.zenodo.default_environment == ZenodoEnvironment::Production),
+    )?
+    else {
+        return Ok(());
+    };
     config.zenodo.default_environment = if env_idx == 1 {
         ZenodoEnvironment::Production
     } else {
@@ -767,13 +1101,15 @@ pub async fn run_setup_wizard(paths: &CliStoragePaths) -> CoreResult<()> {
             })
             .collect();
         labels.push("Configure custom OpenAI-compatible base URL".into());
-        labels.push("Continue to default model settings".into());
-        let picked = Select::with_theme(&theme)
-            .with_prompt("Add or update an AI provider key")
-            .items(&labels)
-            .default(labels.len() - 1)
-            .interact()
-            .map_err(map_dialog_err)?;
+        labels.push("Continue to agent route priority settings".into());
+        let Some(picked) = select_opt_index(
+            "Add or update an AI provider key",
+            &labels,
+            labels.len() - 1,
+        )?
+        else {
+            break;
+        };
         if picked == labels.len() - 1 {
             break;
         }
@@ -813,19 +1149,18 @@ pub async fn run_setup_wizard(paths: &CliStoragePaths) -> CoreResult<()> {
 
     println!(
         "\n{}",
-        heading.apply_to("  [3/5] Default Model, Thinking Level & Approval Mode")
+        heading.apply_to("  [3/5] Default Agent Routes (Primary, Secondary, ...) & Approval")
     );
-    let _ = run_agent_config_interactive(paths, Some("default"))?;
+    let _ = run_agent_config_interactive(paths, Some(DEFAULT_AGENT_NAME))?;
 
     println!(
         "\n{}",
         heading.apply_to("  [4/5] Per-Agent Overrides (optional)")
     );
-    while Confirm::with_theme(&theme)
-        .with_prompt("Configure a specific agent profile (research, math, writer, reviewer)?")
-        .default(false)
-        .interact()
-        .map_err(map_dialog_err)?
+    while confirm_opt(
+        "Configure routes for another agent (research, math, writer, reviewer)?",
+        false,
+    )? == Some(true)
     {
         if run_agent_config_interactive(paths, None)?.is_none() {
             break;
@@ -836,21 +1171,15 @@ pub async fn run_setup_wizard(paths: &CliStoragePaths) -> CoreResult<()> {
         "\n{}",
         heading.apply_to("  [5/5] Zenodo Credentials & Defaults")
     );
-    if Confirm::with_theme(&theme)
-        .with_prompt("Configure Zenodo tokens and deposit metadata now?")
-        .default(false)
-        .interact()
-        .map_err(map_dialog_err)?
-    {
+    if confirm_opt("Configure Zenodo tokens and deposit metadata now?", false)? == Some(true) {
         run_zenodo_setup_interactive(paths)?;
     }
 
     let config = load_app_config(&paths.config_path)?;
-    if Confirm::with_theme(&theme)
-        .with_prompt("Run live connection checks now (including detected CLI exec backends)?")
-        .default(true)
-        .interact()
-        .map_err(map_dialog_err)?
+    if confirm_opt(
+        "Run live connection checks now (including detected harness-exec backends)?",
+        true,
+    )? == Some(true)
     {
         let timeout = Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS);
         let mut reports = Vec::new();
