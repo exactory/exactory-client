@@ -95,6 +95,22 @@ impl StoreSnapshot {
             })
             .unwrap_or_default()
     }
+
+    #[must_use]
+    pub fn find_latest_record(&self, kind: &str) -> Option<&Value> {
+        self.events
+            .iter()
+            .rev()
+            .flat_map(|event| event.changes.iter().rev())
+            .filter(|change| change.kind == kind)
+            .find_map(|change| self.get_record(kind, &change.key))
+            .or_else(|| {
+                self.records
+                    .get(kind)
+                    .and_then(|entries| entries.values().last())
+                    .map(|record| &record.value)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]

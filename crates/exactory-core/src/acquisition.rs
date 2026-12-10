@@ -18,13 +18,24 @@ use crate::check::{RegistryEndpoints, clean_doi};
 use crate::cohort::CohortDefinition;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped};
-use crate::http_guard::{build_no_redirect_client, send_same_origin_request};
+use crate::http_guard::{
+    DEFAULT_ERROR_BODY_MAX_CHARS, build_no_redirect_client, send_same_origin_request,
+    truncate_error_body,
+};
 use crate::store::{
     ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, compute_derived_id,
     validate_media_type,
 };
 use crate::validation::encode_uri_component;
 
+const IMPORT_FULLTEXT_ID_PREFIXES: &[&str] = &[
+    "arxiv:",
+    "crossref:",
+    "datacite:",
+    "doi:",
+    "openalex:",
+    "url:",
+];
 pub const ARXIV_QUERY_CEILING_COUNT: u64 = 10_000;
 pub const DEFAULT_COHORT_PAGE_SIZE: usize = 100;
 pub const MAX_COHORT_PAGE_SIZE: usize = 2000;
@@ -1300,7 +1311,9 @@ pub async fn acquire_work(
     let mut status = resp.status().as_u16();
 
     // Crossref 404 falls back to DataCite matching acquisition.py contract.
+    let mut used_datacite_fallback = false;
     if active_provider == "crossref" && status == 404 {
+        used_datacite_fallback = true;
         active_provider = "datacite".into();
         final_url = format!(
             "{}/dois/{}",
@@ -1320,11 +1333,27 @@ pub async fn acquire_work(
         .await
         .map_err(|e| CoreError::Network(format!("failed reading provider body: {e}")))?
         .to_vec();
-    let parsed_meta = if status == 200 {
-        parse_work_metadata(&active_provider, &body)
-    } else {
-        ParsedWorkMetadata::default()
-    };
+    if status != 200 {
+        let message = if used_datacite_fallback {
+            format!(
+                "crossref returned HTTP 404 and datacite fallback returned HTTP {status} for '{trimmed}'"
+            )
+        } else {
+            format!("{active_provider} acquisition failed for '{trimmed}' (HTTP {status})")
+        };
+        let detail = truncate_error_body(
+            &String::from_utf8_lossy(&body),
+            DEFAULT_ERROR_BODY_MAX_CHARS,
+        );
+        return Err(CoreError::Http {
+            status,
+            message,
+            detail,
+            error_code: None,
+            successor_id: None,
+        });
+    }
+    let parsed_meta = parse_work_metadata(&active_provider, &body);
     let received_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let artifacts = store.build_artifact_store();
     let artifact = artifacts.put_bytes(&body, media_type)?;
@@ -1520,12 +1549,14 @@ pub fn import_fulltext_file_with_options(
     options: FulltextImportOptions,
 ) -> CoreResult<Value> {
     let trimmed_id = identifier.trim();
-    if !(trimmed_id.starts_with("doi:")
-        || trimmed_id.starts_with("openalex:")
-        || trimmed_id.starts_with("url:"))
-    {
+    let has_valid_prefix = IMPORT_FULLTEXT_ID_PREFIXES.iter().any(|prefix| {
+        trimmed_id
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.trim().is_empty())
+    });
+    if !has_valid_prefix {
         return Err(CoreError::Validation(
-            "identifier must start with 'doi:', 'openalex:', or 'url:'".into(),
+            "identifier must start with a non-empty 'arxiv:', 'crossref:', 'datacite:', 'doi:', 'openalex:', or 'url:' value".into(),
         ));
     }
     let (bytes, media_type, sha256) = read_and_validate_fulltext_file(file_path, None)?;

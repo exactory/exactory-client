@@ -105,6 +105,13 @@ pub const CONTRACT_CHECKS: &[&str] = &[
     "openness.finding",
 ];
 const FORBIDDEN_PROMPT_KEYS: &[&str] = &["prompt", "system_prompt", "raw_prompt", "instructions"];
+const SLATE_BLINDED_CANDIDATE_FIELDS: &[&str] = &[
+    "notes",
+    "disposition",
+    "potential",
+    "readiness",
+    "expected_tie",
+];
 
 pub(crate) fn put_immutable_record(
     tx: &mut StoreTx,
@@ -189,7 +196,7 @@ pub(crate) fn validate_evidence_entries(entries: &[Value]) -> CoreResult<()> {
                 }
                 _ => {
                     return Err(CoreError::Validation(format!(
-                        "evidence.shape: unsupported evidence kind '{kind}' at index {idx}"
+                        "evidence.shape: unsupported evidence kind '{kind}' at index {idx} (expected 'source', 'record', or bare ArtifactRef)"
                     )));
                 }
             }
@@ -1313,6 +1320,10 @@ fn stamp_problem_packet_metadata(packet: &mut Value, area_list: &[Value], is_v6:
     }
     if is_v6 {
         map.insert(
+            "protocol".into(),
+            Value::String(PROBLEM_REVIEW_PROTOCOL_V6.into()),
+        );
+        map.insert(
             "review_protocol".into(),
             Value::String(PROBLEM_REVIEW_PROTOCOL_V6.into()),
         );
@@ -1476,8 +1487,9 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                 let mut blinded = Vec::new();
                 for cand in candidates.values() {
                     if let Some(mut m) = cand.as_object().cloned() {
-                        m.remove("notes");
-                        m.remove("disposition");
+                        for field in SLATE_BLINDED_CANDIDATE_FIELDS {
+                            m.remove(*field);
+                        }
                         blinded.push(Value::Object(m));
                     }
                 }

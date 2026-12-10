@@ -36,7 +36,7 @@ pub const NOTE_FIELDS: &[&str] = &[
     "relevance",
 ];
 pub const NOTE_STATUSES: &[&str] = &["present", "absent", "not_applicable"];
-pub const READING_DEPTHS: &[&str] = &["abstract", "fulltext", "title_abstract"];
+pub const READING_DEPTHS: &[&str] = &["abstract", "fulltext", "metadata_only", "title_abstract"];
 pub const FULLTEXT_PURPOSES: &[&str] = &[
     "major_claim",
     "novelty",
@@ -249,11 +249,15 @@ pub fn record_literature_search(
             "field 'impact' must be a string".into(),
         ));
     }
-    if !obj.get("gaps").is_some_and(Value::is_array) {
-        return Err(CoreError::Validation(
-            "field 'gaps' must be an array".into(),
-        ));
-    }
+    let gaps_value = match obj.get("gaps") {
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(Value::Array(arr)) => Value::Array(arr.clone()),
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "field 'gaps' must be an array".into(),
+            ));
+        }
+    };
 
     let disps = obj
         .get("dispositions")
@@ -285,6 +289,7 @@ pub fn record_literature_search(
         .unwrap_or_default();
 
     let mut rec = obj.clone();
+    rec.insert("gaps".into(), gaps_value);
     if url_only_work_ids.is_empty() {
         rec.remove("url_only_work_ids");
     } else {
@@ -314,6 +319,58 @@ pub fn record_literature_search(
     )
 }
 
+fn is_usable_fulltext_capture(record: &Value) -> bool {
+    record.get("status").and_then(Value::as_str) == Some("captured")
+        && (record.get("text").is_some_and(|v| !v.is_null())
+            || record.get("original").is_some_and(|v| !v.is_null()))
+}
+
+fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
+    record.get("requested_identifier").and_then(Value::as_str) == Some(version_id)
+        || record.get("version_id").and_then(Value::as_str) == Some(version_id)
+}
+
+fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -> bool {
+    if tx
+        .get_record("fulltext_capture", version_id)
+        .is_some_and(is_usable_fulltext_capture)
+    {
+        return true;
+    }
+    let captures = tx.list_kind("fulltext_capture");
+    if captures
+        .values()
+        .any(|rec| is_usable_fulltext_capture(rec) && matches_capture_version_id(rec, version_id))
+    {
+        return true;
+    }
+    if tx.list_kind("source").values().any(|rec| {
+        rec.get("provider").and_then(Value::as_str) == Some("fulltext")
+            && is_usable_fulltext_capture(rec)
+            && matches_capture_version_id(rec, version_id)
+    }) {
+        return true;
+    }
+    tx.list_kind("work").iter().any(|(work_id, work)| {
+        work.get("version_id").and_then(Value::as_str) == Some(version_id)
+            && captures
+                .get(work_id)
+                .is_some_and(is_usable_fulltext_capture)
+    })
+}
+
+fn require_fulltext_capture_for_reading(
+    tx: &crate::store::StoreTx,
+    version_id: &str,
+) -> CoreResult<()> {
+    if has_verified_fulltext_capture(tx, version_id) {
+        return Ok(());
+    }
+    Err(CoreError::Validation(format!(
+        "fulltext_capture_missing: cannot record depth 'fulltext' reading for '{version_id}' without a captured fulltext record (run `exactory research import-fulltext --identifier {version_id} ...` first)"
+    )))
+}
+
 pub fn record_reading(
     workspace: &Path,
     payload: Value,
@@ -322,8 +379,8 @@ pub fn record_reading(
 ) -> CoreResult<Value> {
     let obj = require_object(&payload, "reading payload")?;
     let id = require_non_empty_str(obj, "id")?.to_string();
-    let _version_id = require_non_empty_str(obj, "version_id")?;
-    let _depth = require_enum_str(obj, "depth", READING_DEPTHS)?;
+    let version_id = require_non_empty_str(obj, "version_id")?.to_string();
+    let depth = require_enum_str(obj, "depth", READING_DEPTHS)?.to_string();
     let _note = require_non_empty_str(obj, "note")?;
     let notes = obj
         .get("notes")
@@ -337,6 +394,9 @@ pub fn record_reading(
         expected_revision,
         request_id,
         |tx| {
+            if depth == "fulltext" {
+                require_fulltext_capture_for_reading(tx, &version_id)?;
+            }
             tx.put_record("reading", &id, payload.clone())?;
             Ok(payload)
         },
@@ -404,6 +464,11 @@ pub fn record_reading_batch(
         expected_revision,
         request_id,
         |tx| {
+            if depth == "fulltext" {
+                for version_id in &seen_versions {
+                    require_fulltext_capture_for_reading(tx, version_id)?;
+                }
+            }
             for (rid, rec) in &prepared {
                 tx.put_record("reading", rid, rec.clone())?;
             }
@@ -842,11 +907,7 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
     }
     let active_bundle = snap
         .get_record("bundle_selection", "active")
-        .or_else(|| {
-            snap.records
-                .get("bundle_selection")
-                .and_then(|m| m.values().last().map(|r| &r.value))
-        })
+        .or_else(|| snap.find_latest_record("bundle_selection"))
         .cloned();
 
     let mut status = json!({
