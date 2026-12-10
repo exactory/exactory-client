@@ -19,19 +19,36 @@ use crate::fs_atomic::{
     write_atomic_bytes,
 };
 use crate::math_search::{STANDING_LOCAL_UNATTESTED_REVIEW, is_native_attempt_resolved};
-use crate::openness::assess_openness;
+use crate::openness::{
+    BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
+    is_latest_openness_beta_venue_deferred,
+};
+pub use crate::problem_v7::{
+    AuditOutcome, AuxiliaryClaim, ClaimLinkInput, ClaimRef, ClaimStrengthClass, ClassicalContrast,
+    CommunitySize, CommunitySizeBand, FalsificationAudit, FalsificationProbe, OriginMode,
+    PROBLEM_CHECKS_V7, PROBLEM_REVIEW_PROTOCOL_V7, PerformerIndependence, ProbeKind,
+    PublicationMode, RUBRIC_CONTRACTS_V7, ScarcityGround, ScarcityGroundKind, StagedClaimLink,
+    VerificationStanding, WeakestSufficientForm, compute_audit_outcome, stage_claim_links,
+    verify_claim_links_against_github_links,
+};
+use crate::problem_v7::{
+    inspect_v7_auxiliary_readiness, parse_stored_v7_auxiliary_claims, validate_auxiliary_claims,
+    validate_classical_contrast, validate_community_size, validate_optional_origin_mode,
+    validate_scarcity_ground,
+};
 use crate::review::{
-    ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6, PanelIndependence,
-    assess_assignment_state, assess_assignment_state_tx, collect_panel_independence_for_reviews,
-    compute_carry_set_digest, format_authoring_provenance_value,
-    is_objection_applicable_to_candidate, merge_authoring_provenance_lineages, normalize_actor_id,
-    project_review_chains, put_immutable_record, validate_authoring_provenance,
-    validate_evidence_entries,
+    IndependenceStanding, ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6,
+    PanelIndependence, assess_assignment_state, assess_assignment_state_tx, assess_route_state,
+    classify_stored_route_probe, collect_panel_independence_for_reviews, compute_carry_set_digest,
+    format_authoring_provenance_value, is_capacity_probe, is_objection_applicable_to_candidate,
+    is_problem_review_v7, merge_authoring_provenance_lineages, normalize_actor_id,
+    project_review_chains, put_immutable_record, resolve_model_lineage,
+    validate_authoring_provenance, validate_evidence_entries, validate_v7_naturalness_grade,
 };
 use crate::sources::{SCHOLARLY_SOURCES, format_persistent_abs_url, strip_version_suffix};
 use crate::store::{
-    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, StoreTx, compute_canonical_digest,
-    encode_canonical_json, validate_sha256_hex,
+    ArtifactRef, ArtifactStore, ResearchStore, StoreEvent, StoreSnapshot, StoreTx,
+    compute_canonical_digest, encode_canonical_json, validate_sha256_hex,
 };
 use crate::validation::{
     DEFAULT_JSON_MAX_DEPTH, count_utf16_units, is_format_char, is_valid_persistent_bare_id,
@@ -128,6 +145,7 @@ const V6_VALUE_FIELDS: &[&str] = &[
 ];
 const EXPORT_KINDS: &[&str] = &["problem", "problem-override"];
 const REQUIRED_EXPORT_FILES: &[&str] = &["statement.json", "readiness.json", "value.json"];
+const PUBLIC_CLAIM_LINKS_FILE_NAME: &str = "public-claim-links.json";
 const MAX_EXPORT_JSON_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AUTO_EXPORT_ATTEMPTS: u32 = 1024;
 const SOURCE_ARTIFACT_FIELDS: &[&str] =
@@ -212,8 +230,20 @@ fn resolve_source_artifact(src: &Value) -> Option<&Value> {
         .find_map(|field| src.get(*field).filter(|v| !v.is_null()))
 }
 
+fn extract_review_protocol(meta: &Value) -> Option<&str> {
+    meta.get("review_protocol").and_then(Value::as_str)
+}
+
+fn is_meta_problem_review_v7(meta: &Value) -> bool {
+    is_problem_review_v7(extract_review_protocol(meta))
+}
+
 pub(crate) fn is_problem_review_v6(meta: &Value) -> bool {
-    meta.get("review_protocol").and_then(Value::as_str) == Some(PROBLEM_REVIEW_PROTOCOL_V6)
+    extract_review_protocol(meta) == Some(PROBLEM_REVIEW_PROTOCOL_V6)
+}
+
+pub(crate) fn is_problem_review_v6_or_later(meta: &Value) -> bool {
+    is_problem_review_v6(meta) || is_meta_problem_review_v7(meta)
 }
 
 fn strip_native_attempt_summary_fields(record: &mut Map<String, Value>) {
@@ -447,6 +477,40 @@ fn parse_non_empty_string_array(
         if s.is_empty() {
             return Err(CoreError::Validation(format!(
                 "field '{field}[{idx}]' must not be blank"
+            )));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_unique_non_empty_string_array(
+    raw_val: &Value,
+    field: &str,
+    err_prefix: Option<&str>,
+) -> CoreResult<Vec<String>> {
+    let build_err = |msg: String| match err_prefix {
+        Some(prefix) => CoreError::Validation(format!("{prefix}: {msg}")),
+        None => CoreError::Validation(msg),
+    };
+    let arr = raw_val
+        .as_array()
+        .ok_or_else(|| build_err(format!("field '{field}' must be an array")))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| build_err(format!("field '{field}[{idx}]' must be a string")))?
+            .trim();
+        if s.is_empty() {
+            return Err(build_err(format!(
+                "field '{field}[{idx}]' must not be blank"
+            )));
+        }
+        if !seen.insert(s.to_string()) {
+            return Err(build_err(format!(
+                "field '{field}' contains duplicate entry '{s}'"
             )));
         }
         out.push(s.to_string());
@@ -971,14 +1035,17 @@ pub fn init_problem_workspace(
                 .as_str()
                 .map(str::trim)
                 .ok_or_else(|| CoreError::Validation("review_protocol must be a string".into()))?;
-            if proto != PROBLEM_REVIEW_PROTOCOL && proto != PROBLEM_REVIEW_PROTOCOL_V6 {
+            if proto != PROBLEM_REVIEW_PROTOCOL
+                && proto != PROBLEM_REVIEW_PROTOCOL_V6
+                && proto != PROBLEM_REVIEW_PROTOCOL_V7
+            {
                 return Err(CoreError::Validation(format!(
-                    "invalid review_protocol '{proto}' (expected {PROBLEM_REVIEW_PROTOCOL} or {PROBLEM_REVIEW_PROTOCOL_V6})"
+                    "invalid review_protocol '{proto}' (expected {PROBLEM_REVIEW_PROTOCOL}, {PROBLEM_REVIEW_PROTOCOL_V6}, or {PROBLEM_REVIEW_PROTOCOL_V7})"
                 )));
             }
             proto.to_string()
         }
-        None => PROBLEM_REVIEW_PROTOCOL_V6.to_string(),
+        None => PROBLEM_REVIEW_PROTOCOL_V7.to_string(),
     };
 
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1308,6 +1375,36 @@ pub fn record_problem_candidate(
         .ok_or_else(|| CoreError::Validation("candidate missing 'potential'".into()))?;
     let _ = assess_rubric_potential(pot, false)?;
 
+    let refuted_predecessor_ids = match obj.get("refuted_predecessor_ids") {
+        None | Some(Value::Null) => None,
+        Some(raw_ids) => Some(parse_unique_non_empty_string_array(
+            raw_ids,
+            "refuted_predecessor_ids",
+            None,
+        )?),
+    };
+    let source_refuted_predecessor_ids = match source.get("refuted_predecessor_ids") {
+        None | Some(Value::Null) => None,
+        Some(raw_ids) => Some(parse_unique_non_empty_string_array(
+            raw_ids,
+            "source.refuted_predecessor_ids",
+            None,
+        )?),
+    };
+    let stored = if refuted_predecessor_ids.is_some() || source_refuted_predecessor_ids.is_some() {
+        let mut rec = obj.clone();
+        if let Some(ids) = refuted_predecessor_ids {
+            rec.insert("refuted_predecessor_ids".into(), json!(ids));
+        }
+        if let Some(ids) = source_refuted_predecessor_ids
+            && let Some(src_obj) = rec.get_mut("source").and_then(Value::as_object_mut)
+        {
+            src_obj.insert("refuted_predecessor_ids".into(), json!(ids));
+        }
+        Value::Object(rec)
+    } else {
+        payload.clone()
+    };
     let prev = obj
         .get("previous")
         .and_then(Value::as_str)
@@ -1323,11 +1420,12 @@ pub fn record_problem_candidate(
             let meta = tx
                 .get_record("problem_meta", "workspace")
                 .ok_or_else(|| CoreError::Validation("problem_not_initialized".into()))?;
-            if is_problem_review_v6(meta) {
+            if is_problem_review_v6_or_later(meta) {
+                let proto = extract_review_protocol(meta).unwrap_or(PROBLEM_REVIEW_PROTOCOL_V6);
                 for field in V6_CANDIDATE_FIELDS {
                     if !has_non_empty_field(obj, field) {
                         return Err(CoreError::Validation(format!(
-                            "problem_v6_field_missing: candidate requires non-empty '{field}' under {PROBLEM_REVIEW_PROTOCOL_V6}"
+                            "problem_v6_field_missing: candidate requires non-empty '{field}' under {proto}"
                         )));
                     }
                 }
@@ -1363,8 +1461,8 @@ pub fn record_problem_candidate(
                     "previous candidate '{pid}' does not exist"
                 )));
             }
-            put_immutable_record(tx, "problem_candidate", &id, payload.clone())?;
-            Ok(payload.clone())
+            put_immutable_record(tx, "problem_candidate", &id, stored.clone())?;
+            Ok(stored)
         },
     )
 }
@@ -1546,6 +1644,73 @@ fn has_clearing_first_question_adjudication(
     })
 }
 
+type RoutineRefusalEntry = (usize, BTreeSet<(String, String)>);
+
+enum FirstQuestionVerdict {
+    FieldHasQuestion,
+    WithinSpecialistRoutine,
+    Clear,
+    Unclear,
+}
+
+fn classify_first_question_entry(fq: &Map<String, Value>) -> FirstQuestionVerdict {
+    let field_has_q = fq.get("field_has_question").and_then(Value::as_bool) == Some(true)
+        || fq.get("status").and_then(Value::as_str) == Some("field_has_question")
+        || fq.get("verdict").and_then(Value::as_str) == Some("field_has_question");
+    if field_has_q {
+        return FirstQuestionVerdict::FieldHasQuestion;
+    }
+    let is_routine = fq.get("within_specialist_routine").and_then(Value::as_bool) == Some(true)
+        || fq.get("status").and_then(Value::as_str) == Some("within_specialist_routine")
+        || fq.get("verdict").and_then(Value::as_str) == Some("within_specialist_routine")
+        || fq.get("refusal_reason").and_then(Value::as_str) == Some("within_specialist_routine");
+    if is_routine {
+        return FirstQuestionVerdict::WithinSpecialistRoutine;
+    }
+    let explicitly_clear = fq.get("field_has_question").and_then(Value::as_bool) == Some(false)
+        || matches!(
+            fq.get("status").and_then(Value::as_str),
+            Some("ok" | "clear" | "no_existing_question")
+        )
+        || matches!(
+            fq.get("verdict").and_then(Value::as_str),
+            Some("ok" | "clear" | "no_existing_question")
+        );
+    if explicitly_clear {
+        FirstQuestionVerdict::Clear
+    } else {
+        FirstQuestionVerdict::Unclear
+    }
+}
+
+fn collect_refusing_first_question_objections(
+    rv: &Value,
+    rid: &str,
+    fq: &Map<String, Value>,
+    candidate_id: Option<&str>,
+    refusing_objs: &mut BTreeSet<(String, String)>,
+) {
+    let declared_oid = fq
+        .get("objection_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(objs) = rv.get("objections").and_then(Value::as_array) {
+        for o in objs {
+            if let Some(cid) = candidate_id
+                && !is_objection_applicable_to_candidate(o, Some(cid))
+            {
+                continue;
+            }
+            if is_first_question_objection(o, declared_oid)
+                && let Some(oid) = o.get("id").and_then(Value::as_str)
+            {
+                refusing_objs.insert((rid.to_string(), oid.to_string()));
+            }
+        }
+    }
+}
+
 fn validate_v6_slate_first_questions(
     src: &RecordSource<'_>,
     meta: &Value,
@@ -1577,47 +1742,18 @@ fn validate_v6_slate_first_questions(
                     "problem_slate_first_question_unreviewed: slate value_review '{rid}' missing first_question payload"
                 ))
             })?;
-        let field_has_q = fq.get("field_has_question").and_then(Value::as_bool) == Some(true)
-            || fq.get("status").and_then(Value::as_str) == Some("field_has_question")
-            || fq.get("verdict").and_then(Value::as_str) == Some("field_has_question");
-        if field_has_q {
-            return Err(CoreError::Validation(format!(
-                "problem_slate_field_has_question: slate value_review '{rid}' reports the field already has the first question"
-            )));
-        }
-        let is_routine = fq.get("within_specialist_routine").and_then(Value::as_bool) == Some(true)
-            || fq.get("status").and_then(Value::as_str) == Some("within_specialist_routine")
-            || fq.get("verdict").and_then(Value::as_str) == Some("within_specialist_routine")
-            || fq.get("refusal_reason").and_then(Value::as_str)
-                == Some("within_specialist_routine");
-        if is_routine {
-            routine_refusals += 1;
-            let declared_oid = fq
-                .get("objection_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(objs) = rv.get("objections").and_then(Value::as_array) {
-                for o in objs {
-                    if is_first_question_objection(o, declared_oid)
-                        && let Some(oid) = o.get("id").and_then(Value::as_str)
-                    {
-                        refusing_objs.insert((rid.clone(), oid.to_string()));
-                    }
-                }
+        match classify_first_question_entry(fq) {
+            FirstQuestionVerdict::FieldHasQuestion => {
+                return Err(CoreError::Validation(format!(
+                    "problem_slate_field_has_question: slate value_review '{rid}' reports the field already has the first question"
+                )));
             }
-        } else {
-            let explicitly_clear = fq.get("field_has_question").and_then(Value::as_bool)
-                == Some(false)
-                || matches!(
-                    fq.get("status").and_then(Value::as_str),
-                    Some("ok" | "clear" | "no_existing_question")
-                )
-                || matches!(
-                    fq.get("verdict").and_then(Value::as_str),
-                    Some("ok" | "clear" | "no_existing_question")
-                );
-            if !explicitly_clear {
+            FirstQuestionVerdict::WithinSpecialistRoutine => {
+                routine_refusals += 1;
+                collect_refusing_first_question_objections(rv, rid, fq, None, &mut refusing_objs);
+            }
+            FirstQuestionVerdict::Clear => {}
+            FirstQuestionVerdict::Unclear => {
                 return Err(CoreError::Validation(format!(
                     "problem_slate_first_question_unreviewed: slate value_review '{rid}' first_question lacks explicit clearance"
                 )));
@@ -1637,6 +1773,104 @@ fn validate_v6_slate_first_questions(
             "problem_slate_field_has_question: disagreed within_specialist_routine refusal requires a clearing independent review_adjudication"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_v7_slate_first_questions(
+    src: &RecordSource<'_>,
+    meta: &Value,
+    bar_ids: &[String],
+    review_ids: &[String],
+    partition: &BTreeSet<String>,
+    selected: &[String],
+) -> CoreResult<()> {
+    let bar_reviewers = collect_normalized_reviewers(src, bar_ids);
+    let slate_reviewers = collect_normalized_reviewers(src, review_ids);
+    if slate_reviewers.len() != 2 || slate_reviewers != bar_reviewers {
+        return Err(CoreError::Validation(
+            "problem_slate_first_question_unreviewed: v7 slate reviews must come from the same 2 bar reviewers"
+                .into(),
+        ));
+    }
+    let partition_keys: BTreeSet<&str> = partition.iter().map(String::as_str).collect();
+    let selected_set: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+    let mut routine_by_candidate: BTreeMap<String, RoutineRefusalEntry> = BTreeMap::new();
+    for rid in review_ids {
+        let rv = src.get_record("value_review", rid).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_slate_first_question_unreviewed: unknown slate value_review '{rid}'"
+            ))
+        })?;
+        let fq_map = rv
+            .get("value")
+            .and_then(|v| v.get("first_question"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "problem_slate_first_question_partition_mismatch: slate value_review '{rid}' missing object 'value.first_question'"
+                ))
+            })?;
+        let fq_keys: BTreeSet<&str> = fq_map.keys().map(String::as_str).collect();
+        if fq_keys != partition_keys {
+            let missing: Vec<&str> = partition_keys.difference(&fq_keys).copied().collect();
+            let extra: Vec<&str> = fq_keys.difference(&partition_keys).copied().collect();
+            return Err(CoreError::Validation(format!(
+                "problem_slate_first_question_partition_mismatch: slate value_review '{rid}' value.first_question keys do not match slate partition (missing: {missing:?}, extra: {extra:?})"
+            )));
+        }
+        for (cid, raw_entry) in fq_map {
+            let entry = raw_entry
+                .as_object()
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "problem_slate_first_question_unreviewed: slate value_review '{rid}' value.first_question['{cid}'] must be a non-empty object"
+                    ))
+                })?;
+            let is_selected = selected_set.contains(cid.as_str());
+            match classify_first_question_entry(entry) {
+                FirstQuestionVerdict::FieldHasQuestion if is_selected => {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_field_has_question: slate value_review '{rid}' reports the field already has the first question for candidate '{cid}'"
+                    )));
+                }
+                FirstQuestionVerdict::WithinSpecialistRoutine if is_selected => {
+                    let (count, refusing_objs) =
+                        routine_by_candidate.entry(cid.clone()).or_default();
+                    *count += 1;
+                    collect_refusing_first_question_objections(
+                        rv,
+                        rid,
+                        entry,
+                        Some(cid.as_str()),
+                        refusing_objs,
+                    );
+                }
+                FirstQuestionVerdict::FieldHasQuestion
+                | FirstQuestionVerdict::WithinSpecialistRoutine
+                | FirstQuestionVerdict::Clear => {}
+                FirstQuestionVerdict::Unclear => {
+                    return Err(CoreError::Validation(format!(
+                        "problem_slate_first_question_unreviewed: slate value_review '{rid}' value.first_question['{cid}'] lacks explicit clearance or refusal"
+                    )));
+                }
+            }
+        }
+    }
+    for (cid, (routine_refusals, refusing_objs)) in &routine_by_candidate {
+        if *routine_refusals >= 2 {
+            return Err(CoreError::Validation(format!(
+                "problem_slate_field_has_question: both v7 slate reviews refused the first question for candidate '{cid}' as within_specialist_routine"
+            )));
+        }
+        if *routine_refusals == 1
+            && !has_clearing_first_question_adjudication(src, meta, &bar_reviewers, refusing_objs)
+        {
+            return Err(CoreError::Validation(format!(
+                "problem_slate_field_has_question: disagreed within_specialist_routine refusal for candidate '{cid}' requires a clearing independent review_adjudication"
+            )));
+        }
     }
     Ok(())
 }
@@ -1796,7 +2030,8 @@ pub fn record_problem_slate(
         |tx| {
             let src = RecordSource::Tx(tx);
             let meta = require_problem_meta_in_source(&src)?.clone();
-            let is_v6 = is_problem_review_v6(&meta);
+            let is_v6_or_later = is_problem_review_v6_or_later(&meta);
+            let is_v7 = is_meta_problem_review_v7(&meta);
             let current = find_current_candidates_in_source(&src);
             let mut seen = BTreeSet::new();
             for cid in selected
@@ -1844,8 +2079,12 @@ pub fn record_problem_slate(
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
             });
-            let min_slate_reviews = if is_v6 { 2 } else { usize::from(has_carried) };
-            let slate_err_code = if is_v6 {
+            let min_slate_reviews = if is_v6_or_later {
+                2
+            } else {
+                usize::from(has_carried)
+            };
+            let slate_err_code = if is_v6_or_later {
                 "problem_slate_first_question_unreviewed"
             } else {
                 "problem_slate_review_pending"
@@ -1871,7 +2110,16 @@ pub fn record_problem_slate(
                 &cand_digest,
                 &carry_digest,
             )?;
-            if is_v6 {
+            if is_v7 {
+                validate_v7_slate_first_questions(
+                    &src,
+                    &meta,
+                    &bar_ids,
+                    &review_ids,
+                    &seen,
+                    &selected,
+                )?;
+            } else if is_v6_or_later {
                 validate_v6_slate_first_questions(&src, &meta, &bar_ids, &review_ids)?;
             }
 
@@ -2459,6 +2707,7 @@ fn check_account_graph_acyclic(edges: &BTreeMap<String, Vec<String>>) -> CoreRes
 
 struct ValidatedAccountIds {
     all_ids: BTreeSet<String>,
+    admissible_entry_ids: BTreeSet<String>,
     expected_rel_ids: BTreeSet<String>,
     none_answer_id: Option<String>,
 }
@@ -2466,6 +2715,7 @@ struct ValidatedAccountIds {
 fn validate_accounts_v2(
     accounts: &Map<String, Value>,
     neighbours: &[String],
+    require_replacement_evidence: bool,
 ) -> CoreResult<ValidatedAccountIds> {
     for req in REQUIRED_ACCOUNT_SECTIONS {
         if !accounts.contains_key(*req) {
@@ -2645,10 +2895,11 @@ fn validate_accounts_v2(
     let refuted = accounts["refuted_conjectures"]
         .as_array()
         .ok_or_else(|| CoreError::Validation("refuted_conjectures must be an array".into()))?;
-    if !refuted.is_empty() {
-        let replacements = accounts
-            .get("replacement")
-            .and_then(Value::as_array)
+    let replacement_entries = accounts.get("replacement").and_then(Value::as_array);
+    if !refuted.is_empty()
+        || (require_replacement_evidence && replacement_entries.is_some_and(|a| !a.is_empty()))
+    {
+        let replacements = replacement_entries
             .filter(|a| a.len() >= refuted.len())
             .ok_or_else(|| {
                 CoreError::Validation(
@@ -2713,6 +2964,7 @@ fn validate_accounts_v2(
     }
     Ok(ValidatedAccountIds {
         all_ids,
+        admissible_entry_ids,
         expected_rel_ids,
         none_answer_id,
     })
@@ -2790,6 +3042,305 @@ fn validate_value_section(
     Ok(())
 }
 
+struct ValidatedV7ValueFields {
+    auxiliary_claims: Value,
+    classical_contrast: Value,
+    scarcity_ground: Value,
+    community_size: Value,
+    origin_mode: Option<Value>,
+    forming_call_ids: Value,
+}
+
+fn serialize_validated_v7_field<T: serde::Serialize>(field: &str, value: &T) -> CoreResult<Value> {
+    serde_json::to_value(value).map_err(|err| {
+        CoreError::Validation(format!("failed to serialize validated '{field}': {err}"))
+    })
+}
+
+pub(crate) fn collect_latest_form_outcomes(
+    form_outcomes: &BTreeMap<String, Value>,
+    events: &[StoreEvent],
+) -> BTreeMap<String, Value> {
+    let logged_keys: BTreeSet<&str> = events
+        .iter()
+        .flat_map(|ev| ev.changes.iter())
+        .filter(|ch| ch.kind == "form_outcome")
+        .map(|ch| ch.key.as_str())
+        .collect();
+    let mut latest: BTreeMap<String, Value> = BTreeMap::new();
+    let mut record_if_form = |val: &Value| {
+        if val
+            .get("target")
+            .and_then(|t| t.get("kind"))
+            .and_then(Value::as_str)
+            == Some("form")
+            && let Some(fid) = val
+                .get("form_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            latest.insert(fid.to_string(), val.clone());
+        }
+    };
+    let mut unlogged: Vec<(&str, &Value)> = form_outcomes
+        .iter()
+        .filter(|(key, _)| !logged_keys.contains(key.as_str()))
+        .map(|(key, val)| (key.as_str(), val))
+        .collect();
+    unlogged.sort_by(|(ka, va), (kb, vb)| {
+        let ra = va
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let rb = vb
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        (ra, ka).cmp(&(rb, kb))
+    });
+    for (_, val) in unlogged {
+        record_if_form(val);
+    }
+    for ev in events {
+        for ch in &ev.changes {
+            if ch.kind == "form_outcome" {
+                record_if_form(&ch.value);
+            }
+        }
+    }
+    latest
+}
+
+fn parse_optional_replacement_target_id(
+    robj: &Map<String, Value>,
+    field: &str,
+    idx: usize,
+) -> CoreResult<Option<String>> {
+    match robj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(CoreError::Validation(format!(
+                    "problem_replacement_bijection_invalid: accounts.replacement[{idx}].{field} must be a non-empty string when provided"
+                )))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "problem_replacement_bijection_invalid: accounts.replacement[{idx}].{field} must be a non-empty string when provided"
+        ))),
+    }
+}
+
+fn ensure_target_set_matches(
+    field: &str,
+    expected: &BTreeSet<String>,
+    seen: &BTreeSet<String>,
+) -> CoreResult<()> {
+    if expected == seen {
+        return Ok(());
+    }
+    let missing: Vec<&str> = expected.difference(seen).map(String::as_str).collect();
+    let unexpected: Vec<&str> = seen.difference(expected).map(String::as_str).collect();
+    Err(CoreError::Validation(format!(
+        "problem_replacement_bijection_invalid: replacement '{field}' targets mismatch (missing: {missing:?}, unexpected: {unexpected:?})"
+    )))
+}
+
+fn validate_v7_replacement_bijection(
+    snap: &StoreSnapshot,
+    accounts: &Map<String, Value>,
+) -> CoreResult<()> {
+    let refuted = accounts
+        .get("refuted_conjectures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Validation("refuted_conjectures must be an array".into()))?;
+    let mut expected_refuted_ids = BTreeSet::new();
+    for (idx, item) in refuted.iter().enumerate() {
+        let robj = require_obj(item, &format!("accounts.refuted_conjectures[{idx}]"))?;
+        let rid = require_str_at(
+            robj,
+            "id",
+            &format!("accounts.refuted_conjectures[{idx}].id"),
+        )?;
+        if !expected_refuted_ids.insert(rid.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "problem_replacement_bijection_invalid: duplicate accounts.refuted_conjectures id '{rid}'"
+            )));
+        }
+    }
+
+    let latest_outcomes =
+        collect_latest_form_outcomes(&snap.list_kind("form_outcome"), &snap.events);
+    let mut expected_form_ids = BTreeSet::new();
+    if let Some(forming_calls) = snap.records.get("forming_call") {
+        for stored in forming_calls.values() {
+            let Some(forms) = stored.value.get("forms").and_then(Value::as_array) else {
+                continue;
+            };
+            for form in forms {
+                let is_expected_stmt = form
+                    .get("purpose")
+                    .and_then(|p| p.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("expected_statement");
+                if !is_expected_stmt {
+                    continue;
+                }
+                if let Some(fid) = form
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && latest_outcomes
+                        .get(fid)
+                        .and_then(|out| out.get("standing"))
+                        .and_then(Value::as_str)
+                        == Some("refuted")
+                {
+                    expected_form_ids.insert(fid.to_string());
+                }
+            }
+        }
+    }
+
+    let replacements: &[Value] = match accounts.get("replacement") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "problem_replacement_bijection_invalid: accounts.replacement must be an array"
+                    .into(),
+            ));
+        }
+    };
+
+    let mut seen_refuted_ids = BTreeSet::new();
+    let mut seen_form_ids = BTreeSet::new();
+    for (idx, rep) in replacements.iter().enumerate() {
+        let robj = rep.as_object().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_replacement_bijection_invalid: accounts.replacement[{idx}] must be a JSON object"
+            ))
+        })?;
+        let refuted_id = parse_optional_replacement_target_id(robj, "refuted_id", idx)?;
+        let form_id = parse_optional_replacement_target_id(robj, "form_id", idx)?;
+        match (refuted_id, form_id) {
+            (Some(rid), None) => {
+                if !seen_refuted_ids.insert(rid.clone()) {
+                    return Err(CoreError::Validation(format!(
+                        "problem_replacement_bijection_invalid: duplicate replacement refuted_id '{rid}'"
+                    )));
+                }
+            }
+            (None, Some(fid)) => {
+                if !seen_form_ids.insert(fid.clone()) {
+                    return Err(CoreError::Validation(format!(
+                        "problem_replacement_bijection_invalid: duplicate replacement form_id '{fid}'"
+                    )));
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(CoreError::Validation(format!(
+                    "problem_replacement_bijection_invalid: accounts.replacement[{idx}] must set exactly one of 'refuted_id' or 'form_id', not both"
+                )));
+            }
+            (None, None) => {
+                return Err(CoreError::Validation(format!(
+                    "problem_replacement_bijection_invalid: accounts.replacement[{idx}] must set exactly one of 'refuted_id' or 'form_id'"
+                )));
+            }
+        }
+    }
+
+    ensure_target_set_matches("refuted_id", &expected_refuted_ids, &seen_refuted_ids)?;
+    ensure_target_set_matches("form_id", &expected_form_ids, &seen_form_ids)?;
+    Ok(())
+}
+
+fn validate_v7_value_fields(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    obj: &Map<String, Value>,
+    validated_accounts: &ValidatedAccountIds,
+) -> CoreResult<ValidatedV7ValueFields> {
+    let require_field = |field: &str| -> CoreResult<&Value> {
+        obj.get(field).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_v7_field_missing: problem value requires '{field}' under {PROBLEM_REVIEW_PROTOCOL_V7}"
+            ))
+        })
+    };
+    let auxiliary_claims =
+        validate_auxiliary_claims(require_field("auxiliary_claims")?, snap, artifacts)?;
+    let classical_contrast = validate_classical_contrast(
+        require_field("classical_contrast")?,
+        &validated_accounts.all_ids,
+        snap,
+        artifacts,
+    )?;
+    let scarcity_ground = validate_scarcity_ground(
+        require_field("scarcity_ground")?,
+        &validated_accounts.admissible_entry_ids,
+    )?;
+    let community_size =
+        validate_community_size(require_field("community_size")?, "community_size")?;
+    let origin_mode = validate_optional_origin_mode(obj.get("origin_mode"))?;
+
+    let raw_forming_call_ids = obj
+        .get("forming_call_ids")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_value_forming_call_ids_required: problem value requires explicit 'forming_call_ids' array under {PROBLEM_REVIEW_PROTOCOL_V7}"
+            ))
+        })?;
+    let forming_ids = parse_unique_non_empty_string_array(
+        raw_forming_call_ids,
+        "forming_call_ids",
+        Some("problem_value_forming_call_ids_required"),
+    )?;
+    let forming_calls = snap.records.get("forming_call");
+    for fid in &forming_ids {
+        if !forming_calls.is_some_and(|calls| calls.contains_key(fid)) {
+            return Err(CoreError::Validation(format!(
+                "unknown forming_call '{fid}'"
+            )));
+        }
+    }
+
+    Ok(ValidatedV7ValueFields {
+        auxiliary_claims: serialize_validated_v7_field("auxiliary_claims", &auxiliary_claims)?,
+        classical_contrast: serialize_validated_v7_field(
+            "classical_contrast",
+            &classical_contrast,
+        )?,
+        scarcity_ground: serialize_validated_v7_field("scarcity_ground", &scarcity_ground)?,
+        community_size: serialize_validated_v7_field("community_size", &community_size)?,
+        origin_mode: origin_mode
+            .as_ref()
+            .map(|mode| serialize_validated_v7_field("origin_mode", mode))
+            .transpose()?,
+        forming_call_ids: json!(forming_ids),
+    })
+}
+
+fn select_forming_calls_by_id<'a>(
+    all_calls: &'a BTreeMap<String, Value>,
+    ids: &[String],
+) -> CoreResult<Vec<&'a Value>> {
+    ids.iter()
+        .map(|fid| {
+            all_calls
+                .get(fid)
+                .ok_or_else(|| CoreError::Validation(format!("unknown forming_call '{fid}'")))
+        })
+        .collect()
+}
+
 fn resolve_forming_evidence_for_value(
     src: &RecordSource<'_>,
     artifacts: &ArtifactStore,
@@ -2798,13 +3349,7 @@ fn resolve_forming_evidence_for_value(
     let all_calls = src.list_kind("forming_call");
     let selected: Vec<&Value> = if obj.get("forming_call_ids").is_some_and(|v| !v.is_null()) {
         let ids = parse_non_empty_string_array(obj, "forming_call_ids", true)?;
-        ids.iter()
-            .map(|fid| {
-                all_calls
-                    .get(fid)
-                    .ok_or_else(|| CoreError::Validation(format!("unknown forming_call '{fid}'")))
-            })
-            .collect::<CoreResult<Vec<&Value>>>()?
+        select_forming_calls_by_id(&all_calls, &ids)?
     } else {
         all_calls.values().collect()
     };
@@ -2812,10 +3357,11 @@ fn resolve_forming_evidence_for_value(
 }
 
 fn validate_problem_value_payload(
-    src: &RecordSource<'_>,
+    snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     payload: &Value,
-) -> CoreResult<(String, Value)> {
+) -> CoreResult<(String, Value, Option<ValidatedV7ValueFields>)> {
+    let src = RecordSource::Snapshot(snap);
     let obj = require_obj(payload, "problem value payload")?;
     let id = require_str(obj, "id")?.to_string();
     let statement_id = require_str(obj, "statement_id")?.to_string();
@@ -2824,18 +3370,21 @@ fn validate_problem_value_payload(
             .ok_or_else(|| CoreError::Validation("problem value requires 'accounts'".into()))?,
         "accounts",
     )?;
-    if let Some(meta) = src.get_record("problem_meta", "workspace")
-        && is_problem_review_v6(meta)
+    let meta = src.get_record("problem_meta", "workspace");
+    let is_v7 = meta.is_some_and(is_meta_problem_review_v7);
+    if let Some(meta) = meta
+        && is_problem_review_v6_or_later(meta)
     {
+        let proto = extract_review_protocol(meta).unwrap_or(PROBLEM_REVIEW_PROTOCOL_V6);
         for field in V6_VALUE_FIELDS {
             if !has_non_empty_field(obj, field) {
                 return Err(CoreError::Validation(format!(
-                    "problem_v6_field_missing: problem value requires non-empty '{field}' under {PROBLEM_REVIEW_PROTOCOL_V6}"
+                    "problem_v6_field_missing: problem value requires non-empty '{field}' under {proto}"
                 )));
             }
         }
     }
-    let stmt = find_current_statement_in_source(src).ok_or_else(|| {
+    let stmt = find_current_statement_in_source(&src).ok_or_else(|| {
         CoreError::Validation("problem_statement_missing: no current statement".into())
     })?;
     if stmt.get("id").and_then(Value::as_str) != Some(statement_id.as_str()) {
@@ -2853,7 +3402,14 @@ fn validate_problem_value_payload(
                 .collect()
         })
         .unwrap_or_default();
-    let validated_accounts = validate_accounts_v2(accounts, &neighbours)?;
+    if is_v7
+        && accounts
+            .get("refuted_conjectures")
+            .is_some_and(Value::is_array)
+    {
+        validate_v7_replacement_bijection(snap, accounts)?;
+    }
+    let validated_accounts = validate_accounts_v2(accounts, &neighbours, is_v7)?;
 
     validate_value_section(
         "motivation",
@@ -2876,16 +3432,19 @@ fn validate_problem_value_payload(
         5_000,
         &validated_accounts,
     )?;
-    let forming_evidence = resolve_forming_evidence_for_value(src, artifacts, obj)?;
-    Ok((id, forming_evidence))
+    let v7_fields = is_v7
+        .then(|| validate_v7_value_fields(snap, artifacts, obj, &validated_accounts))
+        .transpose()?;
+    let forming_evidence = resolve_forming_evidence_for_value(&src, artifacts, obj)?;
+    Ok((id, forming_evidence, v7_fields))
 }
 
 pub fn preview_problem_value(workspace: &Path, payload: &Value) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
-    let (_id, forming_evidence) =
-        validate_problem_value_payload(&RecordSource::Snapshot(&snap), &artifacts, payload)?;
+    let (_id, forming_evidence, _v7_fields) =
+        validate_problem_value_payload(&snap, &artifacts, payload)?;
     Ok(json!({
         "valid": true,
         "evidence_count": forming_evidence["evidence_count"],
@@ -2909,16 +3468,29 @@ pub fn record_problem_value(
         expected_revision,
         request_id,
         |tx| {
-            let (id, forming_evidence) =
-                validate_problem_value_payload(&RecordSource::Tx(tx), &artifacts, &payload_for_tx)?;
+            let snap = store.load_snapshot()?;
+            let (id, forming_evidence, v7_fields) =
+                validate_problem_value_payload(&snap, &artifacts, &payload_for_tx)?;
             let mut rec = payload_for_tx.as_object().cloned().unwrap_or_default();
             rec.insert("accounts_version".into(), json!(2));
+            if let Some(v7) = v7_fields {
+                rec.insert("auxiliary_claims".into(), v7.auxiliary_claims);
+                rec.insert("classical_contrast".into(), v7.classical_contrast);
+                rec.insert("scarcity_ground".into(), v7.scarcity_ground);
+                rec.insert("community_size".into(), v7.community_size);
+                if let Some(origin_mode) = v7.origin_mode {
+                    rec.insert("origin_mode".into(), origin_mode);
+                }
+                rec.insert("forming_call_ids".into(), v7.forming_call_ids);
+            }
             if forming_evidence
                 .get("evidence_count")
                 .and_then(Value::as_u64)
                 .is_some_and(|count| count > 0)
             {
                 rec.insert("forming_evidence".into(), forming_evidence);
+            } else {
+                rec.remove("forming_evidence");
             }
             let stored = Value::Object(rec);
             put_immutable_record(tx, "problem_value", &id, stored.clone())?;
@@ -2975,6 +3547,13 @@ pub fn record_problem_assessment(
 
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
+    if snap
+        .get_record("problem_meta", "workspace")
+        .is_some_and(is_meta_problem_review_v7)
+    {
+        let grades_obj = require_obj(grades, "grades")?;
+        let _ = validate_v7_naturalness_grade(grades_obj, "grades")?;
+    }
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
     if stmt.get("id").and_then(Value::as_str) != Some(statement_id.as_str()) {
@@ -3029,10 +3608,10 @@ fn select_active_stage_reviews<'a>(
 
 fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     let mut obligations = Vec::new();
-    let is_v6 = snap
-        .get_record("problem_meta", "workspace")
-        .is_some_and(is_problem_review_v6);
-    if is_v6
+    let meta = snap.get_record("problem_meta", "workspace");
+    let is_v6_or_later = meta.is_some_and(is_problem_review_v6_or_later);
+    let is_v7 = meta.is_some_and(is_meta_problem_review_v7);
+    if is_v6_or_later
         && find_latest_openness(snap)
             .and_then(|rec| rec.get("first_question_withdrawn"))
             .and_then(Value::as_bool)
@@ -3105,10 +3684,15 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                     .collect()
             })
             .unwrap_or_default();
-        if !PROBLEM_CHECKS.iter().all(|c| passed.contains(c)) {
+        let required_checks = if is_v7 {
+            PROBLEM_CHECKS_V7
+        } else {
+            PROBLEM_CHECKS
+        };
+        if !required_checks.iter().all(|c| passed.contains(c)) {
             obligations.push(json!({"code": "problem_checks_incomplete", "review_id": rv["id"]}));
         }
-        let maybe_shortfalls = if is_v6 {
+        let maybe_shortfalls = if is_v6_or_later {
             match rv.get("grades").filter(|v| !v.is_null()) {
                 None => {
                     obligations.push(json!({
@@ -3423,11 +4007,38 @@ pub fn record_problem_decision(
     let _reason = require_str(obj, "reason")?;
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
-    let _ = require_problem_meta(&snap)?;
+    let meta = require_problem_meta(&snap)?;
 
     if action == "post" {
+        let is_v7 = is_meta_problem_review_v7(meta);
         let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap);
         obs.extend(evaluate_problem_reviews(&snap));
+        if is_v7 {
+            let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
+            append_v7_auxiliary_obligations(&mut obs, &aux_status);
+            let verified_families = collect_verified_live_model_families(&snap);
+            if verified_families.len() >= 3 {
+                let panel = compute_problem_panel_independence(&snap, false);
+                match panel.standing {
+                    IndependenceStanding::CrossFamilyAttested => {}
+                    IndependenceStanding::SingleFamilyDegraded => {
+                        validate_v7_degraded_post_decision(&snap, obj, &verified_families)?;
+                    }
+                    IndependenceStanding::Bypassed
+                    | IndependenceStanding::UnknownIsolation
+                    | IndependenceStanding::Contaminated => {
+                        obs.push(json!({"code": "problem_cross_family_review_required"}));
+                    }
+                }
+            }
+        }
+        let artifacts = store.build_artifact_store();
+        let (is_beta_deferred, beta_items) =
+            is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
+        if is_beta_deferred {
+            append_beta_venue_recheck_obligation(&mut obs, beta_items);
+        }
+        let obs = deduplicate_obligations(obs);
         if !obs.is_empty() {
             return Err(CoreError::Validation(format!(
                 "problem_not_ready_to_post: unresolved obligations: {}",
@@ -3463,6 +4074,7 @@ pub fn record_problem_posted(
         validate_sha256_hex(ed)?;
     }
     let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
     store.mutate(
         "problem.posted",
         payload,
@@ -3471,7 +4083,7 @@ pub fn record_problem_posted(
         |tx| {
             let snap = store.load_snapshot()?;
             let _ = require_problem_meta(&snap)?;
-            let readiness = compute_problem_post_readiness_from_snapshot(&snap);
+            let readiness = compute_problem_post_readiness_with_artifacts(&snap, &artifacts)?;
             if readiness.get("ready").and_then(Value::as_bool) != Some(true) {
                 return Err(CoreError::Validation(format!(
                     "problem_not_ready_to_post: {}",
@@ -3706,20 +4318,15 @@ pub fn record_problem_report(
     let snap = store.load_snapshot()?;
     let _ = require_problem_meta(&snap)?;
 
-    let mut latest_form_disp: BTreeMap<String, String> = BTreeMap::new();
-    for ev in &snap.events {
-        for ch in &ev.changes {
-            if ch.kind == "form_outcome"
-                && ch.value["target"].get("kind").and_then(Value::as_str) == Some("form")
-                && let (Some(fid), Some(disp)) = (
-                    ch.value.get("form_id").and_then(Value::as_str),
-                    ch.value.get("disposition").and_then(Value::as_str),
-                )
-            {
-                latest_form_disp.insert(fid.to_string(), disp.to_string());
-            }
-        }
-    }
+    let latest_form_disp: BTreeMap<String, String> =
+        collect_latest_form_outcomes(&snap.list_kind("form_outcome"), &snap.events)
+            .into_iter()
+            .filter_map(|(fid, val)| {
+                val.get("disposition")
+                    .and_then(Value::as_str)
+                    .map(|disp| (fid, disp.to_string()))
+            })
+            .collect();
     let open_forms: Vec<&String> = latest_form_disp
         .iter()
         .filter(|(_, d)| d.as_str() == "open")
@@ -4013,12 +4620,379 @@ fn resolve_selected_candidate_source_kind(snap: &StoreSnapshot) -> Option<String
         .map(str::to_string)
 }
 
-pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot) -> Value {
-    let (mut min_obs, has_slate, has_stmt, attempt_ok, open_ok) =
+struct V7AuxiliaryStatus {
+    has_unsurvived_strong_local: bool,
+    has_session_only_strong_local: bool,
+    parse_error: Option<String>,
+}
+
+fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
+    let stmt = find_current_statement(snap)?;
+    let stmt_id = stmt.get("id").and_then(Value::as_str)?;
+    snap.events
+        .iter()
+        .rev()
+        .flat_map(|event| event.changes.iter().rev())
+        .filter(|change| change.kind == "problem_value")
+        .find_map(|change| {
+            snap.get_record("problem_value", &change.key)
+                .filter(|val| val.get("statement_id").and_then(Value::as_str) == Some(stmt_id))
+        })
+        .or_else(|| {
+            snap.records
+                .get("problem_value")?
+                .values()
+                .rev()
+                .map(|rec| &rec.value)
+                .find(|val| val.get("statement_id").and_then(Value::as_str) == Some(stmt_id))
+        })
+}
+
+fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliaryStatus {
+    let is_v7 = snap
+        .get_record("problem_meta", "workspace")
+        .is_some_and(is_meta_problem_review_v7);
+    if !is_v7 {
+        return V7AuxiliaryStatus {
+            has_unsurvived_strong_local: false,
+            has_session_only_strong_local: false,
+            parse_error: None,
+        };
+    }
+    let Some(value_rec) = find_active_problem_value(snap) else {
+        return V7AuxiliaryStatus {
+            has_unsurvived_strong_local: false,
+            has_session_only_strong_local: false,
+            parse_error: None,
+        };
+    };
+    match parse_stored_v7_auxiliary_claims(value_rec) {
+        Ok(claims) => {
+            let (has_unsurvived_strong_local, has_session_only_strong_local) =
+                inspect_v7_auxiliary_readiness(&claims);
+            V7AuxiliaryStatus {
+                has_unsurvived_strong_local,
+                has_session_only_strong_local,
+                parse_error: None,
+            }
+        }
+        Err(err) => V7AuxiliaryStatus {
+            has_unsurvived_strong_local: true,
+            has_session_only_strong_local: false,
+            parse_error: Some(err.to_string()),
+        },
+    }
+}
+
+fn append_v7_auxiliary_obligations(obligations: &mut Vec<Value>, status: &V7AuxiliaryStatus) {
+    if status.has_unsurvived_strong_local {
+        let mut entry = Map::new();
+        entry.insert(
+            "code".into(),
+            Value::String("problem_auxiliary_claim_audit_unsurvived".into()),
+        );
+        if let Some(detail) = &status.parse_error {
+            entry.insert("detail".into(), Value::String(detail.clone()));
+        }
+        obligations.push(Value::Object(entry));
+    }
+    if status.has_session_only_strong_local {
+        obligations.push(json!({"code": "problem_auxiliary_claim_session_only"}));
+    }
+}
+
+fn append_beta_venue_recheck_obligation(obligations: &mut Vec<Value>, deferrals: Vec<Value>) {
+    let mut entry = Map::new();
+    entry.insert(
+        "code".into(),
+        Value::String(BETA_VENUE_RECHECK_OBLIGATION.into()),
+    );
+    if !deferrals.is_empty() {
+        entry.insert("deferrals".into(), Value::Array(deferrals));
+    }
+    obligations.push(Value::Object(entry));
+}
+
+fn collect_latest_route_probe_ids(snap: &StoreSnapshot) -> BTreeMap<(String, bool), String> {
+    let Some(records) = snap.records.get("review_route_probe") else {
+        return BTreeMap::new();
+    };
+    let logged_keys: BTreeSet<&str> = snap
+        .events
+        .iter()
+        .flat_map(|ev| ev.changes.iter())
+        .filter(|ch| ch.kind == "review_route_probe")
+        .map(|ch| ch.key.as_str())
+        .collect();
+    let mut latest: BTreeMap<(String, bool), String> = BTreeMap::new();
+    let mut record_probe = |key: &str, val: &Value| {
+        if let Some(route_id) = val.get("route_id").and_then(Value::as_str) {
+            latest.insert(
+                (route_id.to_string(), is_capacity_probe(val)),
+                key.to_string(),
+            );
+        }
+    };
+    let mut unlogged: Vec<(&str, &Value)> = records
+        .iter()
+        .filter(|(key, _)| !logged_keys.contains(key.as_str()))
+        .map(|(key, rec)| (key.as_str(), &rec.value))
+        .collect();
+    unlogged.sort_by(|(ka, va), (kb, vb)| {
+        let ra = va
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let rb = vb
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        (ra, ka).cmp(&(rb, kb))
+    });
+    for (key, val) in unlogged {
+        record_probe(key, val);
+    }
+    for ev in &snap.events {
+        for ch in &ev.changes {
+            if ch.kind == "review_route_probe" && records.contains_key(&ch.key) {
+                record_probe(&ch.key, &ch.value);
+            }
+        }
+    }
+    latest
+}
+
+fn resolve_route_model_family(route: &Value) -> Option<String> {
+    let adapter = route.get("adapter").and_then(Value::as_str)?;
+    let model = route.get("model").and_then(Value::as_str).unwrap_or("");
+    let endpoint = route.get("endpoint").and_then(Value::as_str);
+    let lineage = resolve_model_lineage(adapter, model, endpoint);
+    (lineage.model_family != "unknown").then_some(lineage.model_family)
+}
+
+pub(crate) fn collect_verified_live_model_families(snap: &StoreSnapshot) -> BTreeSet<String> {
+    let Some(routes) = snap.records.get("review_route") else {
+        return BTreeSet::new();
+    };
+    let mut families = BTreeSet::new();
+    for (route_id, stored) in routes {
+        let is_verified = assess_route_state(snap, route_id).is_ok_and(|state| {
+            state.get("context_status").and_then(Value::as_str) == Some("verified_for_route")
+                && state.get("retired").and_then(Value::as_bool) != Some(true)
+        });
+        if is_verified && let Some(family) = resolve_route_model_family(&stored.value) {
+            families.insert(family);
+        }
+    }
+    families
+}
+
+fn collect_active_result_reviewer_families(snap: &StoreSnapshot) -> BTreeSet<String> {
+    let vrs = snap.list_kind("value_review");
+    let active_results = select_active_stage_reviews(snap, &vrs, "result", 2);
+    let mut families = BTreeSet::new();
+    for (_, rv) in active_results {
+        let att_route_id = rv
+            .get("attempt_id")
+            .and_then(Value::as_str)
+            .and_then(|att_id| {
+                snap.get_record("review_attempt", att_id)
+                    .or_else(|| snap.get_record("review_output_correction", att_id))
+            })
+            .and_then(|att| att.get("route_id"))
+            .and_then(Value::as_str);
+        let asg_route_id = rv
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .and_then(|asg_id| snap.get_record("review_assignment", asg_id))
+            .and_then(|asg| asg.get("route_id"))
+            .and_then(Value::as_str);
+        if let Some(route_id) = att_route_id.or(asg_route_id)
+            && let Some(route) = snap.get_record("review_route", route_id)
+            && let Some(family) = resolve_route_model_family(route)
+        {
+            families.insert(family);
+        }
+    }
+    families
+}
+
+fn validate_v7_degraded_post_decision(
+    snap: &StoreSnapshot,
+    decision_obj: &Map<String, Value>,
+    verified_families: &BTreeSet<String>,
+) -> CoreResult<()> {
+    const ERR_PREFIX: &str = "problem_degraded_decision_justification_required";
+    let has_reason = decision_obj
+        .get("degraded_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_reason {
+        return Err(CoreError::Validation(format!(
+            "{ERR_PREFIX}: single_family_degraded post decision requires non-empty string 'degraded_reason'"
+        )));
+    }
+
+    let mut has_valid_failed_probes = false;
+    if let Some(raw_failed) = decision_obj
+        .get("failed_probe_ids")
+        .filter(|v| !v.is_null())
+    {
+        let probe_ids =
+            parse_unique_non_empty_string_array(raw_failed, "failed_probe_ids", Some(ERR_PREFIX))?;
+        if !probe_ids.is_empty() {
+            let reviewer_families = collect_active_result_reviewer_families(snap);
+            let latest_probe_ids = collect_latest_route_probe_ids(snap);
+            let probes = snap.records.get("review_route_probe");
+            let mut failed_probe_families = BTreeSet::new();
+            for pid in &probe_ids {
+                let probe = probes.and_then(|m| m.get(pid)).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{ERR_PREFIX}: failed_probe_ids references unknown review_route_probe '{pid}'"
+                    ))
+                })?;
+                let route_id = probe
+                    .value
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "{ERR_PREFIX}: review_route_probe '{pid}' is missing route_id"
+                        ))
+                    })?;
+                let route = snap.get_record("review_route", route_id).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{ERR_PREFIX}: review_route_probe '{pid}' references unknown review_route '{route_id}'"
+                    ))
+                })?;
+                let route_digest = route
+                    .get("route_digest")
+                    .and_then(Value::as_str)
+                    .filter(|digest| !digest.trim().is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "{ERR_PREFIX}: review_route '{route_id}' for probe '{pid}' is missing non-empty route_digest"
+                        ))
+                    })?;
+                if probe.value.get("route_digest").and_then(Value::as_str) != Some(route_digest) {
+                    return Err(CoreError::Validation(format!(
+                        "{ERR_PREFIX}: review_route_probe '{pid}' route_digest does not match review_route '{route_id}'"
+                    )));
+                }
+                let route_adapter = route.get("adapter").and_then(Value::as_str);
+                if classify_stored_route_probe(&probe.value, route_digest, route_adapter)
+                    == "verified_for_route"
+                {
+                    return Err(CoreError::Validation(format!(
+                        "{ERR_PREFIX}: review_route_probe '{pid}' is verified_for_route and cannot justify degraded standing"
+                    )));
+                }
+                let is_capacity = is_capacity_probe(&probe.value);
+                if latest_probe_ids
+                    .get(&(route_id.to_string(), is_capacity))
+                    .map(String::as_str)
+                    != Some(pid.as_str())
+                {
+                    return Err(CoreError::Validation(format!(
+                        "{ERR_PREFIX}: review_route_probe '{pid}' is not the latest probe for route '{route_id}'"
+                    )));
+                }
+                let probe_family = resolve_route_model_family(route).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{ERR_PREFIX}: review_route_probe '{pid}' route '{route_id}' has unknown model family"
+                    ))
+                })?;
+                if reviewer_families.contains(&probe_family) {
+                    return Err(CoreError::Validation(format!(
+                        "{ERR_PREFIX}: review_route_probe '{pid}' belongs to active reviewer model family '{probe_family}'"
+                    )));
+                }
+                failed_probe_families.insert(probe_family);
+            }
+            let alternate_families: BTreeSet<String> = verified_families
+                .difference(&reviewer_families)
+                .cloned()
+                .collect();
+            if !alternate_families.is_subset(&failed_probe_families) {
+                let uncovered: Vec<&str> = alternate_families
+                    .difference(&failed_probe_families)
+                    .map(String::as_str)
+                    .collect();
+                return Err(CoreError::Validation(format!(
+                    "{ERR_PREFIX}: failed_probe_ids must cover every verified alternate model family (missing: {uncovered:?})"
+                )));
+            }
+            has_valid_failed_probes = true;
+        }
+    }
+
+    let mut has_valid_overlap_note = false;
+    if let Some(raw_overlap) = decision_obj
+        .get("author_overlap_note")
+        .filter(|v| !v.is_null())
+    {
+        if !raw_overlap.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(CoreError::Validation(format!(
+                "{ERR_PREFIX}: field 'author_overlap_note' must be a non-empty string when provided"
+            )));
+        }
+        let author_families: BTreeSet<String> = collect_workspace_author_lineage(snap)
+            .into_iter()
+            .map(|entry| entry.model_family)
+            .filter(|family| family != "unknown")
+            .collect();
+        if verified_families.is_empty() || !verified_families.is_subset(&author_families) {
+            return Err(CoreError::Validation(format!(
+                "{ERR_PREFIX}: author_overlap_note is allowed only when authoring_provenance covers every verified live model family"
+            )));
+        }
+        has_valid_overlap_note = true;
+    }
+
+    if !has_valid_failed_probes && !has_valid_overlap_note {
+        return Err(CoreError::Validation(format!(
+            "{ERR_PREFIX}: single_family_degraded post decision requires non-empty 'failed_probe_ids' for an alternate model family or a valid 'author_overlap_note'"
+        )));
+    }
+    Ok(())
+}
+
+fn is_v7_cross_family_review_missing(
+    snap: &StoreSnapshot,
+    panel: PanelIndependence,
+    active_post_decision: Option<&Map<String, Value>>,
+) -> bool {
+    let verified_families = collect_verified_live_model_families(snap);
+    if verified_families.len() < 3 {
+        return false;
+    }
+    match panel.standing {
+        IndependenceStanding::CrossFamilyAttested => false,
+        IndependenceStanding::SingleFamilyDegraded => active_post_decision.is_none_or(|dec| {
+            validate_v7_degraded_post_decision(snap, dec, &verified_families).is_err()
+        }),
+        IndependenceStanding::Bypassed
+        | IndependenceStanding::UnknownIsolation
+        | IndependenceStanding::Contaminated => true,
+    }
+}
+
+fn build_problem_post_readiness(
+    snap: &StoreSnapshot,
+    aux_status: &V7AuxiliaryStatus,
+    beta_deferral: Option<Vec<Value>>,
+) -> Value {
+    let is_v7 = snap
+        .get_record("problem_meta", "workspace")
+        .is_some_and(is_meta_problem_review_v7);
+    let (mut min_obs, has_slate, has_stmt, attempt_ok, mut open_ok) =
         evaluate_minimum_obligations(snap);
-    let rev_obs = evaluate_problem_reviews(snap);
-    let min_empty = min_obs.is_empty();
-    let rev_empty = rev_obs.is_empty();
+    let is_beta_deferred = beta_deferral.is_some();
+    if let Some(beta_items) = beta_deferral {
+        append_beta_venue_recheck_obligation(&mut min_obs, beta_items);
+        open_ok = false;
+    }
+    let mut rev_obs = evaluate_problem_reviews(snap);
 
     let latest_post_decision = snap
         .events
@@ -4029,6 +5003,20 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
         .next_back();
     let decided_post =
         latest_post_decision.and_then(|d| d.get("action").and_then(Value::as_str)) == Some("post");
+    let active_post_decision = latest_post_decision
+        .filter(|_| decided_post)
+        .and_then(Value::as_object);
+    let panel = compute_problem_panel_independence(snap, false);
+
+    if is_v7 {
+        append_v7_auxiliary_obligations(&mut rev_obs, aux_status);
+        if is_v7_cross_family_review_missing(snap, panel, active_post_decision) {
+            rev_obs.push(json!({"code": "problem_cross_family_review_required"}));
+        }
+    }
+
+    let min_empty = min_obs.is_empty();
+    let rev_empty = rev_obs.is_empty();
 
     let authoritative_post = has_stmt
         .then(|| find_authoritative_problem_post(snap))
@@ -4063,10 +5051,9 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
     let post_summary = authoritative_post.map(summarize_problem_post);
     let terminal = already_posted.then_some("problem_already_posted");
     let chains = project_review_chains(snap, authoritative_post);
-    let panel = compute_problem_panel_independence(snap, false);
     let source_kind = resolve_selected_candidate_source_kind(snap);
 
-    json!({
+    let mut readiness = json!({
         "ready": obligations.is_empty(),
         "milestone": milestone,
         "already_posted": already_posted,
@@ -4078,14 +5065,45 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
         "source_kind": source_kind,
         "obligations": obligations,
         "revision": snap.revision,
-    })
+    });
+    if let Some(readiness_obj) = readiness.as_object_mut() {
+        if aux_status.has_session_only_strong_local {
+            readiness_obj.insert(
+                "auxiliary_claim_standing".into(),
+                Value::String("unrefereed_session_only".into()),
+            );
+        }
+        if is_beta_deferred {
+            readiness_obj.insert("beta_venue_deferred".into(), Value::Bool(true));
+        }
+    }
+    readiness
+}
+
+fn compute_problem_post_readiness_with_artifacts(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+) -> CoreResult<Value> {
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap);
+    let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(snap, artifacts)?;
+    Ok(build_problem_post_readiness(
+        snap,
+        &aux_status,
+        is_beta_deferred.then_some(beta_items),
+    ))
+}
+
+pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot) -> Value {
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap);
+    build_problem_post_readiness(snap, &aux_status, None)
 }
 
 pub fn assess_problem_post_readiness(workspace: &Path) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
     let snap = store.load_snapshot()?;
     let _ = require_problem_meta(&snap)?;
-    Ok(compute_problem_post_readiness_from_snapshot(&snap))
+    compute_problem_post_readiness_with_artifacts(&snap, &artifacts)
 }
 
 struct ExportBindingCandidate {
@@ -5462,7 +6480,9 @@ pub fn verify_problem_export_dir(
             .ok_or_else(|| {
                 CoreError::Validation("problem_export_files_mismatch: non-UTF-8 file name".into())
             })?;
-        if name != "manifest.json" {
+        if name != "manifest.json"
+            && (name != PUBLIC_CLAIM_LINKS_FILE_NAME || files_obj.contains_key(&name))
+        {
             actual_files.insert(name);
         }
     }
@@ -5520,6 +6540,19 @@ pub fn verify_problem_export_dir(
     Ok((export_digest, manifest))
 }
 
+fn extract_string_array_at_pointer(value: &Value, pointer: &str) -> Vec<String> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn export_problem_bundle_with_kind(
     workspace: &Path,
     destination: Option<&Path>,
@@ -5532,10 +6565,17 @@ pub fn export_problem_bundle_with_kind(
         )));
     }
     let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
     let snap = store.load_snapshot()?;
+    let is_v7 = snap
+        .get_record("problem_meta", "workspace")
+        .is_some_and(is_meta_problem_review_v7);
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
-    let mut readiness = compute_problem_post_readiness_from_snapshot(&snap);
+    let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
+    let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
+    let mut readiness =
+        build_problem_post_readiness(&snap, &aux_status, is_beta_deferred.then_some(beta_items));
     if export_kind == "problem" && readiness.get("ready").and_then(Value::as_bool) != Some(true) {
         return Err(CoreError::Validation(format!(
             "problem_not_ready_to_export: cannot export with --kind problem while readiness is false (unresolved obligations: {}); pass --kind problem-override only with explicit override authorization",
@@ -5554,7 +6594,11 @@ pub fn export_problem_bundle_with_kind(
             Value::Bool(panel.is_author_family_disjoint),
         );
     }
-    let value_rec = snap.find_latest_record("problem_value").cloned();
+    let value_rec = if is_v7 {
+        find_active_problem_value(&snap).cloned()
+    } else {
+        snap.find_latest_record("problem_value").cloned()
+    };
     let stmt_digest = compute_statement_digest(&stmt)?;
 
     let mut emitted_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -5601,6 +6645,31 @@ pub fn export_problem_bundle_with_kind(
             }
         }
     }
+    let classical_contrast_manifest = if is_v7
+        && let Some(rendered) = value_rec
+            .as_ref()
+            .and_then(|val| val.get("classical_contrast"))
+            .and_then(|cc| cc.get("rendered_sentence"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let bytes = format!("{rendered}\n").into_bytes();
+        let sha256 = compute_sha256_hex(&bytes);
+        emitted_files.insert("classical-contrast.md".into(), bytes);
+        Some(json!({
+            "path": "classical-contrast.md",
+            "sha256": sha256,
+        }))
+    } else {
+        None
+    };
+    if is_v7 && !is_override_export && classical_contrast_manifest.is_none() {
+        return Err(CoreError::Validation(
+            "problem_v7_field_missing: exported v7 problem_value is missing classical_contrast.rendered_sentence"
+                .into(),
+        ));
+    }
 
     let export_works = collect_export_work_ids(&snap, &stmt, value_rec.as_ref());
     if !export_works.work_ids.is_empty() {
@@ -5629,17 +6698,41 @@ pub fn export_problem_bundle_with_kind(
         files_map.insert(fname.clone(), json!(compute_sha256_hex(bytes)));
     }
 
-    let forming_digests: Vec<String> = value_rec
-        .as_ref()
-        .and_then(|v| v.pointer("/forming_evidence/digests"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let forming_digests: Vec<String> = if is_v7 {
+        match value_rec
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("forming_call_ids"))
+            .filter(|v| !v.is_null())
+        {
+            Some(raw_ids) => {
+                let ids = parse_unique_non_empty_string_array(
+                    raw_ids,
+                    "forming_call_ids",
+                    Some("problem_value_forming_call_ids_required"),
+                )?;
+                if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let all_calls = snap.list_kind("forming_call");
+                    let selected = select_forming_calls_by_id(&all_calls, &ids)?;
+                    let ev = collect_and_verify_forming_evidence(&snap, &artifacts, &selected)?;
+                    extract_string_array_at_pointer(&ev, "/digests")
+                }
+            }
+            None if !is_override_export => {
+                return Err(CoreError::Validation(format!(
+                    "problem_value_forming_call_ids_required: exported v7 problem_value is missing 'forming_call_ids' under {PROBLEM_REVIEW_PROTOCOL_V7}"
+                )));
+            }
+            None => Vec::new(),
+        }
+    } else {
+        value_rec
+            .as_ref()
+            .map(|v| extract_string_array_at_pointer(v, "/forming_evidence/digests"))
+            .unwrap_or_default()
+    };
 
     let mut manifest_obj = Map::new();
     manifest_obj.insert("schema_version".into(), json!(1));
@@ -5654,7 +6747,23 @@ pub fn export_problem_bundle_with_kind(
         "is_author_family_disjoint".into(),
         Value::Bool(panel.is_author_family_disjoint),
     );
-    if !forming_digests.is_empty() {
+    if is_v7 && is_override_export {
+        manifest_obj.insert("gate".into(), Value::String("bypassed".into()));
+        if aux_status.has_session_only_strong_local {
+            manifest_obj.insert(
+                "auxiliary_claim_standing".into(),
+                Value::String("unrefereed_session_only".into()),
+            );
+        }
+    }
+    if is_beta_deferred {
+        manifest_obj.insert("beta_venue_deferred".into(), Value::Bool(true));
+        manifest_obj.insert("deferral_tags".into(), json!([BETA_VENUE_DEFERRED_TAG]));
+    }
+    if let Some(contrast_meta) = classical_contrast_manifest {
+        manifest_obj.insert("classical_contrast".into(), contrast_meta);
+    }
+    if is_v7 || !forming_digests.is_empty() {
         manifest_obj.insert(
             "forming_evidence".into(),
             json!({ "digests": forming_digests }),
@@ -6162,7 +7271,7 @@ mod tests {
                 "evidence_ids": bad_ids,
             }));
             let map = accounts.as_object().ok_or("accounts must be an object")?;
-            let Err(CoreError::Validation(msg)) = validate_accounts_v2(map, &[]) else {
+            let Err(CoreError::Validation(msg)) = validate_accounts_v2(map, &[], false) else {
                 return Err(format!("expected validation error for {bad_ids}").into());
             };
             assert!(msg.contains(expected_msg), "unexpected error: {msg}");
@@ -6175,7 +7284,7 @@ mod tests {
         let valid_map = valid_accounts
             .as_object()
             .ok_or("accounts must be an object")?;
-        validate_accounts_v2(valid_map, &[])?;
+        validate_accounts_v2(valid_map, &[], false)?;
 
         let empty_accounts = build_replacement_accounts(json!({
             "evidence_ids": [],
@@ -6183,7 +7292,7 @@ mod tests {
         let empty_map = empty_accounts
             .as_object()
             .ok_or("accounts must be an object")?;
-        assert!(validate_accounts_v2(empty_map, &[]).is_err());
+        assert!(validate_accounts_v2(empty_map, &[], false).is_err());
         Ok(())
     }
 

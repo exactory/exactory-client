@@ -33,7 +33,8 @@ fn init_problem(root: &Path, slug: &str, area: &str, field: &str) -> Result<u64,
             "slug": slug,
             "area": area,
             "field": field,
-            "authors": ["author-1"]
+            "authors": ["author-1"],
+            "review_protocol": "exactory-problem-review-v6"
         }),
         0,
         "req-init",

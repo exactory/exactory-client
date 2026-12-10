@@ -11,12 +11,16 @@ use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use crate::problem::{
-    PROBLEM_CHECKS, assess_rubric_grades, assess_rubric_potential, compute_candidate_set_digest,
-    find_current_candidates, find_current_statement, find_current_statement_in_tx,
+    PROBLEM_CHECKS, assess_rubric_grades, assess_rubric_potential, collect_latest_form_outcomes,
+    compute_candidate_set_digest, find_current_candidates, find_current_statement,
+    find_current_statement_in_tx,
+};
+use crate::problem_v7::{
+    PROBLEM_CHECKS_V7, PROBLEM_REVIEW_PROTOCOL_V7, RUBRIC_CONTRACTS_V7, validate_community_size,
 };
 use crate::settings::ThinkingLevel;
 use crate::store::{
-    ArtifactRef, ArtifactStore, OBJECTS_DIR_REL, ResearchStore, StoreSnapshot, StoreTx,
+    ArtifactRef, ArtifactStore, OBJECTS_DIR_REL, ResearchStore, StoreEvent, StoreSnapshot, StoreTx,
     compute_canonical_digest, encode_canonical_json, stream_regular_file_sha256_and_prefix,
     validate_sha256_hex,
 };
@@ -32,6 +36,37 @@ pub const OUTPUT_CORRECTION_PROTOCOL: &str = "exactory-reassessment-disposition-
 const ENDING_RECEIPTS_DIR_REL: &str = ".exactory/series-endings";
 const AREAS_PROTOCOL_V3: &str = "exactory-problem-areas-v3";
 const MAX_VISUAL_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_V7_NATURALNESS_GRADE_LEVEL: u64 = 3;
+
+pub(crate) fn is_problem_review_v7(protocol: Option<&str>) -> bool {
+    matches!(protocol, Some(PROBLEM_REVIEW_PROTOCOL_V7))
+}
+
+fn is_problem_review_v6_or_later(protocol: Option<&str>) -> bool {
+    matches!(
+        protocol,
+        Some(PROBLEM_REVIEW_PROTOCOL_V6 | PROBLEM_REVIEW_PROTOCOL_V7)
+    )
+}
+
+pub(crate) fn validate_v7_naturalness_grade(
+    grades: &Map<String, Value>,
+    field_prefix: &str,
+) -> CoreResult<u8> {
+    let raw = grades.get("naturalness").ok_or_else(|| {
+        CoreError::Validation(format!(
+            "missing required integer field '{field_prefix}.naturalness' (expected 0..={MAX_V7_NATURALNESS_GRADE_LEVEL})"
+        ))
+    })?;
+    raw.as_u64()
+        .filter(|value| *value <= MAX_V7_NATURALNESS_GRADE_LEVEL)
+        .and_then(|value| u8::try_from(value).ok())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "invalid '{field_prefix}.naturalness': expected an integer in 0..={MAX_V7_NATURALNESS_GRADE_LEVEL}"
+            ))
+        })
+}
 
 pub const REVIEW_ROLES: &[&str] = &[
     "bar",
@@ -656,6 +691,12 @@ const SLATE_BLINDED_CANDIDATE_FIELDS: &[&str] = &[
     "expected_tie",
     "nearest_statements",
     "source",
+];
+const CANDIDATE_PREDECESSOR_ID_FIELDS: &[&str] = &[
+    "form_id",
+    "predecessor_id",
+    "parent_form_id",
+    "origin_form_id",
 ];
 
 pub(crate) fn put_immutable_record(
@@ -1339,6 +1380,14 @@ fn parse_optional_attempt_status<'a>(
         )));
     }
     Ok(status)
+}
+
+pub(crate) fn classify_stored_route_probe(
+    probe: &Value,
+    route_digest: &str,
+    route_adapter: Option<&str>,
+) -> &'static str {
+    classify_probe_status(probe, route_digest, route_adapter, true)
 }
 
 fn classify_probe_status(
@@ -2445,6 +2494,8 @@ struct BlindPacketInput<'a> {
     context_events: &'a BTreeMap<String, Value>,
     output_refusals: &'a BTreeMap<String, Value>,
     problem_values: &'a BTreeMap<String, Value>,
+    form_outcomes: &'a BTreeMap<String, Value>,
+    events: &'a [StoreEvent],
     role: &'a str,
     dossier_id: Option<&'a str>,
     reviewer_id: &'a str,
@@ -2563,7 +2614,83 @@ fn filter_and_dedup_material_objections(
     Ok(out)
 }
 
-fn stamp_problem_packet_metadata(packet: &mut Value, area_list: &[Value], is_v6: bool) {
+fn collect_refuted_form_and_conjecture_ids(
+    form_outcomes: &BTreeMap<String, Value>,
+    events: &[StoreEvent],
+    problem_values: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
+    let mut refuted_ids: BTreeSet<String> = collect_latest_form_outcomes(form_outcomes, events)
+        .into_iter()
+        .filter_map(|(form_id, record)| {
+            (record.get("standing").and_then(Value::as_str) == Some("refuted")).then_some(form_id)
+        })
+        .collect();
+    for problem_value in problem_values.values() {
+        if let Some(entries) = problem_value
+            .get("accounts")
+            .and_then(|accounts| accounts.get("refuted_conjectures"))
+            .and_then(Value::as_array)
+        {
+            for entry in entries {
+                if let Some(id) = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    refuted_ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    refuted_ids
+}
+
+fn collect_candidate_refuted_predecessor_ids(
+    candidate: &Map<String, Value>,
+    refuted_ids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut matched = BTreeSet::new();
+    for scope in [
+        Some(candidate),
+        candidate.get("source").and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(explicit) = scope
+            .get("refuted_predecessor_ids")
+            .and_then(Value::as_array)
+        {
+            for item in explicit {
+                if let Some(id) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    matched.insert(id.to_string());
+                }
+            }
+        }
+        for field in CANDIDATE_PREDECESSOR_ID_FIELDS {
+            if let Some(id) = scope
+                .get(*field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && refuted_ids.contains(*value))
+            {
+                matched.insert(id.to_string());
+            }
+        }
+    }
+    matched
+}
+
+fn stamp_problem_packet_metadata(
+    packet: &mut Value,
+    area_list: &[Value],
+    review_protocol: Option<&str>,
+) {
     let Some(map) = packet.as_object_mut() else {
         return;
     };
@@ -2574,19 +2701,26 @@ fn stamp_problem_packet_metadata(packet: &mut Value, area_list: &[Value], is_v6:
             Value::String(AREAS_PROTOCOL_V3.into()),
         );
     }
-    if is_v6 {
-        map.insert(
-            "protocol".into(),
-            Value::String(PROBLEM_REVIEW_PROTOCOL_V6.into()),
-        );
-        map.insert(
-            "review_protocol".into(),
-            Value::String(PROBLEM_REVIEW_PROTOCOL_V6.into()),
-        );
+    if is_problem_review_v6_or_later(review_protocol)
+        && let Some(proto) = review_protocol
+    {
+        map.insert("protocol".into(), Value::String(proto.to_string()));
+        map.insert("review_protocol".into(), Value::String(proto.to_string()));
         map.insert(
             "first_question_contract".into(),
             Value::String(FIRST_QUESTION_CONTRACT.into()),
         );
+    }
+    if is_problem_review_v7(review_protocol) {
+        let sci_ctx = map
+            .entry("scientific_context")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !sci_ctx.is_object() {
+            *sci_ctx = Value::Object(Map::new());
+        }
+        if let Some(sci_map) = sci_ctx.as_object_mut() {
+            sci_map.insert("rubric_contracts".into(), json!(RUBRIC_CONTRACTS_V7));
+        }
     }
 }
 
@@ -2602,6 +2736,8 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
         context_events,
         output_refusals,
         problem_values,
+        form_outcomes,
+        events,
         role,
         dossier_id,
         reviewer_id,
@@ -2726,8 +2862,8 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
     {
         let area_list: Vec<Value> = problem_areas.values().cloned().collect();
         let carry_digest = compute_carry_set_digest(carried_imports)?;
-        let is_v6 =
-            meta.get("review_protocol").and_then(Value::as_str) == Some(PROBLEM_REVIEW_PROTOCOL_V6);
+        let review_protocol = meta.get("review_protocol").and_then(Value::as_str);
+        let is_v7 = is_problem_review_v7(review_protocol);
         let mut packet = match role {
             "bar" => json!({
                 "protocol": PROBLEM_REVIEW_PROTOCOL,
@@ -2740,11 +2876,28 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                 "prior_context": ctx_obj.get("prior_context").cloned().unwrap_or(Value::Null),
             }),
             "slate" => {
+                let refuted_ids = if is_v7 {
+                    collect_refuted_form_and_conjecture_ids(form_outcomes, events, problem_values)
+                } else {
+                    BTreeSet::new()
+                };
                 let mut blinded = Vec::new();
+                let mut packet_refuted: BTreeSet<String> = BTreeSet::new();
                 for cand in candidates.values() {
                     if let Some(mut m) = cand.as_object().cloned() {
+                        let cand_refuted = if is_v7 {
+                            collect_candidate_refuted_predecessor_ids(&m, &refuted_ids)
+                        } else {
+                            BTreeSet::new()
+                        };
                         for field in SLATE_BLINDED_CANDIDATE_FIELDS {
                             m.remove(*field);
+                        }
+                        if !is_v7 {
+                            m.remove("refuted_predecessor_ids");
+                        } else if !cand_refuted.is_empty() {
+                            packet_refuted.extend(cand_refuted.iter().cloned());
+                            m.insert("refuted_predecessor_ids".into(), json!(cand_refuted));
                         }
                         blinded.push(Value::Object(m));
                     }
@@ -2764,6 +2917,11 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                         "import_set_digest": carry_digest,
                     },
                 });
+                if !packet_refuted.is_empty()
+                    && let Some(map) = pkt.as_object_mut()
+                {
+                    map.insert("refuted_predecessor_ids".into(), json!(packet_refuted));
+                }
                 if let Some(bar_ids) = ctx_obj.get("bar_review_ids").filter(|v| !v.is_null())
                     && let Some(map) = pkt.as_object_mut()
                 {
@@ -2838,7 +2996,7 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                 pkt
             }
         };
-        stamp_problem_packet_metadata(&mut packet, &area_list, is_v6);
+        stamp_problem_packet_metadata(&mut packet, &area_list, review_protocol);
         return Ok(packet);
     }
 
@@ -2889,6 +3047,8 @@ pub fn build_strategy_packet(
         context_events: &snap.list_kind("review_context_event"),
         output_refusals: &snap.list_kind("review_output_refusal"),
         problem_values: &snap.list_kind("problem_value"),
+        form_outcomes: &snap.list_kind("form_outcome"),
+        events: &snap.events,
         role,
         dossier_id,
         reviewer_id,
@@ -3296,8 +3456,18 @@ pub fn create_review_assignment(
             let context_events = tx.list_kind("review_context_event");
             let output_refusals = tx.list_kind("review_output_refusal");
             let problem_values = tx.list_kind("problem_value");
+            let form_outcomes = tx.list_kind("form_outcome");
+            let problem_meta = tx.get_record("problem_meta", "workspace");
+            let problem_protocol = problem_meta
+                .and_then(|meta| meta.get("review_protocol"))
+                .and_then(Value::as_str);
+            let snapshot_events = if role == "slate" && is_problem_review_v7(problem_protocol) {
+                store.load_snapshot()?.events
+            } else {
+                Vec::new()
+            };
             let mut packet = build_blind_packet_inner(&BlindPacketInput {
-                problem_meta: tx.get_record("problem_meta", "workspace"),
+                problem_meta,
                 problem_areas: &problem_areas,
                 candidates: &current_candidates,
                 current_statement: current_statement.as_ref(),
@@ -3307,6 +3477,8 @@ pub fn create_review_assignment(
                 context_events: &context_events,
                 output_refusals: &output_refusals,
                 problem_values: &problem_values,
+                form_outcomes: &form_outcomes,
+                events: &snapshot_events,
                 role: &role,
                 dossier_id: dossier_id.as_deref(),
                 reviewer_id: &reviewer_id,
@@ -4256,6 +4428,7 @@ fn validate_value_review_contract(
     is_problem: bool,
     review_protocol: Option<&str>,
 ) -> Result<(), (&'static str, String)> {
+    let is_v7 = is_problem && is_problem_review_v7(review_protocol);
     let stage = require_str(obj, "stage").map_err(|e| ("review.shape", e.to_string()))?;
     let _ = require_str(obj, "support").map_err(|e| ("review.support", e.to_string()))?;
     let val = obj.get("value").and_then(Value::as_object).ok_or((
@@ -4288,8 +4461,23 @@ fn validate_value_review_contract(
                     .into(),
             ));
         }
+        if is_v7 {
+            let has_baseline = val
+                .get("area_sparsity_baseline")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty());
+            if !has_baseline {
+                return Err((
+                    "review.value",
+                    "v7 bar value_review requires non-empty string value.area_sparsity_baseline"
+                        .into(),
+                ));
+            }
+        }
     } else {
-        let allowed_checks = if is_problem {
+        let allowed_checks = if is_v7 {
+            PROBLEM_CHECKS_V7
+        } else if is_problem {
             PROBLEM_CHECKS
         } else {
             STUDY_ASSURANCE_CHECKS
@@ -4312,6 +4500,36 @@ fn validate_value_review_contract(
                 .map_err(|e| ("review.value", e.to_string()))?;
             let _ = require_enum(aobj, "status", allowed_statuses)
                 .map_err(|e| ("review.value", e.to_string()))?;
+        }
+        if is_v7 && stage == "slate" {
+            let first_question = val
+                .get("first_question")
+                .and_then(Value::as_object)
+                .filter(|map| !map.is_empty())
+                .ok_or_else(|| {
+                    (
+                        "review.value",
+                        "v7 slate value_review requires non-empty object value.first_question keyed by candidate ID"
+                            .to_string(),
+                    )
+                })?;
+            for (candidate_id, entry) in first_question {
+                if candidate_id.is_empty() || candidate_id.trim() != candidate_id {
+                    return Err((
+                        "review.value",
+                        "v7 slate value.first_question keys must be non-empty trimmed candidate IDs"
+                            .into(),
+                    ));
+                }
+                if entry.as_object().is_none_or(Map::is_empty) {
+                    return Err((
+                        "review.value",
+                        format!(
+                            "v7 slate value.first_question['{candidate_id}'] must be a non-empty object"
+                        ),
+                    ));
+                }
+            }
         }
     }
 
@@ -4383,17 +4601,32 @@ fn validate_value_review_contract(
     if let Some(pot) = obj.get("rubric_potential") {
         let _ = assess_rubric_potential(pot, false).map_err(|e| ("review.value", e.to_string()))?;
     }
-    if is_problem
-        && matches!(review_protocol, Some(PROBLEM_REVIEW_PROTOCOL_V6))
-        && stage == "result"
-    {
+    if is_problem && is_problem_review_v6_or_later(review_protocol) && stage == "result" {
+        let protocol_label = if is_v7 { "v7" } else { "v6" };
         let grades = obj.get("grades").filter(|v| !v.is_null()).ok_or_else(|| {
             (
                 "review.value",
-                "v6 result value_review requires top-level grades".to_string(),
+                format!("{protocol_label} result value_review requires top-level grades"),
             )
         })?;
         let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
+        if is_v7 {
+            let grades_obj =
+                require_obj(grades, "grades").map_err(|e| ("review.value", e.to_string()))?;
+            let _ = validate_v7_naturalness_grade(grades_obj, "grades")
+                .map_err(|e| ("review.value", e.to_string()))?;
+            let raw_community_size = val
+                .get("community_size")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    (
+                        "review.value",
+                        "v7 result value_review requires value.community_size".to_string(),
+                    )
+                })?;
+            let _ = validate_community_size(raw_community_size, "value.community_size")
+                .map_err(|e| ("review.value", e.to_string()))?;
+        }
     } else if let Some(grades) = obj.get("grades") {
         let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
     }
@@ -6335,6 +6568,438 @@ mod tests {
                 .and_then(Value::as_str),
             Some("contaminated")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn validate_value_review_contract_enforces_v7_fields_and_preserves_v6() -> TestResult {
+        let v6 = Some(PROBLEM_REVIEW_PROTOCOL_V6);
+        let v7 = Some(PROBLEM_REVIEW_PROTOCOL_V7);
+
+        let mut bar = json!({
+            "stage": "bar",
+            "support": "Grounds from delivered inventory.",
+            "bar_ids": [],
+            "value": {
+                "status": "sufficient",
+                "objective_adequacy": "not_assessed",
+                "method_adequacy": "not_assessed",
+                "assurances": []
+            },
+            "objections": [],
+            "limitations": []
+        });
+        assert!(
+            validate_value_review_contract(
+                bar.as_object().ok_or("bar object")?,
+                "rv-bar",
+                true,
+                v6
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_value_review_contract(
+                bar.as_object().ok_or("bar object")?,
+                "rv-bar",
+                true,
+                v7
+            )
+            .is_err()
+        );
+        bar["value"]["area_sparsity_baseline"] = json!("   ");
+        assert!(
+            validate_value_review_contract(
+                bar.as_object().ok_or("bar object")?,
+                "rv-bar",
+                true,
+                v7
+            )
+            .is_err()
+        );
+        bar["value"]["area_sparsity_baseline"] = json!("Two active groups with few open problems.");
+        assert!(
+            validate_value_review_contract(
+                bar.as_object().ok_or("bar object")?,
+                "rv-bar",
+                true,
+                v7
+            )
+            .is_ok()
+        );
+
+        let mut slate = json!({
+            "stage": "slate",
+            "support": "Candidate comparison.",
+            "value": {
+                "status": "sufficient",
+                "objective_adequacy": "adequate",
+                "method_adequacy": "adequate",
+                "assurances": [{"check": "problem_statement", "status": "not_assessed"}]
+            },
+            "first_question": {"field_has_question": false},
+            "objections": [],
+            "limitations": []
+        });
+        assert!(
+            validate_value_review_contract(
+                slate.as_object().ok_or("slate object")?,
+                "rv-slate",
+                true,
+                v6,
+            )
+            .is_ok()
+        );
+        for invalid_fq in [
+            Value::Null,
+            json!({}),
+            json!({"field_has_question": false}),
+            json!({"status": "clear"}),
+            json!({" ": {"field_has_question": false}}),
+            json!({" cand-1": {"field_has_question": false}}),
+            json!({"cand-1": {}}),
+        ] {
+            slate["value"]["first_question"] = invalid_fq;
+            assert!(
+                validate_value_review_contract(
+                    slate.as_object().ok_or("slate object")?,
+                    "rv-slate",
+                    true,
+                    v7,
+                )
+                .is_err()
+            );
+        }
+        slate["value"]["first_question"] = json!({
+            "cand-1": {"field_has_question": false},
+            "cand-2": {"status": "clear"}
+        });
+        assert!(
+            validate_value_review_contract(
+                slate.as_object().ok_or("slate object")?,
+                "rv-slate",
+                true,
+                v7,
+            )
+            .is_ok()
+        );
+
+        let mut result = json!({
+            "stage": "result",
+            "support": "Result evaluation.",
+            "value": {
+                "status": "sufficient",
+                "objective_adequacy": "adequate",
+                "method_adequacy": "adequate",
+                "assurances": [{"check": "problem_statement", "status": "passed"}]
+            },
+            "grades": {
+                "admission": {
+                    "A1": "pass",
+                    "A2": "pass",
+                    "A3": "pass",
+                    "A4": "pass",
+                    "A5": "pass",
+                    "A6": "pass",
+                    "A7": "pass"
+                },
+                "significance": {"B1": 3, "B2": 2},
+                "priority": 2,
+                "attempt": "pass",
+                "accessibility": "E-A",
+                "calibration": "pass"
+            },
+            "objections": [],
+            "limitations": []
+        });
+        assert!(
+            validate_value_review_contract(
+                result.as_object().ok_or("result object")?,
+                "rv-res",
+                true,
+                v6,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_value_review_contract(
+                result.as_object().ok_or("result object")?,
+                "rv-res",
+                true,
+                v7,
+            )
+            .is_err()
+        );
+        result["grades"]["naturalness"] = json!(2);
+        assert!(
+            validate_value_review_contract(
+                result.as_object().ok_or("result object")?,
+                "rv-res",
+                true,
+                v7,
+            )
+            .is_err()
+        );
+        result["value"]["community_size"] = json!({
+            "band": "narrow_specialist",
+            "basis": "Two specialist groups observed in stored reading rd-1."
+        });
+        for valid_level in 0u64..=3 {
+            result["grades"]["naturalness"] = json!(valid_level);
+            assert!(
+                validate_value_review_contract(
+                    result.as_object().ok_or("result object")?,
+                    "rv-res",
+                    true,
+                    v7,
+                )
+                .is_ok()
+            );
+        }
+        for invalid_level in [
+            Value::Null,
+            json!(-1),
+            json!(1.5),
+            json!(2.0),
+            json!("2"),
+            json!(true),
+            json!(4),
+        ] {
+            result["grades"]["naturalness"] = invalid_level;
+            assert!(
+                validate_value_review_contract(
+                    result.as_object().ok_or("result object")?,
+                    "rv-res",
+                    true,
+                    v7,
+                )
+                .is_err()
+            );
+        }
+        result["grades"]["naturalness"] = json!(0);
+        result["value"]["assurances"] =
+            json!([{"check": "problem_auxiliary_claims", "status": "passed"}]);
+        assert!(
+            validate_value_review_contract(
+                result.as_object().ok_or("result object")?,
+                "rv-res",
+                true,
+                v7,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_value_review_contract(
+                result.as_object().ok_or("result object")?,
+                "rv-res",
+                true,
+                v6,
+            )
+            .is_err()
+        );
+        let mut without_grades = result.clone();
+        without_grades
+            .as_object_mut()
+            .ok_or("result map")?
+            .remove("grades");
+        assert!(
+            validate_value_review_contract(
+                without_grades.as_object().ok_or("without grades object")?,
+                "rv-res",
+                true,
+                v7,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stamp_v7_problem_packets_attaches_rubric_contracts_and_refuted_predecessor_ids() -> TestResult
+    {
+        let empty = BTreeMap::new();
+        let context = json!({});
+        let fo_refuted = json!({
+            "id": "fo-1",
+            "form_id": "form-refuted",
+            "target": {"kind": "form", "id": "form-refuted"},
+            "standing": "refuted"
+        });
+        let fo_recovered_old = json!({
+            "id": "fo-z",
+            "form_id": "form-recovered",
+            "target": {"kind": "form", "id": "form-recovered"},
+            "standing": "refuted"
+        });
+        let fo_recovered_new = json!({
+            "id": "fo-a",
+            "form_id": "form-recovered",
+            "target": {"kind": "form", "id": "form-recovered"},
+            "standing": "proved"
+        });
+        let form_outcomes = BTreeMap::from([
+            ("fo-1".to_string(), fo_refuted.clone()),
+            ("fo-z".to_string(), fo_recovered_old.clone()),
+            ("fo-a".to_string(), fo_recovered_new.clone()),
+        ]);
+        let make_event = |revision: u64, key: &str, value: Value| StoreEvent {
+            revision,
+            request_id: format!("req-{revision}"),
+            operation: "problem.form_outcome".into(),
+            payload: value.clone(),
+            changes: vec![crate::store::StoreChange {
+                kind: "form_outcome".into(),
+                key: key.into(),
+                value: value.clone(),
+            }],
+            result: value,
+            digest: "0".repeat(64),
+        };
+        let events = vec![
+            make_event(1, "fo-1", fo_refuted),
+            make_event(2, "fo-z", fo_recovered_old),
+            make_event(3, "fo-a", fo_recovered_new),
+        ];
+        let problem_values = BTreeMap::from([(
+            "pv-1".to_string(),
+            json!({"accounts": {"refuted_conjectures": [{"id": "ref-conj-1"}]}}),
+        )]);
+        let candidates = BTreeMap::from([
+            (
+                "cand-1".to_string(),
+                json!({
+                    "id": "cand-1",
+                    "statement": "Replacement question.",
+                    "predecessor_id": "ref-conj-1",
+                    "source": {
+                        "kind": "own_record",
+                        "form_id": "form-refuted",
+                        "refuted_predecessor_ids": ["ref-explicit", "ref-conj-1"]
+                    },
+                    "notes": "private note"
+                }),
+            ),
+            (
+                "cand-2".to_string(),
+                json!({
+                    "id": "cand-2",
+                    "statement": "Independent question.",
+                    "form_id": "form-recovered"
+                }),
+            ),
+        ]);
+        let v7_meta = json!({
+            "area": "algebra",
+            "field": "mathematics",
+            "review_protocol": PROBLEM_REVIEW_PROTOCOL_V7
+        });
+        let v7_packet = build_blind_packet_inner(&BlindPacketInput {
+            problem_meta: Some(&v7_meta),
+            problem_areas: &empty,
+            candidates: &candidates,
+            current_statement: None,
+            value_reviews: &empty,
+            assignments: &empty,
+            carried_imports: &empty,
+            context_events: &empty,
+            output_refusals: &empty,
+            problem_values: &problem_values,
+            form_outcomes: &form_outcomes,
+            events: &events,
+            role: "slate",
+            dossier_id: Some("dos-1"),
+            reviewer_id: "rev-1",
+            context: &context,
+        })?;
+        assert_eq!(v7_packet["protocol"], json!(PROBLEM_REVIEW_PROTOCOL_V7));
+        assert_eq!(
+            v7_packet["review_protocol"],
+            json!(PROBLEM_REVIEW_PROTOCOL_V7)
+        );
+        assert_eq!(
+            v7_packet["first_question_contract"],
+            json!(FIRST_QUESTION_CONTRACT)
+        );
+        assert_eq!(
+            v7_packet["scientific_context"]["rubric_contracts"],
+            json!(RUBRIC_CONTRACTS_V7)
+        );
+        let expected_refuted = json!(["form-refuted", "ref-conj-1", "ref-explicit"]);
+        assert_eq!(v7_packet["refuted_predecessor_ids"], expected_refuted);
+        let emitted = v7_packet
+            .get("candidates")
+            .and_then(Value::as_array)
+            .ok_or("candidates array")?;
+        let cand_one = emitted
+            .iter()
+            .find(|cand| cand.get("id").and_then(Value::as_str) == Some("cand-1"))
+            .ok_or("missing cand-1")?;
+        assert_eq!(cand_one["refuted_predecessor_ids"], expected_refuted);
+        assert!(cand_one.get("source").is_none());
+        assert!(cand_one.get("notes").is_none());
+        let cand_two = emitted
+            .iter()
+            .find(|cand| cand.get("id").and_then(Value::as_str) == Some("cand-2"))
+            .ok_or("missing cand-2")?;
+        assert!(cand_two.get("refuted_predecessor_ids").is_none());
+
+        let mut existing_ctx = json!({"scientific_context": {"existing_key": true}});
+        stamp_problem_packet_metadata(&mut existing_ctx, &[], Some(PROBLEM_REVIEW_PROTOCOL_V7));
+        assert_eq!(
+            existing_ctx["scientific_context"]["existing_key"],
+            json!(true)
+        );
+        assert_eq!(
+            existing_ctx["scientific_context"]["rubric_contracts"],
+            json!(RUBRIC_CONTRACTS_V7)
+        );
+
+        let mut legacy_candidates = candidates.clone();
+        if let Some(cand_one_raw) = legacy_candidates
+            .get_mut("cand-1")
+            .and_then(Value::as_object_mut)
+        {
+            cand_one_raw.insert("refuted_predecessor_ids".into(), json!(["ref-top"]));
+        }
+        for (meta_proto, expected_proto) in [
+            (PROBLEM_REVIEW_PROTOCOL_V6, PROBLEM_REVIEW_PROTOCOL_V6),
+            (PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL),
+        ] {
+            let legacy_meta = json!({
+                "area": "algebra",
+                "field": "mathematics",
+                "review_protocol": meta_proto
+            });
+            let legacy_packet = build_blind_packet_inner(&BlindPacketInput {
+                problem_meta: Some(&legacy_meta),
+                problem_areas: &empty,
+                candidates: &legacy_candidates,
+                current_statement: None,
+                value_reviews: &empty,
+                assignments: &empty,
+                carried_imports: &empty,
+                context_events: &empty,
+                output_refusals: &empty,
+                problem_values: &problem_values,
+                form_outcomes: &form_outcomes,
+                events: &events,
+                role: "slate",
+                dossier_id: Some("dos-1"),
+                reviewer_id: "rev-1",
+                context: &context,
+            })?;
+            assert_eq!(legacy_packet["protocol"], json!(expected_proto));
+            assert!(legacy_packet.get("scientific_context").is_none());
+            assert!(legacy_packet.get("refuted_predecessor_ids").is_none());
+            let legacy_emitted = legacy_packet
+                .get("candidates")
+                .and_then(Value::as_array)
+                .ok_or("legacy candidates array")?;
+            for cand in legacy_emitted {
+                assert!(cand.get("refuted_predecessor_ids").is_none());
+                assert!(cand.get("source").is_none());
+            }
+        }
         Ok(())
     }
 }

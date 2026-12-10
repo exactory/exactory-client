@@ -5257,7 +5257,8 @@ review can examine such a row and report missing modern inputs without padding
 it. A revision creates a successor through `previous`.
 
 Every nonempty slate requires a current review in each effective bar slot under
-`exactory-problem-review-v6/slate`. The sibling assignment names the first root
+`exactory-problem-review-v6/slate` (or `exactory-problem-review-v7/slate` for
+default `v7` workspaces, documented below). The sibling assignment names the first root
 in `context.first_question_round`. The harness freezes and verifies the shared
 scope: round, complete candidate records and set digest, exact bars and slots,
 imported set, applicable prior objection versions, contract and cases version.
@@ -7828,6 +7829,98 @@ any focused adjudication. For a statement not yet posted, the post gate checks
 top-level `grades` on each active v6 `result` review: missing top-level `grades`
 returns `problem_rubric_review_required`, and invalid top-level `grades` that
 fail `assess_rubric_grades` return `problem_rubric_regrade_required`.
+
+### Problem review protocol v7
+
+New workspaces created with `exactory problem init` default to
+`exactory-problem-review-v7`; earlier protocols `v5` and `v6` remain selectable
+by passing `review_protocol` in the initialization payload, and stored `v5` and
+`v6` workspaces continue to replay and evaluate under their recorded contracts.
+Protocol `v7` retains admission items `A1` through `A7`, significance grounds
+`B1` and `B2`, `priority`, `attempt`, `accessibility` (`E-F`, `E-A`, `E-N`),
+`calibration`, primary criteria `V1` through `V8`, and top-level `grades`, and
+adds the following requirements:
+
+- `auxiliary_claims`: required array on `problem_value` (`[]` is valid when no
+  supporting proposition sits outside the main statement), exported verbatim in
+  `value.json`. Each entry holds `id`, `statement`, `strength_class`
+  (`strong_local`, `directional_or_witness_local`, `computational_observation`,
+  or `external_theorem`), conditional `weakest_sufficient` (`statement` and
+  `surplus_justification`, required for `strong_local`, with
+  `surplus_justification` non-empty when the weakest sufficient statement
+  differs from `statement`), typed `support_ref`, `verification_standing`
+  (`formally_checked`, `cross_family_attested`, `single_family_degraded`,
+  `unrefereed_session_only`, `bypassed`, `unknown_isolation`, `contaminated`,
+  or `external_fulltext`), and conditional `falsification_audit`
+  (`reverse_direction_check`, non-empty `checks`, `performer_independence` set
+  to `independent_route` or `session_only`, and `outcome` derived from
+  `checks`). Under `v7`, `result` reviews also verify the sixth check
+  `problem_auxiliary_claims`.
+- `classical_contrast`: required four-field object (`account_id`,
+  `difference_and_instance`, `witness_ref`, `rendered_sentence`) on
+  `problem_value`. Exporting writes `classical-contrast.md` beside
+  `statement.md` and records its SHA-256 in `manifest.json` while keeping
+  `statement.md` byte-identical to `problem_statement`.
+- Bar, value, and rubric additions: active `bar` reviews require a non-empty
+  `value.area_sparsity_baseline`. `problem_value` requires `scarcity_ground`
+  (`kind` in `unblocks_named_result`, `separates_explanations`,
+  `delimits_named_method`, or `sharpens_decisive_threshold`, paired with
+  `evidence_ids`), descriptive non-blocking `community_size` (`band` in
+  `narrow_specialist`, `subfield`, `multi_subfield`, or `unknown`, paired with
+  `basis`), and an explicit `forming_call_ids` array (`[]` permitted), and
+  accepts optional `origin_mode` (`unconstrained_exploration`,
+  `post_proof_boundary`, `survey_or_wishlist`, or `specialist_referral`).
+  Assessments and `result` reviews carry descriptive non-blocking integer
+  `grades.naturalness` (`0..=3`, excluded from shortfall rejections), and
+  `result` reviews also record descriptive non-blocking `value.community_size`.
+- Slate and replacement bindings: `v7` `slate` reviews key
+  `value.first_question` by candidate ID covering the full slate partition.
+  `accounts.replacement[]` enforces bijective coverage keyed by `refuted_id` or
+  `form_id`. Generated `v7` review packets stamp
+  `scientific_context.rubric_contracts` with `["accounts", "areas",
+  "replacement", "changes_if_resolved", "auxiliary_claims", "scarcity",
+  "classical_contrast"]`, and `slate` packets include `refuted_predecessor_ids`
+  when a candidate descends from a refuted predecessor.
+- Default cross-family attestation: when at least 3 distinct known model
+  families have passing stored live route probes, default `v7` readiness
+  requires `independence_standing` equal to `cross_family_attested`. Advancing
+  explicitly under `single_family_degraded` requires inline `degraded_reason`
+  plus either `failed_probe_ids` or `author_overlap_note` on
+  `problem_decision`.
+- Post-review claim-link staging and post verification: offline export omits
+  `public-claim-links.json`, and readers treat omitted entries or an absent
+  file as `downgraded_unproved`. Run
+  `exactory problem stage-claim-links --export-dir <DIR> --links-file <PATH> [--out <PATH>] [--verify-remote-raw]`
+  to write the staged sidecar (defaulting `--out` to
+  `<export-dir>/public-claim-links.json`) with local SHA-256 digests and
+  optional byte verification against `raw.githubusercontent.com`. Pass
+  `--claim-links <PATH>` to `exactory post-problem` to verify before network
+  submission that every `linked_github` entry matches a posted commit-pinned
+  GitHub link.
+- Live source query capture: run
+  `exactory research query --provider hexagon [--endpoint works|atom] [--q <TEXT>] [--title <TEXT>] [--author <TEXT>] [--abstract <TEXT>] [--sponsor <TEXT>] [--identifier <TEXT>] [--tool <TEXT>] [--msc <TEXT>] [--limit <N>] [--cursor <TOKEN>] [--id <ID>] [--question <TEXT>] [--request-id <ID>] [--expected-revision <REV>]`
+  (default `--endpoint works`; `--id`, `--question`, and `--request-id` default
+  from provider, timestamp, and active filters when omitted). The command checks
+  both Hexagon `/api/v1/works` text filters and individual `search_query` terms
+  on `/api/query` (`atom`) against the 50-byte UTF-8 limit before sending HTTP
+  requests, paces outbound calls per transport instance, archives raw response
+  bytes in CAS, and appends a `literature_search` record with
+  `provenance: "cli_captured"`.
+- Openness minimum schema version 3: `openness_minimum` adds
+  `schema_version: 3` while defaulting to schema version `2` when
+  `schema_version` is omitted and retaining schema version `2` reads. Passing
+  explicit `schema_version: 3` activates `domain_profiles`, requiring
+  `["mathematics"]` on problem workspaces (valid-coverage searches on `arxiv`,
+  `hexagon`, and either `openalex` or `zbmath`). Documented Hexagon
+  unavailability allows a `source_deferral` with
+  `reason_kind: "beta_venue_unavailable"` only when backed by a linked stored
+  failed `source` record whose `provider` matches the deferred venue and whose
+  `status` is `"failed"` or `http_status >= 400`; this keeps default
+  `supported_open` at `unresolved`, tags override export with
+  `beta_venue_deferred`, and records a recovery re-check obligation.
+- Example catalog entries: inspect `problem-value-v7`, `value-review-v7-bar`,
+  `value-review-v7-slate`, `value-review-v7-result`, `openness-minimum-v3`,
+  `claim-links`, and `research-query` with `exactory research example <NAME>`.
 
 Material objections from both bars and both observed result histories remain
 post obligations (`research_objection_unresolved`), including predecessor

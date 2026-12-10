@@ -42,7 +42,8 @@ fn init_problem(root: &Path) -> Result<u64, Box<dyn Error>> {
             "slug": "alpha2-regression",
             "area": "math.CA",
             "field": "harmonic analysis",
-            "authors": ["author-1"]
+            "authors": ["author-1"],
+            "review_protocol": "exactory-problem-review-v6"
         }),
         0,
         "req-init",

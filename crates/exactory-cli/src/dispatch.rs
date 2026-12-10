@@ -14,8 +14,9 @@ use exactory_agent::tools::WorkspaceToolbox;
 use exactory_agent::wizard::CliStoragePaths;
 use exactory_core::CLI_VERSION_STR;
 use exactory_core::acquisition::{
-    CollectCohortOptions, FulltextImportOptions, FulltextOrigin, ResumeCohortOptions, acquire_work,
-    collect_cohort, import_fulltext_file_with_options, read_collection_status, resume_cohort,
+    CollectCohortOptions, FulltextImportOptions, FulltextOrigin, LiveQueryRequest,
+    ResumeCohortOptions, acquire_work, collect_cohort, execute_live_source_query,
+    import_fulltext_file_with_options, read_collection_status, resume_cohort,
 };
 use exactory_core::assets::{
     compute_constitution_sha256, extract_skill_description, find_embedded_skill,
@@ -73,7 +74,8 @@ use exactory_core::problem::{
     record_problem_attempt, record_problem_candidate, record_problem_candidate_transfer,
     record_problem_decision, record_problem_post_external, record_problem_post_fact,
     record_problem_posted, record_problem_report, record_problem_search_step, record_problem_slate,
-    record_problem_statement, record_problem_value, validate_pinned_github_proof_url,
+    record_problem_statement, record_problem_value, stage_claim_links,
+    validate_pinned_github_proof_url, verify_claim_links_against_github_links,
 };
 use exactory_core::research::{
     check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
@@ -110,7 +112,8 @@ use crate::cli::{
     DeriveCommand, DraftCommand, LabCommand, LabStateCommand, MathCommand, MathJournalCommand,
     MathTaskCommand, MathVerifyCommand, OnOff, PostChallengeArgs, PostLeanCheckArgs,
     PostProblemArgs, PostProofArgs, ProblemCommand, ProofClaim, ResearchCommand,
-    ResearchJsonMutationArgs, ReviewCommand, SkillsCommand, SubmitArgs, VerifyProblemArgs,
+    ResearchJsonMutationArgs, ResearchQueryArgs, ReviewCommand, SkillsCommand, SubmitArgs,
+    VerifyProblemArgs,
 };
 
 use crate::suite::{
@@ -399,7 +402,7 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
             problem_id: None,
             workspace,
             action: Some(action),
-        } => dispatch_problem(ctx, workspace, action),
+        } => dispatch_problem(ctx, workspace, action).await,
         Command::Problem {
             problem_id: Some(_),
             action: Some(_),
@@ -1606,6 +1609,91 @@ async fn dispatch_research(
             print_json(&out)?;
             Ok(EXIT_CODE_OK)
         }
+        ResearchCommand::Query(boxed_args) => {
+            let ResearchQueryArgs {
+                provider,
+                endpoint,
+                q,
+                title,
+                author,
+                r#abstract,
+                sponsor,
+                identifier,
+                tool,
+                msc,
+                limit,
+                cursor,
+                id,
+                question,
+                request_id,
+                expected_revision,
+            } = *boxed_args;
+            let rev = match expected_revision {
+                Some(rev) => rev,
+                None => match ResearchStore::open(&ws, false) {
+                    Ok(store) => store.load_snapshot()?.revision,
+                    Err(err)
+                        if matches!(
+                            &err,
+                            CoreError::Validation(msg) if msg.starts_with("store_missing:")
+                        ) && !ws.join(".exactory/store-v2.json").is_file() =>
+                    {
+                        0
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
+            let request_id = request_id.unwrap_or_else(|| {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                format!("query-{provider}-{nanos}")
+            });
+            let search_id = id.unwrap_or_else(|| request_id.clone());
+            let question = question.unwrap_or_else(|| {
+                let mut filters = Vec::new();
+                for (label, value) in [
+                    ("q", q.as_deref()),
+                    ("title", title.as_deref()),
+                    ("author", author.as_deref()),
+                    ("abstract", r#abstract.as_deref()),
+                    ("sponsor", sponsor.as_deref()),
+                    ("identifier", identifier.as_deref()),
+                    ("tool", tool.as_deref()),
+                    ("msc", msc.as_deref()),
+                ] {
+                    if let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                        filters.push(format!("{label}={trimmed}"));
+                    }
+                }
+                if filters.is_empty() {
+                    format!("Live {provider} {endpoint} query")
+                } else {
+                    format!("Live {provider} {endpoint} query: {}", filters.join(", "))
+                }
+            });
+            let req = LiveQueryRequest {
+                provider,
+                endpoint,
+                q,
+                title,
+                author,
+                r#abstract,
+                sponsor,
+                identifier,
+                tool,
+                msc,
+                limit,
+                cursor,
+                search_id,
+                question,
+                base_url_override: None,
+                pace_ms_override: None,
+            };
+            let out = execute_live_source_query(&ws, req, rev, &request_id).await?;
+            print_json(&out)?;
+            Ok(EXIT_CODE_OK)
+        }
         ResearchCommand::ImportFulltext(args) => {
             let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
             let req_id = resolve_mutation_request_id(args.request_id.as_deref(), args.check)?;
@@ -2088,7 +2176,7 @@ async fn dispatch_review(
     }
 }
 
-fn dispatch_problem(
+async fn dispatch_problem(
     ctx: &RuntimeContext,
     workspace: Option<PathBuf>,
     action: ProblemCommand,
@@ -2107,9 +2195,28 @@ fn dispatch_problem(
         return Ok(EXIT_CODE_OK);
     }
 
+    if let ProblemCommand::StageClaimLinks {
+        export_dir,
+        links_file,
+        out,
+        verify_remote_raw,
+    } = action
+    {
+        let receipt = stage_claim_links(
+            &export_dir,
+            &links_file,
+            out.as_deref(),
+            verify_remote_raw,
+            None,
+        )
+        .await?;
+        print_json(&receipt)?;
+        return Ok(EXIT_CODE_OK);
+    }
+
     let ws = resolve_research_root(workspace, &ctx.cwd)?;
     match action {
-        ProblemCommand::Init { .. } => Ok(EXIT_CODE_OK),
+        ProblemCommand::Init { .. } | ProblemCommand::StageClaimLinks { .. } => Ok(EXIT_CODE_OK),
         ProblemCommand::Area(args) => {
             execute_json_mutation(&ws, "problem area", args, add_problem_area)
         }
@@ -3117,6 +3224,21 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
         .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
     let citations = parse_citations_json(&citations_raw)?;
 
+    let mut github_links = Vec::new();
+    for pair in args.github_links.as_chunks::<2>().0 {
+        let url = validate_posted_github_url("github-link url", &pair[0])?;
+        let label = validate_plain_text_bounds("github-link label", &pair[1], 1, 100, true)?;
+        github_links.push(json!({ "url": url, "label": label }));
+    }
+    for pair in args.proof_github_links.as_chunks::<2>().0 {
+        let url = validate_pinned_github_proof_url(&pair[0])?;
+        let label = validate_plain_text_bounds("proof-github-link label", &pair[1], 1, 100, true)?;
+        github_links.push(json!({ "url": url, "label": label }));
+    }
+    if let Some(claim_links_path) = &args.claim_links {
+        verify_claim_links_against_github_links(claim_links_path, &github_links)?;
+    }
+
     let mut payload = json!({
         "title": title,
         "area": area,
@@ -3136,21 +3258,8 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
         if !args.papers.is_empty() {
             obj.insert("paperIdentifiers".into(), json!(args.papers));
         }
-        if !args.github_links.is_empty() || !args.proof_github_links.is_empty() {
-            let mut links = Vec::new();
-            for pair in args.github_links.as_chunks::<2>().0 {
-                let url = validate_posted_github_url("github-link url", &pair[0])?;
-                let label =
-                    validate_plain_text_bounds("github-link label", &pair[1], 1, 100, true)?;
-                links.push(json!({ "url": url, "label": label }));
-            }
-            for pair in args.proof_github_links.as_chunks::<2>().0 {
-                let url = validate_pinned_github_proof_url(&pair[0])?;
-                let label =
-                    validate_plain_text_bounds("proof-github-link label", &pair[1], 1, 100, true)?;
-                links.push(json!({ "url": url, "label": label }));
-            }
-            obj.insert("githubLinks".into(), Value::Array(links));
+        if !github_links.is_empty() {
+            obj.insert("githubLinks".into(), Value::Array(github_links));
         }
     }
 

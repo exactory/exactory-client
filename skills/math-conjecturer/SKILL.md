@@ -3850,6 +3850,48 @@ changes. Cite verified mathematics and public locators only. Name a private corr
 after recorded explicit consent in outreach `recipients.md`; otherwise credit independent technical
 feedback without identifying the correspondent or quoting private messages.
 
+### Problem review protocol v7 defaults and commands
+
+New workspaces initialized with `exactory problem init` default to
+`exactory-problem-review-v7` (`v5` and `v6` remain selectable through `review_protocol`).
+Keep these `v7` bindings in sync when preparing records and reviews (templates are exposed
+via `exactory research example` for `problem-value-v7`, `value-review-v7-bar`,
+`value-review-v7-slate`, `value-review-v7-result`, `openness-minimum-v3`, `claim-links`,
+and `research-query`):
+
+- `problem_value` requires `auxiliary_claims` (`[]` when empty; unformalized `strong_local`
+  entries carry `weakest_sufficient` and a consistent `falsification_audit`), four-field
+  `classical_contrast` (`account_id`, `difference_and_instance`, `witness_ref`,
+  `rendered_sentence`, exported to sibling `classical-contrast.md` without modifying
+  `statement.md`), `scarcity_ground` (`unblocks_named_result`, `separates_explanations`,
+  `delimits_named_method`, or `sharpens_decisive_threshold` plus `evidence_ids`), descriptive
+  non-blocking `community_size` (`{ band, basis }`), explicit `forming_call_ids` (`[]`
+  allowed), bijective `accounts.replacement[]` coverage keyed by `refuted_id` or `form_id`,
+  and optional `origin_mode`.
+- Active `v7` `bar` reviews require non-empty `value.area_sparsity_baseline`. `slate`
+  reviews key `value.first_question` by candidate ID across the full slate partition and
+  check `refuted_predecessor_ids` when attached. `result` reviews include check
+  `problem_auxiliary_claims`, descriptive non-blocking integer `grades.naturalness`
+  (`0..=3`), and descriptive non-blocking `value.community_size`. Assessments also include
+  `grades.naturalness`. Review packets stamp `scientific_context.rubric_contracts`.
+- Once at least 3 distinct known model families pass stored live route probes, default `v7`
+  readiness requires `cross_family_attested`. Advancing under `single_family_degraded`
+  requires inline `degraded_reason` and `failed_probe_ids` (or `author_overlap_note` when
+  `authoring_provenance` spans every probed live family) on `problem_decision`.
+- After `exactory problem export`, stage `public-claim-links.json` with
+  `exactory problem stage-claim-links --export-dir <DIR> --links-file <PATH> [--out <PATH>] [--verify-remote-raw]`,
+  and pass `--claim-links <PATH>` to `exactory post-problem` to verify `linked_github`
+  entries against posted commit-pinned GitHub links before submission.
+- Capture live Hexagon searches via `exactory research query --provider hexagon` (default
+  `--endpoint works`, optional `--q`, `--title`, `--author`, `--abstract`, `--sponsor`,
+  `--identifier`, `--tool`, `--msc`, `--limit`, `--cursor`, `--id`, `--question`,
+  `--request-id`, and `--expected-revision`).
+- `openness_minimum` schema version `3` requires `domain_profiles: ["mathematics"]` on
+  problem workspaces (retaining version `2` reads). Documented Hexagon unavailability uses
+  a `source_deferral` with `reason_kind: "beta_venue_unavailable"` (holding default
+  `supported_open` at `unresolved`, tagging override export `beta_venue_deferred`, and
+  opening a recovery re-check obligation).
+
 ## What not to do
 
 - Do not post on the support of a numerical pattern, a solver's exhaustion, or an abstract you

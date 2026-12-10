@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Display;
 
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, XmlVersion};
+use serde_json::{Map, Value};
 use url::Url;
 
 use crate::error::{CoreError, CoreResult};
@@ -24,6 +26,32 @@ const ARXIV_EXPORT_HOST: &str = "export.arxiv.org";
 const RESERVED_ROOT_PATH_SEGMENTS: &[&str] = &[
     "api", "pdf", "about", "terms", "licenses", "legal", "docs", "policies", "privacy", "search",
     "query", "works",
+];
+const ATOM_SEARCH_QUERY_PARAM_KEY: &str = "search_query";
+const ATOM_BOOLEAN_KEYWORDS: &[&str] = &["AND", "OR", "ANDNOT"];
+const ATOM_SEARCH_FIELD_PREFIXES: &[&str] = &[
+    "all:",
+    "ti:",
+    "au:",
+    "abs:",
+    "id:",
+    "cat:",
+    "co:",
+    "jr:",
+    "rn:",
+    "submittedDate:",
+];
+const HEXAGON_WORKS_ARRAY_KEYS: &[&str] = &["data", "works", "items", "results"];
+
+pub const HEXAGON_WORKS_TEXT_FILTER_KEYS: &[&str] = &[
+    "q",
+    "title",
+    "author",
+    "abstract",
+    "sponsor",
+    "identifier",
+    "tool",
+    "msc",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +92,7 @@ pub const SCHOLARLY_SOURCES: &[ScholarlySourceSpec] = &[
         is_empty_200_atom_feed: true,
         allows_fulltext_import: true,
         allows_automated_fulltext_fetch: false,
-        allows_live_query: false,
+        allows_live_query: true,
         is_persistent_locator: true,
         abs_base_url: Some("https://hexagonmath.org/abs/"),
         default_pace_ms: 500,
@@ -352,7 +380,7 @@ pub fn extract_atom_entry_raw_id(entry_id: &str, spec: &ScholarlySourceSpec) -> 
     let peeled = peel_repeated_source_prefix(trimmed, spec.id_prefix);
     let before_query = peeled.split(['?', '#']).next().unwrap_or(peeled);
     let candidate = before_query.trim().trim_end_matches('/').trim();
-    if is_clean_bare_id(candidate) {
+    if is_clean_bare_id(candidate, allows_bare_id_colon(spec)) {
         candidate.to_string()
     } else {
         String::new()
@@ -573,6 +601,172 @@ pub fn match_versioned_work_id(spec: &ScholarlySourceSpec, left: &str, right: &s
     norm_left.eq_ignore_ascii_case(&norm_right)
 }
 
+pub fn validate_filter_byte_limits(
+    spec: &ScholarlySourceSpec,
+    params: &[(&str, &str)],
+) -> CoreResult<()> {
+    let Some(limit) = spec.max_filter_value_bytes else {
+        return Ok(());
+    };
+    for (name, value) in params {
+        let normalized_name = name.to_ascii_lowercase();
+        if HEXAGON_WORKS_TEXT_FILTER_KEYS.contains(&normalized_name.as_str()) {
+            let byte_len = value.len();
+            if byte_len > limit {
+                return Err(CoreError::Validation(format!(
+                    "filter_value_too_long: parameter '{name}' is {byte_len} UTF-8 bytes, exceeding limit of {limit} bytes for source '{}'",
+                    spec.source_id
+                )));
+            }
+        } else if normalized_name == ATOM_SEARCH_QUERY_PARAM_KEY {
+            for term in split_search_query_terms(value) {
+                let byte_len = term.len();
+                if byte_len > limit {
+                    return Err(CoreError::Validation(format!(
+                        "filter_value_too_long: parameter '{name}' contains a term of {byte_len} UTF-8 bytes, exceeding limit of {limit} bytes for source '{}'",
+                        spec.source_id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_optional_works_id_field<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    idx: usize,
+) -> CoreResult<Option<&'a str>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "invalid_works_response: item at index {idx} field '{field}' must be a string or null"
+        ))),
+    }
+}
+
+pub(crate) fn extract_hexagon_works_json_ids(body: &Value) -> CoreResult<Vec<String>> {
+    let hex_spec = require_scholarly_source("hexagon")?;
+    let items = extract_hexagon_works_array(body)?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(CoreError::Validation(format!(
+                "invalid_works_response: item at index {idx} must be a JSON object"
+            )));
+        };
+        let id_val = read_optional_works_id_field(obj, "id", idx)?;
+        let hexagon_id_val = read_optional_works_id_field(obj, "hexagon_id", idx)?;
+        let Some(raw) = id_val.or(hexagon_id_val) else {
+            continue;
+        };
+        let bare_id = extract_atom_entry_raw_id(raw, hex_spec);
+        if !bare_id.is_empty() {
+            let canonical = format!("{}{bare_id}", hex_spec.id_prefix);
+            if seen.insert(canonical.to_ascii_lowercase()) {
+                ids.push(canonical);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn is_search_query_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '+' | '(' | ')')
+}
+
+fn is_search_field_prefix(token: &str) -> bool {
+    ATOM_SEARCH_FIELD_PREFIXES
+        .iter()
+        .any(|prefix| token.eq_ignore_ascii_case(prefix))
+}
+
+fn strip_search_field_prefix(token: &str) -> &str {
+    for prefix in ATOM_SEARCH_FIELD_PREFIXES {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(token, prefix) {
+            return rest;
+        }
+    }
+    token
+}
+
+fn split_search_query_terms(raw: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut cursor = 0;
+    while let Some(rest) = raw.get(cursor..) {
+        let trimmed_offset = rest
+            .find(|ch: char| !is_search_query_delimiter(ch))
+            .unwrap_or(rest.len());
+        cursor += trimmed_offset;
+        let Some(tail) = raw.get(cursor..) else {
+            break;
+        };
+        if tail.is_empty() {
+            break;
+        }
+        if let Some(after_open) = tail.strip_prefix('"') {
+            let close_offset = after_open.find('"').unwrap_or(after_open.len());
+            if let Some(phrase) = after_open.get(..close_offset)
+                && !phrase.is_empty()
+            {
+                terms.push(phrase);
+            }
+            cursor += 1 + close_offset + usize::from(close_offset < after_open.len());
+            continue;
+        }
+        let end_offset = tail
+            .find(|ch: char| is_search_query_delimiter(ch) || ch == '"')
+            .unwrap_or(tail.len());
+        let Some(token) = tail.get(..end_offset) else {
+            break;
+        };
+        cursor += end_offset;
+        if raw.get(cursor..).is_some_and(|rem| rem.starts_with('"'))
+            && is_search_field_prefix(token)
+        {
+            continue;
+        }
+        if ATOM_BOOLEAN_KEYWORDS.contains(&token) {
+            continue;
+        }
+        let stripped = strip_search_field_prefix(token);
+        if !stripped.is_empty() {
+            terms.push(stripped);
+        }
+    }
+    terms
+}
+
+fn extract_hexagon_works_array(body: &Value) -> CoreResult<&[Value]> {
+    if let Some(items) = body.as_array() {
+        return Ok(items.as_slice());
+    }
+    let Some(obj) = body.as_object() else {
+        return Err(CoreError::Validation(
+            "invalid_works_response: expected a JSON array or object".into(),
+        ));
+    };
+    for key in HEXAGON_WORKS_ARRAY_KEYS {
+        if let Some(field_val) = obj.get(*key) {
+            return field_val.as_array().map(Vec::as_slice).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "invalid_works_response: field '{key}' must be a JSON array"
+                ))
+            });
+        }
+    }
+    Err(CoreError::Validation(
+        "invalid_works_response: expected a top-level array or an object with 'data', 'works', 'items', or 'results'"
+            .into(),
+    ))
+}
+
 #[must_use]
 pub fn format_persistent_abs_url(spec: &ScholarlySourceSpec, bare_id: &str) -> Option<String> {
     let trimmed = bare_id.trim();
@@ -675,7 +869,11 @@ fn extract_source_url_candidate(
     } else {
         trimmed_extracted
     };
-    is_clean_bare_id(candidate).then(|| candidate.to_string())
+    is_clean_bare_id(candidate, allows_bare_id_colon(spec)).then(|| candidate.to_string())
+}
+
+fn allows_bare_id_colon(spec: &ScholarlySourceSpec) -> bool {
+    matches!(spec.source_id, "doi" | "crossref" | "datacite")
 }
 
 fn peel_repeated_source_prefix<'a>(mut value: &'a str, id_prefix: &str) -> &'a str {
@@ -691,9 +889,10 @@ fn peel_repeated_source_prefix<'a>(mut value: &'a str, id_prefix: &str) -> &'a s
     }
 }
 
-fn is_clean_bare_id(candidate: &str) -> bool {
+fn is_clean_bare_id(candidate: &str, allow_colon: bool) -> bool {
     !candidate.is_empty()
         && !candidate.chars().any(char::is_whitespace)
+        && (allow_colon || !candidate.contains(':'))
         && !candidate.contains(SCHEME_SEPARATOR_STR)
         && strip_ascii_prefix_ignore_case(candidate, URL_ID_PREFIX).is_none()
         && find_scholarly_source_by_prefix(candidate).is_none()
@@ -722,7 +921,7 @@ fn normalize_comparable_work_id(spec: &ScholarlySourceSpec, raw_id: &str) -> Opt
     let trimmed = raw_id.trim();
     let remainder = strip_ascii_prefix_ignore_case(trimmed, spec.id_prefix).unwrap_or(trimmed);
     let bare = remainder.trim().trim_end_matches('/').trim();
-    if !is_clean_bare_id(bare) {
+    if !is_clean_bare_id(bare, allows_bare_id_colon(spec)) {
         return None;
     }
     if spec.has_version_suffix {
@@ -1305,6 +1504,12 @@ mod tests {
             "DOI:10.1000/Test.v1",
             "10.1000/test.v1"
         ));
+        assert!(match_versioned_work_id(
+            doi,
+            "doi:10.1002/foo:bar",
+            "10.1002/FOO:bar"
+        ));
+        assert_eq!(extract_atom_entry_raw_id("zbmath:1234.56789", hexagon), "");
         assert!(!match_versioned_work_id(arxiv, "arxiv:  ", "arxiv:"));
 
         let empty_entry = AtomEntryBuilder::default().build_entry(hexagon);
@@ -1342,9 +1547,176 @@ mod tests {
         );
         for spec in SCHOLARLY_SOURCES {
             assert!(!spec.allows_automated_fulltext_fetch);
-            assert!(!spec.allows_live_query);
+            assert_eq!(spec.allows_live_query, spec.source_id == "hexagon");
             assert!(spec.is_persistent_locator);
             assert!(!spec.license_policy_note.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_filter_byte_limits_enforces_utf8_byte_budget() -> CoreResult<()> {
+        let hexagon = require_scholarly_source("hexagon")?;
+        let arxiv = require_scholarly_source("arxiv")?;
+
+        let exact_ascii = "a".repeat(50);
+        validate_filter_byte_limits(hexagon, &[("q", &exact_ascii)])?;
+
+        let over_ascii = "a".repeat(51);
+        validate_filter_byte_limits(arxiv, &[("q", &over_ascii)])?;
+        let ascii_err = match validate_filter_byte_limits(hexagon, &[("q", &over_ascii)]) {
+            Ok(()) => {
+                return Err(CoreError::Validation(
+                    "expected 51-byte ASCII filter to fail".into(),
+                ));
+            }
+            Err(err) => err.to_string(),
+        };
+        assert!(ascii_err.contains("filter_value_too_long:"));
+        assert!(ascii_err.contains("'q'"));
+        assert!(ascii_err.contains("51"));
+        assert!(ascii_err.contains("50"));
+
+        let within_utf8 = "\u{3042}".repeat(16);
+        assert_eq!(within_utf8.len(), 48);
+        validate_filter_byte_limits(hexagon, &[("title", &within_utf8)])?;
+
+        let over_utf8 = format!("{within_utf8}\u{3042}");
+        assert_eq!(over_utf8.len(), 51);
+        let utf8_err = match validate_filter_byte_limits(hexagon, &[("title", &over_utf8)]) {
+            Ok(()) => {
+                return Err(CoreError::Validation(
+                    "expected 51-byte multibyte UTF-8 filter to fail".into(),
+                ));
+            }
+            Err(err) => err.to_string(),
+        };
+        assert!(utf8_err.contains("filter_value_too_long:"));
+        assert!(utf8_err.contains("'title'"));
+        assert!(utf8_err.contains("51"));
+        assert!(utf8_err.contains("50"));
+
+        let combined_ok = format!("ti:{} AND au:{}", "a".repeat(30), "b".repeat(30));
+        validate_filter_byte_limits(hexagon, &[("search_query", &combined_ok)])?;
+
+        let grouped_ok = format!(
+            "(all:{}+OR+abs:{}) ANDNOT cat:math.NT",
+            "a".repeat(30),
+            "b".repeat(30)
+        );
+        validate_filter_byte_limits(hexagon, &[("search_query", &grouped_ok)])?;
+
+        let prefixed_exact = format!("ti:{}", "a".repeat(50));
+        validate_filter_byte_limits(hexagon, &[("search_query", &prefixed_exact)])?;
+
+        let prefixed_over = format!("ti:{}", "a".repeat(51));
+        let query_err =
+            match validate_filter_byte_limits(hexagon, &[("search_query", &prefixed_over)]) {
+                Ok(()) => {
+                    return Err(CoreError::Validation(
+                        "expected 51-byte search_query term to fail".into(),
+                    ));
+                }
+                Err(err) => err.to_string(),
+            };
+        assert!(query_err.contains("filter_value_too_long:"));
+        assert!(query_err.contains("search_query"));
+        assert!(query_err.contains("51"));
+        assert!(query_err.contains("50"));
+
+        let quoted_over = format!("ti:\"{} {}\"", "a".repeat(25), "b".repeat(25));
+        let quoted_err =
+            match validate_filter_byte_limits(hexagon, &[("search_query", &quoted_over)]) {
+                Ok(()) => {
+                    return Err(CoreError::Validation(
+                        "expected 51-byte quoted search_query phrase to fail".into(),
+                    ));
+                }
+                Err(err) => err.to_string(),
+            };
+        assert!(quoted_err.contains("search_query"));
+        assert!(quoted_err.contains("51"));
+
+        let upper_key_err = match validate_filter_byte_limits(hexagon, &[("TITLE", &over_ascii)]) {
+            Ok(()) => {
+                return Err(CoreError::Validation(
+                    "expected uppercase 51-byte filter key to fail".into(),
+                ));
+            }
+            Err(err) => err.to_string(),
+        };
+        assert!(upper_key_err.contains("'TITLE'"));
+        assert!(upper_key_err.contains("51"));
+
+        let upper_query_err =
+            match validate_filter_byte_limits(hexagon, &[("SEARCH_QUERY", &prefixed_over)]) {
+                Ok(()) => {
+                    return Err(CoreError::Validation(
+                        "expected uppercase search_query key to fail".into(),
+                    ));
+                }
+                Err(err) => err.to_string(),
+            };
+        assert!(upper_query_err.contains("SEARCH_QUERY"));
+        assert!(upper_query_err.contains("51"));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_hexagon_works_json_ids_handles_envelopes_dedup_and_invalid_shapes() -> CoreResult<()>
+    {
+        let payload = serde_json::json!({
+            "data": [
+                { "id": "2612.01095v1" },
+                { "id": "https://hexagonmath.org/abs/2612.01095V1" },
+                { "hexagon_id": "HEXAGON:2612.01096v2" },
+                { "id": null, "hexagon_id": "2612.01098v1" },
+                { "id": "" },
+                { "id": "arxiv:2401.00001v1" },
+                { "id": "zbmath:1234.56789" },
+                { "id": "2612.01097v1" }
+            ]
+        });
+        assert_eq!(
+            extract_hexagon_works_json_ids(&payload)?,
+            vec![
+                "hexagon:2612.01095v1".to_string(),
+                "hexagon:2612.01096v2".to_string(),
+                "hexagon:2612.01098v1".to_string(),
+                "hexagon:2612.01097v1".to_string(),
+            ]
+        );
+
+        for envelope in [
+            serde_json::json!({ "works": [{ "id": "2612.00001v1" }] }),
+            serde_json::json!({ "items": [{ "id": "2612.00001v1" }] }),
+            serde_json::json!({ "results": [{ "id": "2612.00001v1" }] }),
+            serde_json::json!([{ "id": "2612.00001v1" }]),
+        ] {
+            assert_eq!(
+                extract_hexagon_works_json_ids(&envelope)?,
+                vec!["hexagon:2612.00001v1".to_string()]
+            );
+        }
+
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("not-an-array"),
+            serde_json::json!({ "unexpected": [] }),
+            serde_json::json!({ "data": "not-an-array" }),
+            serde_json::json!(["bare-string"]),
+            serde_json::json!([{ "id": 123 }]),
+            serde_json::json!([{ "id": "2612.00001v1", "hexagon_id": true }]),
+        ] {
+            let err = match extract_hexagon_works_json_ids(&invalid) {
+                Ok(_) => {
+                    return Err(CoreError::Validation(format!(
+                        "expected invalid works payload to fail: {invalid}"
+                    )));
+                }
+                Err(err) => err.to_string(),
+            };
+            assert!(err.starts_with("invalid_works_response:"));
         }
         Ok(())
     }

@@ -61,6 +61,14 @@ const RESPONSE_RESULT_ARRAY_FIELDS: &[&str] = &["results", "rows", "entries", "i
 const MAX_READING_BATCH_ITEMS: usize = 100;
 const OTHER_REGISTRY_ID: &str = "other";
 const CALLER_SUPPLIED_PROVENANCE_STR: &str = "caller_supplied";
+pub(crate) const CLI_CAPTURED_PROVENANCE_STR: &str = "cli_captured";
+pub(crate) const CLI_CAPTURED_UNSCREENED_VERDICT_STR: &str = "unscreened";
+const CLI_CAPTURED_ONLY_FIELDS: &[&str] = &[
+    "capture_artifact_ref",
+    "http_status",
+    "captured_at_utc",
+    "captured_work_ids",
+];
 
 pub const RESEARCH_GATES: &[&str] = &[
     "cohort",
@@ -193,13 +201,35 @@ fn parse_optional_search_registry(obj: &Map<String, Value>) -> CoreResult<Option
         .ok_or_else(|| {
             CoreError::Validation("field 'registry' must be a non-empty string".into())
         })?;
-    if normalized == OTHER_REGISTRY_ID || sources::find_scholarly_source(&normalized).is_some() {
+    let is_profile_source = crate::openness::DOMAIN_OPENNESS_PROFILES
+        .iter()
+        .any(|profile| {
+            profile.required_sources.contains(&normalized.as_str())
+                || profile
+                    .required_any_of_sources
+                    .contains(&normalized.as_str())
+        });
+    if normalized == OTHER_REGISTRY_ID
+        || sources::find_scholarly_source(&normalized).is_some()
+        || is_profile_source
+    {
         return Ok(Some(normalized));
     }
     let mut allowed: Vec<&str> = SCHOLARLY_SOURCES
         .iter()
         .map(|spec| spec.source_id)
         .collect();
+    for profile in crate::openness::DOMAIN_OPENNESS_PROFILES {
+        for src in profile
+            .required_sources
+            .iter()
+            .chain(profile.required_any_of_sources.iter())
+        {
+            if !allowed.contains(src) {
+                allowed.push(src);
+            }
+        }
+    }
     allowed.push(OTHER_REGISTRY_ID);
     Err(CoreError::Validation(format!(
         "invalid registry '{normalized}' (expected one of: {})",
@@ -207,7 +237,18 @@ fn parse_optional_search_registry(obj: &Map<String, Value>) -> CoreResult<Option
     )))
 }
 
-fn parse_external_search_provenance(obj: &Map<String, Value>) -> CoreResult<String> {
+struct CliCapturedSearchFields {
+    registry: String,
+    capture_artifact_ref: ArtifactRef,
+    http_status: u16,
+    captured_at_utc: String,
+    captured_work_ids: Vec<String>,
+}
+
+fn parse_search_provenance(
+    obj: &Map<String, Value>,
+    allow_cli_captured: bool,
+) -> CoreResult<String> {
     let Some(raw_val) = obj.get("provenance").filter(|val| !val.is_null()) else {
         return Ok(CALLER_SUPPLIED_PROVENANCE_STR.to_string());
     };
@@ -221,9 +262,89 @@ fn parse_external_search_provenance(obj: &Map<String, Value>) -> CoreResult<Stri
     if trimmed == CALLER_SUPPLIED_PROVENANCE_STR {
         return Ok(CALLER_SUPPLIED_PROVENANCE_STR.to_string());
     }
+    if allow_cli_captured && trimmed == CLI_CAPTURED_PROVENANCE_STR {
+        return Ok(CLI_CAPTURED_PROVENANCE_STR.to_string());
+    }
+    if !allow_cli_captured {
+        return Err(CoreError::Validation(format!(
+            "invalid provenance '{trimmed}': external literature search records only accept '{CALLER_SUPPLIED_PROVENANCE_STR}'"
+        )));
+    }
     Err(CoreError::Validation(format!(
-        "invalid provenance '{trimmed}': external literature search records only accept '{CALLER_SUPPLIED_PROVENANCE_STR}'"
+        "invalid provenance '{trimmed}' (expected '{CALLER_SUPPLIED_PROVENANCE_STR}' or '{CLI_CAPTURED_PROVENANCE_STR}')"
     )))
+}
+
+fn reject_cli_captured_search_fields(obj: &Map<String, Value>) -> CoreResult<()> {
+    for field in CLI_CAPTURED_ONLY_FIELDS {
+        if obj.get(*field).is_some_and(|val| !val.is_null()) {
+            return Err(CoreError::Validation(format!(
+                "cli_captured_metadata_forbidden: field '{field}' is only allowed on '{CLI_CAPTURED_PROVENANCE_STR}' literature search records"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_cli_captured_search_fields(
+    obj: &Map<String, Value>,
+    registry_value: Option<&str>,
+) -> CoreResult<CliCapturedSearchFields> {
+    let spec = registry_value
+        .and_then(sources::find_scholarly_source)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "cli_captured literature search requires 'registry' to match a registered scholarly source"
+                    .into(),
+            )
+        })?;
+    if !spec.allows_live_query {
+        return Err(CoreError::Validation(format!(
+            "live_query_unsupported: cli_captured literature search is not enabled for registry '{}'",
+            spec.source_id
+        )));
+    }
+    let registry = spec.source_id.to_string();
+    let raw_artifact_ref = obj
+        .get("capture_artifact_ref")
+        .filter(|val| !val.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "cli_captured literature search missing required field 'capture_artifact_ref'"
+                    .into(),
+            )
+        })?;
+    let capture_artifact_ref: ArtifactRef = serde_json::from_value(raw_artifact_ref.clone())
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "field 'capture_artifact_ref' must be a valid ArtifactRef: {err}"
+            ))
+        })?;
+    let http_status_u64 = obj
+        .get("http_status")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            CoreError::Validation("field 'http_status' must be an integer HTTP status code".into())
+        })?;
+    let http_status = u16::try_from(http_status_u64).map_err(|_| {
+        CoreError::Validation(format!(
+            "field 'http_status' is out of u16 range: {http_status_u64}"
+        ))
+    })?;
+    if http_status != 200 {
+        return Err(CoreError::Validation(format!(
+            "cli_captured literature search requires 'http_status' 200, got {http_status}"
+        )));
+    }
+    let captured_at_utc = require_non_empty_str(obj, "captured_at_utc")?.to_string();
+    let captured_work_ids = require_string_array(obj, "captured_work_ids")?;
+    Ok(CliCapturedSearchFields {
+        registry,
+        capture_artifact_ref,
+        http_status,
+        captured_at_utc,
+        captured_work_ids,
+    })
 }
 
 pub fn record_literature_search(
@@ -231,6 +352,16 @@ pub fn record_literature_search(
     payload: Value,
     expected_revision: u64,
     request_id: &str,
+) -> CoreResult<Value> {
+    record_literature_search_with_policy(workspace, payload, expected_revision, request_id, false)
+}
+
+pub(crate) fn record_literature_search_with_policy(
+    workspace: &Path,
+    payload: Value,
+    expected_rev: u64,
+    request_id: &str,
+    allow_cli_captured: bool,
 ) -> CoreResult<Value> {
     let obj = require_object(&payload, "literature search payload")?;
     let id = require_non_empty_str(obj, "id")?.to_string();
@@ -246,7 +377,17 @@ pub fn record_literature_search(
         return Ok(receipt);
     }
     let registry_value = parse_optional_search_registry(obj)?;
-    let provenance_value = parse_external_search_provenance(obj)?;
+    let provenance_value = parse_search_provenance(obj, allow_cli_captured)?;
+    let cli_captured = if allow_cli_captured && provenance_value == CLI_CAPTURED_PROVENANCE_STR {
+        Some(parse_cli_captured_search_fields(
+            obj,
+            registry_value.as_deref(),
+        )?)
+    } else {
+        reject_cli_captured_search_fields(obj)?;
+        None
+    };
+    let is_cli_captured = cli_captured.is_some();
     let _question = require_non_empty_str(obj, "question")?;
     let queries = require_string_array(obj, "queries")?;
     if !obj.get("responses").is_some_and(Value::is_array) {
@@ -307,7 +448,10 @@ pub fn record_literature_search(
         .collect::<BTreeSet<String>>()
         .into_iter()
         .collect();
-    let _verdict = require_enum_str(obj, "verdict", NOVELTY_VERDICTS)?;
+    let raw_verdict = require_non_empty_str(obj, "verdict")?;
+    if !(is_cli_captured && raw_verdict == CLI_CAPTURED_UNSCREENED_VERDICT_STR) {
+        let _verdict = require_enum_str(obj, "verdict", NOVELTY_VERDICTS)?;
+    }
     let _cited = require_string_array(obj, "cited_work_ids")?;
     if !obj.get("impact").is_some_and(Value::is_string) {
         return Err(CoreError::Validation(
@@ -392,22 +536,39 @@ pub fn record_literature_search(
             rec.insert("warnings".into(), Value::Array(query_warnings));
         }
     }
+    let store = ResearchStore::open(workspace, false)?;
+    if let Some(capture) = cli_captured {
+        let _ = store
+            .build_artifact_store()
+            .read_verified(&capture.capture_artifact_ref)?;
+        let artifact_val = serde_json::to_value(&capture.capture_artifact_ref)
+            .map_err(|err| CoreError::Json(err.to_string()))?;
+        rec.insert("registry".into(), Value::String(capture.registry));
+        rec.insert("capture_artifact_ref".into(), artifact_val);
+        rec.insert("http_status".into(), Value::from(capture.http_status));
+        rec.insert(
+            "captured_at_utc".into(),
+            Value::String(capture.captured_at_utc),
+        );
+        rec.insert("captured_work_ids".into(), json!(capture.captured_work_ids));
+    }
     let stored = Value::Object(rec);
 
-    let store = ResearchStore::open(workspace, false)?;
     store.mutate(
         "literature.search",
         payload,
-        expected_revision,
+        expected_rev,
         request_id,
         |tx| {
-            let prior = tx.list_kind("literature_search");
-            let pending = collect_carried_dispositions(&prior, &profile);
-            for wid in pending {
-                if !disp_keys.contains(&wid) && !resolved_set.contains(&wid) {
-                    return Err(CoreError::Validation(format!(
-                        "missing_carried_disposition: prior contradictory/unresolved work '{wid}' must be carried forward or resolved"
-                    )));
+            if !is_cli_captured {
+                let prior = tx.list_kind("literature_search");
+                let pending = collect_carried_dispositions(&prior, &profile);
+                for wid in pending {
+                    if !disp_keys.contains(&wid) && !resolved_set.contains(&wid) {
+                        return Err(CoreError::Validation(format!(
+                            "missing_carried_disposition: prior contradictory/unresolved work '{wid}' must be carried forward or resolved"
+                        )));
+                    }
                 }
             }
             tx.put_record("literature_search", &id, stored.clone())?;

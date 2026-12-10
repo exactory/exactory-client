@@ -1,0 +1,2304 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use reqwest::header::HeaderMap;
+use reqwest::{Client, Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::CLI_VERSION_STR;
+use crate::acquisition::extract_normalized_doi;
+use crate::config::has_matching_origin;
+use crate::error::{CoreError, CoreResult};
+use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
+use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
+use crate::math_search::{ACCEPTANCE_OUTCOMES, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
+use crate::review::{IndependenceStanding, IsolationAssuranceTier};
+use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
+use crate::store::{
+    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
+    validate_sha256_hex,
+};
+use crate::validation::{
+    DEFAULT_JSON_MAX_DEPTH, POSTED_LINK_MAX_UTF16_LEN, count_utf16_units, is_format_char,
+    parse_strict_json, validate_pinned_github_url,
+};
+
+pub const PROBLEM_REVIEW_PROTOCOL_V7: &str = "exactory-problem-review-v7";
+pub const PROBLEM_CHECKS_V7: &[&str] = &[
+    "problem_statement",
+    "problem_openness",
+    "problem_value",
+    "problem_citations",
+    "stop",
+    "problem_auxiliary_claims",
+];
+pub const RUBRIC_CONTRACTS_V7: &[&str] = &[
+    "accounts",
+    "areas",
+    "replacement",
+    "changes_if_resolved",
+    "auxiliary_claims",
+    "scarcity",
+    "classical_contrast",
+];
+
+const DEFAULT_RAW_GITHUB_BASE_URL: &str = "https://raw.githubusercontent.com";
+const PUBLIC_CLAIM_LINKS_FILE_NAME: &str = "public-claim-links.json";
+const VALUE_EXPORT_FILE_NAME: &str = "value.json";
+const MAX_JSON_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CLAIM_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const RAW_FETCH_TIMEOUT_SECS: u64 = 30;
+const REMOTE_ERROR_MAX_CHARS: usize = 160;
+const COMPUTATION_RECORD_KINDS: &[&str] = &["computation", "execution", "run"];
+const RESULT_RECORD_KINDS: &[&str] = &["result", "native_attempt"];
+const DISALLOWED_FORMAL_STANDINGS: &[&str] = &[
+    STANDING_LOCAL_UNATTESTED_REVIEW,
+    "contaminated",
+    "bypassed",
+    "unknown_isolation",
+];
+const FULLTEXT_READING_DEPTH_VALUE: &str = "fulltext";
+const ACCEPTED_STATUS_VALUE: &str = "accepted";
+const LEAN_KERNEL_STANDARD_VALUE: &str = "lean-kernel";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimStrengthClass {
+    StrongLocal,
+    DirectionalOrWitnessLocal,
+    ComputationalObservation,
+    ExternalTheorem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStanding {
+    FormallyChecked,
+    CrossFamilyAttested,
+    SingleFamilyDegraded,
+    UnrefereedSessionOnly,
+    Bypassed,
+    UnknownIsolation,
+    Contaminated,
+    ExternalFulltext,
+}
+
+impl From<IndependenceStanding> for VerificationStanding {
+    fn from(standing: IndependenceStanding) -> Self {
+        match standing {
+            IndependenceStanding::CrossFamilyAttested => Self::CrossFamilyAttested,
+            IndependenceStanding::SingleFamilyDegraded => Self::SingleFamilyDegraded,
+            IndependenceStanding::Bypassed => Self::Bypassed,
+            IndependenceStanding::UnknownIsolation => Self::UnknownIsolation,
+            IndependenceStanding::Contaminated => Self::Contaminated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationMode {
+    LinkedGithub,
+    LinkedPartialProof,
+    Omitted,
+    DowngradedUnproved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeKind {
+    Perturbation,
+    Boundary,
+    Converse,
+    Scaling,
+    Computation,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerformerIndependence {
+    IndependentRoute,
+    SessionOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Survived,
+    Refuted,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScarcityGroundKind {
+    UnblocksNamedResult,
+    SeparatesExplanations,
+    DelimitsNamedMethod,
+    SharpensDecisiveThreshold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommunitySizeBand {
+    NarrowSpecialist,
+    Subfield,
+    MultiSubfield,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginMode {
+    UnconstrainedExploration,
+    PostProofBoundary,
+    SurveyOrWishlist,
+    SpecialistReferral,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeakestSufficientForm {
+    pub statement: String,
+    pub surplus_justification: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClaimRef {
+    Reading {
+        reading_id: String,
+        version_id: String,
+        locator: String,
+    },
+    Computation {
+        id: String,
+    },
+    Result {
+        id: String,
+    },
+    CasArtifact {
+        sha256: String,
+        path: String,
+        size: u64,
+        media_type: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FalsificationProbe {
+    pub probe_kind: ProbeKind,
+    pub description: String,
+    pub artifact_ref: ClaimRef,
+    pub result: AuditOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FalsificationAudit {
+    pub reverse_direction_check: String,
+    pub checks: Vec<FalsificationProbe>,
+    pub performer_independence: PerformerIndependence,
+    pub outcome: AuditOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuxiliaryClaim {
+    pub id: String,
+    pub statement: String,
+    pub strength_class: ClaimStrengthClass,
+    pub weakest_sufficient: Option<WeakestSufficientForm>,
+    pub support_ref: ClaimRef,
+    pub verification_standing: VerificationStanding,
+    pub falsification_audit: Option<FalsificationAudit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassicalContrast {
+    pub account_id: String,
+    pub difference_and_instance: String,
+    pub witness_ref: ClaimRef,
+    pub rendered_sentence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScarcityGround {
+    pub kind: ScarcityGroundKind,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunitySize {
+    pub band: CommunitySizeBand,
+    pub basis: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimLinkInput {
+    pub claim_id: String,
+    pub publication_mode: PublicationMode,
+    pub public_locator: Option<String>,
+    pub local_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedClaimLink {
+    pub claim_id: String,
+    pub publication_mode: PublicationMode,
+    pub public_locator: Option<String>,
+    pub sha256: Option<String>,
+}
+
+struct PinnedGithubBlobLocator<'a> {
+    owner: &'a str,
+    repo: &'a str,
+    commit_sha: &'a str,
+    file_path: &'a str,
+}
+
+enum ParsedGithubLocator<'a> {
+    Blob(PinnedGithubBlobLocator<'a>),
+    Tree,
+    Other,
+}
+
+fn require_non_empty_trimmed<'a>(field: &str, raw: &'a str) -> CoreResult<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(format!("{field} must not be empty")));
+    }
+    Ok(trimmed)
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_unformalized_strong_local(claim: &AuxiliaryClaim) -> bool {
+    claim.strength_class == ClaimStrengthClass::StrongLocal
+        && claim.verification_standing != VerificationStanding::FormallyChecked
+}
+
+fn is_usable_fulltext_capture(record: &Value) -> bool {
+    record.get("status").and_then(Value::as_str) == Some("captured")
+        && (record.get("text").is_some_and(|v| !v.is_null())
+            || record.get("original").is_some_and(|v| !v.is_null()))
+}
+
+fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
+    let trimmed_candidate = candidate.trim();
+    let trimmed_version = version_id.trim();
+    if trimmed_candidate == trimmed_version {
+        return true;
+    }
+    if let (Some((cand_spec, _)), Some((target_spec, _))) = (
+        find_scholarly_source_by_prefix(trimmed_candidate),
+        find_scholarly_source_by_prefix(trimmed_version),
+    ) && cand_spec.source_id == target_spec.source_id
+        && match_versioned_work_id(cand_spec, trimmed_candidate, trimmed_version)
+    {
+        return true;
+    }
+    let target_doi = extract_normalized_doi(trimmed_version);
+    target_doi.is_some() && extract_normalized_doi(trimmed_candidate) == target_doi
+}
+
+fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
+    record
+        .get("requested_identifier")
+        .and_then(Value::as_str)
+        .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
+        || record
+            .get("version_id")
+            .and_then(Value::as_str)
+            .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
+}
+
+fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool {
+    if snap
+        .get_record("fulltext_capture", version_id)
+        .is_some_and(is_usable_fulltext_capture)
+    {
+        return true;
+    }
+    if let Some(captures) = snap.records.get("fulltext_capture")
+        && captures.iter().any(|(key, stored)| {
+            is_usable_fulltext_capture(&stored.value)
+                && (matches_identifier_or_doi(key, version_id)
+                    || matches_capture_version_id(&stored.value, version_id))
+        })
+    {
+        return true;
+    }
+    if let Some(sources) = snap.records.get("source")
+        && sources.values().any(|stored| {
+            stored.value.get("provider").and_then(Value::as_str) == Some("fulltext")
+                && is_usable_fulltext_capture(&stored.value)
+                && matches_capture_version_id(&stored.value, version_id)
+        })
+    {
+        return true;
+    }
+    if let (Some(works), Some(captures)) = (
+        snap.records.get("work"),
+        snap.records.get("fulltext_capture"),
+    ) {
+        return works.iter().any(|(work_id, stored)| {
+            (matches_identifier_or_doi(work_id, version_id)
+                || stored
+                    .value
+                    .get("version_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cand| matches_identifier_or_doi(cand, version_id)))
+                && captures
+                    .get(work_id)
+                    .is_some_and(|cap| is_usable_fulltext_capture(&cap.value))
+        });
+    }
+    false
+}
+
+fn collect_native_attempt_acceptances<'a>(
+    snap: &'a StoreSnapshot,
+    target_id: &str,
+) -> Vec<(&'a str, &'a Value, &'a Value)> {
+    let mut matches = Vec::new();
+    let Some(attempts) = snap.records.get("native_attempt") else {
+        return matches;
+    };
+    for (attempt_id, stored) in attempts {
+        let Some(acceptances) = stored.value.get("acceptances").and_then(Value::as_array) else {
+            continue;
+        };
+        for acc in acceptances {
+            let matched = ["acceptance_id", "id"].into_iter().any(|key| {
+                acc.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|value| !value.is_empty() && value == target_id)
+            });
+            if matched {
+                matches.push((attempt_id.as_str(), &stored.value, acc));
+            }
+        }
+    }
+    matches
+}
+
+fn validate_claim_ref(
+    field: &str,
+    claim_ref: &ClaimRef,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    require_fulltext: bool,
+) -> CoreResult<()> {
+    match claim_ref {
+        ClaimRef::Reading {
+            reading_id,
+            version_id,
+            locator,
+        } => {
+            let reading_id = require_non_empty_trimmed(&format!("{field}.reading_id"), reading_id)?;
+            let version_id = require_non_empty_trimmed(&format!("{field}.version_id"), version_id)?;
+            let _ = require_non_empty_trimmed(&format!("{field}.locator"), locator)?;
+            let reading = snap.get_record("reading", reading_id).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "{field}: reading '{reading_id}' not found in store"
+                ))
+            })?;
+            let stored_version = reading
+                .get("version_id")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if stored_version != Some(version_id) {
+                return Err(CoreError::Validation(format!(
+                    "{field}: reading '{reading_id}' does not match version_id '{version_id}'"
+                )));
+            }
+            if require_fulltext {
+                let depth = reading.get("depth").and_then(Value::as_str).map(str::trim);
+                if depth != Some(FULLTEXT_READING_DEPTH_VALUE) {
+                    return Err(CoreError::Validation(format!(
+                        "{field}: external_theorem reading '{reading_id}' must have depth '{FULLTEXT_READING_DEPTH_VALUE}'"
+                    )));
+                }
+                if !has_verified_fulltext_capture(snap, version_id) {
+                    return Err(CoreError::Validation(format!(
+                        "{field}: external_theorem reading '{reading_id}' for '{version_id}' lacks a verified fulltext capture"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        ClaimRef::Computation { id } => {
+            let id = require_non_empty_trimmed(&format!("{field}.id"), id)?;
+            if COMPUTATION_RECORD_KINDS
+                .iter()
+                .any(|kind| snap.get_record(kind, id).is_some())
+            {
+                Ok(())
+            } else {
+                Err(CoreError::Validation(format!(
+                    "{field}: computation record '{id}' not found in store"
+                )))
+            }
+        }
+        ClaimRef::Result { id } => {
+            let id = require_non_empty_trimmed(&format!("{field}.id"), id)?;
+            let exists = RESULT_RECORD_KINDS
+                .iter()
+                .any(|kind| snap.get_record(kind, id).is_some())
+                || !collect_native_attempt_acceptances(snap, id).is_empty();
+            if exists {
+                Ok(())
+            } else {
+                Err(CoreError::Validation(format!(
+                    "{field}: result record '{id}' not found in store"
+                )))
+            }
+        }
+        ClaimRef::CasArtifact {
+            sha256,
+            path,
+            size,
+            media_type,
+        } => {
+            validate_media_type(media_type)?;
+            let artifact_ref = ArtifactRef {
+                sha256: sha256.clone(),
+                path: path.clone(),
+                size: *size,
+                media_type: media_type.clone(),
+            };
+            let _ = artifacts.read_verified(&artifact_ref)?;
+            Ok(())
+        }
+    }
+}
+
+fn has_disallowed_standing(record: &Value) -> bool {
+    match record.get("standing") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(standing)) => DISALLOWED_FORMAL_STANDINGS.contains(&standing.trim()),
+        Some(_) => true,
+    }
+}
+
+fn parse_independence_standing_value(field: &str, raw: &Value) -> CoreResult<IndependenceStanding> {
+    let standing: IndependenceStanding = serde_json::from_value(raw.clone()).map_err(|err| {
+        CoreError::Validation(format!("{field}: invalid independence_standing: {err}"))
+    })?;
+    match standing {
+        IndependenceStanding::CrossFamilyAttested | IndependenceStanding::SingleFamilyDegraded => {
+            Ok(standing)
+        }
+        IndependenceStanding::Bypassed
+        | IndependenceStanding::UnknownIsolation
+        | IndependenceStanding::Contaminated => Err(CoreError::Validation(format!(
+            "{field}: disallowed independence_standing '{}' for formally_checked claim",
+            standing.as_str()
+        ))),
+    }
+}
+
+fn parse_axiom_check_status_value(field: &str, raw: &Value) -> CoreResult<AxiomCheckStatus> {
+    let status: AxiomCheckStatus = serde_json::from_value(raw.clone()).map_err(|err| {
+        CoreError::Validation(format!("{field}: invalid axiom_check_status: {err}"))
+    })?;
+    match status {
+        AxiomCheckStatus::PassedZeroAxioms | AxiomCheckStatus::PassedStandard => Ok(status),
+        AxiomCheckStatus::NativeEvaluationOnly
+        | AxiomCheckStatus::DisallowedAxiom
+        | AxiomCheckStatus::MissingDeclarationOutput
+        | AxiomCheckStatus::FailedExecution => Err(CoreError::Validation(format!(
+            "{field}: disallowed axiom_check_status '{}' for formally_checked claim",
+            status.as_str()
+        ))),
+    }
+}
+
+fn parse_isolation_assurance_tier_value(
+    field: &str,
+    raw: &Value,
+) -> CoreResult<IsolationAssuranceTier> {
+    serde_json::from_value(raw.clone()).map_err(|err| {
+        CoreError::Validation(format!("{field}: invalid isolation_assurance_tier: {err}"))
+    })
+}
+
+fn validate_optional_formal_guards(field: &str, record: &Value) -> CoreResult<()> {
+    if has_disallowed_standing(record) {
+        return Err(CoreError::Validation(format!(
+            "{field}: disallowed standing for formally_checked claim"
+        )));
+    }
+    if let Some(raw_tier) = record
+        .get("isolation_assurance_tier")
+        .filter(|value| !value.is_null())
+    {
+        let _ = parse_isolation_assurance_tier_value(field, raw_tier)?;
+    }
+    if let Some(raw_standing) = record
+        .get("independence_standing")
+        .filter(|value| !value.is_null())
+    {
+        let _ = parse_independence_standing_value(field, raw_standing)?;
+    }
+    if let Some(raw_axiom) = record
+        .get("axiom_check_status")
+        .filter(|value| !value.is_null())
+    {
+        let _ = parse_axiom_check_status_value(field, raw_axiom)?;
+    }
+    Ok(())
+}
+
+fn validate_formal_acceptance(field: &str, entry: &Value, parent: &Value) -> CoreResult<()> {
+    if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
+        return Err(CoreError::Validation(format!(
+            "{field}: matching solver proof entry is not accepted"
+        )));
+    }
+    if has_disallowed_standing(parent) || has_disallowed_standing(entry) {
+        return Err(CoreError::Validation(format!(
+            "{field}: solver proof entry has disallowed standing for formally_checked claim"
+        )));
+    }
+    if entry.get("standard").and_then(Value::as_str).map(str::trim)
+        != Some(LEAN_KERNEL_STANDARD_VALUE)
+    {
+        return Err(CoreError::Validation(format!(
+            "{field}: formally_checked solver proof entry requires standard '{LEAN_KERNEL_STANDARD_VALUE}'"
+        )));
+    }
+    let outcome = entry
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| ACCEPTANCE_OUTCOMES.contains(value));
+    if outcome.is_none() {
+        return Err(CoreError::Validation(format!(
+            "{field}: formally_checked solver proof entry requires a valid acceptance outcome"
+        )));
+    }
+    let raw_tier = entry
+        .get("isolation_assurance_tier")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field}: formally_checked solver proof entry is missing isolation_assurance_tier"
+            ))
+        })?;
+    let _ = parse_isolation_assurance_tier_value(field, raw_tier)?;
+    let raw_standing = entry
+        .get("independence_standing")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field}: formally_checked solver proof entry is missing independence_standing"
+            ))
+        })?;
+    let _ = parse_independence_standing_value(field, raw_standing)?;
+    let raw_axiom = entry
+        .get("axiom_check_status")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field}: formally_checked solver proof entry is missing axiom_check_status"
+            ))
+        })?;
+    let _ = parse_axiom_check_status_value(field, raw_axiom)?;
+    Ok(())
+}
+
+fn is_native_attempt_superseded(
+    snap: &StoreSnapshot,
+    attempt_id: &str,
+    native: &Value,
+) -> CoreResult<bool> {
+    let Some(current_records) = snap.records.get("native_attempt_current") else {
+        return Ok(false);
+    };
+    let attack_root = native
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let current_key = compute_canonical_digest(&json!({
+        "attack_root": attack_root,
+        "objective_id": objective_id,
+    }))?;
+    let Some(current_record) = current_records.get(&current_key) else {
+        return Ok(false);
+    };
+    let current_ptr = current_record
+        .value
+        .get("native_attempt_digest")
+        .and_then(Value::as_str);
+    Ok(current_ptr != Some(attempt_id))
+}
+
+fn validate_formally_checked_result(
+    field: &str,
+    support_ref: &ClaimRef,
+    snap: &StoreSnapshot,
+) -> CoreResult<()> {
+    let ClaimRef::Result { id } = support_ref else {
+        return Err(CoreError::Validation(format!(
+            "{field}: formally_checked standing requires a result support_ref referencing a native_attempt"
+        )));
+    };
+    let target_id = require_non_empty_trimmed(&format!("{field}.id"), id)?;
+    if let Some(native) = snap.get_record("native_attempt", target_id) {
+        if is_native_attempt_superseded(snap, target_id, native)? {
+            return Err(CoreError::Validation(format!(
+                "problem_attempt_superseded: native_attempt '{target_id}' is not the latest delivered snapshot"
+            )));
+        }
+        validate_optional_formal_guards(field, native)?;
+        let acceptances = native
+            .get("acceptances")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let accepted: Vec<&Value> = acceptances
+            .iter()
+            .filter(|acc| {
+                acc.get("status").and_then(Value::as_str).map(str::trim)
+                    == Some(ACCEPTED_STATUS_VALUE)
+            })
+            .collect();
+        if accepted.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "{field}: native_attempt '{target_id}' has no accepted solver proof entry"
+            )));
+        }
+        for acc in accepted {
+            validate_formal_acceptance(field, acc, native)?;
+        }
+        return Ok(());
+    }
+
+    let matches = collect_native_attempt_acceptances(snap, target_id);
+    if matches.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "{field}: result '{target_id}' does not match any native_attempt record or acceptance"
+        )));
+    }
+    let mut current_matches = Vec::new();
+    for (attempt_id, native, acc) in matches {
+        if !is_native_attempt_superseded(snap, attempt_id, native)? {
+            current_matches.push((attempt_id, native, acc));
+        }
+    }
+    if current_matches.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "problem_attempt_superseded: acceptance '{target_id}' belongs only to a superseded native_attempt"
+        )));
+    }
+    let distinct_attempts: BTreeSet<&str> = current_matches
+        .iter()
+        .map(|(attempt_id, _, _)| *attempt_id)
+        .collect();
+    if distinct_attempts.len() > 1 {
+        return Err(CoreError::Validation(format!(
+            "{field}: acceptance '{target_id}' is ambiguous across multiple current native_attempt records"
+        )));
+    }
+    let &[(_, native, acc)] = current_matches.as_slice() else {
+        return Err(CoreError::Validation(format!(
+            "{field}: acceptance '{target_id}' appears multiple times in current native_attempt"
+        )));
+    };
+    validate_optional_formal_guards(field, native)?;
+    validate_formal_acceptance(field, acc, native)
+}
+
+fn read_strict_json_file(path: &Path, max_bytes: u64) -> CoreResult<Value> {
+    let bytes = read_regular_file_capped(path, max_bytes)?;
+    let text = String::from_utf8(bytes).map_err(|err| {
+        CoreError::Validation(format!("{} is not valid UTF-8: {err}", path.display()))
+    })?;
+    parse_strict_json(&text, DEFAULT_JSON_MAX_DEPTH)
+}
+
+fn is_github_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
+}
+
+fn has_github_host(raw_url: &str) -> bool {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(is_github_host))
+        .unwrap_or(false)
+}
+
+fn is_github_line_anchor(anchor: &str) -> bool {
+    let mut parts = anchor.split("-L");
+    let Some(start) = parts.next() else {
+        return false;
+    };
+    if start.is_empty() || !start.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(end), None) => !end.is_empty() && end.bytes().all(|byte| byte.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+fn strip_github_line_anchor(locator: &str) -> &str {
+    locator
+        .split_once("#L")
+        .filter(|(_, anchor)| is_github_line_anchor(anchor))
+        .map_or(locator, |(base, _)| base)
+}
+
+fn parse_raw_github_base_url(raw_github_base: Option<&str>) -> CoreResult<Url> {
+    let candidate = raw_github_base.unwrap_or(DEFAULT_RAW_GITHUB_BASE_URL);
+    let trimmed = candidate.trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        CoreError::Validation(format!("invalid raw_github_base '{candidate}': {err}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(str::is_empty)
+        || parsed.port() == Some(0)
+    {
+        return Err(CoreError::Validation(format!(
+            "raw_github_base '{candidate}' must be an http:// or https:// URL with a host"
+        )));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(CoreError::Validation(format!(
+            "raw_github_base '{candidate}' must not contain userinfo, query, or fragment"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn validate_https_posted_link(field: &str, raw: &str) -> CoreResult<()> {
+    if count_utf16_units(raw) > POSTED_LINK_MAX_UTF16_LEN {
+        return Err(CoreError::Validation(format!(
+            "{field} exceeds {POSTED_LINK_MAX_UTF16_LEN} UTF-16 code units"
+        )));
+    }
+    if raw
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || is_format_char(ch))
+    {
+        return Err(CoreError::Validation(format!(
+            "{field} contains disallowed whitespace or control character"
+        )));
+    }
+    if !raw.starts_with("https://") || raw.starts_with("https:///") {
+        return Err(CoreError::Validation(format!(
+            "{field} must be a valid https:// URL"
+        )));
+    }
+    let parsed = Url::parse(raw)
+        .map_err(|err| CoreError::Validation(format!("{field} is not a valid URL: {err}")))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| CoreError::Validation(format!("{field} must include a host")))?;
+    if parsed.scheme() != "https" || parsed.port() == Some(0) {
+        return Err(CoreError::Validation(format!(
+            "{field} must be a valid https:// URL"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::Validation(format!(
+            "{field} must not include embedded userinfo"
+        )));
+    }
+    if is_github_host(host) {
+        let _ = validate_pinned_github_url(field, raw, true)?;
+    }
+    Ok(())
+}
+
+fn parse_github_locator(locator: &str) -> ParsedGithubLocator<'_> {
+    let Some(without_prefix) = locator.strip_prefix("https://github.com/") else {
+        return ParsedGithubLocator::Other;
+    };
+    let without_fragment = without_prefix.split('#').next().unwrap_or("");
+    let mut parts = without_fragment.splitn(5, '/');
+    let (Some(owner), Some(repo), Some(kind), Some(commit_sha), Some(file_path)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return ParsedGithubLocator::Other;
+    };
+    match kind {
+        "blob" if !file_path.is_empty() => ParsedGithubLocator::Blob(PinnedGithubBlobLocator {
+            owner,
+            repo,
+            commit_sha,
+            file_path,
+        }),
+        "tree" => ParsedGithubLocator::Tree,
+        _ => ParsedGithubLocator::Other,
+    }
+}
+
+fn resolve_github_blob_for_remote_verify(locator: &str) -> CoreResult<PinnedGithubBlobLocator<'_>> {
+    match parse_github_locator(locator) {
+        ParsedGithubLocator::Blob(blob) => Ok(blob),
+        ParsedGithubLocator::Tree => Err(CoreError::Usage(format!(
+            "cannot verify raw bytes for GitHub tree URL '{locator}'; supply a pinned /blob/ URL"
+        ))),
+        ParsedGithubLocator::Other => Err(CoreError::Usage(format!(
+            "cannot verify raw bytes for non-blob GitHub URL '{locator}'; supply a pinned /blob/ URL"
+        ))),
+    }
+}
+
+async fn verify_remote_raw_github_bytes(
+    http_client: &mut Option<Client>,
+    raw_base_url: &Url,
+    blob: &PinnedGithubBlobLocator<'_>,
+    local_bytes: &[u8],
+    claim_id: &str,
+) -> CoreResult<()> {
+    let base_str = raw_base_url.as_str().trim_end_matches('/');
+    let raw_url_str = format!(
+        "{base_str}/{}/{}/{}/{}",
+        blob.owner, blob.repo, blob.commit_sha, blob.file_path
+    );
+    let raw_url = Url::parse(&raw_url_str).map_err(|err| {
+        CoreError::Validation(format!(
+            "invalid raw GitHub URL '{raw_url_str}' for claim '{claim_id}': {err}"
+        ))
+    })?;
+    if !has_matching_origin(raw_base_url, &raw_url) {
+        return Err(CoreError::Validation(format!(
+            "raw GitHub URL for claim '{claim_id}' does not match configured raw_github_base origin"
+        )));
+    }
+    if http_client.is_none() {
+        let user_agent = format!("exactory-cli/{CLI_VERSION_STR}");
+        *http_client = Some(build_no_redirect_client(
+            &user_agent,
+            Duration::from_secs(RAW_FETCH_TIMEOUT_SECS),
+        )?);
+    }
+    let Some(client) = http_client.as_ref() else {
+        return Err(CoreError::Network("HTTP client unavailable".into()));
+    };
+    let mut response =
+        send_same_origin_request(client, Method::GET, &raw_url, HeaderMap::new(), None).await?;
+    if response.status() != StatusCode::OK {
+        return Err(CoreError::Validation(format!(
+            "claim_link_remote_status: raw GitHub fetch for claim '{claim_id}' returned HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    if let Some(content_len) = response.content_length()
+        && content_len > MAX_CLAIM_ARTIFACT_BYTES
+    {
+        return Err(CoreError::Validation(format!(
+            "claim_link_remote_too_large: remote artifact for claim '{claim_id}' exceeds {MAX_CLAIM_ARTIFACT_BYTES} bytes"
+        )));
+    }
+    let mut remote_bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        CoreError::Network(format!(
+            "failed reading raw GitHub response body for claim '{claim_id}': {}",
+            truncate_error_body(&err.without_url().to_string(), REMOTE_ERROR_MAX_CHARS)
+        ))
+    })? {
+        let next_len = (remote_bytes.len() as u64)
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "remote artifact size overflow for claim '{claim_id}'"
+                ))
+            })?;
+        if next_len > MAX_CLAIM_ARTIFACT_BYTES {
+            return Err(CoreError::Validation(format!(
+                "claim_link_remote_too_large: remote artifact for claim '{claim_id}' exceeds {MAX_CLAIM_ARTIFACT_BYTES} bytes"
+            )));
+        }
+        remote_bytes.extend_from_slice(&chunk);
+    }
+    if remote_bytes != local_bytes {
+        return Err(CoreError::Validation(format!(
+            "claim_link_remote_mismatch: remote raw bytes for claim '{claim_id}' do not match local file"
+        )));
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn compute_audit_outcome(checks: &[FalsificationProbe]) -> AuditOutcome {
+    if checks
+        .iter()
+        .any(|probe| probe.result == AuditOutcome::Refuted)
+    {
+        AuditOutcome::Refuted
+    } else if !checks.is_empty()
+        && checks
+            .iter()
+            .all(|probe| probe.result == AuditOutcome::Survived)
+    {
+        AuditOutcome::Survived
+    } else {
+        AuditOutcome::Inconclusive
+    }
+}
+
+pub fn validate_auxiliary_claims(
+    raw: &Value,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+) -> CoreResult<Vec<AuxiliaryClaim>> {
+    let items = raw
+        .as_array()
+        .ok_or_else(|| CoreError::Validation("auxiliary_claims must be a JSON array".into()))?;
+    let mut seen_ids = BTreeSet::new();
+    let mut claims = Vec::with_capacity(items.len());
+
+    for (idx, item) in items.iter().enumerate() {
+        let field_prefix = format!("auxiliary_claims[{idx}]");
+        let claim: AuxiliaryClaim = serde_json::from_value(item.clone())
+            .map_err(|err| CoreError::Validation(format!("{field_prefix} is invalid: {err}")))?;
+        let trimmed_id = require_non_empty_trimmed(&format!("{field_prefix}.id"), &claim.id)?;
+        if !seen_ids.insert(trimmed_id.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "auxiliary_claims contains duplicate id '{trimmed_id}'"
+            )));
+        }
+        let _ = require_non_empty_trimmed(&format!("{field_prefix}.statement"), &claim.statement)?;
+
+        let is_external = claim.strength_class == ClaimStrengthClass::ExternalTheorem;
+        if !is_external && claim.verification_standing == VerificationStanding::ExternalFulltext {
+            return Err(CoreError::Validation(
+                "auxiliary_claim_standing_invalid: 'external_fulltext' is permitted only for 'external_theorem' claims".into(),
+            ));
+        }
+        if is_external {
+            if !matches!(claim.support_ref, ClaimRef::Reading { .. }) {
+                return Err(CoreError::Validation(format!(
+                    "{field_prefix}: external_theorem claims require a reading support_ref"
+                )));
+            }
+            if claim.verification_standing != VerificationStanding::ExternalFulltext {
+                return Err(CoreError::Validation(format!(
+                    "{field_prefix}: external_theorem claims require verification_standing 'external_fulltext'"
+                )));
+            }
+        }
+
+        let support_field = format!("{field_prefix}.support_ref");
+        validate_claim_ref(
+            &support_field,
+            &claim.support_ref,
+            snap,
+            artifacts,
+            is_external,
+        )?;
+
+        if claim.verification_standing == VerificationStanding::FormallyChecked {
+            validate_formally_checked_result(&support_field, &claim.support_ref, snap)?;
+        }
+
+        if claim.strength_class == ClaimStrengthClass::StrongLocal
+            && claim.weakest_sufficient.is_none()
+        {
+            return Err(CoreError::Validation(format!(
+                "{field_prefix}: strong_local claims require weakest_sufficient"
+            )));
+        }
+        if let Some(ws) = &claim.weakest_sufficient {
+            let _ = require_non_empty_trimmed(
+                &format!("{field_prefix}.weakest_sufficient.statement"),
+                &ws.statement,
+            )?;
+            if collapse_whitespace(&ws.statement) != collapse_whitespace(&claim.statement)
+                && ws
+                    .surplus_justification
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(CoreError::Validation(format!(
+                    "{field_prefix}.weakest_sufficient.surplus_justification is required when weakest_sufficient.statement differs from statement"
+                )));
+            }
+        }
+
+        if is_unformalized_strong_local(&claim) && claim.falsification_audit.is_none() {
+            return Err(CoreError::Validation(format!(
+                "{field_prefix}: strong_local claim without formally_checked standing requires falsification_audit"
+            )));
+        }
+        if let Some(audit) = &claim.falsification_audit {
+            let audit_field = format!("{field_prefix}.falsification_audit");
+            let _ = require_non_empty_trimmed(
+                &format!("{audit_field}.reverse_direction_check"),
+                &audit.reverse_direction_check,
+            )?;
+            if audit.checks.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "{audit_field}.checks must not be empty"
+                )));
+            }
+            for (probe_idx, probe) in audit.checks.iter().enumerate() {
+                let probe_field = format!("{audit_field}.checks[{probe_idx}]");
+                let _ = require_non_empty_trimmed(
+                    &format!("{probe_field}.description"),
+                    &probe.description,
+                )?;
+                if !matches!(probe.artifact_ref, ClaimRef::CasArtifact { .. }) {
+                    return Err(CoreError::Validation(format!(
+                        "{probe_field}.artifact_ref must have kind 'cas_artifact'"
+                    )));
+                }
+                validate_claim_ref(
+                    &format!("{probe_field}.artifact_ref"),
+                    &probe.artifact_ref,
+                    snap,
+                    artifacts,
+                    false,
+                )?;
+            }
+            let expected_outcome = compute_audit_outcome(&audit.checks);
+            if audit.outcome != expected_outcome {
+                return Err(CoreError::Validation(format!(
+                    "falsification_audit_outcome_mismatch: {audit_field}.outcome ({:?}) differs from computed outcome ({expected_outcome:?})",
+                    audit.outcome
+                )));
+            }
+        }
+
+        claims.push(claim);
+    }
+
+    Ok(claims)
+}
+
+pub fn validate_classical_contrast(
+    raw: &Value,
+    account_ids: &BTreeSet<String>,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+) -> CoreResult<ClassicalContrast> {
+    let contrast: ClassicalContrast = serde_json::from_value(raw.clone())
+        .map_err(|err| CoreError::Validation(format!("classical_contrast is invalid: {err}")))?;
+    let account_id =
+        require_non_empty_trimmed("classical_contrast.account_id", &contrast.account_id)?;
+    if !account_ids.contains(account_id) {
+        return Err(CoreError::Validation(format!(
+            "classical_contrast.account_id '{account_id}' is not in declared account_ids"
+        )));
+    }
+    let _ = require_non_empty_trimmed(
+        "classical_contrast.difference_and_instance",
+        &contrast.difference_and_instance,
+    )?;
+    validate_claim_ref(
+        "classical_contrast.witness_ref",
+        &contrast.witness_ref,
+        snap,
+        artifacts,
+        false,
+    )?;
+    let rendered = require_non_empty_trimmed(
+        "classical_contrast.rendered_sentence",
+        &contrast.rendered_sentence,
+    )?;
+    if rendered.contains(['\n', '\r']) {
+        return Err(CoreError::Validation(
+            "classical_contrast.rendered_sentence must be a single line".into(),
+        ));
+    }
+    Ok(contrast)
+}
+
+pub fn validate_scarcity_ground(
+    raw: &Value,
+    admissible_account_ids: &BTreeSet<String>,
+) -> CoreResult<ScarcityGround> {
+    let ground: ScarcityGround = serde_json::from_value(raw.clone())
+        .map_err(|err| CoreError::Validation(format!("scarcity is invalid: {err}")))?;
+    if ground.evidence_ids.is_empty() {
+        return Err(CoreError::Validation(
+            "scarcity.evidence_ids must not be empty".into(),
+        ));
+    }
+    let mut seen_ids = BTreeSet::new();
+    for (idx, raw_id) in ground.evidence_ids.iter().enumerate() {
+        let evidence_id =
+            require_non_empty_trimmed(&format!("scarcity.evidence_ids[{idx}]"), raw_id)?;
+        if !seen_ids.insert(evidence_id.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "scarcity.evidence_ids contains duplicate id '{evidence_id}'"
+            )));
+        }
+        if !admissible_account_ids.contains(evidence_id) {
+            return Err(CoreError::Validation(format!(
+                "scarcity.evidence_ids[{idx}] references inadmissible account id '{evidence_id}'"
+            )));
+        }
+    }
+    Ok(ground)
+}
+
+pub fn validate_community_size(raw: &Value, field_path: &str) -> CoreResult<CommunitySize> {
+    let size: CommunitySize = serde_json::from_value(raw.clone())
+        .map_err(|err| CoreError::Validation(format!("{field_path} is invalid: {err}")))?;
+    let _ = require_non_empty_trimmed(&format!("{field_path}.basis"), &size.basis)?;
+    Ok(size)
+}
+
+pub fn validate_optional_origin_mode(raw: Option<&Value>) -> CoreResult<Option<OriginMode>> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value::<OriginMode>(value.clone())
+            .map(Some)
+            .map_err(|err| CoreError::Validation(format!("origin_mode is invalid: {err}"))),
+    }
+}
+
+#[must_use]
+pub fn inspect_v7_auxiliary_readiness(claims: &[AuxiliaryClaim]) -> (bool, bool) {
+    let mut has_unsurvived = false;
+    let mut has_session_only = false;
+    for claim in claims {
+        if claim
+            .falsification_audit
+            .as_ref()
+            .is_some_and(|audit| audit.outcome == AuditOutcome::Refuted)
+        {
+            has_unsurvived = true;
+        }
+        if !is_unformalized_strong_local(claim) {
+            continue;
+        }
+        if claim
+            .falsification_audit
+            .as_ref()
+            .is_none_or(|audit| audit.outcome != AuditOutcome::Survived)
+        {
+            has_unsurvived = true;
+        }
+        if claim
+            .falsification_audit
+            .as_ref()
+            .is_some_and(|audit| audit.performer_independence == PerformerIndependence::SessionOnly)
+        {
+            has_session_only = true;
+        }
+    }
+    (has_unsurvived, has_session_only)
+}
+
+pub fn parse_stored_v7_auxiliary_claims(value_rec: &Value) -> CoreResult<Vec<AuxiliaryClaim>> {
+    let raw_claims = value_rec.get("auxiliary_claims").ok_or_else(|| {
+        CoreError::Validation("v7 value record is missing required field 'auxiliary_claims'".into())
+    })?;
+    if !raw_claims.is_array() {
+        return Err(CoreError::Validation(
+            "v7 value record field 'auxiliary_claims' must be a JSON array".into(),
+        ));
+    }
+    serde_json::from_value(raw_claims.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "v7 value record 'auxiliary_claims' is invalid: {err}"
+        ))
+    })
+}
+
+pub async fn stage_claim_links(
+    export_dir: &Path,
+    links_file: &Path,
+    out_path: Option<&Path>,
+    verify_remote_raw: bool,
+    raw_github_base: Option<&str>,
+) -> CoreResult<Value> {
+    let dir_meta =
+        fs::symlink_metadata(export_dir).map_err(|err| CoreError::format_io(export_dir, err))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "export directory must be an existing non-symlink directory: {}",
+            export_dir.display()
+        )));
+    }
+    let value_path = export_dir.join(VALUE_EXPORT_FILE_NAME);
+    let value_json = read_strict_json_file(&value_path, MAX_JSON_FILE_BYTES)?;
+    let declared_entries = value_json
+        .get("auxiliary_claims")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{} is missing array field 'auxiliary_claims'",
+                value_path.display()
+            ))
+        })?;
+    let mut declared_ids = BTreeSet::new();
+    for (idx, entry) in declared_entries.iter().enumerate() {
+        let raw_id = entry.get("id").and_then(Value::as_str).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{}: auxiliary_claims[{idx}].id must be a string",
+                value_path.display()
+            ))
+        })?;
+        let trimmed_id = require_non_empty_trimmed(
+            &format!("{}: auxiliary_claims[{idx}].id", value_path.display()),
+            raw_id,
+        )?;
+        if !declared_ids.insert(trimmed_id.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "{}: duplicate auxiliary_claims id '{trimmed_id}'",
+                value_path.display()
+            )));
+        }
+    }
+
+    let raw_links = read_strict_json_file(links_file, MAX_JSON_FILE_BYTES)?;
+    let inputs: Vec<ClaimLinkInput> = serde_json::from_value(raw_links)
+        .map_err(|err| CoreError::Validation(format!("claim links file is invalid: {err}")))?;
+    let raw_base_url = parse_raw_github_base_url(raw_github_base)?;
+    let mut http_client: Option<Client> = None;
+    let mut seen_claim_ids = BTreeSet::new();
+    let mut staged = Vec::with_capacity(inputs.len());
+
+    for (idx, entry) in inputs.into_iter().enumerate() {
+        let field_prefix = format!("claim_links[{idx}]");
+        let claim_id =
+            require_non_empty_trimmed(&format!("{field_prefix}.claim_id"), &entry.claim_id)?
+                .to_string();
+        if !seen_claim_ids.insert(claim_id.clone()) {
+            return Err(CoreError::Validation(format!(
+                "duplicate claim_id '{claim_id}' in claim links"
+            )));
+        }
+        if !declared_ids.contains(&claim_id) {
+            return Err(CoreError::Validation(format!(
+                "claim_id '{claim_id}' is not declared in export {VALUE_EXPORT_FILE_NAME} auxiliary_claims"
+            )));
+        }
+        match entry.publication_mode {
+            PublicationMode::Omitted | PublicationMode::DowngradedUnproved => {
+                if entry.public_locator.is_some() || entry.local_path.is_some() {
+                    return Err(CoreError::Validation(format!(
+                        "{field_prefix}: omitted and downgraded_unproved links must leave public_locator and local_path unset"
+                    )));
+                }
+                staged.push(StagedClaimLink {
+                    claim_id,
+                    publication_mode: entry.publication_mode,
+                    public_locator: None,
+                    sha256: None,
+                });
+            }
+            PublicationMode::LinkedGithub => {
+                let locator = entry.public_locator.ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field_prefix}: linked_github requires public_locator"
+                    ))
+                })?;
+                let validated_locator =
+                    validate_pinned_github_url("claim link public_locator", &locator, true)?;
+                let local_path = entry.local_path.ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field_prefix}: linked_github requires local_path"
+                    ))
+                })?;
+                let local_bytes = read_regular_file_capped(&local_path, MAX_CLAIM_ARTIFACT_BYTES)?;
+                let sha256 = compute_sha256_hex(&local_bytes);
+                if verify_remote_raw {
+                    let blob = resolve_github_blob_for_remote_verify(&validated_locator)?;
+                    verify_remote_raw_github_bytes(
+                        &mut http_client,
+                        &raw_base_url,
+                        &blob,
+                        &local_bytes,
+                        &claim_id,
+                    )
+                    .await?;
+                }
+                staged.push(StagedClaimLink {
+                    claim_id,
+                    publication_mode: PublicationMode::LinkedGithub,
+                    public_locator: Some(validated_locator),
+                    sha256: Some(sha256),
+                });
+            }
+            PublicationMode::LinkedPartialProof => {
+                let locator = entry.public_locator.ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field_prefix}: linked_partial_proof requires public_locator"
+                    ))
+                })?;
+                validate_https_posted_link("claim link public_locator", &locator)?;
+                let sha256 = if let Some(local_path) = entry.local_path {
+                    let local_bytes =
+                        read_regular_file_capped(&local_path, MAX_CLAIM_ARTIFACT_BYTES)?;
+                    let digest = compute_sha256_hex(&local_bytes);
+                    if verify_remote_raw && has_github_host(&locator) {
+                        let blob = resolve_github_blob_for_remote_verify(&locator)?;
+                        verify_remote_raw_github_bytes(
+                            &mut http_client,
+                            &raw_base_url,
+                            &blob,
+                            &local_bytes,
+                            &claim_id,
+                        )
+                        .await?;
+                    }
+                    Some(digest)
+                } else {
+                    None
+                };
+                staged.push(StagedClaimLink {
+                    claim_id,
+                    publication_mode: PublicationMode::LinkedPartialProof,
+                    public_locator: Some(locator),
+                    sha256,
+                });
+            }
+        }
+    }
+
+    let dest = out_path.map_or_else(
+        || export_dir.join(PUBLIC_CLAIM_LINKS_FILE_NAME),
+        Path::to_path_buf,
+    );
+    let mut encoded = serde_json::to_string_pretty(&staged)
+        .map_err(|err| CoreError::Json(format!("failed serializing staged claim links: {err}")))?;
+    encoded.push('\n');
+    write_atomic_bytes(&dest, encoded.as_bytes(), true)?;
+    Ok(json!({
+        "output_path": dest.display().to_string(),
+        "count": staged.len(),
+        "links": staged,
+    }))
+}
+
+pub fn verify_claim_links_against_github_links(
+    claim_links_path: &Path,
+    github_links: &[Value],
+) -> CoreResult<usize> {
+    let raw_staged = read_strict_json_file(claim_links_path, MAX_JSON_FILE_BYTES)?;
+    let staged: Vec<StagedClaimLink> = serde_json::from_value(raw_staged).map_err(|err| {
+        CoreError::Validation(format!("staged claim links file is invalid: {err}"))
+    })?;
+    let posted_urls: BTreeSet<&str> = github_links
+        .iter()
+        .filter_map(|entry| entry.get("url").and_then(Value::as_str))
+        .map(strip_github_line_anchor)
+        .collect();
+    let mut seen_claim_ids = BTreeSet::new();
+    for (idx, entry) in staged.iter().enumerate() {
+        let field_prefix = format!("claim_links[{idx}]");
+        let claim_id =
+            require_non_empty_trimmed(&format!("{field_prefix}.claim_id"), &entry.claim_id)?;
+        if !seen_claim_ids.insert(claim_id.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "duplicate claim_id '{claim_id}' in staged claim links"
+            )));
+        }
+        match entry.publication_mode {
+            PublicationMode::Omitted | PublicationMode::DowngradedUnproved => {
+                if entry.public_locator.is_some() || entry.sha256.is_some() {
+                    return Err(CoreError::Validation(format!(
+                        "{field_prefix}: omitted and downgraded_unproved entry '{claim_id}' must leave public_locator and sha256 unset"
+                    )));
+                }
+            }
+            PublicationMode::LinkedGithub => {
+                let locator = entry.public_locator.as_deref().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field_prefix}: linked_github entry '{claim_id}' is missing public_locator"
+                    ))
+                })?;
+                let _ = validate_pinned_github_url("claim link public_locator", locator, true)?;
+                let sha256 = entry.sha256.as_deref().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field_prefix}: linked_github entry '{claim_id}' is missing sha256"
+                    ))
+                })?;
+                validate_sha256_hex(sha256)?;
+                if !posted_urls.contains(strip_github_line_anchor(locator)) {
+                    return Err(CoreError::Validation(format!(
+                        "{field_prefix}: linked_github locator '{locator}' for claim '{claim_id}' is missing from github_links"
+                    )));
+                }
+            }
+            PublicationMode::LinkedPartialProof => {
+                let locator = entry.public_locator.as_deref().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field_prefix}: linked_partial_proof entry '{claim_id}' is missing public_locator"
+                    ))
+                })?;
+                validate_https_posted_link("claim link public_locator", locator)?;
+                if let Some(sha256) = entry.sha256.as_deref() {
+                    validate_sha256_hex(sha256)?;
+                }
+                if has_github_host(locator)
+                    && !posted_urls.contains(strip_github_line_anchor(locator))
+                {
+                    return Err(CoreError::Validation(format!(
+                        "{field_prefix}: linked_partial_proof GitHub locator '{locator}' for claim '{claim_id}' is missing from github_links"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(staged.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{ResearchStore, StoredRecord};
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SAMPLE_COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SAMPLE_DIGEST_HEX: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn make_probe(result: AuditOutcome) -> FalsificationProbe {
+        FalsificationProbe {
+            probe_kind: ProbeKind::Boundary,
+            description: "boundary check".into(),
+            artifact_ref: ClaimRef::CasArtifact {
+                sha256: SAMPLE_DIGEST_HEX.into(),
+                path: format!("research/sources/objects/{SAMPLE_DIGEST_HEX}"),
+                size: 12,
+                media_type: "application/json".into(),
+            },
+            result,
+        }
+    }
+
+    #[test]
+    fn maps_all_independence_standings_to_verification_standing() {
+        assert_eq!(
+            VerificationStanding::from(IndependenceStanding::CrossFamilyAttested),
+            VerificationStanding::CrossFamilyAttested
+        );
+        assert_eq!(
+            VerificationStanding::from(IndependenceStanding::SingleFamilyDegraded),
+            VerificationStanding::SingleFamilyDegraded
+        );
+        assert_eq!(
+            VerificationStanding::from(IndependenceStanding::Bypassed),
+            VerificationStanding::Bypassed
+        );
+        assert_eq!(
+            VerificationStanding::from(IndependenceStanding::UnknownIsolation),
+            VerificationStanding::UnknownIsolation
+        );
+        assert_eq!(
+            VerificationStanding::from(IndependenceStanding::Contaminated),
+            VerificationStanding::Contaminated
+        );
+        assert_eq!(
+            &PROBLEM_CHECKS_V7[..crate::problem::PROBLEM_CHECKS.len()],
+            crate::problem::PROBLEM_CHECKS
+        );
+        assert_eq!(PROBLEM_CHECKS_V7.last(), Some(&"problem_auxiliary_claims"));
+    }
+
+    #[test]
+    fn computes_audit_outcome_from_probe_results() {
+        assert_eq!(compute_audit_outcome(&[]), AuditOutcome::Inconclusive);
+        assert_eq!(
+            compute_audit_outcome(&[make_probe(AuditOutcome::Survived)]),
+            AuditOutcome::Survived
+        );
+        assert_eq!(
+            compute_audit_outcome(&[
+                make_probe(AuditOutcome::Survived),
+                make_probe(AuditOutcome::Inconclusive),
+            ]),
+            AuditOutcome::Inconclusive
+        );
+        assert_eq!(
+            compute_audit_outcome(&[
+                make_probe(AuditOutcome::Survived),
+                make_probe(AuditOutcome::Inconclusive),
+                make_probe(AuditOutcome::Refuted),
+            ]),
+            AuditOutcome::Refuted
+        );
+    }
+
+    #[test]
+    fn round_trips_claim_ref_with_exact_artifact_ref_keys() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cas_ref = ClaimRef::CasArtifact {
+            sha256: SAMPLE_DIGEST_HEX.into(),
+            path: format!("research/sources/objects/{SAMPLE_DIGEST_HEX}"),
+            size: 42,
+            media_type: "application/json".into(),
+        };
+        let encoded = serde_json::to_value(&cas_ref)?;
+        let obj = encoded
+            .as_object()
+            .ok_or("expected serialized ClaimRef to be an object")?;
+        let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        let artifact = ArtifactRef {
+            sha256: SAMPLE_DIGEST_HEX.into(),
+            path: format!("research/sources/objects/{SAMPLE_DIGEST_HEX}"),
+            size: 42,
+            media_type: "application/json".into(),
+        };
+        let artifact_val = serde_json::to_value(&artifact)?;
+        let mut expected_keys: BTreeSet<&str> = artifact_val
+            .as_object()
+            .ok_or("expected serialized ArtifactRef to be an object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        expected_keys.insert("kind");
+        assert_eq!(keys, expected_keys);
+        assert_eq!(
+            encoded.get("kind").and_then(Value::as_str),
+            Some("cas_artifact")
+        );
+
+        let decoded: ClaimRef = serde_json::from_value(encoded)?;
+        assert_eq!(decoded, cas_ref);
+
+        let with_extra = json!({
+            "kind": "cas_artifact",
+            "sha256": SAMPLE_DIGEST_HEX,
+            "path": format!("research/sources/objects/{SAMPLE_DIGEST_HEX}"),
+            "size": 42,
+            "media_type": "application/json",
+            "extra": true
+        });
+        assert!(serde_json::from_value::<ClaimRef>(with_extra).is_err());
+
+        for sample in [
+            ClaimRef::Reading {
+                reading_id: "rd-1".into(),
+                version_id: "arxiv:2501.00001v1".into(),
+                locator: "Theorem 2.1".into(),
+            },
+            ClaimRef::Computation {
+                id: "exec-1".into(),
+            },
+            ClaimRef::Result { id: "acc-1".into() },
+        ] {
+            let val = serde_json::to_value(&sample)?;
+            assert_eq!(serde_json::from_value::<ClaimRef>(val)?, sample);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stages_claim_links_with_nulls_sha256_and_mock_raw_verify()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let export_dir = dir.path().join("export");
+        fs::create_dir(&export_dir)?;
+        fs::write(
+            export_dir.join(VALUE_EXPORT_FILE_NAME),
+            serde_json::to_vec(&json!({
+                "auxiliary_claims": [
+                    {"id": "c-omit"},
+                    {"id": "c-down"},
+                    {"id": "c-gh"}
+                ]
+            }))?,
+        )?;
+        let proof_bytes = b"theorem helper : True := trivial\n";
+        let proof_path = dir.path().join("lemma.lean");
+        fs::write(&proof_path, proof_bytes)?;
+        let pinned_url = format!(
+            "https://github.com/example-org/proof-repo/blob/{SAMPLE_COMMIT_SHA}/proofs/lemma.lean#L1-L1"
+        );
+        let links_path = dir.path().join("links.json");
+        fs::write(
+            &links_path,
+            serde_json::to_vec(&json!([
+                {"claim_id": "c-omit", "publication_mode": "omitted"},
+                {
+                    "claim_id": "c-down",
+                    "publication_mode": "downgraded_unproved",
+                    "public_locator": null,
+                    "local_path": null
+                },
+                {
+                    "claim_id": "c-gh",
+                    "publication_mode": "linked_github",
+                    "public_locator": pinned_url,
+                    "local_path": proof_path
+                }
+            ]))?,
+        )?;
+
+        let server = MockServer::start().await;
+        let raw_path = format!("/example-org/proof-repo/{SAMPLE_COMMIT_SHA}/proofs/lemma.lean");
+        Mock::given(method("GET"))
+            .and(path(raw_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(proof_bytes.to_vec()))
+            .mount(&server)
+            .await;
+
+        let server_uri = server.uri();
+        let summary = stage_claim_links(
+            &export_dir,
+            &links_path,
+            None,
+            true,
+            Some(server_uri.as_str()),
+        )
+        .await?;
+        assert_eq!(summary.get("count").and_then(Value::as_u64), Some(3));
+        let staged_path = export_dir.join(PUBLIC_CLAIM_LINKS_FILE_NAME);
+        let staged_text = fs::read_to_string(&staged_path)?;
+        assert!(staged_text.ends_with('\n'));
+        let staged_val: Value = serde_json::from_str(&staged_text)?;
+        let expected_sha = compute_sha256_hex(proof_bytes);
+        assert_eq!(staged_val[0]["public_locator"], Value::Null);
+        assert_eq!(staged_val[0]["sha256"], Value::Null);
+        assert_eq!(staged_val[1]["public_locator"], Value::Null);
+        assert_eq!(staged_val[1]["sha256"], Value::Null);
+        assert_eq!(staged_val[2]["public_locator"], json!(pinned_url));
+        assert_eq!(staged_val[2]["sha256"], json!(expected_sha));
+
+        let mismatch_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(raw_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tampered\n".to_vec()))
+            .mount(&mismatch_server)
+            .await;
+        let mismatch_uri = mismatch_server.uri();
+        let err = stage_claim_links(
+            &export_dir,
+            &links_path,
+            None,
+            true,
+            Some(mismatch_uri.as_str()),
+        )
+        .await;
+        assert!(err.is_err_and(|e| e.to_string().contains("claim_link_remote_mismatch")));
+
+        let bad_omit_path = dir.path().join("bad_omit.json");
+        fs::write(
+            &bad_omit_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-omit",
+                    "publication_mode": "omitted",
+                    "public_locator": "https://example.org/proof"
+                }
+            ]))?,
+        )?;
+        assert!(
+            stage_claim_links(&export_dir, &bad_omit_path, None, false, None)
+                .await
+                .is_err()
+        );
+
+        let tree_links_path = dir.path().join("tree.json");
+        fs::write(
+            &tree_links_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-gh",
+                    "publication_mode": "linked_github",
+                    "public_locator": format!(
+                        "https://github.com/example-org/proof-repo/tree/{SAMPLE_COMMIT_SHA}/proofs"
+                    ),
+                    "local_path": proof_path
+                }
+            ]))?,
+        )?;
+        let tree_err = stage_claim_links(
+            &export_dir,
+            &tree_links_path,
+            None,
+            true,
+            Some(server_uri.as_str()),
+        )
+        .await;
+        assert!(matches!(tree_err, Err(CoreError::Usage(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_staged_claim_links_against_posted_github_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let staged_path = dir.path().join(PUBLIC_CLAIM_LINKS_FILE_NAME);
+        let pinned_url = format!(
+            "https://github.com/example-org/proof-repo/blob/{SAMPLE_COMMIT_SHA}/proofs/lemma.lean"
+        );
+        fs::write(
+            &staged_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-gh",
+                    "publication_mode": "linked_github",
+                    "public_locator": pinned_url,
+                    "sha256": SAMPLE_DIGEST_HEX
+                },
+                {
+                    "claim_id": "c-omit",
+                    "publication_mode": "omitted",
+                    "public_locator": null,
+                    "sha256": null
+                }
+            ]))?,
+        )?;
+        let count = verify_claim_links_against_github_links(
+            &staged_path,
+            &[json!({"url": pinned_url, "label": "proof"})],
+        )?;
+        assert_eq!(count, 2);
+
+        assert!(verify_claim_links_against_github_links(&staged_path, &[]).is_err());
+
+        let dup_path = dir.path().join("dup.json");
+        fs::write(
+            &dup_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-omit",
+                    "publication_mode": "omitted",
+                    "public_locator": null,
+                    "sha256": null
+                },
+                {
+                    "claim_id": "c-omit",
+                    "publication_mode": "downgraded_unproved",
+                    "public_locator": null,
+                    "sha256": null
+                }
+            ]))?,
+        )?;
+        assert!(verify_claim_links_against_github_links(&dup_path, &[]).is_err());
+
+        let bad_sha_path = dir.path().join("bad_sha.json");
+        fs::write(
+            &bad_sha_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-gh",
+                    "publication_mode": "linked_github",
+                    "public_locator": pinned_url,
+                    "sha256": "NOT_HEX"
+                }
+            ]))?,
+        )?;
+        assert!(
+            verify_claim_links_against_github_links(&bad_sha_path, &[json!({"url": pinned_url})],)
+                .is_err()
+        );
+
+        let anchored_path = dir.path().join("anchored.json");
+        let anchored_url = format!("{pinned_url}#L1-L10");
+        let other_anchor_url = format!("{pinned_url}#L20-L30");
+        fs::write(
+            &anchored_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-gh",
+                    "publication_mode": "linked_github",
+                    "public_locator": anchored_url,
+                    "sha256": SAMPLE_DIGEST_HEX
+                },
+                {
+                    "claim_id": "c-partial-gh",
+                    "publication_mode": "linked_partial_proof",
+                    "public_locator": format!("{pinned_url}#L3"),
+                    "sha256": null
+                },
+                {
+                    "claim_id": "c-partial-ext",
+                    "publication_mode": "linked_partial_proof",
+                    "public_locator": "https://zenodo.org/records/12345",
+                    "sha256": SAMPLE_DIGEST_HEX
+                }
+            ]))?,
+        )?;
+        assert_eq!(
+            verify_claim_links_against_github_links(&anchored_path, &[json!({"url": pinned_url})])?,
+            3
+        );
+        assert_eq!(
+            verify_claim_links_against_github_links(
+                &anchored_path,
+                &[json!({"url": other_anchor_url})],
+            )?,
+            3
+        );
+
+        let edited_omit_path = dir.path().join("edited_omit.json");
+        fs::write(
+            &edited_omit_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-omit",
+                    "publication_mode": "omitted",
+                    "public_locator": "https://example.org/extra",
+                    "sha256": null
+                }
+            ]))?,
+        )?;
+        assert!(verify_claim_links_against_github_links(&edited_omit_path, &[]).is_err());
+
+        let edited_down_path = dir.path().join("edited_down.json");
+        fs::write(
+            &edited_down_path,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-down",
+                    "publication_mode": "downgraded_unproved",
+                    "public_locator": null,
+                    "sha256": SAMPLE_DIGEST_HEX
+                }
+            ]))?,
+        )?;
+        assert!(verify_claim_links_against_github_links(&edited_down_path, &[]).is_err());
+
+        let missing_partial_gh = dir.path().join("missing_partial_gh.json");
+        fs::write(
+            &missing_partial_gh,
+            serde_json::to_vec(&json!([
+                {
+                    "claim_id": "c-partial-gh",
+                    "publication_mode": "linked_partial_proof",
+                    "public_locator": anchored_url,
+                    "sha256": null
+                }
+            ]))?,
+        )?;
+        assert!(verify_claim_links_against_github_links(&missing_partial_gh, &[]).is_err());
+        Ok(())
+    }
+
+    fn insert_snapshot_record(snap: &mut StoreSnapshot, kind: &str, key: &str, value: Value) {
+        snap.records.entry(kind.to_string()).or_default().insert(
+            key.to_string(),
+            StoredRecord {
+                value,
+                digest: SAMPLE_DIGEST_HEX.into(),
+            },
+        );
+    }
+
+    fn make_attested_acceptance(id: &str) -> Value {
+        json!({
+            "id": id,
+            "status": "accepted",
+            "standard": "lean-kernel",
+            "outcome": "proof",
+            "isolation_assurance_tier": "observed_runtime_rollout",
+            "independence_standing": "cross_family_attested",
+            "axiom_check_status": "passed_zero_axioms"
+        })
+    }
+
+    fn make_formal_claim_json(result_id: &str) -> Value {
+        json!([{
+            "id": "c-formal",
+            "statement": "Every valid witness satisfies the bound.",
+            "strength_class": "strong_local",
+            "weakest_sufficient": {
+                "statement": "Every valid witness satisfies the bound.",
+                "surplus_justification": null
+            },
+            "support_ref": {"kind": "result", "id": result_id},
+            "verification_standing": "formally_checked",
+            "falsification_audit": null
+        }])
+    }
+
+    #[test]
+    fn rejects_external_fulltext_standing_on_non_external_claims()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let store = ResearchStore::open(dir.path(), true)?;
+        let mut snap = store.load_snapshot()?;
+        insert_snapshot_record(
+            &mut snap,
+            "reading",
+            "rd-1",
+            json!({"id": "rd-1", "version_id": "arxiv:2501.00001v1", "depth": "fulltext"}),
+        );
+        let artifacts = ArtifactStore::new(dir.path().to_path_buf());
+        for strength_class in [
+            "strong_local",
+            "directional_or_witness_local",
+            "computational_observation",
+        ] {
+            let raw = json!([{
+                "id": "c-bypass",
+                "statement": "Claim attempting external_fulltext standing.",
+                "strength_class": strength_class,
+                "weakest_sufficient": {
+                    "statement": "Claim attempting external_fulltext standing.",
+                    "surplus_justification": null
+                },
+                "support_ref": {
+                    "kind": "reading",
+                    "reading_id": "rd-1",
+                    "version_id": "arxiv:2501.00001v1",
+                    "locator": "Theorem 1"
+                },
+                "verification_standing": "external_fulltext",
+                "falsification_audit": null
+            }]);
+            let err = validate_auxiliary_claims(&raw, &snap, &artifacts);
+            assert!(err.is_err_and(|e| e.to_string().contains("auxiliary_claim_standing_invalid")));
+        }
+
+        let strong_external = AuxiliaryClaim {
+            id: "c-stored".into(),
+            statement: "Stored strong local claim.".into(),
+            strength_class: ClaimStrengthClass::StrongLocal,
+            weakest_sufficient: Some(WeakestSufficientForm {
+                statement: "Stored strong local claim.".into(),
+                surplus_justification: None,
+            }),
+            support_ref: ClaimRef::Computation {
+                id: "exec-1".into(),
+            },
+            verification_standing: VerificationStanding::ExternalFulltext,
+            falsification_audit: None,
+        };
+        assert_eq!(
+            inspect_v7_auxiliary_readiness(&[strong_external]),
+            (true, false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_strict_formally_checked_acceptance_rules() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempdir()?;
+        let store = ResearchStore::open(dir.path(), true)?;
+        let artifacts = ArtifactStore::new(dir.path().to_path_buf());
+        let current_key = compute_canonical_digest(&json!({
+            "attack_root": "/tmp/attack-a",
+            "objective_id": "obj-a"
+        }))?;
+
+        let mut snap = store.load_snapshot()?;
+        insert_snapshot_record(
+            &mut snap,
+            "native_attempt",
+            "att-current",
+            json!({
+                "attack_root": "/tmp/attack-a",
+                "objective_id": "obj-a",
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": "passed_zero_axioms",
+                "acceptances": [make_attested_acceptance("acc-lean")]
+            }),
+        );
+        insert_snapshot_record(
+            &mut snap,
+            "native_attempt_current",
+            &current_key,
+            json!({"native_attempt_digest": "att-current"}),
+        );
+        assert!(
+            validate_auxiliary_claims(&make_formal_claim_json("att-current"), &snap, &artifacts)
+                .is_ok()
+        );
+        assert!(
+            validate_auxiliary_claims(&make_formal_claim_json("acc-lean"), &snap, &artifacts)
+                .is_ok()
+        );
+
+        let mut mixed_snap = snap.clone();
+        insert_snapshot_record(
+            &mut mixed_snap,
+            "native_attempt",
+            "att-current",
+            json!({
+                "attack_root": "/tmp/attack-a",
+                "objective_id": "obj-a",
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": "passed_standard",
+                "acceptances": [
+                    make_attested_acceptance("acc-lean"),
+                    {
+                        "id": "acc-informal",
+                        "status": "accepted",
+                        "standard": "reviewed",
+                        "outcome": "proof",
+                        "isolation_assurance_tier": "observed_runtime_rollout",
+                        "independence_standing": "cross_family_attested"
+                    }
+                ]
+            }),
+        );
+        assert!(
+            validate_auxiliary_claims(
+                &make_formal_claim_json("att-current"),
+                &mixed_snap,
+                &artifacts
+            )
+            .is_err()
+        );
+        assert!(
+            validate_auxiliary_claims(
+                &make_formal_claim_json("acc-informal"),
+                &mixed_snap,
+                &artifacts
+            )
+            .is_err()
+        );
+
+        let mut inherit_snap = snap.clone();
+        insert_snapshot_record(
+            &mut inherit_snap,
+            "native_attempt",
+            "att-current",
+            json!({
+                "attack_root": "/tmp/attack-a",
+                "objective_id": "obj-a",
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": "passed_zero_axioms",
+                "acceptances": [{
+                    "id": "acc-missing-axiom",
+                    "status": "accepted",
+                    "standard": "lean-kernel",
+                    "outcome": "proof",
+                    "isolation_assurance_tier": "observed_runtime_rollout",
+                    "independence_standing": "cross_family_attested"
+                }]
+            }),
+        );
+        assert!(
+            validate_auxiliary_claims(
+                &make_formal_claim_json("acc-missing-axiom"),
+                &inherit_snap,
+                &artifacts
+            )
+            .is_err()
+        );
+
+        let mut bad_parent_tier_snap = snap.clone();
+        insert_snapshot_record(
+            &mut bad_parent_tier_snap,
+            "native_attempt",
+            "att-current",
+            json!({
+                "attack_root": "/tmp/attack-a",
+                "objective_id": "obj-a",
+                "isolation_assurance_tier": "bogus_tier",
+                "acceptances": [make_attested_acceptance("acc-lean")]
+            }),
+        );
+        assert!(
+            validate_auxiliary_claims(
+                &make_formal_claim_json("att-current"),
+                &bad_parent_tier_snap,
+                &artifacts
+            )
+            .is_err()
+        );
+        assert!(
+            validate_auxiliary_claims(
+                &make_formal_claim_json("acc-lean"),
+                &bad_parent_tier_snap,
+                &artifacts
+            )
+            .is_err()
+        );
+
+        let mut superseded_snap = snap.clone();
+        insert_snapshot_record(
+            &mut superseded_snap,
+            "native_attempt",
+            "att-old",
+            json!({
+                "attack_root": "/tmp/attack-a",
+                "objective_id": "obj-a",
+                "acceptances": [make_attested_acceptance("acc-old-only")]
+            }),
+        );
+        let old_attempt_err = validate_auxiliary_claims(
+            &make_formal_claim_json("att-old"),
+            &superseded_snap,
+            &artifacts,
+        );
+        assert!(
+            old_attempt_err.is_err_and(|e| e.to_string().contains("problem_attempt_superseded"))
+        );
+        let old_acc_err = validate_auxiliary_claims(
+            &make_formal_claim_json("acc-old-only"),
+            &superseded_snap,
+            &artifacts,
+        );
+        assert!(old_acc_err.is_err_and(|e| e.to_string().contains("problem_attempt_superseded")));
+
+        let mut ambiguous_snap = snap;
+        insert_snapshot_record(
+            &mut ambiguous_snap,
+            "native_attempt",
+            "att-other",
+            json!({
+                "attack_root": "/tmp/attack-b",
+                "objective_id": "obj-b",
+                "acceptances": [make_attested_acceptance("acc-lean")]
+            }),
+        );
+        assert!(
+            validate_auxiliary_claims(
+                &make_formal_claim_json("acc-lean"),
+                &ambiguous_snap,
+                &artifacts
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_partial_proof_tree_bad_raw_base_userinfo_dup_claims_and_refuted_audit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let export_dir = dir.path().join("export");
+        fs::create_dir(&export_dir)?;
+        fs::write(
+            export_dir.join(VALUE_EXPORT_FILE_NAME),
+            serde_json::to_vec(&json!({
+                "auxiliary_claims": [{"id": "c-1"}]
+            }))?,
+        )?;
+        let proof_path = dir.path().join("partial.lean");
+        fs::write(&proof_path, b"lemma x : True := trivial\n")?;
+
+        let tree_links = dir.path().join("partial_tree.json");
+        fs::write(
+            &tree_links,
+            serde_json::to_vec(&json!([{
+                "claim_id": "c-1",
+                "publication_mode": "linked_partial_proof",
+                "public_locator": format!(
+                    "https://github.com/example-org/proof-repo/tree/{SAMPLE_COMMIT_SHA}/proofs"
+                ),
+                "local_path": proof_path
+            }]))?,
+        )?;
+        let tree_err = stage_claim_links(&export_dir, &tree_links, None, true, None).await;
+        assert!(matches!(tree_err, Err(CoreError::Usage(_))));
+
+        let userinfo_links = dir.path().join("userinfo.json");
+        fs::write(
+            &userinfo_links,
+            serde_json::to_vec(&json!([{
+                "claim_id": "c-1",
+                "publication_mode": "linked_partial_proof",
+                "public_locator": "https://user:secret@example.org/proof.pdf"
+            }]))?,
+        )?;
+        assert!(
+            stage_claim_links(&export_dir, &userinfo_links, None, false, None)
+                .await
+                .is_err()
+        );
+
+        let omit_links = dir.path().join("omit.json");
+        fs::write(
+            &omit_links,
+            serde_json::to_vec(&json!([{
+                "claim_id": "c-1",
+                "publication_mode": "omitted"
+            }]))?,
+        )?;
+        for bad_base in [
+            "file:///etc",
+            "https://user:pass@raw.githubusercontent.com",
+            "https://raw.githubusercontent.com?q=1",
+            "https://raw.githubusercontent.com#frag",
+        ] {
+            assert!(
+                stage_claim_links(&export_dir, &omit_links, None, false, Some(bad_base))
+                    .await
+                    .is_err()
+            );
+        }
+
+        let dup_export = dir.path().join("dup_export");
+        fs::create_dir(&dup_export)?;
+        fs::write(
+            dup_export.join(VALUE_EXPORT_FILE_NAME),
+            serde_json::to_vec(&json!({
+                "auxiliary_claims": [{"id": "c-1"}, {"id": "c-1"}]
+            }))?,
+        )?;
+        assert!(
+            stage_claim_links(&dup_export, &omit_links, None, false, None)
+                .await
+                .is_err()
+        );
+
+        let refuted_audit = FalsificationAudit {
+            reverse_direction_check: "counterexample search".into(),
+            checks: vec![make_probe(AuditOutcome::Refuted)],
+            performer_independence: PerformerIndependence::IndependentRoute,
+            outcome: AuditOutcome::Refuted,
+        };
+        let refuted_comp = AuxiliaryClaim {
+            id: "c-comp".into(),
+            statement: "Empirical threshold observation.".into(),
+            strength_class: ClaimStrengthClass::ComputationalObservation,
+            weakest_sufficient: None,
+            support_ref: ClaimRef::Computation {
+                id: "exec-1".into(),
+            },
+            verification_standing: VerificationStanding::UnrefereedSessionOnly,
+            falsification_audit: Some(refuted_audit.clone()),
+        };
+        let refuted_formal = AuxiliaryClaim {
+            id: "c-formal".into(),
+            statement: "Claim with voluntary refuted audit.".into(),
+            strength_class: ClaimStrengthClass::StrongLocal,
+            weakest_sufficient: Some(WeakestSufficientForm {
+                statement: "Claim with voluntary refuted audit.".into(),
+                surplus_justification: None,
+            }),
+            support_ref: ClaimRef::Result { id: "acc-1".into() },
+            verification_standing: VerificationStanding::FormallyChecked,
+            falsification_audit: Some(refuted_audit),
+        };
+        assert_eq!(
+            inspect_v7_auxiliary_readiness(&[refuted_comp]),
+            (true, false)
+        );
+        assert_eq!(
+            inspect_v7_auxiliary_readiness(&[refuted_formal]),
+            (true, false)
+        );
+        Ok(())
+    }
+}

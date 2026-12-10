@@ -7,10 +7,10 @@ use exactory_core::check::RegistryEndpoints;
 use exactory_core::error::CoreError;
 use exactory_core::math_preflight::{build_expected_math_renderer, check_math_page};
 use exactory_core::problem::{
-    compute_statement_digest, export_problem_bundle_with_kind, init_problem_workspace,
-    record_form_outcome, record_forming_call, record_problem_assessment, record_problem_candidate,
-    record_problem_post_external, record_problem_post_fact, record_problem_statement,
-    record_problem_value,
+    PROBLEM_REVIEW_PROTOCOL_V7, compute_statement_digest, export_problem_bundle_with_kind,
+    init_problem_workspace, record_form_outcome, record_forming_call, record_problem_assessment,
+    record_problem_candidate, record_problem_post_external, record_problem_post_fact,
+    record_problem_statement, record_problem_value,
 };
 use exactory_core::research::{record_literature_search, record_reading, record_reading_batch};
 use exactory_core::review::{
@@ -473,13 +473,29 @@ async fn acquire_work_fails_on_non_2xx_without_mutating_store() -> Result<(), Bo
     Ok(())
 }
 
+fn init_problem_with_protocol(root: &Path, protocol: &str) -> Result<u64, Box<dyn Error>> {
+    let rcpt = init_problem_workspace(
+        root,
+        json!({
+            "slug": "sqrt-threshold",
+            "area": "math.NT",
+            "field": "number theory",
+            "authors": ["author-1"],
+            "review_protocol": protocol
+        }),
+        0,
+        "req-init",
+    )?;
+    extract_revision(&rcpt)
+}
+
 #[test]
-fn init_problem_workspace_defaults_to_v6_and_slate_strips_self_grades() -> Result<(), Box<dyn Error>>
+fn init_problem_workspace_defaults_to_v7_and_slate_strips_self_grades() -> Result<(), Box<dyn Error>>
 {
     let ws = tempdir()?;
     let rev = init_default_problem(ws.path())?;
     let bar_pkt = build_strategy_packet(ws.path(), Some("problem"), "bar", "bar-rev-1", json!({}))?;
-    assert_eq!(bar_pkt["protocol"], PROBLEM_REVIEW_PROTOCOL_V6);
+    assert_eq!(bar_pkt["protocol"], PROBLEM_REVIEW_PROTOCOL_V7);
 
     let missing_v6 = record_problem_candidate(
         ws.path(),
@@ -569,7 +585,7 @@ fn init_problem_workspace_defaults_to_v6_and_slate_strips_self_grades() -> Resul
 #[test]
 fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<(), Box<dyn Error>> {
     let ws = tempdir()?;
-    let mut rev = init_default_problem(ws.path())?;
+    let mut rev = init_problem_with_protocol(ws.path(), PROBLEM_REVIEW_PROTOCOL_V6)?;
     let box_text = "Does every strictly increasing sequence of positive integers with bounded ratio satisfy the sharp square-root irrationality inequality?";
     let fc_rcpt = record_forming_call(
         ws.path(),
