@@ -1242,8 +1242,36 @@ pub fn redact_inline_secrets(text: &str) -> String {
                 .find(|(prefix, _)| rest.starts_with(prefix));
             if let Some((prefix, min_suffix)) = matched_prefix {
                 let mut j = i + prefix.len();
-                while j < bytes.len() && is_secret_token_byte(bytes[j]) {
-                    j += 1;
+                let mut saw_mask = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if is_secret_token_byte(b) {
+                        if b == b'*' {
+                            saw_mask = true;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    let tail = &text[j..];
+                    if let Some(ch) = tail.chars().next()
+                        && matches!(ch, '\u{2022}' | '\u{2026}')
+                    {
+                        saw_mask = true;
+                        j += ch.len_utf8();
+                        continue;
+                    }
+                    if b == b'.' && (tail.starts_with("..") || saw_mask) {
+                        let next_is_part = tail[1..].chars().next().is_some_and(|ch| {
+                            ch.is_ascii() && (is_secret_token_byte(ch as u8) || ch == '.')
+                                || matches!(ch, '\u{2022}' | '\u{2026}')
+                        });
+                        if next_is_part {
+                            saw_mask = true;
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 if j >= i + prefix.len() + min_suffix {
                     out.push_str("[REDACTED]");
