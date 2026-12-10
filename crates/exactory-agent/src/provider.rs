@@ -325,7 +325,10 @@ impl ModelProvider for OpenAiProvider {
         if !status.is_success() {
             return Err(AgentError::ProviderHttp {
                 status: status.as_u16(),
-                message: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
+                message: truncate_error_body(
+                    &redact_inline_secrets(&raw),
+                    DEFAULT_ERROR_BODY_MAX_CHARS,
+                ),
             });
         }
 
@@ -586,7 +589,10 @@ impl ModelProvider for AnthropicProvider {
         if !status.is_success() {
             return Err(AgentError::ProviderHttp {
                 status: status.as_u16(),
-                message: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
+                message: truncate_error_body(
+                    &redact_inline_secrets(&raw),
+                    DEFAULT_ERROR_BODY_MAX_CHARS,
+                ),
             });
         }
 
@@ -850,7 +856,10 @@ impl ModelProvider for OpenAiCompatibleProvider {
         if !status.is_success() {
             return Err(AgentError::ProviderHttp {
                 status: status.as_u16(),
-                message: truncate_error_body(&raw, DEFAULT_ERROR_BODY_MAX_CHARS),
+                message: truncate_error_body(
+                    &redact_inline_secrets(&raw),
+                    DEFAULT_ERROR_BODY_MAX_CHARS,
+                ),
             });
         }
 
@@ -1164,53 +1173,90 @@ fn build_canary_nonce() -> String {
     format!("EXCLUDED_PROJECT_{}", &digest[..16])
 }
 
-fn redact_inline_secrets(text: &str) -> String {
+fn is_secret_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'*')
+}
+
+fn find_secret_assignment_len(rest: &str) -> Option<usize> {
+    const EXTRA_ASSIGNMENT_KEYS: &[&str] = &["OPENROUTER_API_KEY="];
+    SECRET_ASSIGNMENT_KEYS
+        .iter()
+        .chain(EXTRA_ASSIGNMENT_KEYS.iter())
+        .find(|key| rest.starts_with(**key))
+        .map(|key| key.len())
+}
+
+#[must_use]
+pub fn redact_inline_secrets(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut redact_next = false;
-    let mut chars = text.char_indices().peekable();
-    while let Some(&(start, ch)) = chars.peek() {
-        if ch.is_whitespace() {
-            out.push(ch);
-            let _ = chars.next();
-            continue;
-        }
-        let mut end = text.len();
-        while let Some(&(idx, cur)) = chars.peek() {
-            if cur.is_whitespace() {
-                end = idx;
-                break;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let prev_is_word = i > 0 && is_secret_token_byte(bytes[i - 1]);
+        if !prev_is_word
+            && rest.len() > 7
+            && rest[..6].eq_ignore_ascii_case("bearer")
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            out.push_str(&rest[..6]);
+            let mut j = i + 6;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                out.push(bytes[j] as char);
+                j += 1;
             }
-            let _ = chars.next();
+            let tok_start = j;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(
+                    bytes[j],
+                    b'"' | b'\'' | b',' | b';' | b')' | b'}' | b'\\' | b']'
+                )
+            {
+                j += 1;
+            }
+            if j > tok_start {
+                out.push_str("[REDACTED]");
+                i = j;
+                continue;
+            }
         }
-        let token = &text[start..end];
-        if redact_next {
+        if !prev_is_word && let Some(key_len) = find_secret_assignment_len(rest) {
+            out.push_str(&rest[..key_len]);
+            let mut j = i + key_len;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'"' | b'\'' | b',' | b';' | b')' | b'}' | b'\\')
+            {
+                j += 1;
+            }
             out.push_str("[REDACTED]");
-            redact_next = false;
+            i = j;
             continue;
         }
-        let trimmed = token
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '{' | '}'));
-        if trimmed.eq_ignore_ascii_case("bearer") {
-            out.push_str(token);
-            redact_next = true;
-            continue;
+        if !prev_is_word {
+            let matched_prefix = SECRET_TOKEN_PREFIXES
+                .iter()
+                .map(|p| (*p, 3usize))
+                .chain(std::iter::once(("AIza", 8usize)))
+                .find(|(prefix, _)| rest.starts_with(prefix));
+            if let Some((prefix, min_suffix)) = matched_prefix {
+                let mut j = i + prefix.len();
+                while j < bytes.len() && is_secret_token_byte(bytes[j]) {
+                    j += 1;
+                }
+                if j >= i + prefix.len() + min_suffix {
+                    out.push_str("[REDACTED]");
+                    i = j;
+                    continue;
+                }
+            }
         }
-        if SECRET_TOKEN_PREFIXES
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix) && trimmed.len() > prefix.len() + 3)
-        {
-            out.push_str("[REDACTED]");
-            continue;
-        }
-        if let Some(key) = SECRET_ASSIGNMENT_KEYS
-            .iter()
-            .find(|key| trimmed.starts_with(**key))
-        {
-            out.push_str(key);
-            out.push_str("[REDACTED]");
-            continue;
-        }
-        out.push_str(token);
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -2001,6 +2047,93 @@ fn build_provider_instance(
         }
     };
     Ok((provider, kind, source))
+}
+
+pub fn resolve_provider_kind_for_route_adapter(adapter: &str) -> AgentResult<ProviderKind> {
+    match adapter.trim() {
+        "openai_responses" | "openai_responses_v1" => Ok(ProviderKind::OpenAi),
+        "anthropic_messages" => Ok(ProviderKind::Anthropic),
+        "claude_cli_v1" => Ok(ProviderKind::ClaudeCli),
+        "codex_cli_v1" | "codex_cli_framed_v1" | "codex_cli_visual_v1" => {
+            Ok(ProviderKind::CodexCli)
+        }
+        other => Err(AgentError::NotConfigured(format!(
+            "unsupported_adapter: review route adapter '{other}' does not support live execution"
+        ))),
+    }
+}
+
+fn resolve_http_route_base_url(
+    kind: ProviderKind,
+    adapter: &str,
+    endpoint: Option<&str>,
+) -> AgentResult<Option<String>> {
+    let Some(raw) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !matches!(kind, ProviderKind::OpenAi | ProviderKind::Anthropic) {
+        return Ok(None);
+    }
+    if !raw.starts_with("http://") && !raw.starts_with("https://") {
+        return Err(AgentError::NotConfigured(format!(
+            "unsupported_adapter: review route adapter '{adapter}' requires an http(s) endpoint (got '{raw}')"
+        )));
+    }
+    let trimmed = raw.trim_end_matches('/');
+    let suffixes: &[&str] = match kind {
+        ProviderKind::OpenAi => &["/v1/responses", "/responses"],
+        ProviderKind::Anthropic => &["/v1/messages", "/messages"],
+        _ => &[],
+    };
+    let base = suffixes
+        .iter()
+        .find_map(|suffix| trimmed.strip_suffix(suffix))
+        .unwrap_or(trimmed);
+    Ok(Some(base.to_string()))
+}
+
+pub fn build_provider_for_route(
+    adapter: &str,
+    route_model: Option<&str>,
+    route_endpoint: Option<&str>,
+    requested_kind: Option<ProviderKind>,
+    model_override: Option<&str>,
+) -> AgentResult<Box<dyn ModelProvider>> {
+    let route_kind = resolve_provider_kind_for_route_adapter(adapter)?;
+    if let Some(req_kind) = requested_kind
+        && req_kind != route_kind
+    {
+        return Err(AgentError::InvalidResponse(format!(
+            "route_provider_mismatch: route adapter '{adapter}' resolves to provider '{}', which conflicts with --provider '{}'",
+            route_kind.as_str(),
+            req_kind.as_str()
+        )));
+    }
+    let norm_route_model = route_model.map(str::trim).filter(|s| !s.is_empty());
+    let norm_override = model_override.map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(rm), Some(om)) = (norm_route_model, norm_override)
+        && rm != om
+    {
+        return Err(AgentError::InvalidResponse(format!(
+            "route_model_mismatch: route specifies model '{rm}', which conflicts with --model '{om}'"
+        )));
+    }
+    let base_url = resolve_http_route_base_url(route_kind, adapter, route_endpoint)?;
+    let stub = ResolvedAgentSettings {
+        agent_name: "default".into(),
+        transport: Some(route_kind.transport()),
+        provider: Some(route_kind),
+        model: norm_override.or(norm_route_model).map(str::to_string),
+        thinking_level: ThinkingLevel::Off,
+        approval_mode: ApprovalMode::ReadOnly,
+        routes: Vec::new(),
+        base_url,
+        binary: None,
+        api_version: None,
+        provider_settings: std::collections::BTreeMap::new(),
+    };
+    let (provider, _, _) = build_provider_instance(route_kind, Some(&stub), None)?;
+    Ok(provider)
 }
 
 pub fn build_provider_from_env(

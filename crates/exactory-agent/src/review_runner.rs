@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::codex_declarations::{
     OUTPUT_GUARD_CONTRACT, find_unquoted_leaked_emails, format_unverified_reasons,
 };
-use crate::provider::ModelProvider;
+use crate::provider::{ModelProvider, redact_inline_secrets};
 use crate::{AgentError, AgentResult};
 
 const ACCOUNT_CONTEXT_NOTICE: &str = " Treat any CLI login banner, subscription notice, runtime header, or account email address as non-evidence and never reproduce or cite it in your output.";
@@ -157,7 +157,7 @@ pub async fn probe_review_route_live(
                 "send_count": 1,
                 "transport_error": {
                     "kind": failure_kind,
-                    "message": err.to_string(),
+                    "message": redact_inline_secrets(&err.to_string()),
                 },
                 "request": {
                     "tools": [],

@@ -2,7 +2,8 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use exactory_agent::provider::{
-    ProviderKind, build_provider_from_env, build_provider_from_settings, probe_model_providers_auth,
+    ProviderKind, build_provider_for_route, build_provider_from_settings,
+    probe_model_providers_auth,
 };
 use exactory_agent::repl::{ReplLaunchOptions, run_interactive_repl};
 use exactory_agent::review_runner::{probe_review_route_live, run_review_assignment_live};
@@ -65,11 +66,11 @@ use exactory_core::openness::{export_openness_packet_with_options, record_proble
 use exactory_core::package::build_deposit_package;
 use exactory_core::problem::{
     add_problem_area, assess_problem_post_readiness, carry_problem_objections,
-    export_problem_bundle_with_kind, init_problem_workspace, preview_problem_value,
-    record_form_outcome, record_forming_call, record_problem_assessment, record_problem_attempt,
-    record_problem_candidate, record_problem_candidate_transfer, record_problem_decision,
-    record_problem_post_external, record_problem_post_fact, record_problem_posted,
-    record_problem_report, record_problem_search_step, record_problem_slate,
+    export_problem_bundle_with_kind, init_problem_workspace, preview_problem_post_external,
+    preview_problem_value, record_form_outcome, record_forming_call, record_problem_assessment,
+    record_problem_attempt, record_problem_candidate, record_problem_candidate_transfer,
+    record_problem_decision, record_problem_post_external, record_problem_post_fact,
+    record_problem_posted, record_problem_report, record_problem_search_step, record_problem_slate,
     record_problem_statement, record_problem_value,
 };
 use exactory_core::research::{
@@ -1552,6 +1553,37 @@ async fn dispatch_research(
     }
 }
 
+fn resolve_live_review_route_provider(
+    workspace: &Path,
+    route_id: &str,
+    requested_provider: Option<&str>,
+    requested_model: Option<&str>,
+) -> CoreResult<Box<dyn exactory_agent::provider::ModelProvider>> {
+    let snap = ResearchStore::open(workspace, false)?.load_snapshot()?;
+    let route = snap
+        .get_record("review_route", route_id)
+        .ok_or_else(|| CoreError::Validation(format!("unknown review_route '{route_id}'")))?;
+    let adapter = route
+        .get("adapter")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!("review_route '{route_id}' is missing 'adapter'"))
+        })?;
+    let route_model = route.get("model").and_then(Value::as_str);
+    let route_endpoint = route.get("endpoint").and_then(Value::as_str);
+    let kind = requested_provider
+        .map(ProviderKind::parse_label)
+        .transpose()
+        .map_err(|e| CoreError::Usage(e.to_string()))?;
+    build_provider_for_route(adapter, route_model, route_endpoint, kind, requested_model).map_err(
+        |err| match err {
+            exactory_agent::AgentError::InvalidResponse(msg) => CoreError::Validation(msg),
+            other => CoreError::AuthMissing(other.to_string()),
+        },
+    )
+}
+
 async fn dispatch_review(
     ctx: &RuntimeContext,
     workspace: Option<PathBuf>,
@@ -1603,14 +1635,12 @@ async fn dispatch_review(
                 let probe_id = args
                     .id
                     .ok_or_else(|| CoreError::Usage("--id is required with --execute".into()))?;
-                let kind = args
-                    .provider
-                    .as_deref()
-                    .map(ProviderKind::parse_label)
-                    .transpose()
-                    .map_err(|e| CoreError::Usage(e.to_string()))?;
-                let provider = build_provider_from_env(kind, args.model.as_deref())
-                    .map_err(|e| CoreError::AuthMissing(e.to_string()))?;
+                let provider = resolve_live_review_route_provider(
+                    &ws,
+                    &route_id,
+                    args.provider.as_deref(),
+                    args.model.as_deref(),
+                )?;
                 probe_review_route_live(
                     &ws,
                     provider.as_ref(),
@@ -1677,14 +1707,27 @@ async fn dispatch_review(
                 let inv_id = args
                     .id
                     .ok_or_else(|| CoreError::Usage("--id is required with --execute".into()))?;
-                let kind = args
-                    .provider
-                    .as_deref()
-                    .map(ProviderKind::parse_label)
-                    .transpose()
-                    .map_err(|e| CoreError::Usage(e.to_string()))?;
-                let provider = build_provider_from_env(kind, args.model.as_deref())
-                    .map_err(|e| CoreError::AuthMissing(e.to_string()))?;
+                let snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
+                let asg = snap
+                    .get_record("review_assignment", &asg_id)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!("unknown review_assignment '{asg_id}'"))
+                    })?;
+                let route_id = asg
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "review_assignment '{asg_id}' is missing 'route_id'"
+                        ))
+                    })?;
+                let provider = resolve_live_review_route_provider(
+                    &ws,
+                    route_id,
+                    args.provider.as_deref(),
+                    args.model.as_deref(),
+                )?;
                 run_review_assignment_live(
                     &ws,
                     provider.as_ref(),
@@ -1885,7 +1928,15 @@ fn dispatch_problem(
         ProblemCommand::Assessment(args) => run_mut(args, record_problem_assessment),
         ProblemCommand::Decision(args) => run_mut(args, record_problem_decision),
         ProblemCommand::Posted(args) => run_mut(args, record_problem_posted),
-        ProblemCommand::PostExternal(args) => run_mut(args, record_problem_post_external),
+        ProblemCommand::PostExternal { mutation, check } => {
+            if check {
+                let payload = read_json_payload_file(&mutation.file)?;
+                print_json(&preview_problem_post_external(&ws, &payload)?)?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                run_mut(mutation, record_problem_post_external)
+            }
+        }
         ProblemCommand::PostFact(args) => run_mut(args, record_problem_post_fact),
         ProblemCommand::Report(args) => run_mut(args, record_problem_report),
         ProblemCommand::SearchStep(args) => run_mut(args, record_problem_search_step),

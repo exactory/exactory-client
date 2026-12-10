@@ -2139,35 +2139,237 @@ fn check_managed_shell_command(
     Ok(None)
 }
 
+const INLINE_INTERPRETER_WRITE_MARKERS: &[&str] = &[
+    "\"w\"",
+    "'w'",
+    "\"wb\"",
+    "'wb'",
+    "\"a\"",
+    "'a'",
+    "\"x\"",
+    "'x'",
+    "write_text",
+    "write_bytes",
+    "writefile",
+    "appendfile",
+    "unlink",
+    "os.remove",
+    "fs.rm",
+    "rename",
+    "replace(",
+    "rmtree",
+    "mkdir",
+    "shutil.copy",
+    "shutil.move",
+    " >",
+    ">>",
+    "tee ",
+    "rm ",
+    "mv ",
+    "cp ",
+    "truncate ",
+    "sed -i",
+];
+
+fn is_inline_interpreter_name(base: &str) -> bool {
+    SHELL_NAMES.contains(&base)
+        || base == "python"
+        || base == "python3"
+        || base.starts_with("python3.")
+        || matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
+}
+
+fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut clean_args: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while idx < seg.len() {
+        let tok = seg[idx].as_str();
+        if OUTPUT_REDIRECTIONS.contains(&tok) {
+            let is_fd_dup = tok == ">&"
+                && seg.get(idx + 1).is_some_and(|next| {
+                    next == "-" || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
+                });
+            if !is_fd_dup
+                && let Some(next) = seg.get(idx + 1)
+                && !is_separator(next)
+                && !ALL_REDIRECTIONS.contains(&next.as_str())
+                && is_path_candidate(next)
+            {
+                targets.extend(collect_candidate_paths(cwd, Path::new(next)));
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if ALL_REDIRECTIONS.contains(&tok) {
+            idx += 2;
+            continue;
+        }
+        if tok.bytes().all(|b| b.is_ascii_digit())
+            && seg
+                .get(idx + 1)
+                .is_some_and(|next| ALL_REDIRECTIONS.contains(&next.as_str()))
+        {
+            idx += 1;
+            continue;
+        }
+        clean_args.push(tok);
+        idx += 1;
+    }
+
+    let mut cmd_idx = 0usize;
+    while cmd_idx < clean_args.len()
+        && (is_env_assignment(clean_args[cmd_idx])
+            || matches!(
+                extract_basename(clean_args[cmd_idx]),
+                "env" | "command" | "sudo" | "time" | "nohup"
+            ))
+    {
+        cmd_idx += 1;
+    }
+    let Some(&exec_tok) = clean_args.get(cmd_idx) else {
+        return targets;
+    };
+    let base = extract_basename(exec_tok);
+    let args = &clean_args[cmd_idx + 1..];
+
+    let push_path = |raw: &str, out: &mut Vec<PathBuf>| {
+        if !raw.is_empty() && is_path_candidate(raw) {
+            out.extend(collect_candidate_paths(cwd, Path::new(raw)));
+        }
+    };
+
+    match base {
+        "tee" | "mv" | "rm" | "rmdir" | "truncate" | "touch" | "mkdir" | "chmod" | "chown"
+        | "ln" => {
+            let mut after_double_dash = false;
+            for arg in args {
+                if !after_double_dash && *arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                let candidate = extract_option_path_operand(arg).unwrap_or(arg);
+                if after_double_dash || !candidate.starts_with('-') {
+                    push_path(candidate, &mut targets);
+                }
+            }
+        }
+        "cp" => {
+            let mut positionals = Vec::new();
+            let mut after_double_dash = false;
+            let mut expect_target_dir = false;
+            for arg in args {
+                if expect_target_dir {
+                    push_path(arg, &mut targets);
+                    expect_target_dir = false;
+                    continue;
+                }
+                if !after_double_dash && *arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && (*arg == "-t" || *arg == "--target-directory") {
+                    expect_target_dir = true;
+                    continue;
+                }
+                if !after_double_dash && let Some(dir) = arg.strip_prefix("--target-directory=") {
+                    push_path(dir, &mut targets);
+                    continue;
+                }
+                if after_double_dash || !arg.starts_with('-') {
+                    positionals.push(*arg);
+                }
+            }
+            if let Some(dest) = positionals.last().filter(|_| positionals.len() >= 2) {
+                push_path(dest, &mut targets);
+            }
+        }
+        "dd" => {
+            for arg in args {
+                if let Some(dest) = arg.strip_prefix("of=") {
+                    push_path(dest, &mut targets);
+                }
+            }
+        }
+        "sed" => {
+            let has_in_place = args
+                .iter()
+                .any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"));
+            if has_in_place {
+                for arg in args {
+                    if !arg.starts_with('-') {
+                        push_path(arg, &mut targets);
+                    }
+                }
+            }
+        }
+        "find" => {
+            let mut mutates_tree = false;
+            let mut arg_idx = 0usize;
+            while arg_idx < args.len() {
+                let arg = args[arg_idx];
+                if matches!(arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    mutates_tree = true;
+                } else if matches!(arg, "-fls" | "-fprint" | "-fprint0" | "-fprintf")
+                    && let Some(out_file) = args.get(arg_idx + 1)
+                {
+                    push_path(out_file, &mut targets);
+                    arg_idx += 2;
+                    continue;
+                }
+                arg_idx += 1;
+            }
+            if mutates_tree {
+                for arg in args {
+                    if arg.starts_with('-') || matches!(*arg, "!" | "(" | ")") {
+                        break;
+                    }
+                    push_path(arg, &mut targets);
+                }
+            }
+        }
+        other if is_inline_interpreter_name(other) => {
+            let joined = args.join(" ");
+            let lower = joined.to_ascii_lowercase();
+            let may_write = INLINE_INTERPRETER_WRITE_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker));
+            if may_write {
+                for piece in joined.split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | '(' | ')' | ',' | ';' | '[' | ']' | '{' | '}'
+                        )
+                }) {
+                    if piece.contains("final")
+                        || piece.contains("intermediate")
+                        || piece.contains(".exactory")
+                        || piece.contains(".search")
+                    {
+                        push_path(piece, &mut targets);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    targets
+}
+
 fn check_unmanaged_shell_writes(
     cwd: &Path,
     tokens: &[String],
     registries: &[PathBuf],
 ) -> Option<GateDecision> {
-    let has_write_op = tokens.iter().any(|tok| {
-        OUTPUT_REDIRECTIONS.contains(&tok.as_str())
-            || matches!(
-                extract_basename(tok),
-                "tee" | "cp" | "mv" | "rm" | "truncate" | "dd"
-            )
-    }) || (tokens.iter().any(|t| extract_basename(t) == "sed")
-        && tokens
-            .iter()
-            .any(|t| t.starts_with("-i") || t.starts_with("--in-place")));
-
-    if !has_write_op {
-        return None;
-    }
-
-    for tok in tokens {
-        if is_separator(tok) || ALL_REDIRECTIONS.contains(&tok.as_str()) {
+    for seg in tokens.split(|tok| is_separator(tok)) {
+        if seg.is_empty() {
             continue;
         }
-        let candidate_str = extract_option_path_operand(tok).unwrap_or(tok);
-        if candidate_str.starts_with('-') || !is_path_candidate(candidate_str) {
-            continue;
-        }
-        for abs in collect_candidate_paths(cwd, Path::new(candidate_str)) {
+        for abs in collect_unmanaged_segment_write_targets(cwd, seg) {
             if let Some(denied) = check_protected_file_write(&abs, registries, true) {
                 return Some(denied);
             }

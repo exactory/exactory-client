@@ -8,7 +8,7 @@ use exactory_core::error::CoreError;
 use exactory_core::math_preflight::{build_expected_math_renderer, check_math_page};
 use exactory_core::problem::{
     compute_statement_digest, export_problem_bundle_with_kind, init_problem_workspace,
-    record_form_outcome, record_problem_assessment, record_problem_candidate,
+    record_form_outcome, record_forming_call, record_problem_assessment, record_problem_candidate,
     record_problem_post_external, record_problem_post_fact, record_problem_statement,
     record_problem_value,
 };
@@ -571,6 +571,20 @@ fn problem_evidence_relation_field_and_revision_order_export_work() -> Result<()
     let ws = tempdir()?;
     let mut rev = init_default_problem(ws.path())?;
     let box_text = "Does every strictly increasing sequence of positive integers with bounded ratio satisfy the sharp square-root irrationality inequality?";
+    let fc_rcpt = record_forming_call(
+        ws.path(),
+        json!({
+            "id": "fc-1",
+            "move": {"kind": "direct", "description": "Seed forming call"},
+            "amounts": {"forms": 1},
+            "forms": [{"id": "form-1", "purpose": {"kind": "expected_statement"}}],
+            "stopping_reason": "Seeded test form",
+            "performer": {"kind": "session"}
+        }),
+        rev,
+        "req-fc-1",
+    )?;
+    rev = extract_revision(&fc_rcpt)?;
 
     let fo_rcpt = record_form_outcome(
         ws.path(),

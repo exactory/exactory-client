@@ -295,6 +295,28 @@ pub fn record_literature_search(
     } else {
         rec.insert("url_only_work_ids".into(), json!(url_only_work_ids));
     }
+    let normalized_queries: BTreeSet<String> = queries
+        .iter()
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty())
+        .collect();
+    if let Some(responses) = obj.get("responses").and_then(Value::as_array) {
+        let mut query_warnings: Vec<Value> = Vec::new();
+        for (idx, entry) in responses.iter().enumerate() {
+            if let Some(resp_query) = entry.get("query").and_then(Value::as_str) {
+                let norm = resp_query.trim().to_ascii_lowercase();
+                if !norm.is_empty() && !normalized_queries.contains(&norm) {
+                    query_warnings.push(json!(format!(
+                        "responses[{idx}].query '{}' does not match any entry in 'queries'",
+                        resp_query.trim()
+                    )));
+                }
+            }
+        }
+        if !query_warnings.is_empty() {
+            rec.insert("warnings".into(), Value::Array(query_warnings));
+        }
+    }
     let stored = Value::Object(rec);
 
     let store = ResearchStore::open(workspace, false)?;
@@ -325,9 +347,23 @@ fn is_usable_fulltext_capture(record: &Value) -> bool {
             || record.get("original").is_some_and(|v| !v.is_null()))
 }
 
+fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
+    if candidate == version_id {
+        return true;
+    }
+    let target_doi = crate::acquisition::extract_normalized_doi(version_id);
+    target_doi.is_some() && crate::acquisition::extract_normalized_doi(candidate) == target_doi
+}
+
 fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
-    record.get("requested_identifier").and_then(Value::as_str) == Some(version_id)
-        || record.get("version_id").and_then(Value::as_str) == Some(version_id)
+    record
+        .get("requested_identifier")
+        .and_then(Value::as_str)
+        .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
+        || record
+            .get("version_id")
+            .and_then(Value::as_str)
+            .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
 }
 
 fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -> bool {
@@ -338,10 +374,11 @@ fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -
         return true;
     }
     let captures = tx.list_kind("fulltext_capture");
-    if captures
-        .values()
-        .any(|rec| is_usable_fulltext_capture(rec) && matches_capture_version_id(rec, version_id))
-    {
+    if captures.iter().any(|(key, rec)| {
+        is_usable_fulltext_capture(rec)
+            && (matches_identifier_or_doi(key, version_id)
+                || matches_capture_version_id(rec, version_id))
+    }) {
         return true;
     }
     if tx.list_kind("source").values().any(|rec| {
@@ -922,6 +959,7 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
     if let Some(map) = status.as_object_mut() {
         if has_problem_meta {
             let readiness = crate::problem::compute_problem_post_readiness_from_snapshot(&snap);
+            map.insert("post".into(), readiness["post"].clone());
             map.insert("problem_post".into(), readiness["post"].clone());
             map.insert("milestone".into(), readiness["milestone"].clone());
             map.insert("terminal".into(), readiness["terminal"].clone());
@@ -929,7 +967,8 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
         } else if let Some(post) = crate::problem::find_authoritative_problem_post(&snap) {
             let post_summary = crate::problem::summarize_problem_post(post);
             let chains = crate::review::project_review_chains(&snap, Some(post));
-            map.insert("problem_post".into(), json!(post_summary));
+            map.insert("post".into(), post_summary.clone());
+            map.insert("problem_post".into(), post_summary);
             map.insert("milestone".into(), json!("post"));
             map.insert("terminal".into(), json!("problem_already_posted"));
             map.insert("chains".into(), json!(chains));
@@ -996,6 +1035,7 @@ fn compute_problem_next_action(snap: &StoreSnapshot, has_problem_meta: bool) -> 
             "terminal": "problem_already_posted",
             "reason": "problem statement is already posted",
             "milestone": "post",
+            "post": post_summary.clone(),
             "problem_post": post_summary,
         });
     }

@@ -8146,17 +8146,19 @@ After `gate post` reports ready, run:
 exactory-research export --kind problem
 ```
 
-`export --kind problem-override` composes the same files from the current
-statement and the value record when the store holds a `gate_override` with
-`gate` `post` whose `statement_digest` is the current statement's
-(`gate_override_required` otherwise; the digest covers the statement text and
-the resolution criteria, not the id, title, area, neighbours or formal
-statement; `problem_value_missing` without the value record). It reads no review and no
-decision: its `problem-export.json` has `decision_id` and
-`problem_evidence_digest` null, the `override_id` and `gate: "bypassed"`. It
-writes under the same folder with the same destination rules, `problem-posted`
-refuses its directory, and the post is recorded with `problem-post-external`
-([Stops and overrides](research-workflow.md#stops-and-overrides)).
+`export --kind problem` requires `gate post` (`readiness.ready == true`) and
+refuses unready workspaces with `problem_not_ready_to_export` listing the
+unresolved obligations. `export --kind problem-override` composes the same
+bundle files (JSON records plus post-ready Markdown files, post-ready
+`citations.json`, `citation-bindings.json`, and `citation-refs.json`) from the
+current statement and optional value record without requiring `ready == true`
+or a separate `gate-override` subcommand, stamps `export_kind: "problem-override"`
+in `manifest.json`, and includes the full `readiness.json`. It writes under
+`<workspace>/final/problem/exports/` with the same destination rules,
+`exactory problem posted` refuses `export_kind: "problem-override"` directories,
+and a gate-bypassed post is recorded with `exactory problem post-external`
+(passing the canonical `statement_digest` from `problem_statement.statement_digest`
+or `manifest.statement_digest`; [Stops and overrides](research-workflow.md#stops-and-overrides)).
 
 Without `--destination` the export writes to
 `final/problem/exports/<export digest>/` under the workspace root, where the

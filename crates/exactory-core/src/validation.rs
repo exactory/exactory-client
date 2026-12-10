@@ -193,20 +193,21 @@ pub fn parse_citations_json(raw: &str) -> CoreResult<Vec<CitationEntry>> {
             1000,
             true,
         )?;
-        let locator = validate_plain_text_bounds(
+        let raw_locator = validate_plain_text_bounds(
             &format!("citations[{idx}].locator"),
             locator_raw,
             0,
             500,
             true,
         )?;
-        validate_citation_locator(&format!("citations[{idx}].locator"), &locator)?;
+        let locator =
+            normalize_citation_locator(&format!("citations[{idx}].locator"), &raw_locator)?;
         entries.push(CitationEntry { citation, locator });
     }
     Ok(entries)
 }
 
-fn validate_citation_locator(field: &str, locator: &str) -> CoreResult<()> {
+pub(crate) fn normalize_citation_locator(field: &str, locator: &str) -> CoreResult<String> {
     static DOI_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
     static ARXIV_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
 
@@ -216,16 +217,20 @@ fn validate_citation_locator(field: &str, locator: &str) -> CoreResult<()> {
         )));
     }
     let has_js_ws = locator.chars().any(is_js_whitespace);
+    let doi_candidate = locator
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("doi:"))
+        .map_or(locator, |_| &locator[4..]);
     let doi_re = compile_static_regex(&DOI_RE, r"^10\.[0-9]{4,9}/.+$")?;
-    if !has_js_ws && doi_re.is_match(locator) {
-        return Ok(());
+    if !has_js_ws && doi_re.is_match(doi_candidate) {
+        return Ok(doi_candidate.to_string());
     }
     let arxiv_re = compile_static_regex(
         &ARXIV_RE,
         r"(?i)^(?:arxiv:)?(?:[0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[a-z]{2})?/[0-9]{7})(?:v[0-9]+)?$",
     )?;
     if arxiv_re.is_match(locator) {
-        return Ok(());
+        return Ok(locator.to_string());
     }
     if locator.starts_with("https://")
         && let Ok(parsed) = Url::parse(locator)
@@ -234,10 +239,10 @@ fn validate_citation_locator(field: &str, locator: &str) -> CoreResult<()> {
         && parsed.port() != Some(0)
         && !locator.starts_with("https:///")
     {
-        return Ok(());
+        return Ok(locator.to_string());
     }
     Err(CoreError::Validation(format!(
-        "{field} must be a valid DOI, arXiv identifier, or https:// URL"
+        "{field} must be a valid DOI (10.xxxx/... or doi:10.xxxx/...), arXiv identifier, or https:// URL"
     )))
 }
 

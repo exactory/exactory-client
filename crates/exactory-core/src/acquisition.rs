@@ -1434,12 +1434,72 @@ fn apply_fulltext_import_option_fields(target: &mut Value, options: FulltextImpo
     }
 }
 
-fn validate_plain_text_fulltext(bytes: &[u8]) -> CoreResult<()> {
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        CoreError::Validation(
-            "fulltext import requires a PDF (%PDF-) or valid UTF-8 plain text file".into(),
-        )
-    })?;
+pub(crate) fn extract_normalized_doi(identifier: &str) -> Option<String> {
+    let trimmed = identifier.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["doi:", "crossref:", "datacite:"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let candidate = rest.trim();
+            if candidate.starts_with("10.") && candidate.contains('/') {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_fulltext_work_identifier(works: &BTreeMap<String, Value>, raw_id: &str) -> String {
+    if works.contains_key(raw_id) {
+        return raw_id.to_string();
+    }
+    let Some(target_doi) = extract_normalized_doi(raw_id) else {
+        return raw_id.to_string();
+    };
+    let mut fallback: Option<String> = None;
+    for (work_key, work_val) in works {
+        let key_matches = extract_normalized_doi(work_key).as_deref() == Some(target_doi.as_str());
+        let field_matches = work_val
+            .get("doi")
+            .and_then(Value::as_str)
+            .is_some_and(|doi| doi.trim().eq_ignore_ascii_case(&target_doi));
+        if key_matches || field_matches {
+            if work_key.starts_with("crossref:") {
+                return work_key.clone();
+            }
+            if fallback.is_none() {
+                fallback = Some(work_key.clone());
+            }
+        }
+    }
+    fallback.unwrap_or_else(|| raw_id.to_string())
+}
+
+fn is_tex_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("tex")
+                || ext.eq_ignore_ascii_case("ltx")
+                || ext.eq_ignore_ascii_case("sty")
+                || ext.eq_ignore_ascii_case("bbl")
+        })
+}
+
+fn contains_disallowed_binary_control_byte(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c)))
+}
+
+struct ValidatedFulltextFile {
+    raw_bytes: Vec<u8>,
+    utf8_text_bytes: Option<Vec<u8>>,
+    source_encoding: Option<&'static str>,
+    media_type: &'static str,
+    sha256: String,
+}
+
+fn reject_html_fulltext(text: &str) -> CoreResult<()> {
     let head = text.trim_start().to_ascii_lowercase();
     if head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<html ") {
         return Err(CoreError::Validation(
@@ -1449,10 +1509,28 @@ fn validate_plain_text_fulltext(bytes: &[u8]) -> CoreResult<()> {
     Ok(())
 }
 
+fn decode_plain_text_fulltext(
+    path: &Path,
+    bytes: &[u8],
+) -> CoreResult<(Option<Vec<u8>>, Option<&'static str>)> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        reject_html_fulltext(text)?;
+        return Ok((None, None));
+    }
+    if is_tex_source_path(path) && !contains_disallowed_binary_control_byte(bytes) {
+        let decoded: String = bytes.iter().copied().map(char::from).collect();
+        reject_html_fulltext(&decoded)?;
+        return Ok((Some(decoded.into_bytes()), Some("iso-8859-1")));
+    }
+    Err(CoreError::Validation(
+        "fulltext import requires a PDF (%PDF-) or valid UTF-8 plain text file (for legacy non-UTF-8 arXiv TeX sources, supply a .tex file or import the official compiled PDF)".into(),
+    ))
+}
+
 fn read_and_validate_fulltext_file(
     path: &Path,
     expected_media_type: Option<&str>,
-) -> CoreResult<(Vec<u8>, &'static str, String)> {
+) -> CoreResult<ValidatedFulltextFile> {
     if let Some(other) = expected_media_type
         && other != "application/pdf"
         && other != "text/plain"
@@ -1461,9 +1539,9 @@ fn read_and_validate_fulltext_file(
             "unsupported fulltext media_type '{other}'; expected 'application/pdf' or 'text/plain'"
         )));
     }
-    let bytes = read_regular_file_capped(path, MAX_FULLTEXT_IMPORT_BYTES)?;
-    let is_pdf = bytes.starts_with(b"%PDF-");
-    let media_type = match expected_media_type {
+    let raw_bytes = read_regular_file_capped(path, MAX_FULLTEXT_IMPORT_BYTES)?;
+    let is_pdf = raw_bytes.starts_with(b"%PDF-");
+    let (media_type, utf8_text_bytes, source_encoding) = match expected_media_type {
         Some("application/pdf") => {
             if !is_pdf {
                 return Err(CoreError::Validation(
@@ -1471,7 +1549,7 @@ fn read_and_validate_fulltext_file(
                         .into(),
                 ));
             }
-            "application/pdf"
+            ("application/pdf", None, None)
         }
         Some("text/plain") => {
             if is_pdf {
@@ -1479,8 +1557,8 @@ fn read_and_validate_fulltext_file(
                     "PDF content does not match expected media_type 'text/plain'".into(),
                 ));
             }
-            validate_plain_text_fulltext(&bytes)?;
-            "text/plain"
+            let (transcoded, encoding) = decode_plain_text_fulltext(path, &raw_bytes)?;
+            ("text/plain", transcoded, encoding)
         }
         Some(other) => {
             return Err(CoreError::Validation(format!(
@@ -1489,15 +1567,21 @@ fn read_and_validate_fulltext_file(
         }
         None => {
             if is_pdf {
-                "application/pdf"
+                ("application/pdf", None, None)
             } else {
-                validate_plain_text_fulltext(&bytes)?;
-                "text/plain"
+                let (transcoded, encoding) = decode_plain_text_fulltext(path, &raw_bytes)?;
+                ("text/plain", transcoded, encoding)
             }
         }
     };
-    let sha256 = compute_sha256_hex(&bytes);
-    Ok((bytes, media_type, sha256))
+    let sha256 = compute_sha256_hex(&raw_bytes);
+    Ok(ValidatedFulltextFile {
+        raw_bytes,
+        utf8_text_bytes,
+        source_encoding,
+        media_type,
+        sha256,
+    })
 }
 
 pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Value> {
@@ -1509,15 +1593,20 @@ pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Val
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let (bytes, _detected_media_type, sha256) =
-        read_and_validate_fulltext_file(path, Some(base_media_type.as_str()))?;
-    Ok(json!({
+    let validated = read_and_validate_fulltext_file(path, Some(base_media_type.as_str()))?;
+    let mut out = json!({
         "valid": true,
         "check_only": true,
         "media_type": trimmed_media_type,
-        "size": bytes.len() as u64,
-        "sha256": sha256,
-    }))
+        "size": validated.raw_bytes.len() as u64,
+        "sha256": validated.sha256,
+    });
+    if let Some(encoding) = validated.source_encoding
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("source_encoding".into(), Value::String(encoding.into()));
+    }
+    Ok(out)
 }
 
 pub fn import_fulltext_file(
@@ -1551,34 +1640,54 @@ pub fn import_fulltext_file_with_options(
     let trimmed_id = identifier.trim();
     let has_valid_prefix = IMPORT_FULLTEXT_ID_PREFIXES.iter().any(|prefix| {
         trimmed_id
-            .strip_prefix(prefix)
-            .is_some_and(|rest| !rest.trim().is_empty())
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && !trimmed_id[prefix.len()..].trim().is_empty()
     });
     if !has_valid_prefix {
         return Err(CoreError::Validation(
             "identifier must start with a non-empty 'arxiv:', 'crossref:', 'datacite:', 'doi:', 'openalex:', or 'url:' value".into(),
         ));
     }
-    let (bytes, media_type, sha256) = read_and_validate_fulltext_file(file_path, None)?;
-    let is_pdf = media_type == "application/pdf";
+    let validated = read_and_validate_fulltext_file(file_path, None)?;
+    let is_pdf = validated.media_type == "application/pdf";
 
     if options.check_only {
+        let resolved_id = ResearchStore::open(workspace, false)
+            .and_then(|s| s.load_snapshot())
+            .map_or_else(
+                |_| trimmed_id.to_string(),
+                |snap| resolve_fulltext_work_identifier(&snap.list_kind("work"), trimmed_id),
+            );
         let mut summary = json!({
             "valid": true,
             "check_only": true,
             "imported": false,
-            "identifier": trimmed_id,
-            "media_type": media_type,
-            "size": bytes.len() as u64,
-            "sha256": sha256,
+            "identifier": resolved_id,
+            "requested_identifier": trimmed_id,
+            "media_type": validated.media_type,
+            "size": validated.raw_bytes.len() as u64,
+            "sha256": validated.sha256,
         });
+        if let Some(encoding) = validated.source_encoding
+            && let Some(obj) = summary.as_object_mut()
+        {
+            obj.insert("source_encoding".into(), Value::String(encoding.into()));
+        }
         apply_fulltext_import_option_fields(&mut summary, options);
         return Ok(summary);
     }
 
     let store = ResearchStore::open(workspace, true)?;
     let artifacts = store.build_artifact_store();
-    let artifact = artifacts.put_bytes(&bytes, media_type)?;
+    let artifact = artifacts.put_bytes(&validated.raw_bytes, validated.media_type)?;
+    let text_artifact = if is_pdf {
+        None
+    } else if let Some(ref utf8_bytes) = validated.utf8_text_bytes {
+        Some(artifacts.put_bytes(utf8_bytes, "text/plain")?)
+    } else {
+        Some(artifact.clone())
+    };
     let source_id = compute_derived_id(request_id, "source", Some(json!(1)))?;
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let supplied_note = format!(
@@ -1589,9 +1698,14 @@ pub fn import_fulltext_file_with_options(
     let mut payload = json!({
         "identifier": trimmed_id,
         "sha256": artifact.sha256,
-        "media_type": media_type,
+        "media_type": validated.media_type,
         "origin": origin,
     });
+    if let Some(encoding) = validated.source_encoding
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("source_encoding".into(), Value::String(encoding.into()));
+    }
     apply_fulltext_import_option_fields(&mut payload, options);
     store.mutate(
         "source.import_fulltext",
@@ -1599,6 +1713,7 @@ pub fn import_fulltext_file_with_options(
         expected_revision,
         request_id,
         |tx| {
+            let capture_key = resolve_fulltext_work_identifier(&tx.list_kind("work"), trimmed_id);
             let mut record = json!({
                 "id": source_id,
                 "provider": "fulltext",
@@ -1612,7 +1727,7 @@ pub fn import_fulltext_file_with_options(
                 "status": "captured",
                 "response_complete": true,
                 "original": artifact,
-                "text": if is_pdf { Value::Null } else { json!(artifact) },
+                "text": text_artifact.as_ref().map_or(Value::Null, |a| json!(a)),
                 "availability": "available",
                 "supplied": {
                     "saved_by": origin.saved_by,
@@ -1623,9 +1738,19 @@ pub fn import_fulltext_file_with_options(
                     "note": supplied_note,
                 }
             });
+            if capture_key != trimmed_id
+                && let Some(obj) = record.as_object_mut()
+            {
+                obj.insert("version_id".into(), Value::String(capture_key.clone()));
+            }
+            if let Some(encoding) = validated.source_encoding
+                && let Some(obj) = record.as_object_mut()
+            {
+                obj.insert("source_encoding".into(), Value::String(encoding.into()));
+            }
             apply_fulltext_import_option_fields(&mut record, options);
             tx.put_record("source", &source_id, record.clone())?;
-            tx.put_record("fulltext_capture", trimmed_id, record.clone())?;
+            tx.put_record("fulltext_capture", &capture_key, record.clone())?;
             Ok(record)
         },
     )
