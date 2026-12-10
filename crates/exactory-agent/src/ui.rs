@@ -355,7 +355,10 @@ pub fn render_startup_banner(state: &BannerState<'_>) -> String {
         ))
     ));
     if let Some(notice) = state.update_notice {
-        out.push_str(&format!("  {}\n", Style::new().green().dim().apply_to(notice)));
+        out.push_str(&format!(
+            "  {}\n",
+            Style::new().green().dim().apply_to(notice)
+        ));
     }
     out.push('\n');
     out.push_str(&format!(

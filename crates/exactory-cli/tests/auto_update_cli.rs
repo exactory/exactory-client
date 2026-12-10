@@ -42,6 +42,15 @@ fn config_set_default_persists_update_mode_and_rejects_invalid_values() -> Resul
         .output()?;
     assert_eq!(bad_out.status.code(), Some(2));
     assert!(bad_out.stdout.is_empty());
+
+    let bad_env = cargo_bin_cmd!("exactory")
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("EXACTORY_UPDATE_MODE", "bogus")
+        .args(["config", "set-default", "--update-mode", "auto"])
+        .output()?;
+    assert_eq!(bad_env.status.code(), Some(2));
+    assert!(bad_env.stdout.is_empty());
     Ok(())
 }
 
@@ -92,7 +101,8 @@ fn update_command_validates_flags_and_env_with_exit_code_2_and_empty_stdout()
 
 #[cfg(unix)]
 #[test]
-fn update_check_json_contract_reports_exact_keys_and_shadow_objects() -> Result<(), Box<dyn Error>> {
+fn update_check_json_contract_reports_exact_keys_and_shadow_objects() -> Result<(), Box<dyn Error>>
+{
     let dir = tempdir()?;
     let xdg_cfg = dir.path().join("cfg");
     let xdg_state = dir.path().join("state");

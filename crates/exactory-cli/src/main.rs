@@ -22,16 +22,17 @@ use exactory_core::update::{
     DEFAULT_ERROR_COOLDOWN_SECS, FOREGROUND_LOCK_POLL_MS, FOREGROUND_LOCK_WAIT_MS,
     PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, UPDATE_MODE_ENV_NAME,
     UPDATE_REEXEC_ENV_NAME, UpdateEndpoints, UpdateRuntimeOptions, acquire_update_lock_with_wait,
-    canonicalize_or_owned, install_release_version, is_auto_update_eligible,
-    is_version_strictly_newer, load_update_state, read_plugin_manifest_version,
-    resolve_current_unix, resolve_effective_update_mode, resolve_plugin_native_path,
-    sanitize_error_for_state, save_update_state, try_acquire_update_lock,
+    canonicalize_or_owned, install_release_version, is_process_auto_update_eligible,
+    is_regular_executable_file, is_version_strictly_newer, load_update_state,
+    read_plugin_manifest_version, resolve_current_unix, resolve_effective_update_mode,
+    resolve_plugin_native_path, sanitize_error_for_state, save_update_state,
+    try_acquire_update_lock,
 };
 use exactory_core::{CLI_VERSION_STR, DEFAULT_API_BASE_URL};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{Cli, Command, MathCommand, PluginCommand};
+use crate::cli::{Cli, Command, ConfigCommand, MathCommand, PluginCommand};
 use crate::dispatch::{RuntimeContext, dispatch_command};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -380,7 +381,19 @@ async fn run_cli(parsed: Cli, startup_exe: Option<PathBuf>) -> Result<i32> {
     debug!(api_base_url = %base_url.as_str(), "validated EXACTORY_API_URL");
     let mut ctx = RuntimeContext::build(base_url, startup_exe)?;
 
-    if !matches!(parsed.command, Some(Command::Update { .. })) {
+    let is_strict_update_cmd = matches!(
+        parsed.command,
+        Some(
+            Command::Update { .. }
+                | Command::Config {
+                    action: ConfigCommand::SetDefault {
+                        update_mode: Some(_),
+                        ..
+                    },
+                }
+        )
+    );
+    if !is_strict_update_cmd {
         let config_mode = load_app_config(&ctx.config_path)
             .map(|c| c.update_mode)
             .unwrap_or_default();
@@ -392,15 +405,13 @@ async fn run_cli(parsed: Cli, startup_exe: Option<PathBuf>) -> Result<i32> {
         }
         ctx.effective_update_mode = effective_mode;
 
-        let exactory_bin = std::env::var_os("EXACTORY_BIN");
-        let ci_env = std::env::var("CI").ok();
-        let eligible = is_auto_update_eligible(
-            cfg!(debug_assertions),
-            exactory_bin.as_deref(),
-            ci_env.as_deref(),
-            env_update_mode.as_deref(),
-            effective_mode,
-        );
+        let is_doctor_cmd = matches!(parsed.command, Some(Command::Doctor { .. }));
+        let eligible = !is_doctor_cmd
+            && is_process_auto_update_eligible(
+                cfg!(debug_assertions),
+                env_update_mode.as_deref(),
+                effective_mode,
+            );
         if eligible {
             if let (Some(plugin_root), Some(state_dir), Some(current_exe)) = (
                 ctx.plugin_root.as_deref(),
@@ -461,7 +472,13 @@ async fn maybe_sync_plugin_binary(
     if manifest_version == CLI_VERSION_STR {
         return;
     }
-    let native_path = resolve_plugin_native_path(plugin_root);
+    let native_path = match resolve_plugin_native_path(plugin_root) {
+        Ok(path) => path,
+        Err(err) => {
+            debug!(error = %err, "skipping plugin version sync after plugin root resolution error");
+            return;
+        }
+    };
     let path_env = std::env::var_os("PATH");
     let endpoints = UpdateEndpoints::production();
     let now_unix = resolve_current_unix();
@@ -527,18 +544,29 @@ async fn maybe_sync_plugin_binary(
             ) {
                 return;
             }
-            let Ok(Some(_guard)) = try_acquire_update_lock(state_dir) else {
-                eprintln!(
-                    "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (another update is in progress)"
-                );
-                return;
+            let _guard = match try_acquire_update_lock(state_dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    eprintln!(
+                        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (another update is in progress)"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    let sanitized = sanitize_error_for_state(&err);
+                    debug!(error = %err, "failed acquiring update lock for plugin sync");
+                    eprintln!(
+                        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (auto-sync skipped: {sanitized})"
+                    );
+                    return;
+                }
             };
             let state = load_update_state(state_dir);
             if state.is_plugin_target_in_cooldown(plugin_root, &manifest_version, now_unix) {
                 return;
             }
             if native_path != current_exe
-                && native_path.is_file()
+                && is_regular_executable_file(&native_path)
                 && state
                     .find_target_record(&native_path)
                     .and_then(|r| r.last_installed_version.as_deref())
@@ -567,7 +595,7 @@ async fn maybe_sync_plugin_binary(
                         now_unix.saturating_add(DEFAULT_ERROR_COOLDOWN_SECS),
                         now_unix,
                     );
-                    let _ = save_update_state(state_dir, &failed_state);
+                    let _ = save_update_state(state_dir, &failed_state, now_unix);
                     eprintln!(
                         "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (auto-sync skipped: {sanitized})"
                     );
@@ -584,19 +612,19 @@ fn maybe_trigger_standalone_background_update(ctx: &RuntimeContext, effective_mo
         return;
     };
     let state = load_update_state(state_dir);
+    let endpoints = UpdateEndpoints::production();
     let now_unix = resolve_current_unix();
     if effective_mode == UpdateMode::Ask
-        && let Some(latest) = state.latest_available_version.as_deref()
-        && is_version_strictly_newer(latest, CLI_VERSION_STR)
+        && let Some(latest) = state.find_cached_track_update(&endpoints, CLI_VERSION_STR)
     {
         eprintln!(
             "exactory update available: v{CLI_VERSION_STR} -> v{latest} (run \"exactory update\")"
         );
     }
-    if state
-        .next_allowed_check_unix
-        .is_some_and(|next_allowed| now_unix < next_allowed)
-    {
+    let Ok(track_url) = endpoints.resolve_track_metadata_url(CLI_VERSION_STR) else {
+        return;
+    };
+    if state.is_track_cooldown_active(&track_url, now_unix) {
         return;
     }
     if effective_mode == UpdateMode::Auto

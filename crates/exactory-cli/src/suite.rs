@@ -26,7 +26,7 @@ use exactory_core::update::{
     FOREGROUND_LOCK_POLL_MS, FOREGROUND_LOCK_WAIT_MS, ForegroundUpdateRequest,
     PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, UPDATE_MODE_ENV_NAME,
     UpdateEndpoints, UpdateRuntimeOptions, execute_foreground_update, format_shadow_notice,
-    is_auto_update_eligible, parse_strict_update_mode, resolve_current_unix,
+    is_process_auto_update_eligible, parse_strict_update_mode, resolve_current_unix,
     resolve_effective_update_mode, run_background_update,
 };
 use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
@@ -262,6 +262,8 @@ pub async fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> 
                 config.approval_mode = ApprovalMode::parse_label(&raw_approval)?;
             }
             if let Some(raw_update_mode) = update_mode {
+                let env_update_mode = std::env::var(UPDATE_MODE_ENV_NAME).ok();
+                let _ = parse_strict_update_mode(config.update_mode, env_update_mode.as_deref())?;
                 config.update_mode = UpdateMode::parse_label(&raw_update_mode)?;
             }
             if let Some(raw_url) = api_url {
@@ -826,12 +828,8 @@ pub async fn dispatch_update(ctx: &RuntimeContext, args: UpdateCommandArgs) -> C
         };
         let (effective_mode, _) =
             resolve_effective_update_mode(config_mode, env_update_mode.as_deref());
-        let exactory_bin = std::env::var_os("EXACTORY_BIN");
-        let ci_env = std::env::var("CI").ok();
-        let eligible = is_auto_update_eligible(
+        let eligible = is_process_auto_update_eligible(
             cfg!(debug_assertions),
-            exactory_bin.as_deref(),
-            ci_env.as_deref(),
             env_update_mode.as_deref(),
             effective_mode,
         );

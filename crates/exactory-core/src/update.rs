@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +15,7 @@ use reqwest::header::{
 use reqwest::{Client, Method, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tar::Archive;
 use tracing::debug;
 use url::Url;
@@ -54,10 +55,12 @@ const RELEASES_LIST_PATH: &str = "/repos/exactory/exactory-client/releases?per_p
 const RELEASES_LATEST_PATH: &str = "/repos/exactory/exactory-client/releases/latest";
 const GITHUB_API_VERSION_HEADER: &str = "x-github-api-version";
 const GITHUB_API_VERSION_VALUE: &str = "2022-11-28";
+const PLUGIN_WRAPPER_HELPER_NAME: &str = "_resolve_exactory.sh";
 const MAX_REDIRECT_HOPS_COUNT: usize = 5;
 const MAX_METADATA_JSON_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const DECOMPRESSED_STREAM_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STATE_FILE_BYTES: u64 = 256 * 1024;
 const MAX_MANIFEST_FILE_BYTES: u64 = 128 * 1024;
 const MAX_INSTALLED_TARGETS_COUNT: usize = 16;
@@ -177,6 +180,47 @@ impl UpdateState {
         self.failed_targets.remove(&key);
     }
 
+    #[must_use]
+    pub fn is_track_cooldown_active(&self, track_url: &str, now_unix: i64) -> bool {
+        let same_track = self.etag_url.as_deref() == Some(track_url) || self.etag_url.is_none();
+        same_track
+            && self
+                .next_allowed_check_unix
+                .is_some_and(|next_allowed| now_unix < next_allowed)
+    }
+
+    #[must_use]
+    pub fn find_cached_track_update(
+        &self,
+        endpoints: &UpdateEndpoints,
+        current_version: &str,
+    ) -> Option<String> {
+        let current = validate_release_version(current_version).ok()?;
+        let track_url = endpoints.build_metadata_url(&current).ok()?;
+        if self.etag_url.as_deref() != Some(track_url.as_str()) {
+            return None;
+        }
+        let raw_latest = self.latest_available_version.as_deref()?;
+        let parsed_latest = validate_release_version(raw_latest).ok()?;
+        if current.pre.is_empty() && !parsed_latest.pre.is_empty() {
+            return None;
+        }
+        (parsed_latest > current).then(|| raw_latest.to_string())
+    }
+
+    fn apply_metadata_patch(&mut self, patch: MetadataUpdatePatch) {
+        if let Some(checked) = patch.last_checked_unix {
+            self.last_checked_unix = Some(checked);
+        }
+        self.next_allowed_check_unix = Some(patch.next_allowed_check_unix);
+        if patch.update_cache_fields {
+            self.etag = patch.etag;
+            self.etag_url = patch.etag_url;
+            self.latest_available_version = patch.latest_available_version;
+        }
+        self.last_error = patch.last_error;
+    }
+
     fn prune_installed_targets(&mut self) {
         if self.installed_targets.len() <= MAX_INSTALLED_TARGETS_COUNT {
             return;
@@ -215,6 +259,57 @@ impl UpdateState {
         for (_, key) in by_expiry.into_iter().take(excess) {
             self.failed_targets.remove(&key);
         }
+    }
+}
+
+struct MetadataUpdatePatch {
+    last_checked_unix: Option<i64>,
+    next_allowed_check_unix: i64,
+    update_cache_fields: bool,
+    etag: Option<String>,
+    etag_url: Option<String>,
+    latest_available_version: Option<String>,
+    last_error: Option<String>,
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed release archive exceeds {}-byte limit",
+                        self.limit
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        let cap = usize::try_from(self.remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        let count = self.inner.read(&mut buf[..cap])?;
+        self.remaining = self.remaining.saturating_sub(count as u64);
+        Ok(count)
     }
 }
 
@@ -261,18 +356,20 @@ impl UpdateEndpoints {
                 "update endpoint allowed_hosts must not be empty".into(),
             ));
         }
-        let api = api_base_url.trim_end_matches('/').to_string();
-        let download = download_base_url.trim_end_matches('/').to_string();
         let endpoints = Self {
-            api_base_url: api,
-            download_base_url: download,
+            api_base_url: api_base_url.trim_end_matches('/').to_string(),
+            download_base_url: download_base_url.trim_end_matches('/').to_string(),
             allowed_hosts: normalized_hosts,
             require_https,
         };
-        let parsed_api = parse_validated_url(&endpoints.api_base_url, &endpoints)?;
-        let parsed_dl = parse_validated_url(&endpoints.download_base_url, &endpoints)?;
-        let _ = (parsed_api, parsed_dl);
+        let _ = parse_validated_url(&endpoints.api_base_url, &endpoints)?;
+        let _ = parse_validated_url(&endpoints.download_base_url, &endpoints)?;
         Ok(endpoints)
+    }
+
+    pub fn resolve_track_metadata_url(&self, current_version: &str) -> CoreResult<String> {
+        let current = validate_release_version(current_version)?;
+        Ok(self.build_metadata_url(&current)?.into())
     }
 
     fn build_metadata_url(&self, current: &Version) -> CoreResult<Url> {
@@ -389,11 +486,12 @@ struct FetchResponse {
     status: StatusCode,
     headers: HeaderMap,
     bytes: Vec<u8>,
+    sha256_hex: Option<String>,
 }
 
 struct MetadataFetchError {
     error: CoreError,
-    retry_after_unix: i64,
+    patch: MetadataUpdatePatch,
 }
 
 #[derive(Deserialize)]
@@ -415,6 +513,18 @@ pub fn canonicalize_or_owned(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn canonicalize_plugin_root(plugin_root: &Path) -> CoreResult<PathBuf> {
+    let canonical =
+        fs::canonicalize(plugin_root).map_err(|e| CoreError::format_io(plugin_root, e))?;
+    if !canonical.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "EXACTORY_PLUGIN_ROOT is not a directory: {}",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
 fn format_canonical_key(path: &Path) -> String {
     canonicalize_or_owned(path).display().to_string()
 }
@@ -423,9 +533,8 @@ fn format_plugin_failure_key(plugin_root: &Path, version: &str) -> String {
     format!("{}::{version}", format_canonical_key(plugin_root))
 }
 
-#[must_use]
-pub fn resolve_plugin_native_path(plugin_root: &Path) -> PathBuf {
-    canonicalize_or_owned(plugin_root).join("bin/exactory-native")
+pub fn resolve_plugin_native_path(plugin_root: &Path) -> CoreResult<PathBuf> {
+    Ok(canonicalize_plugin_root(plugin_root)?.join("bin/exactory-native"))
 }
 
 pub fn resolve_current_target_triple() -> CoreResult<&'static str> {
@@ -472,6 +581,14 @@ pub fn parse_strict_update_mode(
 }
 
 #[must_use]
+pub fn is_valid_env_update_mode(env_value: Option<&str>) -> bool {
+    env_value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| UpdateMode::parse_label(v).is_ok())
+}
+
+#[must_use]
 pub fn is_auto_update_eligible(
     is_debug: bool,
     exactory_bin: Option<&OsStr>,
@@ -485,14 +602,31 @@ pub fn is_auto_update_eligible(
     if effective_mode == UpdateMode::Off {
         return false;
     }
-    let has_explicit_env_mode = env_update_mode.is_some_and(|v| !v.trim().is_empty());
+    let has_valid_env_mode = is_valid_env_update_mode(env_update_mode);
     let is_ci = ci_env.is_some_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes"
         )
     });
-    !is_ci || has_explicit_env_mode
+    !is_ci || has_valid_env_mode
+}
+
+#[must_use]
+pub fn is_process_auto_update_eligible(
+    is_debug: bool,
+    env_update_mode: Option<&str>,
+    effective_mode: UpdateMode,
+) -> bool {
+    let exactory_bin = std::env::var_os("EXACTORY_BIN");
+    let ci_env = std::env::var("CI").ok();
+    is_auto_update_eligible(
+        is_debug,
+        exactory_bin.as_deref(),
+        ci_env.as_deref(),
+        env_update_mode,
+        effective_mode,
+    )
 }
 
 pub fn validate_release_version(raw: &str) -> CoreResult<Version> {
@@ -502,14 +636,16 @@ pub fn validate_release_version(raw: &str) -> CoreResult<Version> {
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-');
     if raw.is_empty() || !has_valid_start || !has_valid_chars || raw.contains("..") {
-        return Err(CoreError::Usage(format!("invalid release version: '{raw}'")));
+        return Err(CoreError::Usage(format!(
+            "invalid release version: '{raw}'"
+        )));
     }
     Version::parse(raw)
         .map_err(|_| CoreError::Usage(format!("release version must be valid SemVer: '{raw}'")))
 }
 
 pub fn read_plugin_manifest_version(plugin_root: &Path) -> CoreResult<String> {
-    let manifest_path = canonicalize_or_owned(plugin_root).join(".claude-plugin/plugin.json");
+    let manifest_path = canonicalize_plugin_root(plugin_root)?.join(".claude-plugin/plugin.json");
     let raw = read_regular_file_capped(&manifest_path, MAX_MANIFEST_FILE_BYTES)?;
     let parsed: PluginManifestVersion = serde_json::from_slice(&raw).map_err(|e| {
         CoreError::Validation(format!(
@@ -543,7 +679,7 @@ pub fn resolve_update_plan(
                 "--plugin-bin requires EXACTORY_PLUGIN_ROOT to be set".into(),
             ));
         };
-        let target_path = resolve_plugin_native_path(root);
+        let target_path = resolve_plugin_native_path(root)?;
         let differs_from_running = target_path != current_canon;
         return match validated_explicit {
             Some(version) => Ok(UpdateTargetPlan {
@@ -574,7 +710,8 @@ pub fn resolve_update_plan(
     }
 
     if let Some(root) = plugin_root.filter(|p| !p.as_os_str().is_empty())
-        && current_canon == resolve_plugin_native_path(root)
+        && let Ok(native_path) = resolve_plugin_native_path(root)
+        && current_canon == native_path
     {
         let manifest_version = read_plugin_manifest_version(root)?;
         return Ok(UpdateTargetPlan {
@@ -594,11 +731,10 @@ pub fn resolve_update_plan(
 }
 
 #[must_use]
-pub fn select_next_release_version(
-    current: &Version,
+pub fn select_latest_release_version(
+    allow_prerelease: bool,
     releases: &[GitHubReleaseEntry],
 ) -> Option<String> {
-    let allow_prerelease = !current.pre.is_empty();
     let mut best: Option<(Version, String)> = None;
     for entry in releases {
         if entry.draft {
@@ -613,14 +749,21 @@ pub fn select_next_release_version(
         if !allow_prerelease && (entry.prerelease || !parsed.pre.is_empty()) {
             continue;
         }
-        if parsed <= *current {
-            continue;
-        }
         if best.as_ref().is_none_or(|(prev, _)| parsed > *prev) {
             best = Some((parsed, raw_ver.to_string()));
         }
     }
     best.map(|(_, raw)| raw)
+}
+
+#[must_use]
+pub fn select_next_release_version(
+    current: &Version,
+    releases: &[GitHubReleaseEntry],
+) -> Option<String> {
+    let latest = select_latest_release_version(!current.pre.is_empty(), releases)?;
+    let parsed = Version::parse(&latest).ok()?;
+    (parsed > *current).then_some(latest)
 }
 
 pub fn parse_sha256sums_entry(contents: &str, archive_name: &str) -> CoreResult<String> {
@@ -661,26 +804,34 @@ pub fn parse_sha256sums_entry(contents: &str, archive_name: &str) -> CoreResult<
     Ok(digest)
 }
 
-pub fn extract_verified_binary_from_targz(
-    archive_bytes: &[u8],
+fn verify_expected_sha256(
+    actual_sha256_hex: &str,
     expected_sha256_hex: &str,
     version: &str,
-    target_triple: &str,
-    max_binary_bytes: u64,
-) -> CoreResult<Vec<u8>> {
+) -> CoreResult<()> {
     let expected = expected_sha256_hex.to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CoreError::Validation("invalid expected SHA-256 digest".into()));
+        return Err(CoreError::Validation(
+            "invalid expected SHA-256 digest".into(),
+        ));
     }
-    let actual = compute_sha256_hex(archive_bytes);
-    if actual != expected {
+    if actual_sha256_hex != expected {
         return Err(CoreError::Validation(format!(
             "SHA-256 verification failed for exactory {version} archive"
         )));
     }
+    Ok(())
+}
 
+fn extract_binary_after_digest_check(
+    archive_bytes: &[u8],
+    version: &str,
+    target_triple: &str,
+    max_binary_bytes: u64,
+) -> CoreResult<Vec<u8>> {
     let expected_nested_dir = format!("exactory-{version}-{target_triple}");
-    let decoder = GzDecoder::new(archive_bytes);
+    let stream_limit = max_binary_bytes.saturating_add(DECOMPRESSED_STREAM_OVERHEAD_BYTES);
+    let decoder = BoundedReader::new(GzDecoder::new(archive_bytes), stream_limit);
     let mut archive = Archive::new(decoder);
     let entries = archive
         .entries()
@@ -730,7 +881,9 @@ pub fn extract_verified_binary_from_targz(
         entry
             .take(max_binary_bytes.saturating_add(1))
             .read_to_end(&mut buf)
-            .map_err(|e| CoreError::Validation(format!("failed extracting exactory binary: {e}")))?;
+            .map_err(|e| {
+                CoreError::Validation(format!("failed extracting exactory binary: {e}"))
+            })?;
         if buf.len() as u64 > max_binary_bytes {
             return Err(CoreError::Validation(format!(
                 "extracted exactory binary exceeds {max_binary_bytes}-byte limit"
@@ -744,6 +897,67 @@ pub fn extract_verified_binary_from_targz(
     })
 }
 
+pub fn extract_verified_binary_from_targz(
+    archive_bytes: &[u8],
+    expected_sha256_hex: &str,
+    version: &str,
+    target_triple: &str,
+    max_binary_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    let actual = compute_sha256_hex(archive_bytes);
+    verify_expected_sha256(&actual, expected_sha256_hex, version)?;
+    extract_binary_after_digest_check(archive_bytes, version, target_triple, max_binary_bytes)
+}
+
+fn ensure_parent_dir_without_symlinks(parent: &Path) -> CoreResult<()> {
+    let mut existing = parent.to_path_buf();
+    let mut missing_segments = Vec::new();
+    while !existing.as_os_str().is_empty() {
+        match fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "refusing symlink or non-directory ancestor: {}",
+                        existing.display()
+                    )));
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
+                    return Err(CoreError::format_io(&existing, err));
+                };
+                missing_segments.push(name);
+                existing.pop();
+            }
+            Err(err) => return Err(CoreError::format_io(&existing, err)),
+        }
+    }
+    let mut current = if existing.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        existing
+    };
+    for segment in missing_segments.into_iter().rev() {
+        current.push(segment);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&current)
+                    .map_err(|e| CoreError::format_io(&current, e))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "refusing symlink or non-directory ancestor: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(CoreError::format_io(&current, err)),
+        }
+    }
+    Ok(())
+}
+
 #[must_use]
 pub fn load_update_state(state_dir: &Path) -> UpdateState {
     let state_path = state_dir.join(STATE_FILE_NAME);
@@ -753,28 +967,44 @@ pub fn load_update_state(state_dir: &Path) -> UpdateState {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-pub fn save_update_state(state_dir: &Path, state: &UpdateState) -> CoreResult<()> {
+pub fn save_update_state(state_dir: &Path, state: &UpdateState, now_unix: i64) -> CoreResult<()> {
     ensure_private_dir(state_dir)?;
     let mut normalized = state.clone();
     normalized.schema_version = UPDATE_STATE_SCHEMA_VERSION;
     normalized.prune_installed_targets();
+    normalized.prune_failed_targets(now_unix);
     let state_path = state_dir.join(STATE_FILE_NAME);
     let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| CoreError::Json(format!("failed encoding update state: {e}")))?;
     write_atomic_bytes(&state_path, &bytes, true)
 }
 
+fn merge_and_save_metadata_patch(
+    state_dir: &Path,
+    patch: MetadataUpdatePatch,
+    now_unix: i64,
+) -> CoreResult<()> {
+    let mut fresh = load_update_state(state_dir);
+    fresh.apply_metadata_patch(patch);
+    save_update_state(state_dir, &fresh, now_unix)
+}
+
 fn open_update_lock_file(state_dir: &Path) -> CoreResult<(PathBuf, File)> {
     ensure_private_dir(state_dir)?;
     let lock_path = state_dir.join(LOCK_FILE_NAME);
-    if let Ok(meta) = fs::symlink_metadata(&lock_path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(CoreError::Validation(format!(
-            "refusing symlink or non-regular lock file: {}",
-            lock_path.display()
-        )));
-    }
+    let pre_meta = match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CoreError::Validation(format!(
+                    "refusing symlink or non-regular lock file: {}",
+                    lock_path.display()
+                )));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(CoreError::format_io(&lock_path, err)),
+    };
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -782,6 +1012,38 @@ fn open_update_lock_file(state_dir: &Path) -> CoreResult<(PathBuf, File)> {
     let file = options
         .open(&lock_path)
         .map_err(|e| CoreError::format_io(&lock_path, e))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| CoreError::format_io(&lock_path, e))?;
+    if !opened.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "refusing non-regular lock file: {}",
+            lock_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(before) = pre_meta
+            && (before.dev(), before.ino()) != (opened.dev(), opened.ino())
+        {
+            return Err(CoreError::Validation(format!(
+                "refusing lock file replaced during open: {}",
+                lock_path.display()
+            )));
+        }
+        let post_meta =
+            fs::symlink_metadata(&lock_path).map_err(|e| CoreError::format_io(&lock_path, e))?;
+        if post_meta.file_type().is_symlink()
+            || (post_meta.dev(), post_meta.ino()) != (opened.dev(), opened.ino())
+        {
+            return Err(CoreError::Validation(format!(
+                "refusing symlink or replaced lock file: {}",
+                lock_path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre_meta;
     Ok((lock_path, file))
 }
 
@@ -842,7 +1104,7 @@ pub fn acknowledge_running_version(
             mut_record.last_seen_version = Some(current_version.to_string());
             mut_record.updated_unix = now_unix;
         }
-        if let Err(err) = save_update_state(state_dir, &state) {
+        if let Err(err) = save_update_state(state_dir, &state, now_unix) {
             debug!(error = %err, "failed saving acknowledged update version");
         }
         return BannerUpdateState {
@@ -878,6 +1140,21 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 #[must_use]
+pub fn is_regular_executable_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        && is_executable_file(path)
+}
+
+fn is_plugin_wrapper_script(canonical_path: &Path, explicit_wrapper: Option<&Path>) -> bool {
+    if explicit_wrapper == Some(canonical_path) {
+        return true;
+    }
+    canonical_path
+        .parent()
+        .is_some_and(|dir| dir.join(PLUGIN_WRAPPER_HELPER_NAME).is_file())
+}
+
+#[must_use]
 pub fn scan_shadow_binaries(
     target_path: &Path,
     path_env: Option<&OsStr>,
@@ -907,7 +1184,7 @@ pub fn scan_shadow_binaries(
             seen_target = true;
             continue;
         }
-        if wrapper_canon.as_deref() == Some(canon.as_path()) {
+        if is_plugin_wrapper_script(&canon, wrapper_canon.as_deref()) {
             continue;
         }
         if seen_paths.insert(canon.clone()) {
@@ -1004,6 +1281,11 @@ fn validate_endpoint_url(url: &Url, endpoints: &UpdateEndpoints) -> CoreResult<(
             url.scheme()
         )));
     }
+    if endpoints.require_https && url.port().is_some() {
+        return Err(CoreError::RefusedRedirect(
+            "refused non-default HTTPS port on update URL".into(),
+        ));
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(CoreError::RefusedRedirect(
             "refused update URL containing embedded credentials".into(),
@@ -1034,6 +1316,7 @@ async fn fetch_allowlisted_bytes(
     mut headers: HeaderMap,
     endpoints: &UpdateEndpoints,
     max_bytes: u64,
+    compute_digest: bool,
 ) -> CoreResult<FetchResponse> {
     if method != Method::GET && method != Method::HEAD {
         return Err(CoreError::RefusedRedirect(format!(
@@ -1101,6 +1384,7 @@ async fn fetch_allowlisted_bytes(
 
         let resp_headers = response.headers().clone();
         let mut bytes = Vec::new();
+        let mut hasher = compute_digest.then(Sha256::new);
         while let Some(chunk) = response.chunk().await.map_err(|e| {
             CoreError::Network(format!(
                 "failed reading update response body from {}: {}",
@@ -1117,6 +1401,9 @@ async fn fetch_allowlisted_bytes(
                     format_safe_url(&current_url)
                 )));
             }
+            if let Some(active_hasher) = hasher.as_mut() {
+                active_hasher.update(&chunk);
+            }
             bytes.extend_from_slice(&chunk);
         }
 
@@ -1124,6 +1411,7 @@ async fn fetch_allowlisted_bytes(
             status,
             headers: resp_headers,
             bytes,
+            sha256_hex: hasher.map(|h| hex::encode(h.finalize())),
         });
     }
 
@@ -1132,40 +1420,38 @@ async fn fetch_allowlisted_bytes(
     )))
 }
 
+fn build_error_patch(err: &CoreError, retry_after_unix: i64) -> MetadataUpdatePatch {
+    MetadataUpdatePatch {
+        last_checked_unix: None,
+        next_allowed_check_unix: retry_after_unix,
+        update_cache_fields: false,
+        etag: None,
+        etag_url: None,
+        latest_available_version: None,
+        last_error: Some(sanitize_error_for_state(err)),
+    }
+}
+
+fn fail_metadata_fetch(error: CoreError, retry_after_unix: i64) -> Box<MetadataFetchError> {
+    let patch = build_error_patch(&error, retry_after_unix);
+    Box::new(MetadataFetchError { error, patch })
+}
+
 async fn query_track_latest(
     opts: &UpdateRuntimeOptions<'_>,
-    state: &mut UpdateState,
+    snapshot: &UpdateState,
     timeout: Duration,
-) -> Result<Option<String>, MetadataFetchError> {
+) -> Result<(Option<String>, MetadataUpdatePatch), Box<MetadataFetchError>> {
     let default_retry = opts.now_unix.saturating_add(DEFAULT_ERROR_COOLDOWN_SECS);
-    let current = match validate_release_version(opts.current_version) {
-        Ok(ver) => ver,
-        Err(error) => {
-            return Err(MetadataFetchError {
-                error,
-                retry_after_unix: default_retry,
-            });
-        }
-    };
-    let url = match opts.endpoints.build_metadata_url(&current) {
-        Ok(u) => u,
-        Err(error) => {
-            return Err(MetadataFetchError {
-                error,
-                retry_after_unix: default_retry,
-            });
-        }
-    };
+    let current = validate_release_version(opts.current_version)
+        .map_err(|error| fail_metadata_fetch(error, default_retry))?;
+    let url = opts
+        .endpoints
+        .build_metadata_url(&current)
+        .map_err(|error| fail_metadata_fetch(error, default_retry))?;
     let user_agent = format!("exactory/{}", opts.current_version);
-    let client = match build_no_redirect_client(&user_agent, timeout) {
-        Ok(c) => c,
-        Err(error) => {
-            return Err(MetadataFetchError {
-                error,
-                retry_after_unix: default_retry,
-            });
-        }
-    };
+    let client = build_no_redirect_client(&user_agent, timeout)
+        .map_err(|error| fail_metadata_fetch(error, default_retry))?;
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -1175,46 +1461,50 @@ async fn query_track_latest(
         HeaderName::from_static(GITHUB_API_VERSION_HEADER),
         HeaderValue::from_static(GITHUB_API_VERSION_VALUE),
     );
-    if state.etag_url.as_deref() == Some(url.as_str())
-        && let Some(raw_etag) = state.etag.as_deref()
+    let matching_etag_url = snapshot.etag_url.as_deref() == Some(url.as_str());
+    if matching_etag_url
+        && let Some(raw_etag) = snapshot.etag.as_deref()
         && let Ok(val) = HeaderValue::from_str(raw_etag)
     {
         headers.insert(IF_NONE_MATCH, val);
     }
 
-    let resp = match fetch_allowlisted_bytes(
+    let resp = fetch_allowlisted_bytes(
         &client,
         Method::GET,
         &url,
         headers,
         opts.endpoints,
         MAX_METADATA_JSON_BYTES,
+        false,
     )
     .await
-    {
-        Ok(r) => r,
-        Err(error) => {
-            return Err(MetadataFetchError {
-                error,
-                retry_after_unix: default_retry,
-            });
-        }
-    };
+    .map_err(|error| fail_metadata_fetch(error, default_retry))?;
 
     if resp.status == StatusCode::NOT_MODIFIED {
-        state.last_checked_unix = Some(opts.now_unix);
-        state.next_allowed_check_unix = Some(opts.now_unix.saturating_add(DEFAULT_CHECK_COOLDOWN_SECS));
-        state.last_error = None;
-        let retained = if state.etag_url.as_deref() == Some(url.as_str()) {
-            state
+        let patch = MetadataUpdatePatch {
+            last_checked_unix: Some(opts.now_unix),
+            next_allowed_check_unix: opts.now_unix.saturating_add(DEFAULT_CHECK_COOLDOWN_SECS),
+            update_cache_fields: false,
+            etag: None,
+            etag_url: None,
+            latest_available_version: None,
+            last_error: None,
+        };
+        let next_version = if matching_etag_url {
+            snapshot
                 .latest_available_version
                 .as_deref()
-                .filter(|v| is_version_strictly_newer(v, opts.current_version))
+                .filter(|v| {
+                    validate_release_version(v).is_ok_and(|parsed| {
+                        (!current.pre.is_empty() || parsed.pre.is_empty()) && parsed > current
+                    })
+                })
                 .map(str::to_string)
         } else {
             None
         };
-        return Ok(retained);
+        return Ok((next_version, patch));
     }
 
     if !resp.status.is_success() {
@@ -1229,53 +1519,61 @@ async fn query_track_latest(
         };
         let error = CoreError::Http {
             status: resp.status.as_u16(),
-            message: format!("failed querying release metadata ({})", format_safe_url(&url)),
+            message: format!(
+                "failed querying release metadata ({})",
+                format_safe_url(&url)
+            ),
             detail: String::new(),
             error_code: None,
             successor_id: None,
         };
-        return Err(MetadataFetchError {
+        return Err(fail_metadata_fetch(
             error,
-            retry_after_unix: opts.now_unix.saturating_add(retry_secs),
-        });
+            opts.now_unix.saturating_add(retry_secs),
+        ));
     }
 
     let entries: Vec<GitHubReleaseEntry> = if current.pre.is_empty() {
-        match serde_json::from_slice::<GitHubReleaseEntry>(&resp.bytes) {
-            Ok(single) => vec![single],
-            Err(e) => {
-                return Err(MetadataFetchError {
-                    error: CoreError::Json(format!("invalid release metadata JSON: {e}")),
-                    retry_after_unix: default_retry,
-                });
-            }
-        }
+        serde_json::from_slice::<GitHubReleaseEntry>(&resp.bytes)
+            .map(|single| vec![single])
+            .map_err(|e| {
+                fail_metadata_fetch(
+                    CoreError::Json(format!("invalid release metadata JSON: {e}")),
+                    default_retry,
+                )
+            })?
     } else {
-        match serde_json::from_slice::<Vec<GitHubReleaseEntry>>(&resp.bytes) {
-            Ok(list) => list,
-            Err(e) => {
-                return Err(MetadataFetchError {
-                    error: CoreError::Json(format!("invalid releases list JSON: {e}")),
-                    retry_after_unix: default_retry,
-                });
-            }
-        }
+        serde_json::from_slice::<Vec<GitHubReleaseEntry>>(&resp.bytes).map_err(|e| {
+            fail_metadata_fetch(
+                CoreError::Json(format!("invalid releases list JSON: {e}")),
+                default_retry,
+            )
+        })?
     };
 
-    let next_version = select_next_release_version(&current, &entries);
-    state.etag = resp
+    let allow_prerelease = !current.pre.is_empty();
+    let latest_on_track = select_latest_release_version(allow_prerelease, &entries);
+    let next_version = latest_on_track
+        .as_deref()
+        .filter(|v| is_version_strictly_newer(v, opts.current_version))
+        .map(str::to_string);
+    let etag = resp
         .headers
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty() && v.len() <= MAX_ETAG_LEN)
         .map(str::to_string);
-    state.etag_url = state.etag.as_ref().map(|_| url.as_str().to_string());
-    state.last_checked_unix = Some(opts.now_unix);
-    state.next_allowed_check_unix = Some(opts.now_unix.saturating_add(DEFAULT_CHECK_COOLDOWN_SECS));
-    state.latest_available_version = next_version.clone();
-    state.last_error = None;
-    Ok(next_version)
+    let patch = MetadataUpdatePatch {
+        last_checked_unix: Some(opts.now_unix),
+        next_allowed_check_unix: opts.now_unix.saturating_add(DEFAULT_CHECK_COOLDOWN_SECS),
+        update_cache_fields: true,
+        etag,
+        etag_url: Some(url.as_str().to_string()),
+        latest_available_version: latest_on_track,
+        last_error: None,
+    };
+    Ok((next_version, patch))
 }
 
 pub async fn check_target_update(
@@ -1291,24 +1589,26 @@ pub async fn check_target_update(
             }
         }
         ReleaseSource::Track => {
-            let mut state = load_update_state(opts.state_dir);
+            let snapshot = load_update_state(opts.state_dir);
             let result = query_track_latest(
                 opts,
-                &mut state,
+                &snapshot,
                 Duration::from_secs(DEFAULT_METADATA_TIMEOUT_SECS),
             )
             .await;
             match result {
-                Ok(found) => {
-                    if let Err(err) = save_update_state(opts.state_dir, &state) {
+                Ok((found, patch)) => {
+                    if let Err(err) =
+                        merge_and_save_metadata_patch(opts.state_dir, patch, opts.now_unix)
+                    {
                         debug!(error = %err, "failed saving release metadata state");
                     }
                     Ok(found)
                 }
                 Err(meta_err) => {
-                    state.last_error = Some(sanitize_error_for_state(&meta_err.error));
-                    state.next_allowed_check_unix = Some(meta_err.retry_after_unix);
-                    if let Err(err) = save_update_state(opts.state_dir, &state) {
+                    if let Err(err) =
+                        merge_and_save_metadata_patch(opts.state_dir, meta_err.patch, opts.now_unix)
+                    {
                         debug!(error = %err, "failed saving release metadata failure");
                     }
                     Err(meta_err.error)
@@ -1328,7 +1628,9 @@ pub async fn install_release_version(
     validate_release_version(version)?;
     let target_triple = resolve_current_target_triple()?;
     let archive_name = format!("exactory-{version}-{target_triple}.tar.gz");
-    let sums_url = opts.endpoints.build_release_asset_url(version, "SHA256SUMS")?;
+    let sums_url = opts
+        .endpoints
+        .build_release_asset_url(version, "SHA256SUMS")?;
     let archive_url = opts
         .endpoints
         .build_release_asset_url(version, &archive_name)?;
@@ -1342,6 +1644,7 @@ pub async fn install_release_version(
         HeaderMap::new(),
         opts.endpoints,
         MAX_SHA256SUMS_BYTES,
+        false,
     )
     .await?;
     if !sums_resp.status.is_success() {
@@ -1371,6 +1674,7 @@ pub async fn install_release_version(
         HeaderMap::new(),
         opts.endpoints,
         MAX_ARCHIVE_BYTES,
+        true,
     )
     .await?;
     if !archive_resp.status.is_success() {
@@ -1382,20 +1686,20 @@ pub async fn install_release_version(
             successor_id: None,
         });
     }
-
-    let binary_bytes = extract_verified_binary_from_targz(
+    let streamed_sha = archive_resp.sha256_hex.as_deref().unwrap_or("");
+    verify_expected_sha256(streamed_sha, &expected_sha, version)?;
+    let binary_bytes = extract_binary_after_digest_check(
         &archive_resp.bytes,
-        &expected_sha,
         version,
         target_triple,
         MAX_EXTRACTED_BINARY_BYTES,
     )?;
+    drop(archive_resp);
 
     if let Some(parent) = target_path.parent()
         && !parent.as_os_str().is_empty()
-        && matches!(fs::symlink_metadata(parent), Err(err) if err.kind() == io::ErrorKind::NotFound)
     {
-        fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
+        ensure_parent_dir_without_symlinks(parent)?;
     }
     write_atomic_executable_bytes(target_path, &binary_bytes)?;
 
@@ -1403,11 +1707,12 @@ pub async fn install_release_version(
     state.record_target_installed(target_path, version, opts.now_unix);
     state.last_error = None;
     if let Some(root) = opts.plugin_root
-        && canonicalize_or_owned(target_path) == resolve_plugin_native_path(root)
+        && let Ok(native_path) = resolve_plugin_native_path(root)
+        && canonicalize_or_owned(target_path) == native_path
     {
         state.clear_plugin_target_failure(root, version);
     }
-    if let Err(err) = save_update_state(opts.state_dir, &state) {
+    if let Err(err) = save_update_state(opts.state_dir, &state, opts.now_unix) {
         debug!(error = %err, "failed saving installed update record");
     }
 
@@ -1429,33 +1734,30 @@ pub async fn run_background_update(
     let Some(_lock) = try_acquire_update_lock(opts.state_dir)? else {
         return Ok(BackgroundOutcome::Skipped);
     };
-    let mut state = load_update_state(opts.state_dir);
-    if !ignore_cooldown
-        && state
-            .next_allowed_check_unix
-            .is_some_and(|next_allowed| opts.now_unix < next_allowed)
-    {
+    let snapshot = load_update_state(opts.state_dir);
+    let track_url = opts
+        .endpoints
+        .resolve_track_metadata_url(opts.current_version)?;
+    if !ignore_cooldown && snapshot.is_track_cooldown_active(&track_url, opts.now_unix) {
         return Ok(BackgroundOutcome::Skipped);
     }
 
     let found = match query_track_latest(
         opts,
-        &mut state,
+        &snapshot,
         Duration::from_secs(DEFAULT_METADATA_TIMEOUT_SECS),
     )
     .await
     {
-        Ok(ver) => {
-            if let Err(err) = save_update_state(opts.state_dir, &state) {
+        Ok((ver, patch)) => {
+            if let Err(err) = merge_and_save_metadata_patch(opts.state_dir, patch, opts.now_unix) {
                 debug!(error = %err, "failed saving update state after check");
             }
             ver
         }
         Err(meta_err) => {
             debug!(error = %meta_err.error, "background update check failed");
-            state.last_error = Some(sanitize_error_for_state(&meta_err.error));
-            state.next_allowed_check_unix = Some(meta_err.retry_after_unix);
-            let _ = save_update_state(opts.state_dir, &state);
+            let _ = merge_and_save_metadata_patch(opts.state_dir, meta_err.patch, opts.now_unix);
             return Ok(BackgroundOutcome::Skipped);
         }
     };
@@ -1467,10 +1769,13 @@ pub async fn run_background_update(
     match opts.effective_mode {
         UpdateMode::Ask => Ok(BackgroundOutcome::Available { version: candidate }),
         UpdateMode::Auto => {
-            if state
+            let fresh_state = load_update_state(opts.state_dir);
+            if fresh_state
                 .find_target_record(opts.current_exe)
                 .and_then(|r| r.last_installed_version.as_deref())
-                == Some(candidate.as_str())
+                .is_some_and(|staged| {
+                    staged == candidate || is_version_strictly_newer(staged, &candidate)
+                })
             {
                 return Ok(BackgroundOutcome::Skipped);
             }
@@ -1489,11 +1794,11 @@ pub async fn run_background_update(
                 }),
                 Err(err) => {
                     debug!(error = %err, version = %candidate, "background update install failed");
-                    let mut failed_state = load_update_state(opts.state_dir);
-                    failed_state.last_error = Some(sanitize_error_for_state(&err));
-                    failed_state.next_allowed_check_unix =
-                        Some(opts.now_unix.saturating_add(DEFAULT_ERROR_COOLDOWN_SECS));
-                    let _ = save_update_state(opts.state_dir, &failed_state);
+                    let patch = build_error_patch(
+                        &err,
+                        opts.now_unix.saturating_add(DEFAULT_ERROR_COOLDOWN_SECS),
+                    );
+                    let _ = merge_and_save_metadata_patch(opts.state_dir, patch, opts.now_unix);
                     Ok(BackgroundOutcome::Skipped)
                 }
             }
@@ -1516,6 +1821,26 @@ fn is_already_staged_for_current(
         .find_target_record(&plan.target_path)
         .and_then(|r| r.last_installed_version.as_deref())
         == Some(target_version)
+}
+
+fn build_skipped_staged_report(
+    opts: &UpdateRuntimeOptions<'_>,
+    plan: &UpdateTargetPlan,
+    target_version: &str,
+    target_path_str: &str,
+    plugin_note: &str,
+) -> UpdateReport {
+    UpdateReport {
+        status: UpdateStatus::Skipped,
+        current_version: opts.current_version.to_string(),
+        target_version: Some(target_version.to_string()),
+        target_path: target_path_str.to_string(),
+        update_mode: opts.effective_mode,
+        shadow_paths: scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root),
+        message: format!(
+            "exactory v{target_version} is already installed at {target_path_str} (active on next run){plugin_note}"
+        ),
+    }
 }
 
 pub async fn execute_foreground_update<F>(
@@ -1547,7 +1872,10 @@ where
             target_path: target_path_str,
             update_mode: opts.effective_mode,
             shadow_paths,
-            message: format!("exactory v{} is up to date{plugin_note}", opts.current_version),
+            message: format!(
+                "exactory v{} is up to date{plugin_note}",
+                opts.current_version
+            ),
         });
     };
 
@@ -1574,18 +1902,13 @@ where
         req.explicit_version,
         &target_version,
     ) {
-        let shadow_paths = scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
-        return Ok(UpdateReport {
-            status: UpdateStatus::Skipped,
-            current_version: opts.current_version.to_string(),
-            target_version: Some(target_version.clone()),
-            target_path: target_path_str.clone(),
-            update_mode: opts.effective_mode,
-            shadow_paths,
-            message: format!(
-                "exactory v{target_version} is already installed at {target_path_str} (active on next run){plugin_note}"
-            ),
-        });
+        return Ok(build_skipped_staged_report(
+            opts,
+            &plan,
+            &target_version,
+            &target_path_str,
+            plugin_note,
+        ));
     }
 
     if opts.effective_mode == UpdateMode::Ask && !req.assume_yes {
@@ -1626,18 +1949,13 @@ where
         req.explicit_version,
         &target_version,
     ) {
-        let shadow_paths = scan_shadow_binaries(&plan.target_path, opts.path_env, opts.plugin_root);
-        return Ok(UpdateReport {
-            status: UpdateStatus::Skipped,
-            current_version: opts.current_version.to_string(),
-            target_version: Some(target_version.clone()),
-            target_path: target_path_str.clone(),
-            update_mode: opts.effective_mode,
-            shadow_paths,
-            message: format!(
-                "exactory v{target_version} is already installed at {target_path_str} (active on next run){plugin_note}"
-            ),
-        });
+        return Ok(build_skipped_staged_report(
+            opts,
+            &plan,
+            &target_version,
+            &target_path_str,
+            plugin_note,
+        ));
     }
 
     let shadow_paths = install_release_version(

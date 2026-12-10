@@ -497,15 +497,6 @@ impl UpdateMode {
             Self::Off => "off",
         }
     }
-
-    #[must_use]
-    pub const fn describe(self) -> &'static str {
-        match self {
-            Self::Auto => "Download, verify, and install updates automatically in the background",
-            Self::Ask => "Check for updates and confirm interactively before replacing the binary",
-            Self::Off => "Skip automatic update checks (manual exactory update remains available)",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1031,15 +1022,18 @@ mod update_mode_tests {
         assert!(UpdateMode::parse_label("weekly").is_err());
 
         let legacy_json = r#"{"version":1,"default_agent":"default","approval_mode":"ask"}"#;
-        let parsed: AppConfig = serde_json::from_str(legacy_json)
-            .map_err(|e| CoreError::Json(e.to_string()))?;
+        let parsed: AppConfig =
+            serde_json::from_str(legacy_json).map_err(|e| CoreError::Json(e.to_string()))?;
         assert_eq!(parsed.version, CONFIG_SCHEMA_VERSION);
         assert_eq!(parsed.update_mode, UpdateMode::Auto);
         assert_eq!(AppConfig::default().update_mode, UpdateMode::Auto);
 
         let serialized =
             serde_json::to_value(&parsed).map_err(|e| CoreError::Json(e.to_string()))?;
-        assert_eq!(serialized.get("update_mode").and_then(|v| v.as_str()), Some("auto"));
+        assert_eq!(
+            serialized.get("update_mode").and_then(|v| v.as_str()),
+            Some("auto")
+        );
         Ok(())
     }
 }

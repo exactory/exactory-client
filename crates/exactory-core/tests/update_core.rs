@@ -188,7 +188,9 @@ fn parses_sha256sums_strictly() -> CoreResult<()> {
     let duplicate = format!(
         "{valid_hash}  exactory-0.95.0-aarch64-apple-darwin.tar.gz\n{valid_hash}  ./exactory-0.95.0-aarch64-apple-darwin.tar.gz\n"
     );
-    assert!(parse_sha256sums_entry(&duplicate, "exactory-0.95.0-aarch64-apple-darwin.tar.gz").is_err());
+    assert!(
+        parse_sha256sums_entry(&duplicate, "exactory-0.95.0-aarch64-apple-darwin.tar.gz").is_err()
+    );
     assert!(parse_sha256sums_entry(&text, "missing.tar.gz").is_err());
     let short_hash = format!("{}  exactory.tar.gz\n", "a".repeat(63));
     assert!(parse_sha256sums_entry(&short_hash, "exactory.tar.gz").is_err());
@@ -270,12 +272,48 @@ fn checks_update_mode_precedence_and_eligibility_matrix() -> CoreResult<()> {
     );
 
     let bin = OsString::from("/custom/exactory");
-    assert!(is_auto_update_eligible(false, None, None, None, UpdateMode::Auto));
-    assert!(is_auto_update_eligible(false, None, None, None, UpdateMode::Ask));
-    assert!(!is_auto_update_eligible(false, None, None, None, UpdateMode::Off));
-    assert!(!is_auto_update_eligible(true, None, None, None, UpdateMode::Auto));
-    assert!(!is_auto_update_eligible(false, Some(bin.as_os_str()), None, None, UpdateMode::Auto));
-    assert!(!is_auto_update_eligible(false, None, Some("true"), None, UpdateMode::Auto));
+    assert!(is_auto_update_eligible(
+        false,
+        None,
+        None,
+        None,
+        UpdateMode::Auto
+    ));
+    assert!(is_auto_update_eligible(
+        false,
+        None,
+        None,
+        None,
+        UpdateMode::Ask
+    ));
+    assert!(!is_auto_update_eligible(
+        false,
+        None,
+        None,
+        None,
+        UpdateMode::Off
+    ));
+    assert!(!is_auto_update_eligible(
+        true,
+        None,
+        None,
+        None,
+        UpdateMode::Auto
+    ));
+    assert!(!is_auto_update_eligible(
+        false,
+        Some(bin.as_os_str()),
+        None,
+        None,
+        UpdateMode::Auto
+    ));
+    assert!(!is_auto_update_eligible(
+        false,
+        None,
+        Some("true"),
+        None,
+        UpdateMode::Auto
+    ));
     assert!(is_auto_update_eligible(
         false,
         None,
@@ -302,7 +340,10 @@ fn resolves_standalone_and_plugin_update_plans() -> Result<(), Box<dyn std::erro
     fs::write(&global_bin, b"bin")?;
     let canonical_global = fs::canonicalize(&global_bin)?;
 
-    assert_eq!(read_plugin_manifest_version(&plugin_root)?, "0.95.0-alpha.4");
+    assert_eq!(
+        read_plugin_manifest_version(&plugin_root)?,
+        "0.95.0-alpha.4"
+    );
 
     // Standalone default tracks latest release.
     let standalone = resolve_update_plan(&canonical_global, None, false, None)?;
@@ -336,7 +377,12 @@ fn resolves_standalone_and_plugin_update_plans() -> Result<(), Box<dyn std::erro
     assert!(!native_plan.skip_current_version_check);
 
     // Explicit --version overrides plugin manifest default.
-    let pinned = resolve_update_plan(&plugin_native, Some(&plugin_root), false, Some("0.95.0-alpha.9"))?;
+    let pinned = resolve_update_plan(
+        &plugin_native,
+        Some(&plugin_root),
+        false,
+        Some("0.95.0-alpha.9"),
+    )?;
     assert_eq!(
         pinned.source,
         ReleaseSource::ExactVersion("0.95.0-alpha.9".into())
@@ -362,7 +408,7 @@ fn isolates_per_target_state_and_prunes_caps() -> Result<(), Box<dyn std::error:
         let root = dir.path().join(format!("plugin-{idx}"));
         state.record_plugin_target_failure(&root, "0.95.0-alpha.5", 2000 + idx, 1000);
     }
-    save_update_state(&state_dir, &state)?;
+    save_update_state(&state_dir, &state, 1000)?;
 
     let reloaded = load_update_state(&state_dir);
     assert!(reloaded.installed_targets.len() <= 16);
@@ -388,7 +434,7 @@ fn isolates_per_target_state_and_prunes_caps() -> Result<(), Box<dyn std::error:
     // Explicit downgrade updates last_installed_version on path A cleanly.
     let mut after = load_update_state(&state_dir);
     after.record_target_installed(&bin_a, "0.95.0-alpha.3", 700);
-    save_update_state(&state_dir, &after)?;
+    save_update_state(&state_dir, &after, 700)?;
     let downgraded = load_update_state(&state_dir);
     let key_a = bin_a.display().to_string();
     assert_eq!(
@@ -442,11 +488,21 @@ fn scans_shadow_binaries_with_before_after_and_skips_symlink_and_wrapper()
     let shadows = scan_shadow_binaries(&target_canon, Some(joined.as_os_str()), Some(&plugin_root));
     assert_eq!(shadows.len(), 2);
     assert_eq!(shadows[0].position, ShadowPosition::Before);
-    assert_eq!(shadows[0].path, fs::canonicalize(&before_bin)?.display().to_string());
+    assert_eq!(
+        shadows[0].path,
+        fs::canonicalize(&before_bin)?.display().to_string()
+    );
     assert_eq!(shadows[1].position, ShadowPosition::After);
-    assert_eq!(shadows[1].path, fs::canonicalize(&after_bin)?.display().to_string());
+    assert_eq!(
+        shadows[1].path,
+        fs::canonicalize(&after_bin)?.display().to_string()
+    );
     let notice = format_shadow_notice(&shadows);
-    assert!(notice.as_deref().is_some_and(|n| n.contains("earlier on PATH")));
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|n| n.contains("earlier on PATH"))
+    );
     Ok(())
 }
 
@@ -482,8 +538,8 @@ async fn update_lock_rejects_nonblocking_and_times_out_when_held()
 }
 
 #[tokio::test]
-async fn enforces_etag_url_matching_and_304_not_modified()
--> Result<(), Box<dyn std::error::Error>> {
+async fn enforces_etag_url_matching_and_304_not_modified() -> Result<(), Box<dyn std::error::Error>>
+{
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/exactory/exactory-client/releases"))
@@ -577,10 +633,10 @@ async fn rejects_disallowed_redirect_and_strips_query_from_last_error()
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/exactory/exactory-client/releases/latest"))
-        .respond_with(
-            ResponseTemplate::new(302)
-                .insert_header("location", "https://evil.example.com/release?token=secret123"),
-        )
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            "https://evil.example.com/release?token=secret123",
+        ))
         .mount(&server)
         .await;
 
@@ -687,7 +743,9 @@ async fn background_update_swaps_binary_in_auto_and_checks_only_in_ask()
         now_unix: 10_000,
     };
     let res_ask = run_background_update(&opts_ask, true, false).await?;
-    assert!(matches!(res_ask, BackgroundOutcome::Available { ref version } if version == "0.95.0-alpha.5"));
+    assert!(
+        matches!(res_ask, BackgroundOutcome::Available { ref version } if version == "0.95.0-alpha.5")
+    );
     assert_eq!(fs::read(&exe_ask_canon)?, b"old-ask");
     assert_eq!(
         load_update_state(&state_ask)
@@ -711,10 +769,15 @@ async fn background_update_swaps_binary_in_auto_and_checks_only_in_ask()
         now_unix: 10_000,
     };
     let res_auto = run_background_update(&opts_auto, true, false).await?;
-    assert!(matches!(res_auto, BackgroundOutcome::Installed { ref version, .. } if version == "0.95.0-alpha.5"));
+    assert!(
+        matches!(res_auto, BackgroundOutcome::Installed { ref version, .. } if version == "0.95.0-alpha.5")
+    );
     assert_eq!(fs::read(&exe_auto_canon)?, new_binary);
     #[cfg(unix)]
-    assert_eq!(fs::metadata(&exe_auto_canon)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::metadata(&exe_auto_canon)?.permissions().mode() & 0o777,
+        0o755
+    );
 
     // Explicit install_release_version also works for a fresh plugin-native destination.
     let fresh_target = dir.path().join("exactory-native");
@@ -755,7 +818,9 @@ async fn foreground_update_handles_up_to_date_ask_declined_skipped_and_installed
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/download/exactory--v{version}/{archive_name}")))
+        .and(path(format!(
+            "/download/exactory--v{version}/{archive_name}"
+        )))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(archive_bytes))
         .mount(&server)
         .await;
@@ -799,7 +864,11 @@ async fn foreground_update_handles_up_to_date_ask_declined_skipped_and_installed
         .await?;
     assert_eq!(up.status, UpdateStatus::UpToDate);
     let up_json = serde_json::to_value(&up)?;
-    assert!(up_json.as_object().is_some_and(|m| m.get("target_version") == Some(&json!(null))));
+    assert!(
+        up_json
+            .as_object()
+            .is_some_and(|m| m.get("target_version") == Some(&json!(null)))
+    );
 
     // Ask mode non-interactive returns Available without replacing.
     let opts_ask = UpdateRuntimeOptions {
@@ -841,9 +910,192 @@ async fn foreground_update_handles_up_to_date_ask_declined_skipped_and_installed
         ..opts_ask
     };
     let installed_off =
-        execute_foreground_update(&opts_off, &make_req(false, false), |_, _, _| Ok(false))
-            .await?;
+        execute_foreground_update(&opts_off, &make_req(false, false), |_, _, _| Ok(false)).await?;
     assert_eq!(installed_off.status, UpdateStatus::Installed);
     assert_eq!(fs::read(&exe_off_canon)?, new_binary);
+    Ok(())
+}
+
+#[tokio::test]
+async fn caches_unfiltered_track_latest_for_older_copy_on_304_and_isolates_tracks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/exactory/exactory-client/releases"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v5\"")
+                .set_body_json(json!([
+                    {"tag_name": "exactory--v0.95.0-alpha.5", "draft": false, "prerelease": true}
+                ])),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/exactory/exactory-client/releases"))
+        .and(header("if-none-match", "\"v5\""))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+
+    let endpoints = UpdateEndpoints::with_custom_bases(
+        &server.uri(),
+        &server.uri(),
+        vec!["127.0.0.1".into()],
+        false,
+    )?;
+    let dir = tempdir()?;
+    let state_dir = dir.path().join("state");
+    let exe = dir.path().join("exactory");
+    fs::write(&exe, b"bin")?;
+    let plan = resolve_update_plan(&exe, None, false, None)?;
+
+    let opts_new = UpdateRuntimeOptions {
+        state_dir: &state_dir,
+        current_version: "0.95.0-alpha.5",
+        current_exe: &exe,
+        plugin_root: None,
+        path_env: None,
+        effective_mode: UpdateMode::Ask,
+        endpoints: &endpoints,
+        now_unix: 1_000,
+    };
+    assert_eq!(check_target_update(&opts_new, &plan).await?, None);
+
+    let opts_old = UpdateRuntimeOptions {
+        current_version: "0.95.0-alpha.4",
+        now_unix: 2_000,
+        ..opts_new
+    };
+    assert_eq!(
+        check_target_update(&opts_old, &plan).await?.as_deref(),
+        Some("0.95.0-alpha.5")
+    );
+
+    let state = load_update_state(&state_dir);
+    assert_eq!(state.find_cached_track_update(&endpoints, "0.95.0"), None);
+    let stable_url = endpoints.resolve_track_metadata_url("0.95.0")?;
+    assert!(!state.is_track_cooldown_active(&stable_url, 2_001));
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_env_mode_in_ci_non_default_https_port_and_skips_sibling_plugin_wrapper()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(!is_auto_update_eligible(
+        false,
+        None,
+        Some("true"),
+        Some("bogus"),
+        UpdateMode::Auto
+    ));
+
+    assert!(
+        UpdateEndpoints::with_custom_bases(
+            "https://api.github.com:8443",
+            "https://github.com/exactory/exactory-client/releases/download",
+            vec!["api.github.com".into(), "github.com".into()],
+            true,
+        )
+        .is_err()
+    );
+
+    let dir = tempdir()?;
+    let state_dir = dir.path().join("state");
+    let mut state = load_update_state(&state_dir);
+    state
+        .failed_targets
+        .insert("/plugin::0.95.0-alpha.1".into(), 500);
+    state
+        .failed_targets
+        .insert("/plugin::0.95.0-alpha.2".into(), 1_500);
+    save_update_state(&state_dir, &state, 1_000)?;
+    let reloaded = load_update_state(&state_dir);
+    assert_eq!(reloaded.failed_targets.len(), 1);
+    assert!(
+        reloaded
+            .failed_targets
+            .contains_key("/plugin::0.95.0-alpha.2")
+    );
+
+    #[cfg(unix)]
+    {
+        let target_dir = dir.path().join("local-bin");
+        let wrapper_dir = dir.path().join("some-plugin/bin");
+        fs::create_dir_all(&target_dir)?;
+        fs::create_dir_all(&wrapper_dir)?;
+        let target_bin = target_dir.join("exactory");
+        let wrapper_bin = wrapper_dir.join("exactory");
+        fs::write(&target_bin, b"#!/bin/sh\n")?;
+        fs::write(&wrapper_bin, b"#!/bin/sh\n")?;
+        fs::write(wrapper_dir.join("_resolve_exactory.sh"), b"# helper\n")?;
+        fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&wrapper_bin, fs::Permissions::from_mode(0o755))?;
+        let joined = std::env::join_paths([&target_dir, &wrapper_dir])?;
+        let shadows = scan_shadow_binaries(&target_bin, Some(joined.as_os_str()), None);
+        assert!(shadows.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_targz_exceeding_total_decompressed_stream_cap() -> Result<(), Box<dyn std::error::Error>>
+{
+    let filler = vec![0u8; 17 * 1024 * 1024];
+    let archive = build_targz(&[
+        ("padding.bin", tar::EntryType::Regular, &filler, None),
+        ("exactory", tar::EntryType::Regular, b"#!/bin/sh\n", None),
+    ])?;
+    let sha = compute_sha256_hex(&archive);
+    let err = extract_verified_binary_from_targz(
+        &archive,
+        &sha,
+        "0.95.0-alpha.6",
+        "aarch64-apple-darwin",
+        1024,
+    );
+    assert!(err.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_auto_update_does_not_downgrade_strictly_newer_staged_binary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/exactory/exactory-client/releases"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"tag_name": "exactory--v0.95.0-alpha.5", "draft": false, "prerelease": true}
+        ])))
+        .mount(&server)
+        .await;
+    let endpoints = UpdateEndpoints::with_custom_bases(
+        &server.uri(),
+        &server.uri(),
+        vec!["127.0.0.1".into()],
+        false,
+    )?;
+    let dir = tempdir()?;
+    let state_dir = dir.path().join("state");
+    let exe = dir.path().join("exactory");
+    fs::write(&exe, b"newer-staged")?;
+    let mut state = load_update_state(&state_dir);
+    state.record_target_installed(&exe, "0.95.0-alpha.9", 500);
+    save_update_state(&state_dir, &state, 500)?;
+
+    let opts = UpdateRuntimeOptions {
+        state_dir: &state_dir,
+        current_version: "0.95.0-alpha.4",
+        current_exe: &exe,
+        plugin_root: None,
+        path_env: None,
+        effective_mode: UpdateMode::Auto,
+        endpoints: &endpoints,
+        now_unix: 10_000,
+    };
+    let outcome = run_background_update(&opts, true, true).await?;
+    assert_eq!(outcome, BackgroundOutcome::Skipped);
+    assert_eq!(fs::read(&exe)?, b"newer-staged");
     Ok(())
 }

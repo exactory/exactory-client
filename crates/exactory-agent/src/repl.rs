@@ -18,18 +18,18 @@ use exactory_core::update::{
     BackgroundOutcome, FOREGROUND_LOCK_POLL_MS, FOREGROUND_LOCK_WAIT_MS, ForegroundUpdateRequest,
     PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, UPDATE_MODE_ENV_NAME,
     UpdateEndpoints, UpdateRuntimeOptions, UpdateStatus, acknowledge_running_version,
-    execute_foreground_update, format_shadow_notice, is_auto_update_eligible, resolve_current_unix,
-    run_background_update,
+    execute_foreground_update, format_shadow_notice, is_process_auto_update_eligible,
+    is_valid_env_update_mode, resolve_current_unix, run_background_update,
 };
 use exactory_core::vault::{SecretSource, list_secret_statuses, resolve_secret_with_source};
-use tokio::sync::oneshot;
-use tokio::sync::oneshot::error::TryRecvError;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::probe::{
     DEFAULT_MODEL_LIST_TIMEOUT, DEFAULT_PROBE_TIMEOUT_SECS, ModelCatalogSource, ProbeStatus,
@@ -460,13 +460,9 @@ impl InteractiveState {
         else {
             return;
         };
-        let exactory_bin = std::env::var_os("EXACTORY_BIN");
-        let ci_env = std::env::var("CI").ok();
         let env_update_mode = std::env::var(UPDATE_MODE_ENV_NAME).ok();
-        let eligible = is_auto_update_eligible(
+        let eligible = is_process_auto_update_eligible(
             cfg!(debug_assertions),
-            exactory_bin.as_deref(),
-            ci_env.as_deref(),
             env_update_mode.as_deref(),
             self.effective_update_mode,
         );
@@ -525,10 +521,12 @@ impl InteractiveState {
                 self.update_notice = Some(format!("update ready: v{version} (active on next run)"));
             }
             BackgroundOutcome::Available { version } => {
-                if self.declined_update_versions.contains(&version) {
+                if self.effective_update_mode != UpdateMode::Ask
+                    || self.declined_update_versions.contains(&version)
+                {
                     return;
                 }
-                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
                     return;
                 }
                 let prompt = format!("Update exactory from v{CLI_VERSION_STR} to v{version}?");
@@ -1281,7 +1279,7 @@ async fn handle_update_slash(rest: &str, state: &mut InteractiveState) {
                     format_update_mode_badge(state.effective_update_mode)
                 );
                 if let Ok(env_val) = std::env::var(UPDATE_MODE_ENV_NAME)
-                    && !env_val.trim().is_empty()
+                    && is_valid_env_update_mode(Some(&env_val))
                 {
                     println!(
                         "  {}",
@@ -1299,9 +1297,12 @@ async fn handle_update_slash(rest: &str, state: &mut InteractiveState) {
                         return;
                     }
                     state.effective_update_mode = mode;
+                    if mode == UpdateMode::Off {
+                        state.bg_update_rx = None;
+                    }
                     println!("  update mode saved: {}", format_update_mode_badge(mode));
                     if let Ok(env_val) = std::env::var(UPDATE_MODE_ENV_NAME)
-                        && !env_val.trim().is_empty()
+                        && is_valid_env_update_mode(Some(&env_val))
                     {
                         println!(
                             "  {}",
@@ -1360,7 +1361,7 @@ async fn run_repl_foreground_update(
         plugin_bin: false,
         explicit_version,
         assume_yes,
-        is_interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        is_interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         checksum_timeout: Duration::from_secs(PLUGIN_CHECKSUM_TIMEOUT_SECS),
         archive_timeout: Duration::from_secs(PLUGIN_ARCHIVE_TIMEOUT_SECS),
         lock_wait: Duration::from_millis(FOREGROUND_LOCK_WAIT_MS),
@@ -1379,8 +1380,10 @@ async fn run_repl_foreground_update(
             if let Some(shadow) = format_shadow_notice(&report.shadow_paths) {
                 println!("  {}", Style::new().yellow().apply_to(shadow));
             }
-            if matches!(report.status, UpdateStatus::Installed | UpdateStatus::Skipped)
-                && let Some(ver) = report.target_version
+            if matches!(
+                report.status,
+                UpdateStatus::Installed | UpdateStatus::Skipped
+            ) && let Some(ver) = report.target_version
             {
                 state.update_notice = Some(format!("update ready: v{ver} (active on next run)"));
             }
@@ -1433,7 +1436,7 @@ mod update_repl_tests {
 
     #[test]
     fn completes_update_slash_command_and_modes() {
-        let helper = ReplHelper::build(&AppConfig::default(), None);
+        let helper = ReplHelper::build(&AppConfig::default(), None, None);
         let (_, root_matches) = helper.compute_candidates("/up");
         assert_eq!(root_matches, vec!["/update"]);
 
