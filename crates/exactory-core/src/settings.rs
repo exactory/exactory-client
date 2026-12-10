@@ -466,6 +466,48 @@ impl ApprovalMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateMode {
+    #[default]
+    Auto,
+    Ask,
+    Off,
+}
+
+impl UpdateMode {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Ask, Self::Off];
+
+    pub fn parse_label(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ask" | "prompt" | "confirm" => Ok(Self::Ask),
+            "off" | "disabled" | "none" | "manual" => Ok(Self::Off),
+            other => Err(CoreError::Usage(format!(
+                "unknown update mode '{other}'; choose auto, ask, or off"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ask => "ask",
+            Self::Off => "off",
+        }
+    }
+
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Auto => "Download, verify, and install updates automatically in the background",
+            Self::Ask => "Check for updates and confirm interactively before replacing the binary",
+            Self::Off => "Skip automatic update checks (manual exactory update remains available)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,6 +591,8 @@ pub struct AppConfig {
     pub default_agent: String,
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    #[serde(default)]
+    pub update_mode: UpdateMode,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderSettings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -565,6 +609,7 @@ impl Default for AppConfig {
             default_provider: None,
             default_agent: DEFAULT_AGENT_NAME.to_string(),
             approval_mode: ApprovalMode::Ask,
+            update_mode: UpdateMode::Auto,
             providers: BTreeMap::new(),
             agents: BTreeMap::new(),
             zenodo: ZenodoSettings::default(),
