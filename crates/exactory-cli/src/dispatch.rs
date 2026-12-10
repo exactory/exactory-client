@@ -332,7 +332,7 @@ pub async fn dispatch_command(ctx: &RuntimeContext, command: Option<Command>) ->
             )
             .await
         }
-        Command::Config { action } => dispatch_config(&ctx.storage_paths(), action),
+        Command::Config { action } => dispatch_config(&ctx.storage_paths(), action).await,
         Command::Keys { action } => dispatch_keys(&ctx.storage_paths(), action),
         Command::Zenodo { action } => dispatch_zenodo(&ctx.storage_paths(), action).await,
         Command::Skills { action } => dispatch_skills(action),
