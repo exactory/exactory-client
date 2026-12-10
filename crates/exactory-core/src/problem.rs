@@ -17,20 +17,24 @@ use crate::fs_atomic::{
     compute_file_hashes, compute_sha256_hex, ensure_private_dir, read_regular_file_capped,
     write_atomic_bytes,
 };
-use crate::math_search::is_native_attempt_resolved;
+use crate::math_search::{STANDING_LOCAL_UNATTESTED_REVIEW, is_native_attempt_resolved};
 use crate::openness::assess_openness;
 use crate::review::{
-    PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6, assess_assignment_state,
-    assess_assignment_state_tx, compute_carry_set_digest, is_objection_applicable_to_candidate,
-    normalize_actor_id, project_review_chains, put_immutable_record, validate_evidence_entries,
+    ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6, PanelIndependence,
+    assess_assignment_state, assess_assignment_state_tx, collect_panel_independence_for_reviews,
+    compute_carry_set_digest, format_authoring_provenance_value,
+    is_objection_applicable_to_candidate, merge_authoring_provenance_lineages, normalize_actor_id,
+    project_review_chains, put_immutable_record, validate_authoring_provenance,
+    validate_evidence_entries,
 };
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, StoreTx, compute_canonical_digest,
     encode_canonical_json, validate_sha256_hex,
 };
 use crate::validation::{
-    DEFAULT_JSON_MAX_DEPTH, count_utf16_units, normalize_citation_locator, parse_strict_json,
-    split_math_statement, validate_plain_text_bounds,
+    DEFAULT_JSON_MAX_DEPTH, count_utf16_units, is_format_char, normalize_citation_locator,
+    parse_strict_json, split_math_statement, validate_pinned_github_url,
+    validate_plain_text_bounds,
 };
 
 pub const PROBLEM_CHECKS: &[&str] = &[
@@ -53,7 +57,7 @@ pub const RUBRIC_GROUNDS: &[&str] = &["B1", "B2"];
 pub const RUBRIC_CRITERIA: &[&str] = &["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8"];
 pub const ACCESSIBILITY_CLASSES: &[&str] = &["E-F", "E-A", "E-N"];
 const RETIRED_KINDS: &[&str] = &["phenomenon", "thought_experiment"];
-const CANDIDATE_SOURCE_KINDS: &[&str] =
+pub const CANDIDATE_SOURCE_KINDS: &[&str] =
     &["own_record", "literature", "computation", "section", "user"];
 const CANDIDATE_DISPOSITIONS: &[&str] = &["open", "selected", "deferred", "rejected"];
 const CLAIM_STANDINGS: &[&str] = &[
@@ -125,6 +129,12 @@ const MAX_EXPORT_JSON_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AUTO_EXPORT_ATTEMPTS: u32 = 1024;
 const SOURCE_ARTIFACT_FIELDS: &[&str] =
     &["text", "response", "original", "artifact", "body_artifact"];
+const LOCAL_UNATTESTED_REVIEW_REFUSED_ERR_MSG: &str = "local_unattested_review_refused: standalone local_unattested_review attempts cannot be recorded in a problem workspace";
+const NATIVE_ATTEMPT_SUMMARY_FIELDS: &[&str] = &[
+    "isolation_assurance_tier",
+    "independence_standing",
+    "axiom_check_status",
+];
 
 enum RecordSource<'a> {
     Snapshot(&'a StoreSnapshot),
@@ -199,8 +209,26 @@ fn resolve_source_artifact(src: &Value) -> Option<&Value> {
         .find_map(|field| src.get(*field).filter(|v| !v.is_null()))
 }
 
-fn is_problem_review_v6(meta: &Value) -> bool {
+pub(crate) fn is_problem_review_v6(meta: &Value) -> bool {
     meta.get("review_protocol").and_then(Value::as_str) == Some(PROBLEM_REVIEW_PROTOCOL_V6)
+}
+
+fn strip_native_attempt_summary_fields(record: &mut Map<String, Value>) {
+    for field in NATIVE_ATTEMPT_SUMMARY_FIELDS {
+        record.remove(*field);
+    }
+}
+
+fn has_local_unattested_standing(record: &Map<String, Value>) -> bool {
+    record
+        .get("standing")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(STANDING_LOCAL_UNATTESTED_REVIEW)
+}
+
+fn collect_stage_review_ids(reviews: &[(&str, &Value)]) -> Vec<String> {
+    reviews.iter().map(|(id, _)| (*id).to_string()).collect()
 }
 
 fn has_any_non_empty_str_field(obj: &Map<String, Value>, fields: &[&str]) -> bool {
@@ -2017,8 +2045,14 @@ pub fn record_problem_statement(
         5_000,
         true,
     )?;
+    let authoring_provenance = obj
+        .get("authoring_provenance")
+        .filter(|v| !v.is_null())
+        .map(validate_authoring_provenance)
+        .transpose()?;
 
     let mut rec = obj.clone();
+    rec.remove("authoring_provenance");
     rec.insert("title".into(), Value::String(title));
     rec.insert("statement".into(), Value::String(body));
     if let Some(det) = details_checked {
@@ -2033,6 +2067,12 @@ pub fn record_problem_statement(
     let stmt_val = Value::Object(rec.clone());
     let stmt_digest = compute_statement_digest(&stmt_val)?;
     rec.insert("statement_digest".into(), Value::String(stmt_digest));
+    if let Some(lineages) = authoring_provenance {
+        rec.insert(
+            "authoring_provenance".into(),
+            format_authoring_provenance_value(&lineages),
+        );
+    }
     let stored = Value::Object(rec);
 
     let store = ResearchStore::open(workspace, false)?;
@@ -2062,6 +2102,16 @@ pub fn record_problem_attempt(
     let id = require_str(obj, "id")?.to_string();
     let statement_id = require_str(obj, "statement_id")?.to_string();
     let kind = require_enum(obj, "kind", &["solver", "literature"])?;
+    let caller_provenance = obj
+        .get("authoring_provenance")
+        .filter(|v| !v.is_null())
+        .map(validate_authoring_provenance)
+        .transpose()?;
+    if has_local_unattested_standing(obj) {
+        return Err(CoreError::Validation(
+            LOCAL_UNATTESTED_REVIEW_REFUSED_ERR_MSG.into(),
+        ));
+    }
 
     let has_solver = obj.get("solver").is_some_and(|v| !v.is_null());
     let has_lit = obj.get("literature").is_some_and(|v| !v.is_null());
@@ -2113,8 +2163,17 @@ pub fn record_problem_attempt(
             "attempt statement_id '{statement_id}' does not match current statement"
         )));
     }
+    let mut stored_obj = obj.clone();
+    strip_native_attempt_summary_fields(&mut stored_obj);
+    stored_obj.remove("authoring_provenance");
+    let mut resolved_provenance = caller_provenance;
     if kind == "solver" {
         let solver = require_obj(&obj["solver"], "solver")?;
+        if has_local_unattested_standing(solver) {
+            return Err(CoreError::Validation(
+                LOCAL_UNATTESTED_REVIEW_REFUSED_ERR_MSG.into(),
+            ));
+        }
         let digest = require_str(solver, "native_attempt_digest")?;
         validate_sha256_hex(digest)?;
         let _ = require_str(solver, "applicability")?;
@@ -2123,6 +2182,23 @@ pub fn record_problem_attempt(
                 "problem_attempt_unbound: native_attempt '{digest}' not found in store"
             ))
         })?;
+        let acceptances = native
+            .get("acceptances")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_native_unattested = native
+            .as_object()
+            .is_some_and(has_local_unattested_standing)
+            || acceptances.iter().any(|acc| {
+                acc.get("status").and_then(Value::as_str) == Some("accepted")
+                    && acc.as_object().is_some_and(has_local_unattested_standing)
+            });
+        if has_native_unattested {
+            return Err(CoreError::Validation(
+                LOCAL_UNATTESTED_REVIEW_REFUSED_ERR_MSG.into(),
+            ));
+        }
         let attack_root = native
             .get("attack_root")
             .and_then(Value::as_str)
@@ -2183,11 +2259,6 @@ pub fn record_problem_attempt(
             .get("root_obligation")
             .and_then(Value::as_str)
             .unwrap_or("obligation-000001");
-        let acceptances = native
-            .get("acceptances")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         if let Some(footholds) = outcomes.get("footholds").and_then(Value::as_array) {
             for fh in footholds {
                 if let Some(acc_id) = fh["evidence"].get("acceptance_id").and_then(Value::as_str) {
@@ -2225,6 +2296,32 @@ pub fn record_problem_attempt(
                         )));
                     }
                 }
+            }
+        }
+        let native_provenance = native
+            .get("authoring_provenance")
+            .filter(|v| !v.is_null())
+            .map(validate_authoring_provenance)
+            .transpose()?;
+        let contract_provenance = native
+            .pointer("/contract/authoring_provenance")
+            .filter(|v| !v.is_null())
+            .map(validate_authoring_provenance)
+            .transpose()?;
+        let mut combined_provenance: Option<Vec<ModelLineage>> = None;
+        for source in [native_provenance, contract_provenance, resolved_provenance]
+            .into_iter()
+            .flatten()
+        {
+            combined_provenance = Some(match combined_provenance {
+                Some(existing) => merge_authoring_provenance_lineages(&existing, &source),
+                None => merge_authoring_provenance_lineages(&source, &[]),
+            });
+        }
+        resolved_provenance = combined_provenance;
+        for field in NATIVE_ATTEMPT_SUMMARY_FIELDS {
+            if let Some(native_val) = native.get(*field).filter(|v| !v.is_null()) {
+                stored_obj.insert((*field).to_string(), native_val.clone());
             }
         }
     } else if kind == "literature" {
@@ -2294,14 +2391,25 @@ pub fn record_problem_attempt(
         }
     }
 
+    if let Some(lineages) = resolved_provenance {
+        stored_obj.insert(
+            "authoring_provenance".into(),
+            format_authoring_provenance_value(&lineages),
+        );
+    }
+    let stored = Value::Object(stored_obj);
+    let mut sanitized_payload = payload;
+    if let Some(payload_obj) = sanitized_payload.as_object_mut() {
+        strip_native_attempt_summary_fields(payload_obj);
+    }
     store.mutate(
         "problem.attempt",
-        payload.clone(),
+        sanitized_payload,
         expected_revision,
         request_id,
         |tx| {
-            put_immutable_record(tx, "problem_attempt", &id, payload.clone())?;
-            Ok(payload)
+            put_immutable_record(tx, "problem_attempt", &id, stored.clone())?;
+            Ok(stored)
         },
     )
 }
@@ -2587,11 +2695,10 @@ fn validate_accounts_v2(
                             )),
                         }
                     }
-                    if invalid_reasons.is_empty() {
-                        has_cited_evidence = true;
-                    } else if !has_inline_evidence {
+                    if !invalid_reasons.is_empty() {
                         return Err(CoreError::Validation(invalid_reasons.join("; ")));
                     }
+                    has_cited_evidence = true;
                 }
             }
             if !has_inline_evidence && !has_cited_evidence {
@@ -2891,6 +2998,32 @@ fn find_latest_openness(snap: &StoreSnapshot) -> Option<&Value> {
     snap.find_latest_record("problem_openness")
 }
 
+fn select_active_stage_reviews<'a>(
+    snap: &'a StoreSnapshot,
+    vrs: &'a BTreeMap<String, Value>,
+    stage: &str,
+    required_count: usize,
+) -> Vec<(&'a str, &'a Value)> {
+    let mut first_seen: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (event_idx, event) in snap.events.iter().enumerate() {
+        for (change_idx, change) in event.changes.iter().enumerate() {
+            if change.kind == "value_review" {
+                first_seen
+                    .entry(change.key.as_str())
+                    .or_insert((event_idx, change_idx));
+            }
+        }
+    }
+    let mut matching: Vec<(&'a str, &'a Value)> = vrs
+        .iter()
+        .filter(|(_, rv)| rv.get("stage").and_then(Value::as_str) == Some(stage))
+        .map(|(id, rv)| (id.as_str(), rv))
+        .collect();
+    matching.sort_by_key(|(id, _)| (first_seen.get(*id).copied(), *id));
+    let start_idx = matching.len().saturating_sub(required_count);
+    matching.split_off(start_idx)
+}
+
 fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     let mut obligations = Vec::new();
     let is_v6 = snap
@@ -2906,16 +3039,13 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     }
 
     let vrs = snap.list_kind("value_review");
-    let bar_ids: Vec<String> = vrs
-        .iter()
-        .filter(|(_, v)| v.get("stage").and_then(Value::as_str) == Some("bar"))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let active_bars = select_active_stage_reviews(snap, &vrs, "bar", 2);
+    let active_bar_ids = collect_stage_review_ids(&active_bars);
     let snap_src = RecordSource::Snapshot(snap);
-    if bar_ids.len() < 2
+    if active_bar_ids.len() < 2
         || verify_independent_review_ids_in_source(
             &snap_src,
-            &bar_ids[..2],
+            &active_bar_ids,
             "bar",
             2,
             2,
@@ -2926,15 +3056,12 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         obligations.push(json!({"code": "problem_bar_pending"}));
     }
 
-    let result_ids: Vec<String> = vrs
-        .iter()
-        .filter(|(_, v)| v.get("stage").and_then(Value::as_str) == Some("result"))
-        .map(|(k, _)| k.clone())
-        .collect();
-    if result_ids.len() < 2
+    let active_results = select_active_stage_reviews(snap, &vrs, "result", 2);
+    let active_result_ids = collect_stage_review_ids(&active_results);
+    if active_result_ids.len() < 2
         || verify_independent_review_ids_in_source(
             &snap_src,
-            &result_ids[..2],
+            &active_result_ids,
             "result",
             2,
             2,
@@ -2946,8 +3073,21 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         return obligations;
     }
 
-    let active_results: Vec<&Value> = result_ids.iter().rev().take(2).map(|id| &vrs[id]).collect();
-    for rv in &active_results {
+    let target_candidate_id = find_current_statement(snap).and_then(|s| {
+        s.get("candidate_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum ObjectionKey {
+        Local(String, String),
+        CarriedMember(String),
+        CarriedRev(Option<String>, String),
+        CarriedImport(String),
+    }
+
+    let mut all_objections: BTreeMap<ObjectionKey, (String, Option<String>)> = BTreeMap::new();
+    for &(rid, rv) in &active_results {
         if rv["value"].get("status").and_then(Value::as_str) != Some("sufficient") {
             obligations
                 .push(json!({"code": "problem_result_not_sufficient", "review_id": rv["id"]}));
@@ -2965,22 +3105,40 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         if !PROBLEM_CHECKS.iter().all(|c| passed.contains(c)) {
             obligations.push(json!({"code": "problem_checks_incomplete", "review_id": rv["id"]}));
         }
+        let maybe_shortfalls = if is_v6 {
+            match rv.get("grades").filter(|v| !v.is_null()) {
+                None => {
+                    obligations.push(json!({
+                        "code": "problem_rubric_review_required",
+                        "review_id": rid,
+                    }));
+                    None
+                }
+                Some(grades) => match assess_rubric_grades(grades) {
+                    Err(_) => {
+                        obligations.push(json!({
+                            "code": "problem_rubric_regrade_required",
+                            "review_id": rid,
+                        }));
+                        None
+                    }
+                    Ok(shortfalls) => Some(shortfalls),
+                },
+            }
+        } else {
+            rv.get("grades")
+                .and_then(|grades| assess_rubric_grades(grades).ok())
+        };
+        if let Some(shortfalls) = maybe_shortfalls {
+            for item in shortfalls {
+                let oid = format!("rubric:{rid}:{item}");
+                all_objections
+                    .entry(ObjectionKey::Local(rid.to_string(), oid.clone()))
+                    .or_insert_with(|| (oid, Some(rid.to_string())));
+            }
+        }
     }
 
-    let target_candidate_id = find_current_statement(snap).and_then(|s| {
-        s.get("candidate_id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    enum ObjectionKey {
-        Local(String, String),
-        CarriedMember(String),
-        CarriedRev(Option<String>, String),
-        CarriedImport(String),
-    }
-
-    let mut all_objections: BTreeMap<ObjectionKey, (String, Option<String>)> = BTreeMap::new();
     for (rid, rv) in &vrs {
         if let Some(objs) = rv.get("objections").and_then(Value::as_array) {
             for o in objs {
@@ -2993,17 +3151,6 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
                         .entry(ObjectionKey::Local(origin.clone(), oid.to_string()))
                         .or_insert_with(|| (oid.to_string(), Some(origin)));
                 }
-            }
-        }
-        if rv.get("stage").and_then(Value::as_str) == Some("result")
-            && let Some(grades) = rv.get("grades")
-            && let Ok(shortfalls) = assess_rubric_grades(grades)
-        {
-            for item in shortfalls {
-                let oid = format!("rubric:{rid}:{item}");
-                all_objections
-                    .entry(ObjectionKey::Local(rid.clone(), oid.clone()))
-                    .or_insert_with(|| (oid, Some(rid.clone())));
             }
         }
     }
@@ -3097,7 +3244,7 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
         });
         let cleared_by_results = !is_rubric
             && active_results.len() == 2
-            && active_results.iter().all(|rv| {
+            && active_results.iter().all(|(_, rv)| {
                 let marked_resolved = rv["value"]
                     .get("objection_findings")
                     .and_then(Value::as_array)
@@ -3389,6 +3536,17 @@ fn find_target_statement_with_record_digest<'a>(
     Ok(Some((current, rec_digest)))
 }
 
+fn has_non_empty_external_evidence(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s
+            .chars()
+            .any(|ch| !ch.is_whitespace() && !is_format_char(ch)),
+        Value::Array(items) => items.iter().any(has_non_empty_external_evidence),
+        Value::Object(map) => map.values().any(has_non_empty_external_evidence),
+        _ => false,
+    }
+}
+
 fn prepare_problem_post_external(
     workspace: &Path,
     snap: &StoreSnapshot,
@@ -3400,8 +3558,13 @@ fn prepare_problem_post_external(
     let stmt_digest = require_str(obj, "statement_digest")?.to_string();
     validate_sha256_hex(&stmt_digest)?;
     let _reason = require_str(obj, "reason")?;
-    if !obj.contains_key("evidence") {
-        return Err(CoreError::Validation("missing 'evidence'".into()));
+    if !obj
+        .get("evidence")
+        .is_some_and(has_non_empty_external_evidence)
+    {
+        return Err(CoreError::Validation(
+            "field 'evidence' must be a non-empty string, array, or object".into(),
+        ));
     }
     let statement_id = parse_optional_non_empty_str(obj, "statement_id", false)?;
     if let Some((stmt_val, record_digest)) =
@@ -3756,6 +3919,97 @@ pub(crate) fn find_authoritative_problem_post(snap: &StoreSnapshot) -> Option<&V
     snap.find_latest_record("problem_post")
 }
 
+fn collect_workspace_author_lineage(snap: &StoreSnapshot) -> Vec<ModelLineage> {
+    let Some(stmt) = find_current_statement(snap) else {
+        return Vec::new();
+    };
+    let read_valid = |record: &Value| -> Vec<ModelLineage> {
+        record
+            .get("authoring_provenance")
+            .filter(|v| !v.is_null())
+            .and_then(|raw| validate_authoring_provenance(raw).ok())
+            .unwrap_or_default()
+    };
+    let mut merged = merge_authoring_provenance_lineages(&read_valid(&stmt), &[]);
+    if let Some(stmt_id) = stmt.get("id").and_then(Value::as_str)
+        && let Some(attempts) = snap.records.get("problem_attempt")
+    {
+        for record in attempts.values() {
+            if record.value.get("statement_id").and_then(Value::as_str) == Some(stmt_id) {
+                let attempt_lineage = read_valid(&record.value);
+                if !attempt_lineage.is_empty() {
+                    merged = merge_authoring_provenance_lineages(&merged, &attempt_lineage);
+                }
+            }
+        }
+    }
+    merged
+}
+
+fn compute_problem_panel_independence(
+    snap: &StoreSnapshot,
+    force_bypassed: bool,
+) -> PanelIndependence {
+    let vrs = snap.list_kind("value_review");
+    let active_results = select_active_stage_reviews(snap, &vrs, "result", 2);
+    let active_result_ids = collect_stage_review_ids(&active_results);
+    let snap_src = RecordSource::Snapshot(snap);
+    let is_actor_isolated = active_results.len() >= 2
+        && verify_independent_review_ids_in_source(
+            &snap_src,
+            &active_result_ids,
+            "result",
+            2,
+            2,
+            "problem_result_pending",
+        )
+        .is_ok();
+    let has_bypassed_post = find_authoritative_problem_post(snap)
+        .and_then(|post| post.get("gate"))
+        .and_then(Value::as_str)
+        == Some("bypassed");
+    let authors = collect_workspace_author_lineage(snap);
+    collect_panel_independence_for_reviews(
+        snap,
+        &active_results,
+        &authors,
+        is_actor_isolated,
+        force_bypassed || has_bypassed_post,
+    )
+}
+
+fn resolve_selected_candidate_source_kind(snap: &StoreSnapshot) -> Option<String> {
+    let cand_id = find_current_statement(snap)
+        .and_then(|stmt| {
+            stmt.get("candidate_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let selected = snap
+                .find_latest_record("problem_slate")?
+                .get("selected")?
+                .as_array()?;
+            if selected.len() == 1 {
+                selected
+                    .first()?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })?;
+    snap.get_record("problem_candidate", &cand_id)?
+        .get("source")?
+        .get("kind")?
+        .as_str()
+        .map(str::to_string)
+}
+
 pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot) -> Value {
     let (mut min_obs, has_slate, has_stmt, attempt_ok, open_ok) =
         evaluate_minimum_obligations(snap);
@@ -3806,6 +4060,8 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
     let post_summary = authoritative_post.map(summarize_problem_post);
     let terminal = already_posted.then_some("problem_already_posted");
     let chains = project_review_chains(snap, authoritative_post);
+    let panel = compute_problem_panel_independence(snap, false);
+    let source_kind = resolve_selected_candidate_source_kind(snap);
 
     json!({
         "ready": obligations.is_empty(),
@@ -3814,6 +4070,9 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot)
         "post": post_summary,
         "terminal": terminal,
         "chains": chains,
+        "independence_standing": panel.standing.as_str(),
+        "is_author_family_disjoint": panel.is_author_family_disjoint,
+        "source_kind": source_kind,
         "obligations": obligations,
         "revision": snap.revision,
     })
@@ -5122,12 +5381,24 @@ pub fn export_problem_bundle_with_kind(
     let snap = store.load_snapshot()?;
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
-    let readiness = compute_problem_post_readiness_from_snapshot(&snap);
+    let mut readiness = compute_problem_post_readiness_from_snapshot(&snap);
     if export_kind == "problem" && readiness.get("ready").and_then(Value::as_bool) != Some(true) {
         return Err(CoreError::Validation(format!(
             "problem_not_ready_to_export: cannot export with --kind problem while readiness is false (unresolved obligations: {}); pass --kind problem-override only with explicit override authorization",
             readiness["obligations"]
         )));
+    }
+    let is_override_export = export_kind == "problem-override";
+    let panel = compute_problem_panel_independence(&snap, is_override_export);
+    if is_override_export && let Some(readiness_obj) = readiness.as_object_mut() {
+        readiness_obj.insert(
+            "independence_standing".into(),
+            Value::String(panel.standing.as_str().to_string()),
+        );
+        readiness_obj.insert(
+            "is_author_family_disjoint".into(),
+            Value::Bool(panel.is_author_family_disjoint),
+        );
     }
     let value_rec = snap.find_latest_record("problem_value").cloned();
     let stmt_digest = compute_statement_digest(&stmt)?;
@@ -5221,6 +5492,14 @@ pub fn export_problem_bundle_with_kind(
     manifest_obj.insert("export_kind".into(), Value::String(export_kind.to_string()));
     manifest_obj.insert("revision".into(), json!(snap.revision));
     manifest_obj.insert("statement_digest".into(), Value::String(stmt_digest));
+    manifest_obj.insert(
+        "independence_standing".into(),
+        Value::String(panel.standing.as_str().to_string()),
+    );
+    manifest_obj.insert(
+        "is_author_family_disjoint".into(),
+        Value::Bool(panel.is_author_family_disjoint),
+    );
     if !forming_digests.is_empty() {
         manifest_obj.insert(
             "forming_evidence".into(),
@@ -5596,4 +5875,453 @@ pub fn check_problem_citations(workspace: &Path, citations: &[Value]) -> CoreRes
         "all_verified": all_verified,
         "citations": results,
     }))
+}
+
+pub fn validate_pinned_github_proof_url(url: &str) -> CoreResult<String> {
+    validate_pinned_github_url("proof-github-link url", url, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lab::RuntimeStamp;
+    use crate::store::{STORE_SCHEMA_VERSION, StoreChange, StoreEvent, StoredRecord};
+
+    const GIT_SHA1_HEX_LEN: usize = 40;
+
+    fn build_test_snapshot(events: Vec<StoreEvent>) -> StoreSnapshot {
+        StoreSnapshot {
+            schema_version: STORE_SCHEMA_VERSION,
+            revision: events.len() as u64,
+            runtime: RuntimeStamp {
+                kind: "test".into(),
+                version: "0.0.0".into(),
+                constitution_sha256: "0".repeat(64),
+            },
+            records: BTreeMap::new(),
+            events,
+            receipts: BTreeMap::new(),
+        }
+    }
+
+    fn build_review_event(revision: u64, keys: &[&str]) -> StoreEvent {
+        let changes = keys
+            .iter()
+            .map(|key| StoreChange {
+                kind: "value_review".into(),
+                key: (*key).to_string(),
+                value: Value::Null,
+            })
+            .collect();
+        StoreEvent {
+            revision,
+            request_id: format!("req-{revision}"),
+            operation: "review.record".into(),
+            payload: Value::Null,
+            changes,
+            result: Value::Null,
+            digest: "0".repeat(64),
+        }
+    }
+
+    fn build_replacement_accounts(replacement: Value) -> Value {
+        json!({
+            "answer": { "status": "none" },
+            "answer_evidence": [],
+            "boundaries": [{ "id": "b-no-ev" }],
+            "explanatory_use": [{
+                "id": "e-valid",
+                "evidence": [{ "kind": "reading", "reading_id": "r-1" }],
+            }],
+            "alternatives": [],
+            "strength": [
+                { "head": "range_of_instances" },
+                { "head": "constants" },
+                { "head": "exponents" },
+                { "head": "exactness" },
+            ],
+            "relations": [],
+            "refuted_conjectures": [{ "id": "ref-1" }],
+            "replacement": [replacement],
+        })
+    }
+
+    #[test]
+    fn select_active_stage_reviews_orders_by_event_insertion_sequence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snap = build_test_snapshot(vec![
+            build_review_event(1, &["vr-z-first", "vr-bar-other"]),
+            build_review_event(2, &["vr-m-second", "vr-a-third"]),
+            build_review_event(3, &["vr-z-first"]),
+        ]);
+        let mut vrs = BTreeMap::new();
+        for (id, stage) in [
+            ("vr-unlogged", "result"),
+            ("vr-z-first", "result"),
+            ("vr-bar-other", "bar"),
+            ("vr-m-second", "result"),
+            ("vr-a-third", "result"),
+        ] {
+            vrs.insert(id.to_string(), json!({ "id": id, "stage": stage }));
+        }
+
+        let active = select_active_stage_reviews(&snap, &vrs, "result", 2);
+        let active_ids: Vec<&str> = active.iter().map(|(id, _)| *id).collect();
+        assert_eq!(active_ids, vec!["vr-m-second", "vr-a-third"]);
+
+        let all = select_active_stage_reviews(&snap, &vrs, "result", 10);
+        let all_ids: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            all_ids,
+            vec!["vr-unlogged", "vr-z-first", "vr-m-second", "vr-a-third"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_validates_evidence_ids_even_with_inline_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inline_ev = json!([{ "kind": "reading", "reading_id": "r-inline" }]);
+        let invalid_cases = [
+            (json!(["unknown-id"]), "unknown account entry"),
+            (json!(["b-no-ev"]), "does not carry admissible evidence"),
+            (json!([123]), "must be a non-empty string"),
+            (json!("e-valid"), "must be an array"),
+        ];
+        for (bad_ids, expected_msg) in invalid_cases {
+            let accounts = build_replacement_accounts(json!({
+                "evidence": inline_ev,
+                "evidence_ids": bad_ids,
+            }));
+            let map = accounts.as_object().ok_or("accounts must be an object")?;
+            let Err(CoreError::Validation(msg)) = validate_accounts_v2(map, &[]) else {
+                return Err(format!("expected validation error for {bad_ids}").into());
+            };
+            assert!(msg.contains(expected_msg), "unexpected error: {msg}");
+        }
+
+        let valid_accounts = build_replacement_accounts(json!({
+            "evidence": inline_ev,
+            "evidence_ids": ["e-valid"],
+        }));
+        let valid_map = valid_accounts
+            .as_object()
+            .ok_or("accounts must be an object")?;
+        validate_accounts_v2(valid_map, &[])?;
+
+        let empty_accounts = build_replacement_accounts(json!({
+            "evidence_ids": [],
+        }));
+        let empty_map = empty_accounts
+            .as_object()
+            .ok_or("accounts must be an object")?;
+        assert!(validate_accounts_v2(empty_map, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn post_external_rejects_null_empty_string_array_and_object_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snap = build_test_snapshot(Vec::new());
+        let digest = "a".repeat(64);
+        let mut payloads = vec![json!({
+            "id": "post-missing",
+            "problem_id": "prob-1",
+            "statement_digest": digest,
+            "reason": "manual override",
+        })];
+        for bad_evidence in [
+            Value::Null,
+            json!(""),
+            json!("   \t\n "),
+            json!("\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{00ad} "),
+            json!([]),
+            json!([null, "", "  ", "\u{200b}", [], {}]),
+            json!({}),
+            json!({ "url": "", "nested": [null, { "note": "\u{feff}" }] }),
+            json!(42),
+            json!(true),
+        ] {
+            payloads.push(json!({
+                "id": "post-bad",
+                "problem_id": "prob-1",
+                "statement_digest": digest,
+                "reason": "manual override",
+                "evidence": bad_evidence,
+            }));
+        }
+        for payload in payloads {
+            let Err(CoreError::Validation(msg)) =
+                prepare_problem_post_external(Path::new("."), &snap, &payload)
+            else {
+                return Err(format!("expected rejection for payload {payload}").into());
+            };
+            assert_eq!(
+                msg,
+                "field 'evidence' must be a non-empty string, array, or object"
+            );
+        }
+        assert!(has_non_empty_external_evidence(&json!(
+            "https://example.org"
+        )));
+        assert!(has_non_empty_external_evidence(&json!(["item"])));
+        assert!(has_non_empty_external_evidence(&json!({ "k": "v" })));
+        assert!(has_non_empty_external_evidence(
+            &json!({ "outer": [null, { "inner": "receipt" }] })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_pinned_github_proof_url_accepts_40_hex_sha1_and_rejects_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(sha.len(), GIT_SHA1_HEX_LEN);
+        let valid_urls = [
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean"),
+            format!("https://github.com/org/repo/tree/{sha}/src/proofs"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean#L12"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean#L12-L24"),
+        ];
+        for url in valid_urls {
+            assert_eq!(validate_pinned_github_proof_url(&url)?, url);
+        }
+
+        let overlong_path = "a".repeat(460);
+        let invalid_urls = [
+            "https://github.com/org/repo/blob/main/Proof.lean".to_string(),
+            "https://github.com/org/repo/tree/v1.0.0/src".to_string(),
+            format!(
+                "https://github.com/org/repo/blob/{}/Proof.lean",
+                sha.to_ascii_uppercase()
+            ),
+            format!("https://github.com/org/repo/blob/{}/Proof.lean", &sha[..39]),
+            format!("https://github.com/org/repo/blob/{sha}a/Proof.lean"),
+            format!(
+                "https://github.com/org/repo/blob/{}/Proof.lean",
+                "g".repeat(GIT_SHA1_HEX_LEN)
+            ),
+            format!("https://github.com/org/repo/raw/{sha}/Proof.lean"),
+            format!("https://github.com/org/repo/blob/{sha}"),
+            format!("https://github.com/org/repo/blob/{sha}/"),
+            format!("https://github.com/org/repo/blob/{sha}/?plain=1"),
+            format!("https://github.com/org/repo/blob/{sha}/#L1"),
+            format!("https://github.com/org/repo/blob/{sha}/?x=/foo"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean?"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean?plain=1#L12"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean#"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof.lean#readme"),
+            format!("https://github.com/org/repo/blob/{sha}/../../main/Proof.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/dir%5cProof.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/dir%5CProof.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/Proof%00.lean"),
+            format!("https://github.com/-org/repo/blob/{sha}/Proof.lean"),
+            format!("https://github.com/org-/repo/blob/{sha}/Proof.lean"),
+            format!("https://github.com/bad_org/repo/blob/{sha}/Proof.lean"),
+            format!("https://github.com/org/bad$repo/blob/{sha}/Proof.lean"),
+            format!("https://github.com//repo/blob/{sha}/Proof.lean"),
+            format!("https://github.com/org//blob/{sha}/Proof.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/{overlong_path}.lean"),
+            format!("https://gitlab.com/org/repo/blob/{sha}/Proof.lean"),
+        ];
+        for url in invalid_urls {
+            assert!(
+                validate_pinned_github_proof_url(&url).is_err(),
+                "expected rejection for {url}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trims_local_unattested_standing_and_strips_summary_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let padded = json!({ "standing": "  local_unattested_review \n" });
+        let padded_map = padded.as_object().ok_or("expected JSON object")?;
+        assert!(has_local_unattested_standing(padded_map));
+
+        let other = json!({ "standing": "attested" });
+        let other_map = other.as_object().ok_or("expected JSON object")?;
+        assert!(!has_local_unattested_standing(other_map));
+
+        let mut attempt = json!({
+            "id": "att-1",
+            "isolation_assurance_tier": "observed_runtime_rollout",
+            "independence_standing": "cross_family_attested",
+            "axiom_check_status": "passed_zero_axioms",
+        });
+        let attempt_map = attempt.as_object_mut().ok_or("expected JSON object")?;
+        strip_native_attempt_summary_fields(attempt_map);
+        assert_eq!(attempt_map.len(), 1);
+        assert_eq!(attempt_map.get("id"), Some(&json!("att-1")));
+        Ok(())
+    }
+
+    #[test]
+    fn merges_authoring_provenance_without_erasing_native_lineage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let native = vec![ModelLineage {
+            model_family: "google".into(),
+            serving_provider: "google".into(),
+        }];
+        let empty_pairs: Vec<(String, String)> = merge_authoring_provenance_lineages(&native, &[])
+            .into_iter()
+            .map(|entry| (entry.model_family, entry.serving_provider))
+            .collect();
+        assert_eq!(empty_pairs, vec![("google".into(), "google".into())]);
+
+        let caller = vec![
+            ModelLineage {
+                model_family: "google".into(),
+                serving_provider: "google".into(),
+            },
+            ModelLineage {
+                model_family: "openai".into(),
+                serving_provider: "openai".into(),
+            },
+        ];
+        let mut union_pairs: Vec<(String, String)> =
+            merge_authoring_provenance_lineages(&native, &caller)
+                .into_iter()
+                .map(|entry| (entry.model_family, entry.serving_provider))
+                .collect();
+        union_pairs.sort();
+        assert_eq!(
+            union_pairs,
+            vec![
+                ("google".into(), "google".into()),
+                ("openai".into(), "openai".into()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_workspace_author_lineage_unions_all_attempts_for_current_statement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wrap = |value: Value| StoredRecord {
+            value,
+            digest: "0".repeat(64),
+        };
+        let mut snap = build_test_snapshot(Vec::new());
+        snap.records
+            .entry("problem_selection".into())
+            .or_default()
+            .insert("current".into(), wrap(json!({ "statement_id": "stmt-1" })));
+        snap.records
+            .entry("problem_statement".into())
+            .or_default()
+            .insert(
+                "stmt-1".into(),
+                wrap(json!({
+                    "id": "stmt-1",
+                    "authoring_provenance": [
+                        { "model_family": "anthropic", "serving_provider": "anthropic" }
+                    ],
+                })),
+            );
+        let attempts = snap.records.entry("problem_attempt".into()).or_default();
+        attempts.insert(
+            "att-1-solver".into(),
+            wrap(json!({
+                "id": "att-1-solver",
+                "statement_id": "stmt-1",
+                "kind": "solver",
+                "authoring_provenance": [
+                    { "model_family": "google", "serving_provider": "google" }
+                ],
+            })),
+        );
+        attempts.insert(
+            "att-2-lit".into(),
+            wrap(json!({
+                "id": "att-2-lit",
+                "statement_id": "stmt-1",
+                "kind": "literature",
+                "authoring_provenance": [
+                    { "model_family": "openai", "serving_provider": "openai" },
+                    { "model_family": "google", "serving_provider": "google" },
+                ],
+            })),
+        );
+        attempts.insert(
+            "att-3-other-stmt".into(),
+            wrap(json!({
+                "id": "att-3-other-stmt",
+                "statement_id": "stmt-2",
+                "kind": "solver",
+                "authoring_provenance": [
+                    { "model_family": "other", "serving_provider": "other" }
+                ],
+            })),
+        );
+        let mut collected: Vec<(String, String)> = collect_workspace_author_lineage(&snap)
+            .into_iter()
+            .map(|entry| (entry.model_family, entry.serving_provider))
+            .collect();
+        collected.sort();
+        assert_eq!(
+            collected,
+            vec![
+                ("anthropic".into(), "anthropic".into()),
+                ("google".into(), "google".into()),
+                ("openai".into(), "openai".into()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_selected_candidate_source_kind_trims_blank_candidate_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wrap = |value: Value| StoredRecord {
+            value,
+            digest: "0".repeat(64),
+        };
+        let mut snap = build_test_snapshot(Vec::new());
+        snap.records
+            .entry("problem_selection".into())
+            .or_default()
+            .insert("current".into(), wrap(json!({ "statement_id": "stmt-1" })));
+        snap.records
+            .entry("problem_statement".into())
+            .or_default()
+            .insert(
+                "stmt-1".into(),
+                wrap(json!({ "id": "stmt-1", "candidate_id": "   \t " })),
+            );
+        snap.records
+            .entry("problem_slate".into())
+            .or_default()
+            .insert(
+                "slate-1".into(),
+                wrap(json!({ "id": "slate-1", "selected": [" cand-1 "] })),
+            );
+        let candidates = snap.records.entry("problem_candidate".into()).or_default();
+        candidates.insert(
+            "cand-1".into(),
+            wrap(json!({ "id": "cand-1", "source": { "kind": "computation" } })),
+        );
+        candidates.insert(
+            "cand-2".into(),
+            wrap(json!({ "id": "cand-2", "source": { "kind": "literature" } })),
+        );
+        assert_eq!(
+            resolve_selected_candidate_source_kind(&snap).as_deref(),
+            Some("computation")
+        );
+
+        snap.records
+            .entry("problem_statement".into())
+            .or_default()
+            .insert(
+                "stmt-1".into(),
+                wrap(json!({ "id": "stmt-1", "candidate_id": " cand-2 " })),
+            );
+        assert_eq!(
+            resolve_selected_candidate_source_kind(&snap).as_deref(),
+            Some("literature")
+        );
+        Ok(())
+    }
 }

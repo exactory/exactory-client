@@ -213,9 +213,15 @@ async fn subprocess_codex_fails_closed_when_rollout_is_missing() -> Result<(), B
         .generate_isolated_review_turn("sys", "packet", &[])
         .await?;
     assert_eq!(result.turn.text, "ok");
-    let ev = result.context_evidence.ok_or("expected context_evidence")?;
-    assert_eq!(ev["input_verified"], false);
-    assert_eq!(ev["issues"], json!(["input_record_unavailable"]));
+    let ev = result.context_evidence;
+    assert!(!ev.input_verified);
+    assert_eq!(ev.rollout_verified, Some(false));
+    assert_eq!(
+        ev.details.get("issues"),
+        Some(&json!(["input_record_unavailable"]))
+    );
+    assert_eq!(result.observed_request.provider, "codex_cli_v1");
+    assert_eq!(result.observed_request.tools_count, 0);
     Ok(())
 }
 
@@ -342,10 +348,15 @@ async fn unverified_context_evidence_withholds_route_verification_credit()
         0,
         "req-rt-1",
     )?;
-    let recorded = exactory_core::review::record_route_probe(
+    let unverified_ev = json!({
+        "input_verified": false,
+        "isolation_assurance_tier": "observed_runtime_rollout",
+        "details": {}
+    });
+    let rejected_unverified = exactory_core::review::record_route_probe(
         dir.path(),
         json!({
-            "id": "pr-1",
+            "id": "pr-unverified-completed",
             "route_id": "rt-codex",
             "status": "completed",
             "allowed_control": "allow-1",
@@ -354,20 +365,43 @@ async fn unverified_context_evidence_withholds_route_verification_credit()
             "excluded_controls": [],
             "observed_text": "allow-1 evid-1",
             "request": {"tools": [], "store": false, "previous_response_id": null},
-            "context_evidence": {
-                "input_contract": "observed-exec-rollout-v1",
-                "input_verified": false,
-                "issues": ["unknown_developer_input"]
-            }
+            "context_evidence": unverified_ev
+        }),
+        1,
+        "req-pr-unverified-completed",
+    )
+    .err()
+    .ok_or("expected completed probe with input_verified=false to be rejected")?;
+    assert!(
+        rejected_unverified
+            .to_string()
+            .contains("unverified_context_evidence"),
+        "unexpected error: {rejected_unverified}"
+    );
+
+    let recorded = exactory_core::review::record_route_probe(
+        dir.path(),
+        json!({
+            "id": "pr-1",
+            "route_id": "rt-codex",
+            "status": "incomplete",
+            "allowed_control": "allow-1",
+            "evidence_control": "evid-1",
+            "excluded_sources_checked": exactory_core::review::EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "observed_text": "allow-1 evid-1",
+            "request": {"tools": [], "store": false, "previous_response_id": null},
+            "context_evidence": unverified_ev
         }),
         1,
         "req-pr-1",
     )?;
+    assert_eq!(recorded["result"]["capacity_credit"], 0, "probe={recorded}");
     let snap = store.load_snapshot()?;
     let state = exactory_core::review::assess_route_state(&snap, "rt-codex")?;
     assert_eq!(state["context_status"], "unverified", "probe={recorded}");
 
-    // Omitting or supplying malformed context_evidence on codex_cli_v1 must also fail closed.
+    // Omitting or supplying malformed context_evidence on a completed codex_cli_v1 probe must be rejected.
     for (idx, extra) in [
         json!({}),
         json!({"context_evidence": {}}),
@@ -393,7 +427,16 @@ async fn unverified_context_evidence_withholds_route_verification_credit()
             }
         }
         let rev = store.load_snapshot()?.revision;
-        exactory_core::review::record_route_probe(dir.path(), p, rev, &format!("req-mal-{idx}"))?;
+        assert!(
+            exactory_core::review::record_route_probe(
+                dir.path(),
+                p,
+                rev,
+                &format!("req-mal-{idx}")
+            )
+            .is_err(),
+            "case {idx} must be rejected"
+        );
         let st = exactory_core::review::assess_route_state(&store.load_snapshot()?, "rt-codex")?;
         assert_eq!(
             st["context_status"], "unverified",

@@ -58,7 +58,13 @@ fn base_probe(id: &str, route_id: &str, status: &str, observed: &str) -> Value {
         "request": {
             "tools": [],
             "store": false,
+            "retention_control": "sent_store_false",
             "previous_response_id": null,
+        },
+        "context_evidence": {
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "details": {},
         },
         "usage": {"input_tokens": 120, "output_tokens": 8},
     })
@@ -127,18 +133,68 @@ fn capacity_probes_isolate_from_ordinary_state_but_propagate_contamination()
     assert_eq!(state["context_status"], "verified_for_route");
     assert_eq!(state["verified_capacity_tokens"], 48_000);
 
-    // Codex capacity probe without context_evidence fails closed and receives zero credit.
+    // Completed Codex capacity probes with omitted, malformed, or unverified context_evidence are rejected.
+    for (idx, override_ev) in [
+        None,
+        Some(json!({})),
+        Some(json!({"input_verified": "true"})),
+        Some(json!({
+            "input_verified": false,
+            "isolation_assurance_tier": "observed_runtime_rollout",
+            "details": {},
+        })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rejected_codex_cap = base_probe(
+            &format!("probe-codex-cap-rej-{idx}"),
+            "route-codex",
+            "completed",
+            "ALLOW-1 EVID-1",
+        );
+        if let Some(obj) = rejected_codex_cap.as_object_mut() {
+            match override_ev {
+                Some(ev) => {
+                    obj.insert("context_evidence".into(), ev);
+                }
+                None => {
+                    obj.remove("context_evidence");
+                }
+            }
+        }
+        rejected_codex_cap["capacity"] = json!({"input_tokens": 32_000});
+        assert!(
+            record_route_probe(
+                dir.path(),
+                rejected_codex_cap,
+                current_rev(dir.path())?,
+                &format!("req-p4-rej-{idx}"),
+            )
+            .is_err(),
+            "codex completed capacity probe case {idx} must be rejected"
+        );
+    }
+
+    // Incomplete Codex capacity probe with unverified rollout evidence succeeds and receives zero credit.
     let mut codex_cap = base_probe(
         "probe-codex-cap",
         "route-codex",
-        "completed",
+        "incomplete",
         "ALLOW-1 EVID-1",
     );
+    codex_cap["context_evidence"] = json!({
+        "input_verified": false,
+        "isolation_assurance_tier": "observed_runtime_rollout",
+        "details": {},
+    });
     codex_cap["capacity"] = json!({"input_tokens": 32_000});
     let codex_rec = record_route_probe(dir.path(), codex_cap, current_rev(dir.path())?, "req-p4")?;
     assert_eq!(unwrap_result(&codex_rec)["capacity_credit"], 0);
     let snap = ResearchStore::open(dir.path(), false)?.load_snapshot()?;
-    assert!(assess_route_state(&snap, "route-codex")?["verified_capacity_tokens"].is_null());
+    let codex_state = assess_route_state(&snap, "route-codex")?;
+    assert_eq!(codex_state["context_status"], "unverified");
+    assert!(codex_state["verified_capacity_tokens"].is_null());
 
     // Contaminated capacity probe poisons route-api immediately.
     let mut cap_bad = base_probe(

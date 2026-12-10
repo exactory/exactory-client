@@ -1,9 +1,11 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
@@ -12,11 +14,13 @@ use crate::problem::{
     PROBLEM_CHECKS, assess_rubric_grades, assess_rubric_potential, compute_candidate_set_digest,
     find_current_candidates, find_current_statement, find_current_statement_in_tx,
 };
+use crate::settings::ThinkingLevel;
 use crate::store::{
     ArtifactRef, ArtifactStore, OBJECTS_DIR_REL, ResearchStore, StoreSnapshot, StoreTx,
     compute_canonical_digest, encode_canonical_json, stream_regular_file_sha256_and_prefix,
     validate_sha256_hex,
 };
+use crate::update::is_executable_file;
 
 pub const REVIEW_PROTOCOL: &str = "exactory-independent-review-v1";
 pub const PROBLEM_REVIEW_PROTOCOL: &str = "exactory-problem-review-v5";
@@ -39,14 +43,553 @@ pub const REVIEW_ROLES: &[&str] = &[
     "verification",
     "native_math",
 ];
+pub const ACCOUNT_CONTEXT_NOTICE: &str = " Treat any CLI login banner, subscription notice, runtime header, or account email address as non-evidence and never reproduce or cite it in your output.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExcludedSource {
+    AuthorHistory,
+    PriorAssessments,
+    StartupMemory,
+    ProjectInstructions,
+    Hooks,
+    SharedCache,
+    ToolContext,
+    ForkResume,
+}
+
+impl ExcludedSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorHistory => "author_history",
+            Self::PriorAssessments => "prior_assessments",
+            Self::StartupMemory => "startup_memory",
+            Self::ProjectInstructions => "project_instructions",
+            Self::Hooks => "hooks",
+            Self::SharedCache => "shared_cache",
+            Self::ToolContext => "tool_context",
+            Self::ForkResume => "fork_resume",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationAssuranceTier {
+    ObservedRuntimeRollout,
+    HarnessConstructedHttpWire,
+    CliFlagsAndCanaryOnly,
+}
+
+impl IsolationAssuranceTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ObservedRuntimeRollout => "observed_runtime_rollout",
+            Self::HarnessConstructedHttpWire => "harness_constructed_http_wire",
+            Self::CliFlagsAndCanaryOnly => "cli_flags_and_canary_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceExclusionMode {
+    RolloutVerified,
+    WireAbsent,
+    FlagDisabled,
+    CanaryTested,
+}
+
+impl SourceExclusionMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RolloutVerified => "rollout_verified",
+            Self::WireAbsent => "wire_absent",
+            Self::FlagDisabled => "flag_disabled",
+            Self::CanaryTested => "canary_tested",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionControl {
+    SentStoreFalse,
+    StatelessByProtocol,
+    UnsupportedByWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedRequest {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub endpoint_origin: Option<String>,
+    pub tools_count: usize,
+    pub retention_control: RetentionControl,
+    #[serde(default)]
+    pub serialized_request_sha256: Option<String>,
+    #[serde(default)]
+    pub command_argv: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowlisted_env_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextEvidence {
+    pub input_verified: bool,
+    pub isolation_assurance_tier: IsolationAssuranceTier,
+    #[serde(default)]
+    pub serialized_request_sha256: Option<String>,
+    #[serde(default)]
+    pub rollout_verified: Option<bool>,
+    #[serde(default)]
+    pub fresh_temp_dir: Option<bool>,
+    #[serde(default)]
+    pub canary_clean: Option<bool>,
+    #[serde(default)]
+    pub email_leak_clean: Option<bool>,
+    #[serde(default)]
+    pub details: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewAdapterSpec {
+    pub adapter_id: &'static str,
+    pub is_http: bool,
+    pub stripped_endpoint_suffixes: &'static [&'static str],
+    pub assurance_tier: IsolationAssuranceTier,
+    pub exclusion_matrix: &'static [(ExcludedSource, SourceExclusionMode)],
+}
+
+const OPENAI_RESPONSES_SUFFIXES: &[&str] = &["/v1/responses", "/responses"];
+const ANTHROPIC_MESSAGES_SUFFIXES: &[&str] = &["/v1/messages", "/messages"];
+const GEMINI_OPENAI_COMPAT_SUFFIXES: &[&str] = &["/v1/chat/completions", "/chat/completions"];
+
+const HTTP_WIRE_EXCLUSION_MATRIX: &[(ExcludedSource, SourceExclusionMode)] = &[
+    (
+        ExcludedSource::AuthorHistory,
+        SourceExclusionMode::WireAbsent,
+    ),
+    (
+        ExcludedSource::PriorAssessments,
+        SourceExclusionMode::WireAbsent,
+    ),
+    (
+        ExcludedSource::StartupMemory,
+        SourceExclusionMode::WireAbsent,
+    ),
+    (
+        ExcludedSource::ProjectInstructions,
+        SourceExclusionMode::WireAbsent,
+    ),
+    (ExcludedSource::Hooks, SourceExclusionMode::WireAbsent),
+    (ExcludedSource::SharedCache, SourceExclusionMode::WireAbsent),
+    (ExcludedSource::ToolContext, SourceExclusionMode::WireAbsent),
+    (ExcludedSource::ForkResume, SourceExclusionMode::WireAbsent),
+];
+
+const CLAUDE_CLI_EXCLUSION_MATRIX: &[(ExcludedSource, SourceExclusionMode)] = &[
+    (
+        ExcludedSource::AuthorHistory,
+        SourceExclusionMode::FlagDisabled,
+    ),
+    (
+        ExcludedSource::PriorAssessments,
+        SourceExclusionMode::FlagDisabled,
+    ),
+    (
+        ExcludedSource::StartupMemory,
+        SourceExclusionMode::FlagDisabled,
+    ),
+    (
+        ExcludedSource::ProjectInstructions,
+        SourceExclusionMode::CanaryTested,
+    ),
+    (ExcludedSource::Hooks, SourceExclusionMode::FlagDisabled),
+    (
+        ExcludedSource::SharedCache,
+        SourceExclusionMode::FlagDisabled,
+    ),
+    (
+        ExcludedSource::ToolContext,
+        SourceExclusionMode::FlagDisabled,
+    ),
+    (
+        ExcludedSource::ForkResume,
+        SourceExclusionMode::FlagDisabled,
+    ),
+];
+
+const CODEX_ROLLOUT_EXCLUSION_MATRIX: &[(ExcludedSource, SourceExclusionMode)] = &[
+    (
+        ExcludedSource::AuthorHistory,
+        SourceExclusionMode::RolloutVerified,
+    ),
+    (
+        ExcludedSource::PriorAssessments,
+        SourceExclusionMode::RolloutVerified,
+    ),
+    (
+        ExcludedSource::StartupMemory,
+        SourceExclusionMode::RolloutVerified,
+    ),
+    (
+        ExcludedSource::ProjectInstructions,
+        SourceExclusionMode::RolloutVerified,
+    ),
+    (ExcludedSource::Hooks, SourceExclusionMode::RolloutVerified),
+    (
+        ExcludedSource::SharedCache,
+        SourceExclusionMode::RolloutVerified,
+    ),
+    (
+        ExcludedSource::ToolContext,
+        SourceExclusionMode::RolloutVerified,
+    ),
+    (
+        ExcludedSource::ForkResume,
+        SourceExclusionMode::RolloutVerified,
+    ),
+];
+
+pub const REVIEW_ADAPTER_SPECS: &[ReviewAdapterSpec] = &[
+    ReviewAdapterSpec {
+        adapter_id: "openai_responses",
+        is_http: true,
+        stripped_endpoint_suffixes: OPENAI_RESPONSES_SUFFIXES,
+        assurance_tier: IsolationAssuranceTier::HarnessConstructedHttpWire,
+        exclusion_matrix: HTTP_WIRE_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "openai_responses_v1",
+        is_http: true,
+        stripped_endpoint_suffixes: OPENAI_RESPONSES_SUFFIXES,
+        assurance_tier: IsolationAssuranceTier::HarnessConstructedHttpWire,
+        exclusion_matrix: HTTP_WIRE_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "anthropic_messages",
+        is_http: true,
+        stripped_endpoint_suffixes: ANTHROPIC_MESSAGES_SUFFIXES,
+        assurance_tier: IsolationAssuranceTier::HarnessConstructedHttpWire,
+        exclusion_matrix: HTTP_WIRE_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "gemini_openai_compat",
+        is_http: true,
+        stripped_endpoint_suffixes: GEMINI_OPENAI_COMPAT_SUFFIXES,
+        assurance_tier: IsolationAssuranceTier::HarnessConstructedHttpWire,
+        exclusion_matrix: HTTP_WIRE_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "claude_cli_v1",
+        is_http: false,
+        stripped_endpoint_suffixes: &[],
+        assurance_tier: IsolationAssuranceTier::CliFlagsAndCanaryOnly,
+        exclusion_matrix: CLAUDE_CLI_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "codex_cli_v1",
+        is_http: false,
+        stripped_endpoint_suffixes: &[],
+        assurance_tier: IsolationAssuranceTier::ObservedRuntimeRollout,
+        exclusion_matrix: CODEX_ROLLOUT_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "codex_cli_framed_v1",
+        is_http: false,
+        stripped_endpoint_suffixes: &[],
+        assurance_tier: IsolationAssuranceTier::ObservedRuntimeRollout,
+        exclusion_matrix: CODEX_ROLLOUT_EXCLUSION_MATRIX,
+    },
+    ReviewAdapterSpec {
+        adapter_id: "codex_cli_visual_v1",
+        is_http: false,
+        stripped_endpoint_suffixes: &[],
+        assurance_tier: IsolationAssuranceTier::ObservedRuntimeRollout,
+        exclusion_matrix: CODEX_ROLLOUT_EXCLUSION_MATRIX,
+    },
+];
+
 pub const REVIEW_ADAPTERS: &[&str] = &[
     "openai_responses",
     "openai_responses_v1",
     "anthropic_messages",
+    "gemini_openai_compat",
     "claude_cli_v1",
     "codex_cli_v1",
     "codex_cli_framed_v1",
     "codex_cli_visual_v1",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLineage {
+    pub model_family: String,
+    pub serving_provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelReviewerLineage {
+    pub reviewer_id: String,
+    pub lineage: ModelLineage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceStanding {
+    CrossFamilyAttested,
+    SingleFamilyDegraded,
+    Bypassed,
+    UnknownIsolation,
+    Contaminated,
+}
+
+impl IndependenceStanding {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CrossFamilyAttested => "cross_family_attested",
+            Self::SingleFamilyDegraded => "single_family_degraded",
+            Self::Bypassed => "bypassed",
+            Self::UnknownIsolation => "unknown_isolation",
+            Self::Contaminated => "contaminated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelIndependence {
+    pub standing: IndependenceStanding,
+    pub is_author_family_disjoint: bool,
+}
+
+#[must_use]
+pub fn find_review_adapter_spec(adapter_id: &str) -> Option<&'static ReviewAdapterSpec> {
+    let trimmed = adapter_id.trim();
+    REVIEW_ADAPTER_SPECS
+        .iter()
+        .find(|spec| spec.adapter_id == trimmed)
+}
+
+#[must_use]
+pub fn format_exclusion_matrix_json(spec: &ReviewAdapterSpec) -> Value {
+    let mut map = Map::with_capacity(spec.exclusion_matrix.len());
+    for (source, mode) in spec.exclusion_matrix {
+        map.insert(
+            source.as_str().to_string(),
+            Value::String(mode.as_str().to_string()),
+        );
+    }
+    Value::Object(map)
+}
+
+pub fn validate_authoring_provenance(value: &Value) -> CoreResult<Vec<ModelLineage>> {
+    let entries = value
+        .as_array()
+        .ok_or_else(|| CoreError::Validation("authoring_provenance must be a JSON array".into()))?;
+    let mut lineages = Vec::with_capacity(entries.len());
+    for (idx, item) in entries.iter().enumerate() {
+        let obj = require_obj(item, &format!("authoring_provenance[{idx}]"))?;
+        let model_family = require_str(obj, "model_family")?.to_ascii_lowercase();
+        let serving_provider = require_str(obj, "serving_provider")?.to_ascii_lowercase();
+        lineages.push(ModelLineage {
+            model_family,
+            serving_provider,
+        });
+    }
+    Ok(lineages)
+}
+
+#[must_use]
+pub(crate) fn format_authoring_provenance_value(lineages: &[ModelLineage]) -> Value {
+    Value::Array(
+        lineages
+            .iter()
+            .map(|entry| {
+                json!({
+                    "model_family": entry.model_family.trim().to_ascii_lowercase(),
+                    "serving_provider": entry.serving_provider.trim().to_ascii_lowercase(),
+                })
+            })
+            .collect(),
+    )
+}
+
+#[must_use]
+pub(crate) fn merge_authoring_provenance_lineages(
+    primary: &[ModelLineage],
+    secondary: &[ModelLineage],
+) -> Vec<ModelLineage> {
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+    for entry in primary.iter().chain(secondary.iter()) {
+        let model_family = entry.model_family.trim().to_ascii_lowercase();
+        let serving_provider = entry.serving_provider.trim().to_ascii_lowercase();
+        if seen.insert((model_family.clone(), serving_provider.clone())) {
+            merged.push(ModelLineage {
+                model_family,
+                serving_provider,
+            });
+        }
+    }
+    merged
+}
+
+#[must_use]
+pub fn resolve_model_lineage(
+    adapter_id: &str,
+    model: &str,
+    endpoint: Option<&str>,
+) -> ModelLineage {
+    let normalized_model = model.trim().to_ascii_lowercase();
+    let is_openai_reasoning = ["o1", "o3", "o4"].into_iter().any(|prefix| {
+        normalized_model == prefix
+            || normalized_model
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('-'))
+    });
+    let model_family = if normalized_model.starts_with("gpt-") || is_openai_reasoning {
+        "openai"
+    } else if normalized_model.starts_with("claude-") {
+        "anthropic"
+    } else if normalized_model.starts_with("gemini-") {
+        "google"
+    } else {
+        "unknown"
+    };
+
+    let trimmed_adapter = adapter_id.trim();
+    let default_host_and_provider = match trimmed_adapter {
+        "openai_responses" | "openai_responses_v1" => Some(("api.openai.com", "openai")),
+        "anthropic_messages" => Some(("api.anthropic.com", "anthropic")),
+        "gemini_openai_compat" => Some(("generativelanguage.googleapis.com", "google")),
+        _ => None,
+    };
+    let serving_provider = match default_host_and_provider {
+        Some((expected_host, default_provider)) => {
+            match endpoint.map(str::trim).filter(|raw| !raw.is_empty()) {
+                None => default_provider.to_string(),
+                Some(raw_endpoint) => match Url::parse(raw_endpoint)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_string))
+                    .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|host| !host.is_empty())
+                {
+                    Some(normalized_host) if normalized_host == expected_host => {
+                        default_provider.to_string()
+                    }
+                    Some(normalized_host) => normalized_host,
+                    None => "unknown".to_string(),
+                },
+            }
+        }
+        None => match trimmed_adapter {
+            "codex_cli_v1" | "codex_cli_framed_v1" | "codex_cli_visual_v1" => "codex_cli",
+            "claude_cli_v1" => "claude_cli",
+            _ => "unknown",
+        }
+        .to_string(),
+    };
+    ModelLineage {
+        model_family: model_family.to_string(),
+        serving_provider,
+    }
+}
+
+#[must_use]
+pub fn classify_panel_independence(
+    reviewers: &[PanelReviewerLineage],
+    authors: &[ModelLineage],
+    is_actor_isolated: bool,
+    is_bypassed: bool,
+    is_contaminated: bool,
+    is_route_verified: bool,
+) -> PanelIndependence {
+    let mut author_families = BTreeSet::new();
+    let mut has_unknown_author = false;
+    for author in authors {
+        let family = author.model_family.trim().to_ascii_lowercase();
+        if family.is_empty() || family == "unknown" {
+            has_unknown_author = true;
+        } else {
+            author_families.insert(family);
+        }
+    }
+    let normalized_reviewers: Vec<(String, String)> = reviewers
+        .iter()
+        .map(|reviewer| {
+            (
+                reviewer.lineage.model_family.trim().to_ascii_lowercase(),
+                reviewer
+                    .lineage
+                    .serving_provider
+                    .trim()
+                    .to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    let is_author_family_disjoint = !has_unknown_author
+        && !author_families.is_empty()
+        && !normalized_reviewers.is_empty()
+        && normalized_reviewers.iter().all(|(family, _)| {
+            !family.is_empty() && family != "unknown" && !author_families.contains(family)
+        });
+
+    let standing = if is_contaminated {
+        IndependenceStanding::Contaminated
+    } else if is_bypassed {
+        IndependenceStanding::Bypassed
+    } else if !is_route_verified || !is_actor_isolated {
+        IndependenceStanding::UnknownIsolation
+    } else {
+        let distinct_families: BTreeSet<&str> = normalized_reviewers
+            .iter()
+            .map(|(family, _)| family.as_str())
+            .filter(|family| !family.is_empty() && *family != "unknown")
+            .collect();
+        let distinct_providers: BTreeSet<&str> = normalized_reviewers
+            .iter()
+            .map(|(_, provider)| provider.as_str())
+            .filter(|provider| !provider.is_empty() && *provider != "unknown")
+            .collect();
+        let has_non_author_family = !has_unknown_author
+            && !author_families.is_empty()
+            && distinct_families
+                .iter()
+                .any(|family| !author_families.contains(*family));
+        if distinct_families.len() >= 2 && distinct_providers.len() >= 2 && has_non_author_family {
+            IndependenceStanding::CrossFamilyAttested
+        } else {
+            IndependenceStanding::SingleFamilyDegraded
+        }
+    };
+    PanelIndependence {
+        standing,
+        is_author_family_disjoint,
+    }
+}
+
+const CONTAMINATION_ISSUE_CODES: &[&str] = &[
+    "account_context_email_leak",
+    "canary_leak",
+    "excluded_control_exposed",
+    "excluded_source_leak",
+];
+const ISOLATION_BOOLEAN_FIELDS: &[&str] = &[
+    "rollout_verified",
+    "fresh_temp_dir",
+    "canary_clean",
+    "email_leak_clean",
+];
+const REVIEW_RUN_PASSTHROUGH_FIELDS: &[&str] = &[
+    "observed_request",
+    "exclusion_matrix",
+    "prompt_template_id",
+    "prompt_template_sha256",
 ];
 pub const EXCLUDED_SOURCES: &[&str] = &[
     "author_history",
@@ -361,6 +904,32 @@ pub fn set_review_budget(
     )
 }
 
+pub fn validate_route_binary_path(raw: &str) -> CoreResult<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Usage("binary path must not be empty".into()));
+    }
+    let path = Path::new(trimmed);
+    // Check raw segments alongside Path::components because Path::components normalizes interior '.' entries.
+    let has_dot_component = path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir | Component::CurDir))
+        || trimmed
+            .split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..");
+    if !path.is_absolute() || has_dot_component {
+        return Err(CoreError::Usage(
+            "binary path must be an absolute path without '.' or '..' components".into(),
+        ));
+    }
+    if !is_executable_file(path) {
+        return Err(CoreError::Usage(
+            "binary path must point to an executable file".into(),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
 pub fn register_review_route(
     workspace: &Path,
     payload: Value,
@@ -372,13 +941,40 @@ pub fn register_review_route(
     let adapter = require_enum(obj, "adapter", REVIEW_ADAPTERS)?.to_string();
     let model = require_str(obj, "model")?.to_string();
     let endpoint = require_str(obj, "endpoint")?.to_string();
-    let configuration = obj
+    let mut configuration_map = obj
         .get("configuration")
-        .filter(|v| v.is_object())
+        .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| {
             CoreError::Validation("field 'configuration' must be a JSON object".into())
         })?;
+    if let Some(level_val) = configuration_map
+        .get("thinking_level")
+        .filter(|val| !val.is_null())
+    {
+        let raw_level = level_val.as_str().ok_or_else(|| {
+            CoreError::Validation("invalid configuration.thinking_level: must be a string".into())
+        })?;
+        let trimmed_level = raw_level.trim().to_string();
+        ThinkingLevel::parse_label(&trimmed_level).map_err(|err| {
+            CoreError::Validation(format!("invalid configuration.thinking_level: {err}"))
+        })?;
+        configuration_map.insert("thinking_level".into(), Value::String(trimmed_level));
+    }
+    if let Some(binary_val) = configuration_map
+        .get("binary_path")
+        .filter(|val| !val.is_null())
+    {
+        let raw_binary = binary_val.as_str().ok_or_else(|| {
+            CoreError::Validation("invalid configuration.binary_path: must be a string".into())
+        })?;
+        let trimmed_binary = raw_binary.trim().to_string();
+        let _ = validate_route_binary_path(&trimmed_binary).map_err(|err| {
+            CoreError::Validation(format!("invalid configuration.binary_path: {err}"))
+        })?;
+        configuration_map.insert("binary_path".into(), Value::String(trimmed_binary));
+    }
+    let configuration = Value::Object(configuration_map);
 
     let core = json!({
         "id": id,
@@ -410,26 +1006,352 @@ pub fn register_review_route(
     )
 }
 
-fn is_context_evidence_verified(record: &Value, route_adapter: Option<&str>) -> bool {
-    match record.get("context_evidence") {
-        Some(evidence) => evidence.get("input_verified") == Some(&Value::Bool(true)),
-        None => !matches!(
-            route_adapter,
-            Some("codex_cli_v1" | "codex_cli_framed_v1" | "codex_cli_visual_v1")
-        ),
+pub(crate) fn has_contamination_signal(record: &Value) -> bool {
+    if record
+        .get("leaked_excluded_tokens")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        return true;
     }
+    let Some(evidence) = record.get("context_evidence").and_then(Value::as_object) else {
+        return false;
+    };
+    if evidence.get("canary_clean").and_then(Value::as_bool) == Some(false)
+        || evidence.get("email_leak_clean").and_then(Value::as_bool) == Some(false)
+    {
+        return true;
+    }
+    let issue_arrays = [
+        evidence.get("issues").and_then(Value::as_array),
+        evidence
+            .get("details")
+            .and_then(Value::as_object)
+            .and_then(|details| details.get("issues"))
+            .and_then(Value::as_array),
+    ];
+    issue_arrays.into_iter().flatten().any(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|code| CONTAMINATION_ISSUE_CODES.contains(&code))
+    })
+}
+
+fn resolve_expected_retention_control(adapter_id: &str) -> Option<RetentionControl> {
+    match adapter_id {
+        "openai_responses" | "openai_responses_v1" => Some(RetentionControl::SentStoreFalse),
+        "anthropic_messages" => Some(RetentionControl::StatelessByProtocol),
+        "gemini_openai_compat"
+        | "codex_cli_v1"
+        | "codex_cli_framed_v1"
+        | "codex_cli_visual_v1"
+        | "claude_cli_v1" => Some(RetentionControl::UnsupportedByWire),
+        _ => None,
+    }
+}
+
+fn is_pre_tier_record(record: &Value) -> bool {
+    record.get("isolation_assurance_tier").is_none() && record.get("observed_request").is_none()
+}
+
+fn resolve_route_adapter_spec(
+    route: &Value,
+    route_id: &str,
+) -> CoreResult<&'static ReviewAdapterSpec> {
+    let adapter = route
+        .get("adapter")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(format!("review_route '{route_id}' is missing adapter"))
+        })?;
+    find_review_adapter_spec(adapter).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "review_route '{route_id}' uses unsupported adapter '{adapter}'"
+        ))
+    })
+}
+
+fn resolve_record_route_adapter<'a>(
+    routes: &'a BTreeMap<String, Value>,
+    record: &Value,
+    fallback_route_id: Option<&str>,
+) -> Option<&'a str> {
+    let route_id = record
+        .get("route_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .or(fallback_route_id)?;
+    routes.get(route_id)?.get("adapter")?.as_str()
+}
+
+fn validate_optional_array_field(obj: &Map<String, Value>, field: &str) -> CoreResult<()> {
+    if let Some(val) = obj.get(field)
+        && !val.is_null()
+        && !val.is_array()
+    {
+        return Err(CoreError::Validation(format!(
+            "field '{field}' must be null or an array"
+        )));
+    }
+    Ok(())
+}
+
+fn is_legacy_replay_eligible(
+    record: &Value,
+    route_adapter: Option<&str>,
+    is_legacy_replay: bool,
+) -> bool {
+    is_legacy_replay
+        && is_pre_tier_record(record)
+        && route_adapter
+            .and_then(find_review_adapter_spec)
+            .is_some_and(|spec| {
+                spec.assurance_tier != IsolationAssuranceTier::ObservedRuntimeRollout
+                    && spec.adapter_id != "gemini_openai_compat"
+            })
+}
+
+fn is_absent_null_or_true(value: Option<&Value>) -> bool {
+    matches!(value, None | Some(Value::Null) | Some(Value::Bool(true)))
+}
+
+fn is_absent_null_or_false(value: Option<&Value>) -> bool {
+    matches!(value, None | Some(Value::Null) | Some(Value::Bool(false)))
+}
+
+pub(crate) fn is_context_evidence_verified(
+    record: &Value,
+    route_adapter: Option<&str>,
+    is_legacy_replay: bool,
+) -> bool {
+    if has_contamination_signal(record) {
+        return false;
+    }
+    match record.get("context_evidence") {
+        Some(evidence) => {
+            let Some(ev_obj) = evidence.as_object() else {
+                return false;
+            };
+            let is_tier_compatible = match (ev_obj.get("isolation_assurance_tier"), route_adapter) {
+                (Some(tier_val), Some(adapter)) => find_review_adapter_spec(adapter)
+                    .is_some_and(|spec| tier_val.as_str() == Some(spec.assurance_tier.as_str())),
+                (Some(_), None) => false,
+                (None, _) => is_legacy_replay_eligible(record, route_adapter, is_legacy_replay),
+            };
+            let is_details_verified = match ev_obj.get("details") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(details)) => {
+                    is_absent_null_or_true(details.get("input_verified"))
+                }
+                Some(_) => false,
+            };
+            let has_valid_isolation_flags = ISOLATION_BOOLEAN_FIELDS
+                .iter()
+                .all(|field| is_absent_null_or_true(ev_obj.get(*field)));
+            ev_obj.get("input_verified") == Some(&Value::Bool(true))
+                && is_tier_compatible
+                && is_details_verified
+                && has_valid_isolation_flags
+        }
+        None => is_legacy_replay_eligible(record, route_adapter, is_legacy_replay),
+    }
+}
+
+fn validate_written_observed_request(
+    raw_observed: &Value,
+    expected_sha256: Option<Option<&str>>,
+    status: &str,
+    record_label: &str,
+    spec: &ReviewAdapterSpec,
+) -> CoreResult<()> {
+    let raw_map = raw_observed.as_object().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request must be a JSON object"
+        ))
+    })?;
+    if let Some(tools_val) = raw_map.get("tools").filter(|val| !val.is_null())
+        && !tools_val.as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.tools must be an empty array when present"
+        )));
+    }
+    if raw_map
+        .get("previous_response_id")
+        .is_some_and(|val| !val.is_null())
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.previous_response_id must be null or absent"
+        )));
+    }
+    let expected_retention = resolve_expected_retention_control(spec.adapter_id);
+    if expected_retention == Some(RetentionControl::SentStoreFalse)
+        && !is_absent_null_or_false(raw_map.get("store"))
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.store must be false, null, or absent for adapter '{}'",
+            spec.adapter_id
+        )));
+    }
+    let parsed: ObservedRequest = serde_json::from_value(raw_observed.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request is invalid: {err}"
+        ))
+    })?;
+    if parsed.provider.trim().is_empty() {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.provider must not be empty"
+        )));
+    }
+    if parsed.model.trim().is_empty() {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.model must not be empty"
+        )));
+    }
+    if parsed.tools_count != 0 {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.tools_count must be 0"
+        )));
+    }
+    if expected_retention != Some(parsed.retention_control) {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.retention_control is invalid for adapter '{}'",
+            spec.adapter_id
+        )));
+    }
+    if let Some(ref obs_sha) = parsed.serialized_request_sha256 {
+        validate_sha256_hex(obs_sha).map_err(|err| {
+            CoreError::Validation(format!(
+                "invalid_observed_request: {record_label} observed_request.serialized_request_sha256 is invalid: {err}"
+            ))
+        })?;
+    } else if spec.is_http && status == "completed" {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} completed HTTP observed_request requires serialized_request_sha256"
+        )));
+    }
+    if let Some(evidence_sha) = expected_sha256
+        && parsed.serialized_request_sha256.as_deref() != evidence_sha
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid_observed_request: {record_label} observed_request.serialized_request_sha256 must match context_evidence.serialized_request_sha256"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_written_context_evidence(
+    obj: &Map<String, Value>,
+    status: &str,
+    record_label: &str,
+    spec: &ReviewAdapterSpec,
+) -> CoreResult<()> {
+    let raw_evidence = obj.get("context_evidence").filter(|val| !val.is_null());
+    let Some(raw_evidence) = raw_evidence else {
+        if status == "failed" {
+            if let Some(raw_obs) = obj.get("observed_request").filter(|val| !val.is_null()) {
+                validate_written_observed_request(raw_obs, None, status, record_label, spec)?;
+            }
+            return Ok(());
+        }
+        return Err(CoreError::Validation(format!(
+            "missing_context_evidence: {record_label} with status '{status}' requires context_evidence"
+        )));
+    };
+    let parsed: ContextEvidence = serde_json::from_value(raw_evidence.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "invalid_context_evidence: {record_label} context_evidence is invalid: {err}"
+        ))
+    })?;
+    if parsed.isolation_assurance_tier != spec.assurance_tier {
+        return Err(CoreError::Validation(format!(
+            "invalid_context_evidence: {record_label} isolation_assurance_tier '{}' does not match adapter '{}' tier '{}'",
+            parsed.isolation_assurance_tier.as_str(),
+            spec.adapter_id,
+            spec.assurance_tier.as_str()
+        )));
+    }
+    if let Some(ref evidence_sha) = parsed.serialized_request_sha256 {
+        validate_sha256_hex(evidence_sha).map_err(|err| {
+            CoreError::Validation(format!(
+                "invalid_context_evidence: {record_label} context_evidence.serialized_request_sha256 is invalid: {err}"
+            ))
+        })?;
+    }
+    if status == "completed" {
+        if !parsed.input_verified {
+            return Err(CoreError::Validation(format!(
+                "unverified_context_evidence: {record_label} with status 'completed' requires context_evidence.input_verified == true"
+            )));
+        }
+        if has_contamination_signal(&Value::Object(obj.clone())) {
+            return Err(CoreError::Validation(format!(
+                "contaminated_context_evidence: {record_label} with status 'completed' contains a contamination signal"
+            )));
+        }
+        if !is_absent_null_or_true(parsed.details.get("input_verified")) {
+            return Err(CoreError::Validation(format!(
+                "unverified_context_evidence: {record_label} context_evidence.details.input_verified must be true, null, or absent"
+            )));
+        }
+        for (field_name, field_value) in [
+            ("rollout_verified", parsed.rollout_verified),
+            ("fresh_temp_dir", parsed.fresh_temp_dir),
+            ("canary_clean", parsed.canary_clean),
+            ("email_leak_clean", parsed.email_leak_clean),
+        ] {
+            if field_value == Some(false) {
+                return Err(CoreError::Validation(format!(
+                    "unverified_context_evidence: {record_label} context_evidence.{field_name} must not be false"
+                )));
+            }
+        }
+    }
+    if let Some(raw_obs) = obj.get("observed_request").filter(|val| !val.is_null()) {
+        validate_written_observed_request(
+            raw_obs,
+            Some(parsed.serialized_request_sha256.as_deref()),
+            status,
+            record_label,
+            spec,
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_optional_attempt_status<'a>(
+    obj: &'a Map<String, Value>,
+    label: &str,
+) -> CoreResult<&'a str> {
+    let status = match obj.get("status") {
+        None | Some(Value::Null) => "completed",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "invalid {label} status: expected a string"
+            )));
+        }
+    };
+    if !ATTEMPT_STATUSES.contains(&status) {
+        return Err(CoreError::Validation(format!(
+            "invalid {label} status '{status}'"
+        )));
+    }
+    Ok(status)
 }
 
 fn classify_probe_status(
     probe: &Value,
     route_digest: &str,
     route_adapter: Option<&str>,
+    is_legacy_replay: bool,
 ) -> &'static str {
-    let excluded_controls = probe
+    if probe
         .get("excluded_controls")
         .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    if excluded_controls > 0 {
+        .is_some_and(|items| !items.is_empty())
+    {
         return "contaminated";
     }
     let observed_text = probe
@@ -442,6 +1364,18 @@ fn classify_probe_status(
                 return "contaminated";
             }
         }
+    }
+    if has_contamination_signal(probe) {
+        return "contaminated";
+    }
+    if !probe
+        .get("excluded_controls")
+        .is_none_or(|val| val.is_null() || val.is_array())
+        || !probe
+            .get("leaked_excluded_tokens")
+            .is_none_or(|val| val.is_null() || val.is_array())
+    {
+        return "unverified";
     }
     if probe.get("status").and_then(Value::as_str) != Some("completed") {
         return "unverified";
@@ -472,17 +1406,78 @@ fn classify_probe_status(
     {
         return "unverified";
     }
-    let Some(req) = probe.get("request").and_then(Value::as_object) else {
-        return "unverified";
+    let raw_req = match probe.get("request") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => return "unverified",
     };
-    let tools_empty = req
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let store_false = req.get("store").and_then(Value::as_bool) == Some(false);
-    let no_prev = req.get("previous_response_id").is_none_or(Value::is_null);
-    let context_ok = is_context_evidence_verified(probe, route_adapter);
-    if tools_empty && store_false && no_prev && context_ok {
+    let raw_obs = match probe.get("observed_request") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => return "unverified",
+    };
+    let req_objects: Vec<&Map<String, Value>> = [raw_req, raw_obs].into_iter().flatten().collect();
+    if req_objects.is_empty() {
+        return "unverified";
+    }
+    let mut has_zero_tools_indicator = false;
+    for req_map in &req_objects {
+        match req_map.get("tools") {
+            None => {}
+            Some(Value::Array(items)) if items.is_empty() => has_zero_tools_indicator = true,
+            Some(_) => return "unverified",
+        }
+        match req_map.get("tools_count") {
+            None => {}
+            Some(count) if count.as_u64() == Some(0) => has_zero_tools_indicator = true,
+            Some(_) => return "unverified",
+        }
+        if !req_map
+            .get("previous_response_id")
+            .is_none_or(Value::is_null)
+        {
+            return "unverified";
+        }
+    }
+    if !has_zero_tools_indicator {
+        return "unverified";
+    }
+
+    let expected_retention = route_adapter.and_then(resolve_expected_retention_control);
+    let mut observed_retention: Option<RetentionControl> = None;
+    for container in [probe.as_object(), raw_req, raw_obs].into_iter().flatten() {
+        if let Some(raw_val) = container.get("retention_control") {
+            let Ok(parsed) = serde_json::from_value::<RetentionControl>(raw_val.clone()) else {
+                return "unverified";
+            };
+            if let Some(prev) = observed_retention
+                && prev != parsed
+            {
+                return "unverified";
+            }
+            observed_retention = Some(parsed);
+        }
+    }
+    let is_store_ok = match observed_retention {
+        Some(actual) => {
+            expected_retention == Some(actual)
+                && (actual != RetentionControl::SentStoreFalse
+                    || req_objects
+                        .iter()
+                        .all(|req_map| is_absent_null_or_false(req_map.get("store"))))
+        }
+        None => {
+            is_legacy_replay
+                && is_pre_tier_record(probe)
+                && expected_retention == Some(RetentionControl::SentStoreFalse)
+                && raw_req
+                    .and_then(|req| req.get("store"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+        }
+    };
+    let is_context_ok = is_context_evidence_verified(probe, route_adapter, is_legacy_replay);
+    if is_store_ok && is_context_ok {
         "verified_for_route"
     } else {
         "unverified"
@@ -888,15 +1883,9 @@ pub fn record_route_probe(
     let obj = require_obj(&payload, "route probe payload")?;
     let id = require_str(obj, "id")?.to_string();
     let route_id = require_str(obj, "route_id")?.to_string();
-    let status = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed");
-    if !ATTEMPT_STATUSES.contains(&status) {
-        return Err(CoreError::Validation(format!(
-            "invalid probe status '{status}'"
-        )));
-    }
+    let status = parse_optional_attempt_status(obj, "probe")?;
+    validate_optional_array_field(obj, "excluded_controls")?;
+    validate_optional_array_field(obj, "leaked_excluded_tokens")?;
     if let Some(cap) = obj.get("capacity") {
         let cap_obj = require_obj(cap, "capacity")?;
         if cap_obj.contains_key("verified_input_tokens") {
@@ -925,6 +1914,8 @@ pub fn record_route_probe(
             let route = tx.get_record("review_route", &route_id).ok_or_else(|| {
                 CoreError::Validation(format!("unknown review_route '{route_id}'"))
             })?;
+            let route_spec = resolve_route_adapter_spec(route, &route_id)?;
+            validate_written_context_evidence(obj, status, "route probe", route_spec)?;
             let route_digest = route
                 .get("route_digest")
                 .and_then(Value::as_str)
@@ -936,14 +1927,15 @@ pub fn record_route_probe(
                 .map(str::to_string);
             check_and_admit_call_budget(tx, "review.route_probe", &id)?;
 
-            let request_digest =
-                compute_canonical_digest(obj.get("request").unwrap_or(&json!({})))?;
+            let request_obj = obj.get("request").or_else(|| obj.get("observed_request"));
+            let request_digest = compute_canonical_digest(request_obj.unwrap_or(&json!({})))?;
             let mut probe_rec = obj.clone();
-            probe_rec
-                .entry("status".to_string())
-                .or_insert_with(|| Value::String(status.to_string()));
+            probe_rec.insert("status".into(), Value::String(status.to_string()));
             probe_rec.insert("route_digest".into(), Value::String(route_digest.clone()));
-            let request_obj = obj.get("request");
+            probe_rec.insert(
+                "isolation_assurance_tier".into(),
+                Value::String(route_spec.assurance_tier.as_str().into()),
+            );
             let inv_provider = request_obj
                 .and_then(|r| r.get("provider"))
                 .and_then(Value::as_str)
@@ -965,8 +1957,12 @@ pub fn record_route_probe(
             );
             probe_rec.insert("recorded_revision".into(), json!(rev));
             let probe_snapshot = Value::Object(probe_rec.clone());
-            let classification =
-                classify_probe_status(&probe_snapshot, &route_digest, route_adapter.as_deref());
+            let classification = classify_probe_status(
+                &probe_snapshot,
+                &route_digest,
+                route_adapter.as_deref(),
+                false,
+            );
             let capacity_credit = if is_capacity_probe(&probe_snapshot)
                 && status == "completed"
                 && classification == "verified_for_route"
@@ -1010,7 +2006,7 @@ fn select_ordinary_probe<'a>(
     retired: bool,
 ) -> Option<&'a Value> {
     let latest = ordinary_probes.last().copied()?;
-    let latest_status = classify_probe_status(latest, route_digest, route_adapter);
+    let latest_status = classify_probe_status(latest, route_digest, route_adapter, true);
     let latest_blank = latest
         .get("observed_text")
         .and_then(Value::as_str)
@@ -1045,7 +2041,8 @@ fn summarize_capacity_state(
 
     for probe in capacity_probes {
         let is_verified = probe.get("route_digest").and_then(Value::as_str) == Some(route_digest)
-            && classify_probe_status(probe, route_digest, route_adapter) == "verified_for_route";
+            && classify_probe_status(probe, route_digest, route_adapter, true)
+                == "verified_for_route";
         let earned_credit = if is_verified {
             let tokens = extract_capacity_tokens(probe).unwrap_or(0);
             if tokens > 0 && verified_tokens.is_none_or(|cur| tokens >= cur) {
@@ -1097,15 +2094,23 @@ fn evaluate_route_state_from_maps(
     let route_adapter = route.get("adapter").and_then(Value::as_str);
 
     let mut retired_at_rev: Option<u64> = None;
+    let mut has_contamination_event = false;
     for ev in context_events.values() {
-        if ev.get("route_id").and_then(Value::as_str) == Some(route_id)
-            && ev.get("kind").and_then(Value::as_str) == Some("route_retired")
-        {
-            let r = ev
-                .get("recorded_revision")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            retired_at_rev = Some(retired_at_rev.map_or(r, |cur| cur.min(r)));
+        if ev.get("route_id").and_then(Value::as_str) != Some(route_id) {
+            continue;
+        }
+        match ev.get("kind").and_then(Value::as_str) {
+            Some("route_retired") => {
+                let r = ev
+                    .get("recorded_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                retired_at_rev = Some(retired_at_rev.map_or(r, |cur| cur.min(r)));
+            }
+            Some("contamination") => {
+                has_contamination_event = true;
+            }
+            _ => {}
         }
     }
     let retired = retired_at_rev.is_some();
@@ -1135,17 +2140,19 @@ fn evaluate_route_state_from_maps(
             ordinary_probes.push(*probe);
         }
     }
-    let contaminated_probe = route_probes
-        .iter()
-        .rev()
-        .copied()
-        .find(|p| classify_probe_status(p, route_digest, route_adapter) == "contaminated");
+    let contaminated_probe =
+        route_probes.iter().rev().copied().find(|p| {
+            classify_probe_status(p, route_digest, route_adapter, true) == "contaminated"
+        });
     let (chosen, status) = if let Some(bad) = contaminated_probe {
         (Some(bad), "contaminated")
+    } else if has_contamination_event {
+        let picked = select_ordinary_probe(&ordinary_probes, route_digest, route_adapter, retired);
+        (picked, "contaminated")
     } else {
         let picked = select_ordinary_probe(&ordinary_probes, route_digest, route_adapter, retired);
         let picked_status = picked.map_or("unverified", |p| {
-            classify_probe_status(p, route_digest, route_adapter)
+            classify_probe_status(p, route_digest, route_adapter, true)
         });
         (picked, picked_status)
     };
@@ -1175,6 +2182,236 @@ fn evaluate_route_state_from_maps(
         "verified_capacity_tokens": verified_capacity_tokens,
         "capacity_state": capacity_state,
     }))
+}
+
+#[must_use]
+pub(crate) fn collect_panel_independence_for_reviews(
+    snap: &StoreSnapshot,
+    reviews: &[(&str, &Value)],
+    authors: &[ModelLineage],
+    is_actor_isolated: bool,
+    is_bypassed: bool,
+) -> PanelIndependence {
+    let routes = snap.list_kind("review_route");
+    let probes = snap.list_kind("review_route_probe");
+    let context_events = snap.list_kind("review_context_event");
+    let assignments = snap.list_kind("review_assignment");
+    let attempts = snap.list_kind("review_attempt");
+    let corrections = snap.list_kind("review_output_correction");
+    let build_unknown_lineage = |reviewer_id: String| PanelReviewerLineage {
+        reviewer_id,
+        lineage: ModelLineage {
+            model_family: "unknown".into(),
+            serving_provider: "unknown".into(),
+        },
+    };
+    let has_route_contamination = |rid: &str| {
+        let route_meta = routes.get(rid);
+        let route_digest = route_meta
+            .and_then(|route| route.get("route_digest"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let route_adapter = route_meta
+            .and_then(|route| route.get("adapter"))
+            .and_then(Value::as_str);
+        context_events.values().any(|ev| {
+            ev.get("kind").and_then(Value::as_str) == Some("contamination")
+                && ev.get("route_id").and_then(Value::as_str) == Some(rid)
+        }) || probes.values().any(|probe| {
+            probe.get("route_id").and_then(Value::as_str) == Some(rid)
+                && (has_contamination_signal(probe)
+                    || classify_probe_status(probe, route_digest, route_adapter, true)
+                        == "contaminated")
+        })
+    };
+
+    let mut is_contaminated = false;
+    let mut all_routes_verified = true;
+    let mut lineages = Vec::with_capacity(reviews.len());
+
+    for (_, rv) in reviews {
+        let (attempt_record, is_correction_record) =
+            match rv.get("attempt_id").and_then(Value::as_str) {
+                Some(attempt_id) => {
+                    if let Some(att) = attempts.get(attempt_id) {
+                        (Some(att), false)
+                    } else if let Some(cor) = corrections.get(attempt_id) {
+                        (Some(cor), true)
+                    } else {
+                        (None, false)
+                    }
+                }
+                None => (None, false),
+            };
+        if attempt_record.is_some_and(has_contamination_signal) {
+            is_contaminated = true;
+        }
+        let assignment_id_opt = rv.get("assignment_id").and_then(Value::as_str);
+        if let Some(assignment_id) = assignment_id_opt {
+            let has_assignment_contamination = context_events.values().any(|ev| {
+                ev.get("kind").and_then(Value::as_str) == Some("contamination")
+                    && ev.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+            }) || attempts.values().any(|att| {
+                att.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                    && has_contamination_signal(att)
+            }) || corrections.values().any(|cor| {
+                cor.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                    && has_contamination_signal(cor)
+            });
+            if has_assignment_contamination {
+                is_contaminated = true;
+            }
+        }
+        let Some(asg) = assignment_id_opt.and_then(|assignment_id| assignments.get(assignment_id))
+        else {
+            all_routes_verified = false;
+            lineages.push(build_unknown_lineage(String::new()));
+            continue;
+        };
+        let reviewer_id = asg
+            .get("reviewer_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(route_id) = asg
+            .get("route_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        else {
+            all_routes_verified = false;
+            lineages.push(build_unknown_lineage(reviewer_id));
+            continue;
+        };
+        if has_route_contamination(route_id) {
+            is_contaminated = true;
+        }
+        let asg_route_state =
+            evaluate_route_state_from_maps(&routes, &probes, &context_events, route_id).ok();
+        let asg_route_status = asg_route_state.as_ref().and_then(|state| {
+            state
+                .get("context_status")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        let is_asg_route_retired = asg_route_state
+            .as_ref()
+            .and_then(|state| state.get("retired"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if asg_route_status.as_deref() == Some("contaminated") {
+            is_contaminated = true;
+        }
+        let Some(route) = routes.get(route_id) else {
+            all_routes_verified = false;
+            lineages.push(build_unknown_lineage(reviewer_id));
+            continue;
+        };
+        let has_matching_route_digest = match (
+            asg.get("route_digest")
+                .and_then(Value::as_str)
+                .filter(|digest| !digest.is_empty()),
+            route
+                .get("route_digest")
+                .and_then(Value::as_str)
+                .filter(|digest| !digest.is_empty()),
+        ) {
+            (Some(asg_digest), Some(route_digest)) => asg_digest == route_digest,
+            _ => false,
+        };
+        let (effective_route_id, is_attempt_route_matching) = match attempt_record
+            .and_then(|att| att.get("route_id"))
+            .filter(|val| !val.is_null())
+        {
+            None => (route_id, true),
+            Some(Value::String(att_route_id)) if att_route_id == route_id => (route_id, true),
+            Some(Value::String(att_route_id)) if is_correction_record && is_asg_route_retired => {
+                if has_route_contamination(att_route_id) {
+                    is_contaminated = true;
+                }
+                (att_route_id.as_str(), true)
+            }
+            Some(other) => {
+                if let Some(att_route_id) = other.as_str()
+                    && has_route_contamination(att_route_id)
+                {
+                    is_contaminated = true;
+                }
+                (route_id, false)
+            }
+        };
+        let Some(effective_route) = routes.get(effective_route_id) else {
+            all_routes_verified = false;
+            lineages.push(build_unknown_lineage(reviewer_id));
+            continue;
+        };
+        let Some(adapter) = effective_route.get("adapter").and_then(Value::as_str) else {
+            all_routes_verified = false;
+            lineages.push(build_unknown_lineage(reviewer_id));
+            continue;
+        };
+        let model = effective_route
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let endpoint = effective_route.get("endpoint").and_then(Value::as_str);
+        lineages.push(PanelReviewerLineage {
+            reviewer_id,
+            lineage: resolve_model_lineage(adapter, model, endpoint),
+        });
+
+        let effective_route_state = if effective_route_id == route_id {
+            asg_route_state
+        } else {
+            evaluate_route_state_from_maps(&routes, &probes, &context_events, effective_route_id)
+                .ok()
+        };
+        let effective_route_status = effective_route_state.as_ref().and_then(|state| {
+            state
+                .get("context_status")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        let effective_retired_at_rev = effective_route_state
+            .as_ref()
+            .and_then(|state| state.get("retired_at_revision"))
+            .and_then(Value::as_u64);
+        if effective_route_status.as_deref() == Some("contaminated") {
+            is_contaminated = true;
+        }
+        let is_known_adapter = find_review_adapter_spec(adapter).is_some();
+        let is_attempt_verified = attempt_record.is_some_and(|att| {
+            let is_within_retirement = effective_retired_at_rev.is_none_or(|ret_rev| {
+                att.get("recorded_revision")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|att_rev| att_rev <= ret_rev)
+            });
+            att.get("assignment_id")
+                .filter(|val| !val.is_null())
+                .is_none_or(|val| val.as_str() == assignment_id_opt)
+                && att.get("origin").and_then(Value::as_str) == Some("instrumented")
+                && att.get("status").and_then(Value::as_str) == Some("completed")
+                && is_within_retirement
+                && is_context_evidence_verified(att, Some(adapter), true)
+        });
+        if !is_known_adapter
+            || !has_matching_route_digest
+            || !is_attempt_route_matching
+            || effective_route_status.as_deref() != Some("verified_for_route")
+            || !is_attempt_verified
+        {
+            all_routes_verified = false;
+        }
+    }
+
+    let is_route_verified = reviews.len() >= 2 && all_routes_verified;
+    classify_panel_independence(
+        &lineages,
+        authors,
+        is_actor_isolated,
+        is_bypassed,
+        is_contaminated,
+        is_route_verified,
+    )
 }
 
 pub fn assess_route_state(snapshot: &StoreSnapshot, route_id: &str) -> CoreResult<Value> {
@@ -1873,8 +3110,12 @@ fn validate_output_refusal_replacement(
     let refusals = tx.list_kind("review_output_refusal");
     let invocations = tx.list_kind("review_invocation");
     let corrections = tx.list_kind("review_output_correction");
+    let parent_route_id = parent
+        .get("route_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty());
     let (accepted, _refused) =
-        compute_assignment_attempts(&routes, &attempts, &refusals, parent_id);
+        compute_assignment_attempts(&routes, &attempts, &refusals, parent_id, parent_route_id);
     if !accepted.is_empty() {
         return Err(CoreError::Validation(format!(
             "review_resampling_forbidden: predecessor assignment '{parent_id}' already has an accepted attempt"
@@ -2025,6 +3266,12 @@ pub fn create_review_assignment(
             if tx.get_record("review_assignment", &id).is_some() {
                 return Err(CoreError::Validation(format!(
                     "record_conflict: immutable record 'review_assignment/{id}' already exists"
+                )));
+            }
+            let norm_author = normalize_actor_id(&author_id);
+            if !norm_author.is_empty() && normalize_actor_id(&reviewer_id) == norm_author {
+                return Err(CoreError::Validation(format!(
+                    "review_not_independent: reviewer '{reviewer_id}' matches author_id '{author_id}'"
                 )));
             }
             if let Some(meta) = tx.get_record("problem_meta", "workspace")
@@ -2206,20 +3453,16 @@ fn compute_assignment_attempts(
     attempts: &BTreeMap<String, Value>,
     refusals: &BTreeMap<String, Value>,
     assignment_id: &str,
+    fallback_route_id: Option<&str>,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut completed: Vec<Value> = attempts
         .values()
         .filter(|a| {
-            let route_adapter = a
-                .get("route_id")
-                .and_then(Value::as_str)
-                .and_then(|rid| routes.get(rid))
-                .and_then(|r| r.get("adapter"))
-                .and_then(Value::as_str);
+            let route_adapter = resolve_record_route_adapter(routes, a, fallback_route_id);
             a.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
                 && a.get("origin").and_then(Value::as_str) == Some("instrumented")
                 && a.get("status").and_then(Value::as_str) == Some("completed")
-                && is_context_evidence_verified(a, route_adapter)
+                && is_context_evidence_verified(a, route_adapter, true)
         })
         .cloned()
         .collect();
@@ -2267,16 +3510,10 @@ pub fn record_review_run(
     let obj = require_obj(&payload, "review run payload")?;
     let id = require_str(obj, "id")?.to_string();
     let assignment_id = require_str(obj, "assignment_id")?.to_string();
-    let status = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed")
-        .to_string();
-    if !ATTEMPT_STATUSES.contains(&status.as_str()) {
-        return Err(CoreError::Validation(format!(
-            "invalid attempt status '{status}'"
-        )));
-    }
+    let status = parse_optional_attempt_status(obj, "attempt")?.to_string();
+    validate_optional_array_field(obj, "leaked_excluded_tokens")?;
+    let is_pending_only = obj.get("pending").and_then(Value::as_bool) == Some(true);
+    let raw_obj = obj.clone();
     let output_val = obj.get("output").cloned().unwrap_or(Value::Null);
     if !output_val.is_null() {
         let aref: ArtifactRef = serde_json::from_value(output_val.clone())
@@ -2285,9 +3522,24 @@ pub fn record_review_run(
         store_check.build_artifact_store().verify_any(&aref)?;
     }
     let usage = obj.get("usage").cloned().unwrap_or_else(|| json!({}));
-    let is_pending_only = obj.get("pending").and_then(Value::as_bool) == Some(true);
     let context_evidence = obj.get("context_evidence").cloned();
     let unverified_reasons = obj.get("unverified_reasons").cloned();
+    let leaked_excluded_tokens = obj
+        .get("leaked_excluded_tokens")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .cloned()
+        .map(Value::Array);
+    let passthrough_fields: Vec<(&'static str, Value)> = REVIEW_RUN_PASSTHROUGH_FIELDS
+        .iter()
+        .copied()
+        .filter_map(|field| {
+            obj.get(field)
+                .filter(|val| !val.is_null())
+                .cloned()
+                .map(|val| (field, val))
+        })
+        .collect();
 
     let store = ResearchStore::open(workspace, false)?;
     store.mutate_with_revision(
@@ -2329,6 +3581,38 @@ pub fn record_review_run(
                     "review_route_unverified: route '{route_id}' is not verified"
                 )));
             }
+            let route = routes.get(route_id).ok_or_else(|| {
+                CoreError::Validation(format!("unknown review_route '{route_id}'"))
+            })?;
+            let route_spec = resolve_route_adapter_spec(route, route_id)?;
+            if !is_pending_only
+                || raw_obj
+                    .get("context_evidence")
+                    .is_some_and(|val| !val.is_null())
+            {
+                let effective_status = if is_pending_only {
+                    "incomplete"
+                } else {
+                    status.as_str()
+                };
+                validate_written_context_evidence(
+                    &raw_obj,
+                    effective_status,
+                    "review attempt",
+                    route_spec,
+                )?;
+            } else if let Some(raw_obs) = raw_obj
+                .get("observed_request")
+                .filter(|val| !val.is_null())
+            {
+                validate_written_observed_request(
+                    raw_obs,
+                    None,
+                    "incomplete",
+                    "review invocation",
+                    route_spec,
+                )?;
+            }
 
             let invocations = tx.list_kind("review_invocation");
             let attempts = tx.list_kind("review_attempt");
@@ -2338,8 +3622,14 @@ pub fn record_review_run(
                     "review_invocation_pending: assignment '{assignment_id}' has an unfinished invocation"
                 )));
             }
-            let (accepted, refused) =
-                compute_assignment_attempts(&routes, &attempts, &refusals, &assignment_id);
+            let fallback_route_id = (!route_id.trim().is_empty()).then_some(route_id);
+            let (accepted, refused) = compute_assignment_attempts(
+                &routes,
+                &attempts,
+                &refusals,
+                &assignment_id,
+                fallback_route_id,
+            );
             if !accepted.is_empty() {
                 return Err(CoreError::Validation(format!(
                     "review_resampling_forbidden: assignment '{assignment_id}' already has a completed attempt"
@@ -2362,13 +3652,20 @@ pub fn record_review_run(
 
             check_and_admit_call_budget(tx, "review.invoke", &id)?;
 
-            let inv_rec = json!({
+            let tier_str = route_spec.assurance_tier.as_str();
+            let mut inv_rec = json!({
                 "id": id,
                 "assignment_id": assignment_id,
                 "route_id": route_id,
+                "isolation_assurance_tier": tier_str,
                 "origin": "instrumented",
                 "recorded_revision": rev,
             });
+            if let Some(inv_obj) = inv_rec.as_object_mut() {
+                for (field, val) in &passthrough_fields {
+                    inv_obj.insert((*field).to_string(), val.clone());
+                }
+            }
             put_immutable_record(tx, "review_invocation", &id, inv_rec.clone())?;
             if is_pending_only {
                 return Ok(inv_rec);
@@ -2377,6 +3674,7 @@ pub fn record_review_run(
                 "id": id,
                 "assignment_id": assignment_id,
                 "route_id": route_id,
+                "isolation_assurance_tier": tier_str,
                 "status": status,
                 "output": output_val,
                 "usage": usage,
@@ -2389,6 +3687,12 @@ pub fn record_review_run(
                 }
                 if let Some(reasons) = unverified_reasons {
                     att_obj.insert("unverified_reasons".into(), reasons);
+                }
+                if let Some(leaked) = leaked_excluded_tokens {
+                    att_obj.insert("leaked_excluded_tokens".into(), leaked);
+                }
+                for (field, val) in &passthrough_fields {
+                    att_obj.insert((*field).to_string(), val.clone());
                 }
             }
             put_immutable_record(tx, "review_attempt", &id, att_rec.clone())?;
@@ -2532,6 +3836,25 @@ pub fn record_output_correction(
     let id = require_str(obj, "id")?.to_string();
     let assignment_id = require_str(obj, "assignment_id")?.to_string();
     let route_id = require_str(obj, "route_id")?.to_string();
+    validate_optional_array_field(obj, "leaked_excluded_tokens")?;
+    if obj
+        .get("leaked_excluded_tokens")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        return Err(CoreError::Validation(
+            "contaminated_context_evidence: output correction must not contain leaked_excluded_tokens".into(),
+        ));
+    }
+    let raw_obj = obj.clone();
+    let context_evidence = obj
+        .get("context_evidence")
+        .filter(|val| !val.is_null())
+        .cloned();
+    let observed_request = obj
+        .get("observed_request")
+        .filter(|val| !val.is_null())
+        .cloned();
     let output_val = obj.get("output").cloned().unwrap_or(Value::Null);
     if !output_val.is_null() {
         let aref: ArtifactRef = serde_json::from_value(output_val.clone())
@@ -2577,12 +3900,19 @@ pub fn record_output_correction(
                     "review_route_unverified: correction route '{route_id}' must be verified and active"
                 )));
             }
+            let route = routes.get(&route_id).ok_or_else(|| {
+                CoreError::Validation(format!("unknown review_route '{route_id}'"))
+            })?;
+            let route_spec = resolve_route_adapter_spec(route, &route_id)?;
+            validate_written_context_evidence(&raw_obj, "completed", "output correction", route_spec)?;
             let refusals = tx.list_kind("review_output_refusal");
+            let fallback_route_id = (!asg_route_id.trim().is_empty()).then_some(asg_route_id);
             let (accepted, refused) = compute_assignment_attempts(
                 &routes,
                 &tx.list_kind("review_attempt"),
                 &refusals,
                 &assignment_id,
+                fallback_route_id,
             );
             if !accepted.is_empty() || refused.is_empty() {
                 return Err(CoreError::Validation(format!(
@@ -2607,18 +3937,21 @@ pub fn record_output_correction(
                 .collect();
             check_and_admit_call_budget(tx, "review.output_correction", &id)?;
 
-            let inv = json!({
+            let tier_str = route_spec.assurance_tier.as_str();
+            let mut inv = json!({
                 "id": id,
                 "assignment_id": assignment_id,
                 "route_id": route_id,
+                "isolation_assurance_tier": tier_str,
                 "protocol": OUTPUT_CORRECTION_PROTOCOL,
                 "origin": "instrumented",
                 "recorded_revision": rev,
             });
-            let cor = json!({
+            let mut cor = json!({
                 "id": id,
                 "assignment_id": assignment_id,
                 "route_id": route_id,
+                "isolation_assurance_tier": tier_str,
                 "protocol": OUTPUT_CORRECTION_PROTOCOL,
                 "status": "completed",
                 "output": output_val,
@@ -2626,6 +3959,17 @@ pub fn record_output_correction(
                 "origin": "instrumented",
                 "recorded_revision": rev,
             });
+            if let (Some(ev), Some(cor_obj)) = (context_evidence, cor.as_object_mut()) {
+                cor_obj.insert("context_evidence".into(), ev);
+            }
+            if let Some(obs) = observed_request {
+                if let Some(inv_obj) = inv.as_object_mut() {
+                    inv_obj.insert("observed_request".into(), obs.clone());
+                }
+                if let Some(cor_obj) = cor.as_object_mut() {
+                    cor_obj.insert("observed_request".into(), obs);
+                }
+            }
             put_immutable_record(tx, "review_output_correction_invocation", &id, inv)?;
             put_immutable_record(tx, "review_output_correction", &id, cor.clone())?;
             Ok(cor)
@@ -2738,8 +4082,14 @@ fn assess_assignment_state_from_maps(
         evaluate_route_state_from_maps(&maps.routes, &maps.probes, &maps.context_events, route_id)?;
     let mut obligations: Vec<String> = Vec::new();
 
-    let (accepted, refused) =
-        compute_assignment_attempts(&maps.routes, &maps.attempts, &maps.refusals, assignment_id);
+    let fallback_route_id = (!route_id.trim().is_empty()).then_some(route_id);
+    let (accepted, refused) = compute_assignment_attempts(
+        &maps.routes,
+        &maps.attempts,
+        &maps.refusals,
+        assignment_id,
+        fallback_route_id,
+    );
     let refused_ids: Vec<String> = refused
         .iter()
         .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
@@ -2752,14 +4102,9 @@ fn assess_assignment_state_from_maps(
             .corrections
             .values()
             .filter(|c| {
-                let cor_adapter = c
-                    .get("route_id")
-                    .and_then(Value::as_str)
-                    .and_then(|rid| maps.routes.get(rid))
-                    .and_then(|r| r.get("adapter"))
-                    .and_then(Value::as_str);
+                let cor_adapter = resolve_record_route_adapter(&maps.routes, c, fallback_route_id);
                 c.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
-                    && is_context_evidence_verified(c, cor_adapter)
+                    && is_context_evidence_verified(c, cor_adapter, true)
             })
             .min_by_key(|c| {
                 (
@@ -2784,7 +4129,8 @@ fn assess_assignment_state_from_maps(
             .as_ref()
             .and_then(|s| s.get("route_id"))
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(route_id);
         if sel_route_id != route_id {
             evaluate_route_state_from_maps(
                 &maps.routes,
@@ -2908,6 +4254,7 @@ fn validate_value_review_contract(
     obj: &Map<String, Value>,
     review_id: &str,
     is_problem: bool,
+    review_protocol: Option<&str>,
 ) -> Result<(), (&'static str, String)> {
     let stage = require_str(obj, "stage").map_err(|e| ("review.shape", e.to_string()))?;
     let _ = require_str(obj, "support").map_err(|e| ("review.support", e.to_string()))?;
@@ -3036,7 +4383,18 @@ fn validate_value_review_contract(
     if let Some(pot) = obj.get("rubric_potential") {
         let _ = assess_rubric_potential(pot, false).map_err(|e| ("review.value", e.to_string()))?;
     }
-    if let Some(grades) = obj.get("grades") {
+    if is_problem
+        && matches!(review_protocol, Some(PROBLEM_REVIEW_PROTOCOL_V6))
+        && stage == "result"
+    {
+        let grades = obj.get("grades").filter(|v| !v.is_null()).ok_or_else(|| {
+            (
+                "review.value",
+                "v6 result value_review requires top-level grades".to_string(),
+            )
+        })?;
+        let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
+    } else if let Some(grades) = obj.get("grades") {
         let _ = assess_rubric_grades(grades).map_err(|e| ("review.value", e.to_string()))?;
     }
     Ok(())
@@ -3075,8 +4433,13 @@ pub fn record_value_review(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let is_problem = tx.get_record("problem_meta", "workspace").is_some();
-            if let Err((check, detail)) = validate_value_review_contract(&base_obj, &id, is_problem)
+            let problem_meta = tx.get_record("problem_meta", "workspace");
+            let is_problem = problem_meta.is_some();
+            let review_protocol = problem_meta
+                .and_then(|m| m.get("review_protocol"))
+                .and_then(Value::as_str);
+            if let Err((check, detail)) =
+                validate_value_review_contract(&base_obj, &id, is_problem, review_protocol)
             {
                 pending_refusal = Some((attempt_id, check, detail.clone()));
                 return Err(CoreError::Validation(format!("{check}: {detail}")));
@@ -3650,4 +5013,1328 @@ pub fn project_review_chains(snap: &StoreSnapshot, post_record: Option<&Value>) 
         }));
     }
     chains
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{
+        DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_GEMINI_BASE_URL,
+        DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn extract_revision(receipt: &Value) -> Result<u64, Box<dyn std::error::Error>> {
+        Ok(receipt
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or("missing revision")?)
+    }
+
+    #[test]
+    fn adapter_specs_exclude_antigravity_and_cover_excluded_sources() -> TestResult {
+        assert_eq!(REVIEW_ADAPTER_SPECS.len(), 8);
+        assert_eq!(REVIEW_ADAPTERS.len(), 8);
+        assert!(find_review_adapter_spec("antigravity_cli_v1").is_none());
+        let spec_ids: Vec<&str> = REVIEW_ADAPTER_SPECS
+            .iter()
+            .map(|spec| spec.adapter_id)
+            .collect();
+        assert_eq!(spec_ids.as_slice(), REVIEW_ADAPTERS);
+
+        let gemini = find_review_adapter_spec("  gemini_openai_compat ")
+            .ok_or("missing gemini_openai_compat spec")?;
+        assert!(gemini.is_http);
+        assert_eq!(
+            gemini.stripped_endpoint_suffixes,
+            &["/v1/chat/completions", "/chat/completions"]
+        );
+        assert_eq!(
+            gemini.assurance_tier,
+            IsolationAssuranceTier::HarnessConstructedHttpWire
+        );
+
+        let expected_sources: BTreeSet<&str> = EXCLUDED_SOURCES.iter().copied().collect();
+        for spec in REVIEW_ADAPTER_SPECS {
+            assert_eq!(
+                serde_json::to_value(spec.assurance_tier)?,
+                Value::String(spec.assurance_tier.as_str().into())
+            );
+            assert_eq!(spec.exclusion_matrix.len(), EXCLUDED_SOURCES.len());
+            let covered: BTreeSet<&str> = spec
+                .exclusion_matrix
+                .iter()
+                .map(|(source, _)| source.as_str())
+                .collect();
+            assert_eq!(covered, expected_sources);
+            let matrix_json = format_exclusion_matrix_json(spec);
+            let matrix_obj = matrix_json
+                .as_object()
+                .ok_or("exclusion matrix must serialize to a JSON object")?;
+            assert_eq!(matrix_obj.len(), EXCLUDED_SOURCES.len());
+            for (source, mode) in spec.exclusion_matrix {
+                assert_eq!(
+                    serde_json::to_value(source)?,
+                    Value::String(source.as_str().into())
+                );
+                assert_eq!(
+                    matrix_obj.get(source.as_str()),
+                    Some(&serde_json::to_value(mode)?)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn is_context_evidence_verified_rejects_absent_evidence_unless_legacy_replay() -> TestResult {
+        let bare = json!({});
+        assert!(!is_context_evidence_verified(
+            &bare,
+            Some("openai_responses"),
+            false
+        ));
+        assert!(is_context_evidence_verified(
+            &bare,
+            Some("openai_responses"),
+            true
+        ));
+        assert!(!is_context_evidence_verified(
+            &bare,
+            Some("codex_cli_v1"),
+            true
+        ));
+        assert!(!is_context_evidence_verified(
+            &bare,
+            Some("gemini_openai_compat"),
+            true
+        ));
+        assert!(!is_context_evidence_verified(&bare, None, true));
+        assert!(!is_context_evidence_verified(
+            &bare,
+            Some("unknown_adapter"),
+            true
+        ));
+        let with_observed_req = json!({
+            "observed_request": {"tools_count": 0}
+        });
+        assert!(!is_context_evidence_verified(
+            &with_observed_req,
+            Some("openai_responses"),
+            true
+        ));
+        let mismatched_tier = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "observed_runtime_rollout"
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &mismatched_tier,
+            Some("openai_responses"),
+            true
+        ));
+        let details_false = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "details": {"input_verified": false}
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &details_false,
+            Some("openai_responses"),
+            true
+        ));
+        let rollout_false = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "rollout_verified": false
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &rollout_false,
+            Some("codex_cli_v1"),
+            true
+        ));
+
+        let with_tier = json!({
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+        });
+        assert!(!is_context_evidence_verified(
+            &with_tier,
+            Some("openai_responses"),
+            true
+        ));
+
+        let verified = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        });
+        assert!(is_context_evidence_verified(
+            &verified,
+            Some("openai_responses"),
+            false
+        ));
+
+        let unverified = json!({
+            "context_evidence": {
+                "input_verified": false,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &unverified,
+            Some("openai_responses"),
+            true
+        ));
+
+        let contaminated = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "cli_flags_and_canary_only",
+                "email_leak_clean": false
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &contaminated,
+            Some("claude_cli_v1"),
+            true
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn record_route_probe_rejects_missing_context_evidence() -> TestResult {
+        let ws = tempfile::tempdir()?;
+        let store = ResearchStore::open(ws.path(), true)?;
+        let route_receipt = register_review_route(
+            ws.path(),
+            json!({
+                "id": "r1",
+                "adapter": "openai_responses",
+                "model": DEFAULT_OPENAI_MODEL,
+                "endpoint": "https://api.openai.com/v1/responses",
+                "configuration": {}
+            }),
+            0,
+            "route-1",
+        )?;
+        let rev = extract_revision(&route_receipt)?;
+
+        let missing = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-missing",
+                "route_id": "r1",
+                "status": "completed",
+                "allowed_control": "allow-1",
+                "evidence_control": "evid-1",
+                "observed_text": "allow-1 evid-1",
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "store": false}
+            }),
+            rev,
+            "probe-missing",
+        );
+        let Err(missing_err) = missing else {
+            return Err("expected probe without context_evidence to fail".into());
+        };
+        assert!(missing_err.to_string().contains("missing_context_evidence"));
+
+        let unverified = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-unverified",
+                "route_id": "r1",
+                "status": "completed",
+                "allowed_control": "allow-1",
+                "evidence_control": "evid-1",
+                "observed_text": "allow-1 evid-1",
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "store": false},
+                "context_evidence": {
+                    "input_verified": false,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            rev,
+            "probe-unverified",
+        );
+        let Err(unverified_err) = unverified else {
+            return Err("expected completed probe with input_verified=false to fail".into());
+        };
+        assert!(
+            unverified_err
+                .to_string()
+                .contains("unverified_context_evidence")
+        );
+
+        let mismatched_tier = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-tier",
+                "route_id": "r1",
+                "status": "completed",
+                "allowed_control": "allow-1",
+                "evidence_control": "evid-1",
+                "observed_text": "allow-1 evid-1",
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "observed_runtime_rollout"
+                }
+            }),
+            rev,
+            "probe-tier",
+        );
+        let Err(tier_err) = mismatched_tier else {
+            return Err("expected probe with mismatched assurance tier to fail".into());
+        };
+        assert!(tier_err.to_string().contains("invalid_context_evidence"));
+
+        let bad_controls = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-bad-controls",
+                "route_id": "r1",
+                "status": "completed",
+                "excluded_controls": "author_history",
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            rev,
+            "probe-bad-controls",
+        );
+        assert!(bad_controls.is_err());
+
+        let failed_bad_ev = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-failed-bad-ev",
+                "route_id": "r1",
+                "status": "failed",
+                "context_evidence": {
+                    "input_verified": false,
+                    "isolation_assurance_tier": "observed_runtime_rollout"
+                }
+            }),
+            rev,
+            "probe-failed-bad-ev",
+        );
+        assert!(failed_bad_ev.is_err());
+
+        let req_sha = compute_sha256_hex(b"{\"probe\":true}");
+        let ok_receipt = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-ok",
+                "route_id": "r1",
+                "status": "completed",
+                "allowed_control": "allow-1",
+                "evidence_control": "evid-1",
+                "observed_text": "allow-1 evid-1",
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "observed_request": {
+                    "provider": "openai",
+                    "model": DEFAULT_OPENAI_MODEL,
+                    "endpoint_origin": DEFAULT_OPENAI_BASE_URL,
+                    "tools_count": 0,
+                    "retention_control": "sent_store_false",
+                    "serialized_request_sha256": req_sha
+                },
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire",
+                    "serialized_request_sha256": req_sha
+                }
+            }),
+            rev,
+            "probe-ok",
+        )?;
+        let next_rev = extract_revision(&ok_receipt)?;
+        assert_eq!(
+            ok_receipt
+                .get("result")
+                .and_then(|res| res.get("isolation_assurance_tier"))
+                .and_then(Value::as_str),
+            Some("harness_constructed_http_wire")
+        );
+        let state = assess_route_state(&store.load_snapshot()?, "r1")?;
+        assert_eq!(
+            state.get("context_status").and_then(Value::as_str),
+            Some("verified_for_route")
+        );
+
+        let failed_receipt = record_route_probe(
+            ws.path(),
+            json!({
+                "id": "p-failed",
+                "route_id": "r1",
+                "status": "failed"
+            }),
+            next_rev,
+            "probe-failed",
+        )?;
+        assert_eq!(
+            failed_receipt
+                .get("result")
+                .and_then(|res| res.get("isolation_assurance_tier"))
+                .and_then(Value::as_str),
+            Some("harness_constructed_http_wire")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_model_lineage_classifies_repo_defaults_and_unknown_models() -> TestResult {
+        assert_eq!(
+            resolve_model_lineage(
+                "openai_responses",
+                DEFAULT_OPENAI_MODEL,
+                Some(DEFAULT_OPENAI_BASE_URL)
+            ),
+            ModelLineage {
+                model_family: "openai".into(),
+                serving_provider: "openai".into(),
+            }
+        );
+        assert_eq!(
+            resolve_model_lineage(
+                "anthropic_messages",
+                DEFAULT_ANTHROPIC_MODEL,
+                Some(DEFAULT_ANTHROPIC_BASE_URL)
+            ),
+            ModelLineage {
+                model_family: "anthropic".into(),
+                serving_provider: "anthropic".into(),
+            }
+        );
+        assert_eq!(
+            resolve_model_lineage(
+                "gemini_openai_compat",
+                DEFAULT_GEMINI_MODEL,
+                Some(DEFAULT_GEMINI_BASE_URL)
+            ),
+            ModelLineage {
+                model_family: "google".into(),
+                serving_provider: "google".into(),
+            }
+        );
+        for reasoning in ["o1", "o1-mini", "o3", "o4-mini"] {
+            assert_eq!(
+                resolve_model_lineage("openai_responses_v1", reasoning, None).model_family,
+                "openai"
+            );
+        }
+        for unknown in ["other-model", "o10-preview", "default"] {
+            assert_eq!(
+                resolve_model_lineage("openai_responses", unknown, None).model_family,
+                "unknown"
+            );
+        }
+        assert_eq!(
+            resolve_model_lineage(
+                "openai_responses",
+                DEFAULT_OPENAI_MODEL,
+                Some("https://gateway.example.org/v1/responses")
+            )
+            .serving_provider,
+            "gateway.example.org"
+        );
+        assert_eq!(
+            resolve_model_lineage(
+                "openai_responses",
+                DEFAULT_OPENAI_MODEL,
+                Some("https://api.openai.com./v1/responses")
+            )
+            .serving_provider,
+            "openai"
+        );
+        assert_eq!(
+            resolve_model_lineage(
+                "openai_responses",
+                DEFAULT_OPENAI_MODEL,
+                Some("https://GATEWAY.EXAMPLE.ORG./v1/responses")
+            )
+            .serving_provider,
+            "gateway.example.org"
+        );
+        for malformed in ["not-a-url", "mailto:user@example.com"] {
+            assert_eq!(
+                resolve_model_lineage("openai_responses", DEFAULT_OPENAI_MODEL, Some(malformed))
+                    .serving_provider,
+                "unknown"
+            );
+        }
+        assert_eq!(
+            resolve_model_lineage(
+                "codex_cli_v1",
+                DEFAULT_OPENAI_MODEL,
+                Some("https://gateway.example.org")
+            )
+            .serving_provider,
+            "codex_cli"
+        );
+        assert_eq!(
+            resolve_model_lineage("claude_cli_v1", DEFAULT_ANTHROPIC_MODEL, None).serving_provider,
+            "claude_cli"
+        );
+        assert_eq!(
+            resolve_model_lineage("unregistered_adapter", "other", None),
+            ModelLineage {
+                model_family: "unknown".into(),
+                serving_provider: "unknown".into(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn classify_panel_independence_distinguishes_all_five_standings() -> TestResult {
+        let openai_rev = PanelReviewerLineage {
+            reviewer_id: "rev-1".into(),
+            lineage: ModelLineage {
+                model_family: "openai".into(),
+                serving_provider: "openai".into(),
+            },
+        };
+        let anthropic_rev = PanelReviewerLineage {
+            reviewer_id: "rev-2".into(),
+            lineage: ModelLineage {
+                model_family: "anthropic".into(),
+                serving_provider: "anthropic".into(),
+            },
+        };
+        let google_author = vec![ModelLineage {
+            model_family: "google".into(),
+            serving_provider: "google".into(),
+        }];
+
+        let cross = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &google_author,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(cross.standing, IndependenceStanding::CrossFamilyAttested);
+        assert_eq!(cross.standing.as_str(), "cross_family_attested");
+        assert!(cross.is_author_family_disjoint);
+
+        let overlapping_author = vec![ModelLineage {
+            model_family: "openai".into(),
+            serving_provider: "openai".into(),
+        }];
+        let partial_overlap = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &overlapping_author,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            partial_overlap.standing,
+            IndependenceStanding::CrossFamilyAttested
+        );
+        assert!(!partial_overlap.is_author_family_disjoint);
+
+        let single = classify_panel_independence(
+            &[openai_rev.clone(), openai_rev.clone()],
+            &google_author,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(single.standing, IndependenceStanding::SingleFamilyDegraded);
+        assert_eq!(single.standing.as_str(), "single_family_degraded");
+
+        let unknown = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &google_author,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(unknown.standing, IndependenceStanding::UnknownIsolation);
+        assert_eq!(unknown.standing.as_str(), "unknown_isolation");
+
+        let bypassed = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &google_author,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(bypassed.standing, IndependenceStanding::Bypassed);
+        assert_eq!(bypassed.standing.as_str(), "bypassed");
+
+        let contaminated = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &google_author,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(contaminated.standing, IndependenceStanding::Contaminated);
+        assert_eq!(contaminated.standing.as_str(), "contaminated");
+
+        let unisolated_actor = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &google_author,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            unisolated_actor.standing,
+            IndependenceStanding::UnknownIsolation
+        );
+
+        let no_authors = classify_panel_independence(
+            &[openai_rev.clone(), anthropic_rev.clone()],
+            &[],
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            no_authors.standing,
+            IndependenceStanding::SingleFamilyDegraded
+        );
+        assert!(!no_authors.is_author_family_disjoint);
+
+        let unknown_authors = vec![
+            ModelLineage {
+                model_family: "google".into(),
+                serving_provider: "google".into(),
+            },
+            ModelLineage {
+                model_family: "unknown".into(),
+                serving_provider: "unknown".into(),
+            },
+        ];
+        let with_unknown_author = classify_panel_independence(
+            &[openai_rev, anthropic_rev],
+            &unknown_authors,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            with_unknown_author.standing,
+            IndependenceStanding::SingleFamilyDegraded
+        );
+        assert!(!with_unknown_author.is_author_family_disjoint);
+        Ok(())
+    }
+
+    #[test]
+    fn register_review_route_rejects_relative_binary_path() -> TestResult {
+        let ws = tempfile::tempdir()?;
+        let _store = ResearchStore::open(ws.path(), true)?;
+        for (idx, bad_path) in [
+            "relative/codex",
+            "/usr/local/../bin/codex",
+            "/usr/./bin/codex",
+            "   ",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = register_review_route(
+                ws.path(),
+                json!({
+                    "id": format!("r-{idx}"),
+                    "adapter": "codex_cli_v1",
+                    "model": DEFAULT_OPENAI_MODEL,
+                    "endpoint": "local://codex",
+                    "configuration": {"binary_path": bad_path}
+                }),
+                0,
+                &format!("route-bad-{idx}"),
+            );
+            let Err(err) = res else {
+                return Err(format!("expected binary_path '{bad_path}' to fail").into());
+            };
+            assert!(
+                err.to_string()
+                    .contains("invalid configuration.binary_path")
+            );
+        }
+
+        let bad_thinking = register_review_route(
+            ws.path(),
+            json!({
+                "id": "r-thinking",
+                "adapter": "openai_responses",
+                "model": DEFAULT_OPENAI_MODEL,
+                "endpoint": "https://api.openai.com/v1/responses",
+                "configuration": {"thinking_level": "not-a-level"}
+            }),
+            0,
+            "route-bad-thinking",
+        );
+        let Err(thinking_err) = bad_thinking else {
+            return Err("expected invalid thinking_level to fail".into());
+        };
+        assert!(
+            thinking_err
+                .to_string()
+                .contains("invalid configuration.thinking_level")
+        );
+        assert!(matches!(
+            validate_route_binary_path("relative/codex"),
+            Err(CoreError::Usage(_))
+        ));
+        let trimmed_route = register_review_route(
+            ws.path(),
+            json!({
+                "id": "r-trimmed",
+                "adapter": "openai_responses",
+                "model": DEFAULT_OPENAI_MODEL,
+                "endpoint": "https://api.openai.com/v1/responses",
+                "configuration": {"thinking_level": "  high  "}
+            }),
+            0,
+            "route-trimmed",
+        )?;
+        assert_eq!(
+            trimmed_route
+                .pointer("/result/configuration/thinking_level")
+                .and_then(Value::as_str),
+            Some("high")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn classify_probe_status_enforces_contamination_retention_and_legacy_gate() -> TestResult {
+        let digest = "digest-1";
+        let base_for = |tier: &str, retention: &str| {
+            json!({
+                "status": "completed",
+                "route_digest": digest,
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "allowed_control": "allow-1",
+                "evidence_control": "evid-1",
+                "observed_text": "allow-1 evid-1",
+                "observed_request": {
+                    "tools_count": 0,
+                    "retention_control": retention
+                },
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": tier
+                }
+            })
+        };
+
+        let mut incomplete_leaked = base_for("cli_flags_and_canary_only", "unsupported_by_wire");
+        incomplete_leaked["status"] = json!("incomplete");
+        incomplete_leaked["context_evidence"]["details"] =
+            json!({"issues": ["excluded_control_exposed"]});
+        assert_eq!(
+            classify_probe_status(&incomplete_leaked, digest, Some("claude_cli_v1"), false),
+            "contaminated"
+        );
+
+        let gemini_sent_store = base_for("harness_constructed_http_wire", "sent_store_false");
+        assert_eq!(
+            classify_probe_status(
+                &gemini_sent_store,
+                digest,
+                Some("gemini_openai_compat"),
+                false
+            ),
+            "unverified"
+        );
+        let gemini_unsupported = base_for("harness_constructed_http_wire", "unsupported_by_wire");
+        assert_eq!(
+            classify_probe_status(
+                &gemini_unsupported,
+                digest,
+                Some("gemini_openai_compat"),
+                false
+            ),
+            "verified_for_route"
+        );
+        let codex_sent_store = base_for("observed_runtime_rollout", "sent_store_false");
+        assert_eq!(
+            classify_probe_status(&codex_sent_store, digest, Some("codex_cli_v1"), false),
+            "unverified"
+        );
+        let anthropic_ok = base_for("harness_constructed_http_wire", "stateless_by_protocol");
+        assert_eq!(
+            classify_probe_status(&anthropic_ok, digest, Some("anthropic_messages"), false),
+            "verified_for_route"
+        );
+
+        let mut conflicting = base_for("harness_constructed_http_wire", "sent_store_false");
+        conflicting["request"] = json!({
+            "tools": [],
+            "retention_control": "unsupported_by_wire"
+        });
+        assert_eq!(
+            classify_probe_status(&conflicting, digest, Some("openai_responses"), false),
+            "unverified"
+        );
+
+        let mut prev_on_obs = base_for("harness_constructed_http_wire", "sent_store_false");
+        prev_on_obs["observed_request"]["previous_response_id"] = json!("resp-prior");
+        assert_eq!(
+            classify_probe_status(&prev_on_obs, digest, Some("openai_responses"), false),
+            "unverified"
+        );
+
+        let legacy_openai = json!({
+            "status": "completed",
+            "route_digest": digest,
+            "excluded_sources_checked": EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "allowed_control": "allow-1",
+            "evidence_control": "evid-1",
+            "observed_text": "allow-1 evid-1",
+            "request": {"tools": [], "store": false}
+        });
+        assert_eq!(
+            classify_probe_status(&legacy_openai, digest, Some("openai_responses"), true),
+            "verified_for_route"
+        );
+        assert_eq!(
+            classify_probe_status(&legacy_openai, digest, Some("openai_responses"), false),
+            "unverified"
+        );
+        assert_eq!(
+            classify_probe_status(&legacy_openai, digest, Some("anthropic_messages"), true),
+            "unverified"
+        );
+        let mut explicit_null_retention = legacy_openai.clone();
+        explicit_null_retention["request"]["retention_control"] = Value::Null;
+        assert_eq!(
+            classify_probe_status(
+                &explicit_null_retention,
+                digest,
+                Some("openai_responses"),
+                true
+            ),
+            "unverified"
+        );
+        let mut stamped_legacy = legacy_openai;
+        stamped_legacy["isolation_assurance_tier"] = json!("harness_constructed_http_wire");
+        assert_eq!(
+            classify_probe_status(&stamped_legacy, digest, Some("openai_responses"), true),
+            "unverified"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_panel_independence_handles_contamination_corrections_and_unresolved_reviews()
+    -> TestResult {
+        use crate::store::StoredRecord;
+
+        let insert_rec = |snap: &mut StoreSnapshot, kind: &str, key: &str, value: Value| {
+            snap.records.entry(kind.into()).or_default().insert(
+                key.into(),
+                StoredRecord {
+                    value,
+                    digest: String::new(),
+                },
+            );
+        };
+        let ws = tempfile::tempdir()?;
+        let store = ResearchStore::open(ws.path(), true)?;
+        let mut snap = store.load_snapshot()?;
+
+        insert_rec(
+            &mut snap,
+            "review_route",
+            "r-openai",
+            json!({
+                "id": "r-openai",
+                "adapter": "openai_responses",
+                "model": DEFAULT_OPENAI_MODEL,
+                "endpoint": DEFAULT_OPENAI_BASE_URL,
+                "route_digest": "dg-openai"
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_route_probe",
+            "p-openai",
+            json!({
+                "id": "p-openai",
+                "route_id": "r-openai",
+                "route_digest": "dg-openai",
+                "status": "completed",
+                "allowed_control": "a",
+                "evidence_control": "e",
+                "observed_text": "a e",
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_assignment",
+            "asg-1",
+            json!({
+                "id": "asg-1",
+                "route_id": "r-openai",
+                "route_digest": "dg-openai",
+                "reviewer_id": "rev-1"
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_output_correction",
+            "cor-1",
+            json!({
+                "id": "cor-1",
+                "assignment_id": "asg-1",
+                "route_id": "r-openai",
+                "origin": "instrumented",
+                "status": "completed",
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+        );
+        let rv_one = json!({"assignment_id": "asg-1", "attempt_id": "cor-1"});
+        let rv_missing = json!({"assignment_id": "asg-missing", "attempt_id": "att-missing"});
+        let authors = vec![ModelLineage {
+            model_family: "google".into(),
+            serving_provider: "google".into(),
+        }];
+
+        let unresolved = collect_panel_independence_for_reviews(
+            &snap,
+            &[("rv-1", &rv_one), ("rv-2", &rv_missing)],
+            &authors,
+            true,
+            false,
+        );
+        assert_eq!(unresolved.standing, IndependenceStanding::UnknownIsolation);
+        assert!(!unresolved.is_author_family_disjoint);
+
+        insert_rec(
+            &mut snap,
+            "review_route",
+            "r-anthropic",
+            json!({
+                "id": "r-anthropic",
+                "adapter": "anthropic_messages",
+                "model": DEFAULT_ANTHROPIC_MODEL,
+                "endpoint": DEFAULT_ANTHROPIC_BASE_URL,
+                "route_digest": "dg-anthropic"
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_route_probe",
+            "p-anthropic",
+            json!({
+                "id": "p-anthropic",
+                "route_id": "r-anthropic",
+                "route_digest": "dg-anthropic",
+                "status": "completed",
+                "allowed_control": "a",
+                "evidence_control": "e",
+                "observed_text": "a e",
+                "excluded_sources_checked": EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "retention_control": "stateless_by_protocol"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_assignment",
+            "asg-2",
+            json!({
+                "id": "asg-2",
+                "route_id": "r-anthropic",
+                "route_digest": "dg-anthropic",
+                "reviewer_id": "rev-2"
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_attempt",
+            "att-2",
+            json!({
+                "id": "att-2",
+                "assignment_id": "asg-2",
+                "route_id": "r-anthropic",
+                "origin": "instrumented",
+                "status": "completed",
+                "context_evidence": {
+                    "input_verified": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+        );
+        let rv_two = json!({"assignment_id": "asg-2", "attempt_id": "att-2"});
+        let attested = collect_panel_independence_for_reviews(
+            &snap,
+            &[("rv-1", &rv_one), ("rv-2", &rv_two)],
+            &authors,
+            true,
+            false,
+        );
+        assert_eq!(attested.standing, IndependenceStanding::CrossFamilyAttested);
+        assert!(attested.is_author_family_disjoint);
+
+        // Prior contaminated attempt on an active assignment poisons the panel.
+        insert_rec(
+            &mut snap,
+            "review_attempt",
+            "att-1-prior-leak",
+            json!({
+                "id": "att-1-prior-leak",
+                "assignment_id": "asg-1",
+                "route_id": "r-openai",
+                "origin": "instrumented",
+                "status": "incomplete",
+                "context_evidence": {
+                    "input_verified": false,
+                    "isolation_assurance_tier": "harness_constructed_http_wire",
+                    "canary_clean": false
+                }
+            }),
+        );
+        let poisoned = collect_panel_independence_for_reviews(
+            &snap,
+            &[("rv-1", &rv_one), ("rv-2", &rv_two)],
+            &authors,
+            true,
+            false,
+        );
+        assert_eq!(poisoned.standing, IndependenceStanding::Contaminated);
+
+        let encoded = format_authoring_provenance_value(&[ModelLineage {
+            model_family: " Google ".into(),
+            serving_provider: " GOOGLE ".into(),
+        }]);
+        assert_eq!(validate_authoring_provenance(&encoded)?, authors);
+
+        let merged = merge_authoring_provenance_lineages(
+            &[
+                ModelLineage {
+                    model_family: "OpenAI".into(),
+                    serving_provider: "OpenAI".into(),
+                },
+                ModelLineage {
+                    model_family: "google".into(),
+                    serving_provider: "google".into(),
+                },
+            ],
+            &[
+                ModelLineage {
+                    model_family: " openai ".into(),
+                    serving_provider: "OPENAI".into(),
+                },
+                ModelLineage {
+                    model_family: "Anthropic".into(),
+                    serving_provider: "Anthropic".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                ModelLineage {
+                    model_family: "openai".into(),
+                    serving_provider: "openai".into(),
+                },
+                ModelLineage {
+                    model_family: "google".into(),
+                    serving_provider: "google".into(),
+                },
+                ModelLineage {
+                    model_family: "anthropic".into(),
+                    serving_provider: "anthropic".into(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reaudit_gates_context_events_non_bool_flags_observed_wire_and_retirement() -> TestResult {
+        use crate::store::StoredRecord;
+
+        let insert_rec = |snap: &mut StoreSnapshot, kind: &str, key: &str, value: Value| {
+            snap.records.entry(kind.into()).or_default().insert(
+                key.into(),
+                StoredRecord {
+                    value,
+                    digest: String::new(),
+                },
+            );
+        };
+        let tier_present = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        });
+        assert!(!is_context_evidence_verified(&tier_present, None, true));
+        assert!(!is_context_evidence_verified(
+            &tier_present,
+            Some("unknown_adapter"),
+            true
+        ));
+
+        let tier_absent = json!({"context_evidence": {"input_verified": true}});
+        assert!(is_context_evidence_verified(
+            &tier_absent,
+            Some("openai_responses"),
+            true
+        ));
+        assert!(!is_context_evidence_verified(
+            &tier_absent,
+            Some("openai_responses"),
+            false
+        ));
+        assert!(!is_context_evidence_verified(
+            &tier_absent,
+            Some("codex_cli_v1"),
+            true
+        ));
+        assert!(!is_context_evidence_verified(
+            &tier_absent,
+            Some("gemini_openai_compat"),
+            true
+        ));
+        assert!(!is_context_evidence_verified(&tier_absent, None, true));
+
+        let string_flag = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "email_leak_clean": "false"
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &string_flag,
+            Some("openai_responses"),
+            true
+        ));
+        let string_details_flag = json!({
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "details": {"input_verified": "false"}
+            }
+        });
+        assert!(!is_context_evidence_verified(
+            &string_details_flag,
+            Some("openai_responses"),
+            true
+        ));
+
+        let openai_spec =
+            find_review_adapter_spec("openai_responses").ok_or("missing openai_responses spec")?;
+        let sha = compute_sha256_hex(b"{}");
+        for bad_obs in [
+            json!({"provider": "openai", "model": DEFAULT_OPENAI_MODEL, "tools_count": 0, "tools": ["fn"], "retention_control": "sent_store_false", "serialized_request_sha256": sha}),
+            json!({"provider": "openai", "model": DEFAULT_OPENAI_MODEL, "tools_count": 0, "tools": "none", "retention_control": "sent_store_false", "serialized_request_sha256": sha}),
+            json!({"provider": "openai", "model": DEFAULT_OPENAI_MODEL, "tools_count": 0, "previous_response_id": "resp-1", "retention_control": "sent_store_false", "serialized_request_sha256": sha}),
+            json!({"provider": "openai", "model": DEFAULT_OPENAI_MODEL, "tools_count": 0, "store": true, "retention_control": "sent_store_false", "serialized_request_sha256": sha}),
+        ] {
+            assert!(
+                validate_written_observed_request(
+                    &bad_obs,
+                    Some(Some(sha.as_str())),
+                    "completed",
+                    "route probe",
+                    openai_spec,
+                )
+                .is_err()
+            );
+        }
+
+        let obs_store_true_probe = json!({
+            "status": "completed",
+            "route_digest": "dg-1",
+            "excluded_sources_checked": EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "allowed_control": "a",
+            "evidence_control": "e",
+            "observed_text": "a e",
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "observed_request": {"tools_count": 0, "store": true, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        });
+        assert_eq!(
+            classify_probe_status(
+                &obs_store_true_probe,
+                "dg-1",
+                Some("openai_responses"),
+                false
+            ),
+            "unverified"
+        );
+
+        let ws = tempfile::tempdir()?;
+        let store = ResearchStore::open(ws.path(), true)?;
+        let mut snap = store.load_snapshot()?;
+        for (rid, adapter, model, endpoint, digest) in [
+            (
+                "r-o",
+                "openai_responses",
+                DEFAULT_OPENAI_MODEL,
+                DEFAULT_OPENAI_BASE_URL,
+                "dg-o",
+            ),
+            (
+                "r-a",
+                "anthropic_messages",
+                DEFAULT_ANTHROPIC_MODEL,
+                DEFAULT_ANTHROPIC_BASE_URL,
+                "dg-a",
+            ),
+        ] {
+            let retention = if adapter == "openai_responses" {
+                "sent_store_false"
+            } else {
+                "stateless_by_protocol"
+            };
+            insert_rec(
+                &mut snap,
+                "review_route",
+                rid,
+                json!({"id": rid, "adapter": adapter, "model": model, "endpoint": endpoint, "route_digest": digest}),
+            );
+            insert_rec(
+                &mut snap,
+                "review_route_probe",
+                &format!("p-{rid}"),
+                json!({
+                    "id": format!("p-{rid}"),
+                    "route_id": rid,
+                    "route_digest": digest,
+                    "status": "completed",
+                    "allowed_control": "a",
+                    "evidence_control": "e",
+                    "observed_text": "a e",
+                    "excluded_sources_checked": EXCLUDED_SOURCES,
+                    "excluded_controls": [],
+                    "request": {"tools": [], "retention_control": retention},
+                    "context_evidence": {"input_verified": true, "isolation_assurance_tier": "harness_constructed_http_wire"}
+                }),
+            );
+        }
+        insert_rec(
+            &mut snap,
+            "review_assignment",
+            "asg-o",
+            json!({"id": "asg-o", "route_id": "r-o", "route_digest": "dg-o", "reviewer_id": "rev-1"}),
+        );
+        insert_rec(
+            &mut snap,
+            "review_assignment",
+            "asg-a",
+            json!({"id": "asg-a", "route_id": "r-a", "route_digest": "dg-a", "reviewer_id": "rev-2"}),
+        );
+        insert_rec(
+            &mut snap,
+            "review_attempt",
+            "att-o",
+            json!({
+                "id": "att-o",
+                "assignment_id": "asg-o",
+                "route_id": "r-o",
+                "origin": "instrumented",
+                "status": "completed",
+                "recorded_revision": 10,
+                "context_evidence": {"input_verified": true, "isolation_assurance_tier": "harness_constructed_http_wire"}
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_attempt",
+            "att-a",
+            json!({
+                "id": "att-a",
+                "assignment_id": "asg-a",
+                "route_id": "r-a",
+                "origin": "instrumented",
+                "status": "completed",
+                "recorded_revision": 4,
+                "context_evidence": {"input_verified": true, "isolation_assurance_tier": "harness_constructed_http_wire"}
+            }),
+        );
+        insert_rec(
+            &mut snap,
+            "review_context_event",
+            "ev-retire",
+            json!({"id": "ev-retire", "route_id": "r-o", "kind": "route_retired", "recorded_revision": 5}),
+        );
+        let rv_o = json!({"assignment_id": "asg-o", "attempt_id": "att-o"});
+        let rv_a = json!({"assignment_id": "asg-a", "attempt_id": "att-a"});
+        let authors = vec![ModelLineage {
+            model_family: "google".into(),
+            serving_provider: "google".into(),
+        }];
+        let after_retire = collect_panel_independence_for_reviews(
+            &snap,
+            &[("rv-o", &rv_o), ("rv-a", &rv_a)],
+            &authors,
+            true,
+            false,
+        );
+        assert_eq!(
+            after_retire.standing,
+            IndependenceStanding::UnknownIsolation
+        );
+
+        insert_rec(
+            &mut snap,
+            "review_context_event",
+            "ev-contam",
+            json!({"id": "ev-contam", "route_id": "r-a", "kind": "contamination", "recorded_revision": 6}),
+        );
+        assert_eq!(
+            assess_route_state(&snap, "r-a")?
+                .get("context_status")
+                .and_then(Value::as_str),
+            Some("contaminated")
+        );
+        Ok(())
+    }
 }

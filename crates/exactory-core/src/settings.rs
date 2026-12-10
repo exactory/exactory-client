@@ -60,7 +60,11 @@ impl ProviderId {
             "anthropic" | "claude" | "anthropic_messages" | "anthropic-messages" => {
                 Ok(Self::Anthropic)
             }
-            "gemini" | "google" | "google-gemini" => Ok(Self::Gemini),
+            "gemini"
+            | "google"
+            | "google-gemini"
+            | "gemini_openai_compat"
+            | "gemini-openai-compat" => Ok(Self::Gemini),
             "openrouter" | "open-router" => Ok(Self::OpenRouter),
             "custom" | "openai-compatible" | "openai_compatible" | "local" | "ollama" => {
                 Ok(Self::Custom)

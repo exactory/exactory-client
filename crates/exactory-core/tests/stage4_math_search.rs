@@ -8,6 +8,11 @@ use exactory_core::math_search::{
 use exactory_core::problem::{
     init_problem_workspace, record_problem_attempt, record_problem_statement,
 };
+use exactory_core::review::{
+    EXCLUDED_SOURCES, create_review_assignment, record_review_run, record_route_probe,
+    register_review_route,
+};
+use exactory_core::store::ResearchStore;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -239,8 +244,8 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
 #[test]
 fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_bridge()
 -> Result<(), Box<dyn std::error::Error>> {
-    let ws = tempdir()?;
-    let workspace_root = ws.path();
+    let prob_ws = tempdir()?;
+    let workspace_root = prob_ws.path();
     let attack_root = workspace_root.join("attack");
     let stmt = "Every 5-regular girth-seven bipartite graph satisfies spectral bound S(G) >= 2 for all finite orders.";
     let root_claim = make_claim(
@@ -248,6 +253,122 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         json!({"kind": "named", "name": "girth-seven-bound"}),
         "reviewed",
     );
+
+    // Initialize the parent problem workspace and seed verified result review attestations.
+    let p_init = init_problem_workspace(
+        prob_ws.path(),
+        json!({"slug": "g7", "area": "math.CO", "field": "graph theory", "authors": ["author-1"]}),
+        0,
+        "pi-1",
+    )?;
+    let mut prev = p_init["revision"].as_u64().ok_or("no prev")?;
+    let p_stmt = record_problem_statement(
+        prob_ws.path(),
+        json!({
+            "id": "stmt-1",
+            "title": "Girth-Seven Bipartite Spectral Bound",
+            "area": "math.CO",
+            "statement": stmt,
+            "resolution_criteria": "Provide a complete proof of S(G) >= 2 for all finite 5-regular girth-seven bipartite graphs or exhibit a counterexample.",
+            "neighbours": []
+        }),
+        prev,
+        "ps-1",
+    )?;
+    prev = p_stmt["revision"].as_u64().ok_or("no prev")?;
+    let verified_context = json!({
+        "input_verified": true,
+        "isolation_assurance_tier": "harness_constructed_http_wire",
+        "details": {}
+    });
+    let p_route = register_review_route(
+        prob_ws.path(),
+        json!({
+            "id": "r-main",
+            "adapter": "openai_responses_v1",
+            "model": "gpt-6-astra",
+            "endpoint": "https://api.openai.com/v1/responses",
+            "configuration": {}
+        }),
+        prev,
+        "pr-route-1",
+    )?;
+    prev = p_route["revision"].as_u64().ok_or("no prev")?;
+    let p_probe = record_route_probe(
+        prob_ws.path(),
+        json!({
+            "id": "probe-1",
+            "route_id": "r-main",
+            "status": "completed",
+            "allowed_control": "a",
+            "evidence_control": "e",
+            "observed_text": "a e",
+            "excluded_sources_checked": EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "request": {
+                "tools": [],
+                "store": false,
+                "retention_control": "sent_store_false"
+            },
+            "context_evidence": verified_context
+        }),
+        prev,
+        "pr-probe-1",
+    )?;
+    prev = p_probe["revision"].as_u64().ok_or("no prev")?;
+    let review_out_ref = ResearchStore::open(prob_ws.path(), false)?
+        .build_artifact_store()
+        .put_bytes(b"{\"decision\":\"approve\"}", "application/json")?;
+    let seed_attested_assignment = |reviewer: &str,
+                                    role: &str,
+                                    context: Value,
+                                    prev_rev: u64|
+     -> Result<u64, Box<dyn std::error::Error>> {
+        let asg_id = format!("asg-{reviewer}");
+        let inv_id = format!("inv-{reviewer}");
+        let asg_rcpt = create_review_assignment(
+            prob_ws.path(),
+            json!({
+                "id": asg_id,
+                "route_id": "r-main",
+                "dossier_id": "stmt-1",
+                "role": role,
+                "reviewer_id": reviewer,
+                "author_id": "author-1",
+                "context": context
+            }),
+            prev_rev,
+            &format!("req-{asg_id}"),
+        )?;
+        let next_rev = asg_rcpt["revision"].as_u64().ok_or("no prev")?;
+        let run_rcpt = record_review_run(
+            prob_ws.path(),
+            json!({
+                "id": inv_id,
+                "assignment_id": asg_id,
+                "status": "completed",
+                "output": review_out_ref,
+                "usage": {},
+                "context_evidence": verified_context
+            }),
+            next_rev,
+            &format!("req-{inv_id}"),
+        )?;
+        assert_eq!(run_rcpt["result"]["route_id"], "r-main");
+        Ok(run_rcpt["revision"].as_u64().ok_or("no prev")?)
+    };
+    prev = seed_attested_assignment(
+        "rev-1",
+        "native_math",
+        json!({"target_id": "proposal-000001"}),
+        prev,
+    )?;
+    prev = seed_attested_assignment(
+        "rev-3",
+        "result",
+        json!({"objective_id": "objective-000001"}),
+        prev,
+    )?;
 
     let run_cmd = |cmd: &str,
                    target: Option<&str>,
@@ -261,7 +382,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
                 command: cmd,
                 target,
                 spec,
-                workspace_root: Some(workspace_root),
+                workspace_root: Some(prob_ws.path()),
                 expected_revision: exp,
                 request_id: req,
                 is_check,
@@ -393,6 +514,18 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         false,
     )?;
     rev = beg["revision"].as_u64().ok_or("no rev")?;
+    let step_dir = attack_root.join("node-a/deterministic/step-01");
+    std::fs::create_dir_all(&step_dir)?;
+    let log_bytes = b"certificate check passed\n";
+    std::fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    let result_bytes = serde_json::to_vec(&json!({
+        "step": "step-01",
+        "kind": "certificate",
+        "status": "pass",
+        "log_sha256": compute_sha256_hex(log_bytes)
+    }))?;
+    std::fs::write(step_dir.join("result.json"), &result_bytes)?;
+    let result_digest = compute_sha256_hex(&result_bytes);
     let ckpt = run_cmd(
         "checkpoint",
         Some(&node_id),
@@ -401,7 +534,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
             "obligation_id": "obligation-000001",
             "claim": root_claim,
             "origin": {"kind": "journal_move", "move": 1},
-            "evidence_digests": ["e".repeat(64)]
+            "evidence_digests": [result_digest]
         }),
         Some(rev),
         Some("req-ck-1"),
@@ -412,6 +545,24 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         .ok_or("no ckpt_id")?
         .to_string();
     rev = ckpt["revision"].as_u64().ok_or("no rev")?;
+    let ckpt_packet = run_cmd(
+        "review-packet",
+        Some(&ckpt_id),
+        json!({}),
+        None,
+        None,
+        false,
+    )?;
+    let ckpt_sha = ckpt_packet["checkpoint_sha256"]
+        .as_str()
+        .ok_or("no checkpoint_sha256")?
+        .to_string();
+    prev = seed_attested_assignment(
+        "rev-2",
+        "result",
+        json!({"checkpoint_sha256": ckpt_sha}),
+        prev,
+    )?;
     let rr = run_cmd(
         "review",
         None,
@@ -481,30 +632,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     assert!(attack_root.join("SEARCH_TREE.md").is_file());
     assert!(attack_root.join(".search/output-views.json").is_file());
 
-    // Deliver native attempt & closure to a v2 problem workspace, then test problem_attempt bridge.
-    let prob_ws = tempdir()?;
-    let p_init = init_problem_workspace(
-        prob_ws.path(),
-        json!({"slug": "g7", "area": "math.CO", "field": "graph theory", "authors": ["author-1"]}),
-        0,
-        "pi-1",
-    )?;
-    let prev = p_init["revision"].as_u64().ok_or("no prev")?;
-    let p_stmt = record_problem_statement(
-        prob_ws.path(),
-        json!({
-            "id": "stmt-1",
-            "title": "Girth-Seven Bipartite Spectral Bound",
-            "area": "math.CO",
-            "statement": stmt,
-            "resolution_criteria": "Provide a complete proof of S(G) >= 2 for all finite 5-regular girth-seven bipartite graphs or exhibit a counterexample.",
-            "neighbours": []
-        }),
-        prev,
-        "ps-1",
-    )?;
-    let prev = p_stmt["revision"].as_u64().ok_or("no prev")?;
-
+    // Deliver native attempt and closure to the parent v2 problem workspace, then test problem_attempt bridge.
     let del1 = run_cmd(
         "deliver-attempt",
         None,

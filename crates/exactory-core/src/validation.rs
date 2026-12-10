@@ -270,7 +270,7 @@ fn validate_posted_link_base(field: &str, raw: &str) -> CoreResult<()> {
     Ok(())
 }
 
-fn is_format_char(ch: char) -> bool {
+pub(crate) fn is_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{00ad}'
@@ -286,7 +286,7 @@ fn has_github_path_traversal(raw: &str) -> CoreResult<bool> {
     static TRAVERSAL_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
     let re = compile_static_regex(
         &TRAVERSAL_RE,
-        r"(?:/(?:\.|%2[eE]){1,2}(?:[/?#\\]|$)|%2[fF]|\\)",
+        r"(?:/(?:\.|%2[eE]){1,2}(?:[/?#\\]|$)|%2[fF]|%5[cC]|%00|\\)",
     )?;
     Ok(re.is_match(raw))
 }
@@ -323,24 +323,43 @@ pub fn validate_posted_github_url(field: &str, raw: &str) -> CoreResult<String> 
     Ok(raw.to_string())
 }
 
-pub fn validate_lean_source_url(field: &str, raw: &str) -> CoreResult<String> {
-    static LEAN_URL_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+pub(crate) fn validate_pinned_github_url(
+    field: &str,
+    raw: &str,
+    require_subpath: bool,
+) -> CoreResult<String> {
+    static PINNED_URL_OPTIONAL_PATH_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    static PINNED_URL_REQUIRED_PATH_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
     validate_posted_link_base(field, raw)?;
     if has_github_path_traversal(raw)? {
         return Err(CoreError::Validation(format!(
             "{field} contains forbidden path traversal segment"
         )));
     }
-    let re = compile_static_regex(
-        &LEAN_URL_RE,
-        r"^https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}/(?:blob|tree)/[0-9a-f]{40}(?:/[^\s?#/]+)*(?:#L[0-9]+(?:-L[0-9]+)?)?$",
-    )?;
+    let (cache, pattern, expectation) = if require_subpath {
+        (
+            &PINNED_URL_REQUIRED_PATH_RE,
+            r"^https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}/(?:blob|tree)/[0-9a-f]{40}(?:/[^\s?#/]+)+(?:#L[0-9]+(?:-L[0-9]+)?)?$",
+            "a pinned GitHub blob/tree URL with a 40-char lowercase commit SHA and non-empty path",
+        )
+    } else {
+        (
+            &PINNED_URL_OPTIONAL_PATH_RE,
+            r"^https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}/(?:blob|tree)/[0-9a-f]{40}(?:/[^\s?#/]+)*(?:#L[0-9]+(?:-L[0-9]+)?)?$",
+            "a pinned GitHub blob/tree URL with a 40-char lowercase commit SHA",
+        )
+    };
+    let re = compile_static_regex(cache, pattern)?;
     if !re.is_match(raw) {
         return Err(CoreError::Validation(format!(
-            "{field} must be a pinned GitHub blob/tree URL with a 40-char lowercase commit SHA"
+            "{field} must be {expectation}"
         )));
     }
     Ok(raw.to_string())
+}
+
+pub fn validate_lean_source_url(field: &str, raw: &str) -> CoreResult<String> {
+    validate_pinned_github_url(field, raw, false)
 }
 
 pub fn validate_evidence_url(field: &str, raw: &str) -> CoreResult<String> {
@@ -772,6 +791,42 @@ mod tests {
         assert_eq!(long_mismatch.matched_prefix_chars, 7);
         assert_eq!(long_mismatch.unit_window.chars().count(), 120);
         assert_eq!(long_mismatch.unit_window, "é".repeat(120));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_shared_pinned_github_urls() -> Result<(), Box<dyn std::error::Error>> {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let root_tree = format!("https://github.com/org/repo/tree/{sha}");
+        let anchored_blob = format!("https://github.com/org/repo/blob/{sha}/Main.lean#L1-L5");
+        assert_eq!(validate_lean_source_url("lean-url", &root_tree)?, root_tree);
+        assert_eq!(
+            validate_lean_source_url("lean-url", &anchored_blob)?,
+            anchored_blob
+        );
+        assert!(validate_pinned_github_url("proof-github-link url", &root_tree, true).is_err());
+        assert_eq!(
+            validate_pinned_github_url("proof-github-link url", &anchored_blob, true)?,
+            anchored_blob
+        );
+        for rejected in [
+            format!("https://github.com/org/repo/blob/{sha}/a%5cb.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/a%5Cb.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/a%00b.lean"),
+            format!("https://github.com/org/repo/blob/{sha}/Main.lean?plain=1"),
+            format!("https://github.com/org/repo/blob/{sha}/Main.lean#readme"),
+            format!("https://github.com/-org/repo/blob/{sha}/Main.lean"),
+            format!("https://github.com/org/bad$repo/blob/{sha}/Main.lean"),
+        ] {
+            assert!(
+                validate_lean_source_url("lean-url", &rejected).is_err(),
+                "expected lean url rejection for {rejected}"
+            );
+            assert!(
+                validate_pinned_github_url("proof-github-link url", &rejected, true).is_err(),
+                "expected proof url rejection for {rejected}"
+            );
+        }
         Ok(())
     }
 }

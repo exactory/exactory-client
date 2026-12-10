@@ -545,6 +545,9 @@ pub enum Command {
         url: String,
         #[arg(long)]
         label: String,
+        /// Require a commit-pinned GitHub proof URL
+        #[arg(long)]
+        proof: bool,
     },
     /// Post a proof, disproof, or partial result on a problem
     PostProof(Box<PostProofArgs>),
@@ -1092,7 +1095,16 @@ pub enum ReviewCommand {
         check: bool,
     },
     /// Register an immutable review model route
-    Route(ResearchJsonMutationArgs),
+    Route {
+        #[command(flatten)]
+        mutation: ResearchJsonMutationArgs,
+        /// Optional thinking level merged into configuration.thinking_level
+        #[arg(long, value_name = "LEVEL")]
+        thinking_level: Option<String>,
+        /// Optional executable path merged into configuration.binary_path
+        #[arg(long, value_name = "PATH")]
+        binary_path: Option<PathBuf>,
+    },
     /// Record or execute a live zero-tool route isolation probe
     Probe(Box<ReviewProbeArgs>),
     /// Assess verified, contaminated, or retired state for a route
@@ -1395,6 +1407,8 @@ pub struct PostProblemArgs {
     pub papers: Vec<String>,
     #[arg(long = "github-link", num_args = 2, value_names = ["URL", "LABEL"])]
     pub github_links: Vec<String>,
+    #[arg(long = "proof-github-link", num_args = 2, value_names = ["URL", "LABEL"])]
+    pub proof_github_links: Vec<String>,
     /// Path for a new durable submission receipt (defaults to XDG state directory)
     #[arg(long)]
     pub receipt_file: Option<PathBuf>,
@@ -1548,7 +1562,7 @@ pub enum MathCommand {
         target: Option<String>,
         #[arg(long, alias = "file")]
         spec: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, visible_alias = "workspace")]
         workspace_root: Option<PathBuf>,
         #[arg(long)]
         expected_revision: Option<u64>,
