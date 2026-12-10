@@ -6,7 +6,7 @@ use exactory_agent::probe::{
 use exactory_agent::provider::{ProviderKind, build_cli_exec_args};
 use exactory_agent::wizard::compose_model_picker_items;
 use exactory_core::secret::SecretString;
-use exactory_core::settings::{AppConfig, ApprovalMode, ProviderSettings, ProviderId};
+use exactory_core::settings::{AppConfig, ApprovalMode, ProviderId, ProviderSettings};
 use exactory_core::vault::set_vault_secret;
 use serde_json::json;
 use tempfile::tempdir;
@@ -28,7 +28,7 @@ fn make_config_with_base_url(kind: ProviderId, base_url: String) -> AppConfig {
 #[test]
 fn defaults_and_fallbacks_exclude_retired_generations() {
     assert_eq!(ProviderId::OpenAi.default_model(), "gpt-6.2-astra");
-    assert_eq!(ProviderId::Anthropic.default_model(), "claude-opus-5-5");
+    assert_eq!(ProviderId::Anthropic.default_model(), "claude-fable-5-2");
     assert_eq!(ProviderId::Gemini.default_model(), "gemini-4-carbon");
     assert_eq!(
         ProviderId::OpenRouter.default_model(),
@@ -39,7 +39,7 @@ fn defaults_and_fallbacks_exclude_retired_generations() {
     assert_eq!(ProviderId::ClaudeCli.default_model(), "default");
     assert_eq!(
         ProviderId::ClaudeCli.suggested_models(),
-        &["default", "fable", "opus", "sonnet"]
+        &["default", "best", "fable", "opus", "sonnet", "haiku"]
     );
     assert_eq!(ProviderId::CodexCli.suggested_models(), &["default"]);
     assert_eq!(ProviderId::Custom.suggested_models(), &["default"]);
@@ -243,7 +243,10 @@ async fn fetches_custom_loopback_models_without_key_or_filtering()
     )
     .await;
     assert_eq!(catalog.source, ModelCatalogSource::Live);
-    assert_eq!(catalog.models, vec!["local-research-model", "whisper-custom"]);
+    assert_eq!(
+        catalog.models,
+        vec!["local-research-model", "whisper-custom"]
+    );
     Ok(())
 }
 
@@ -319,7 +322,10 @@ async fn falls_back_on_empty_or_malformed_model_list() -> Result<(), Box<dyn std
     )
     .await;
     assert_eq!(catalog.models, vec!["openai/gpt-6.2-astra"]);
-    assert!(matches!(catalog.source, ModelCatalogSource::Fallback { .. }));
+    assert!(matches!(
+        catalog.source,
+        ModelCatalogSource::Fallback { .. }
+    ));
     Ok(())
 }
 
@@ -384,7 +390,94 @@ async fn returns_cli_defaults_for_harness_exec_providers() -> Result<(), Box<dyn
     )
     .await;
     assert_eq!(claude.source, ModelCatalogSource::CliDefaults);
-    assert_eq!(claude.models, vec!["default", "fable", "opus", "sonnet"]);
+    assert_eq!(
+        claude.models,
+        vec!["default", "best", "fable", "opus", "sonnet", "haiku"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn filters_openrouter_batch_variants_and_keeps_live_models()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("authorization", "Bearer or-test-live"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {"id": "google/gemini-4-neon", "created": 400},
+                {"id": "google/gemini-4-neon:batch", "created": 400},
+                {"id": "openai/gpt-6.2-astra", "created": 300},
+                {"id": "anthropic/claude-fable-5.2", "created": 200}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempdir()?;
+    let vault_path = dir.path().join("secrets.json");
+    set_vault_secret(
+        &vault_path,
+        "OPENROUTER_API_KEY",
+        &SecretString::new("or-test-live"),
+    )?;
+    let config = make_config_with_base_url(ProviderId::OpenRouter, server.uri());
+
+    let catalog = fetch_provider_models(
+        &config,
+        None,
+        ProviderId::OpenRouter,
+        &vault_path,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(catalog.source, ModelCatalogSource::Live);
+    assert_eq!(
+        catalog.models,
+        vec![
+            "google/gemini-4-neon",
+            "openai/gpt-6.2-astra",
+            "anthropic/claude-fable-5.2"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_http_probe_succeeds_when_models_body_exceeds_probe_prefix_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    let oversized_body = format!("{{\"data\":[],\"pad\":\"{}\"}}", "x".repeat(300 * 1024));
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("authorization", "Bearer or-test-large"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized_body))
+        .mount(&server)
+        .await;
+
+    let dir = tempdir()?;
+    let vault_path = dir.path().join("secrets.json");
+    let creds_path = dir.path().join("credentials.json");
+    set_vault_secret(
+        &vault_path,
+        "OPENROUTER_API_KEY",
+        &SecretString::new("or-test-large"),
+    )?;
+    let config = make_config_with_base_url(ProviderId::OpenRouter, server.uri());
+    let api_url = exactory_core::config::ApiBaseUrl::parse("https://www.exactory.ai")?;
+
+    let report = exactory_agent::probe::run_live_probe(
+        exactory_agent::probe::ProbeTarget::Provider(ProviderId::OpenRouter),
+        &config,
+        None,
+        &creds_path,
+        &vault_path,
+        &api_url,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(report.status, exactory_agent::probe::ProbeStatus::Connected);
     Ok(())
 }
 
@@ -406,7 +499,11 @@ fn omits_model_flag_when_cli_exec_uses_default() -> Result<(), Box<dyn std::erro
         ApprovalMode::ReadOnly,
         false,
     )?;
-    assert!(codex_explicit.windows(2).any(|w| w == ["--model", "gpt-6.2-astra"]));
+    assert!(
+        codex_explicit
+            .windows(2)
+            .any(|w| w == ["--model", "gpt-6.2-astra"])
+    );
 
     let claude_default = build_cli_exec_args(
         ProviderKind::ClaudeCli,

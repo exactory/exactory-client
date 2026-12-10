@@ -15,10 +15,10 @@ use exactory_core::http_guard::{DEFAULT_ERROR_BODY_MAX_CHARS, truncate_error_bod
 use exactory_core::secret::SecretString;
 pub use exactory_core::settings::{
     ApprovalMode, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_VERSION,
-    DEFAULT_CUSTOM_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_BASE_URL,
-    DEFAULT_OPENAI_MODEL, DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_MODEL,
-    ExecutionTransport, ModelRoute, ProviderId as ProviderKind, ResolvedAgentSettings,
-    ThinkingLevel, format_priority_label,
+    DEFAULT_CLI_EXEC_MODEL, DEFAULT_CUSTOM_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL, DEFAULT_OPENROUTER_BASE_URL,
+    DEFAULT_OPENROUTER_MODEL, ExecutionTransport, ModelRoute, ProviderId as ProviderKind,
+    ResolvedAgentSettings, ThinkingLevel, format_priority_label,
 };
 use exactory_core::store::compute_canonical_digest;
 use exactory_core::vault::{SecretSource, resolve_secret_with_source};
@@ -983,20 +983,24 @@ pub fn build_cli_exec_args(
                 args.push("-c".to_string());
                 args.push(format!("model_reasoning_effort=\"{effort}\""));
             }
-            args.push("--model".to_string());
-            args.push(model.to_string());
+            if !model.eq_ignore_ascii_case(DEFAULT_CLI_EXEC_MODEL) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
             args.push("-".to_string());
             Ok(args)
         }
         ProviderKind::ClaudeCli => {
-            let mut args = vec![
-                "-p".to_string(),
-                "--model".to_string(),
-                model.to_string(),
+            let mut args = vec!["-p".to_string()];
+            if !model.eq_ignore_ascii_case(DEFAULT_CLI_EXEC_MODEL) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            args.extend([
                 "--output-format".to_string(),
                 "text".to_string(),
                 "--no-session-persistence".to_string(),
-            ];
+            ]);
             if is_probe {
                 args.push("--tools".to_string());
                 args.push(String::new());

@@ -221,7 +221,7 @@ async fn probe_all_targets(
     out
 }
 
-pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreResult<i32> {
+pub async fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreResult<i32> {
     match action {
         ConfigCommand::Show => {
             let config = load_app_config(&paths.config_path)?;
@@ -333,7 +333,7 @@ pub fn dispatch_config(paths: &CliStoragePaths, action: ConfigCommand) -> CoreRe
                     || thinking.is_some()
                     || approval.is_some();
                 if !has_flags {
-                    let _ = run_agent_config_interactive(paths, Some(&clean))?;
+                    let _ = run_agent_config_interactive(paths, Some(&clean)).await?;
                     return Ok(EXIT_CODE_OK);
                 }
                 let mut config = load_app_config(&paths.config_path)?;

@@ -16,15 +16,16 @@ const MAX_CONFIG_FILE_BYTES: u64 = 512 * 1024;
 const MAX_AGENT_NAME_LEN: usize = 48;
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6-astra";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-astra";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-fable-5-2";
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2026-10-21";
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-pro";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-carbon";
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
-pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-6-astra";
+pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-6.2-astra";
 pub const DEFAULT_CUSTOM_MODEL: &str = "default";
+pub const DEFAULT_CLI_EXEC_MODEL: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -124,33 +125,32 @@ impl ProviderId {
     #[must_use]
     pub const fn default_model(self) -> &'static str {
         match self {
-            Self::OpenAi | Self::CodexCli => DEFAULT_OPENAI_MODEL,
-            Self::Anthropic | Self::ClaudeCli => DEFAULT_ANTHROPIC_MODEL,
+            Self::OpenAi => DEFAULT_OPENAI_MODEL,
+            Self::Anthropic => DEFAULT_ANTHROPIC_MODEL,
             Self::Gemini => DEFAULT_GEMINI_MODEL,
             Self::OpenRouter => DEFAULT_OPENROUTER_MODEL,
             Self::Custom => DEFAULT_CUSTOM_MODEL,
+            Self::CodexCli | Self::ClaudeCli => DEFAULT_CLI_EXEC_MODEL,
         }
     }
 
     #[must_use]
     pub const fn suggested_models(self) -> &'static [&'static str] {
         match self {
-            Self::OpenAi => &["gpt-6-astra", "gpt-6.1-sol", "o3", "gpt-4.1"],
-            Self::Anthropic => &[
-                "claude-opus-5-5",
-                "claude-sonnet-4-5",
-                "claude-opus-4-1",
-                "claude-haiku-4-5",
+            Self::OpenAi => &[DEFAULT_OPENAI_MODEL],
+            Self::Anthropic => &[DEFAULT_ANTHROPIC_MODEL],
+            Self::Gemini => &[DEFAULT_GEMINI_MODEL],
+            Self::OpenRouter => &[DEFAULT_OPENROUTER_MODEL],
+            Self::Custom => &[DEFAULT_CUSTOM_MODEL],
+            Self::CodexCli => &[DEFAULT_CLI_EXEC_MODEL],
+            Self::ClaudeCli => &[
+                DEFAULT_CLI_EXEC_MODEL,
+                "best",
+                "fable",
+                "opus",
+                "sonnet",
+                "haiku",
             ],
-            Self::Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
-            Self::OpenRouter => &[
-                "openai/gpt-6-astra",
-                "anthropic/claude-opus-5-5",
-                "google/gemini-2.5-pro",
-            ],
-            Self::Custom => &["default", "llama3.3", "qwen2.5:32b"],
-            Self::CodexCli => &["gpt-6-astra", "gpt-6.1-sol", "o3"],
-            Self::ClaudeCli => &["claude-opus-5-5", "claude-sonnet-4-5", "opus", "sonnet"],
         }
     }
 
@@ -893,7 +893,7 @@ pub fn resolve_agent_settings(
             if provider_override.is_some()
                 && primary_from_routes
                     .as_ref()
-                    .is_some_and(|r| Some(r.provider) != provider_override)
+                    .is_none_or(|r| Some(r.provider) != provider_override)
             {
                 provider_cfg.and_then(|p| p.default_model.clone())
             } else {
