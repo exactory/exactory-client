@@ -32,7 +32,8 @@ use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
 
 use crate::probe::{
-    DEFAULT_PROBE_TIMEOUT_SECS, ProbeStatus, ProbeTarget, inspect_quick_status, run_live_probe,
+    DEFAULT_MODEL_LIST_TIMEOUT, DEFAULT_PROBE_TIMEOUT_SECS, ModelCatalogSource, ProbeStatus,
+    ProbeTarget, fetch_provider_models, inspect_quick_status, run_live_probe,
 };
 use crate::provider::{
     ProviderKind, build_cli_exec_args, build_provider_from_settings, format_command_preview,
@@ -105,20 +106,27 @@ struct ReplHelper {
 }
 
 impl ReplHelper {
-    fn build(config: &AppConfig, active_provider: Option<ProviderId>) -> Self {
+    fn build(
+        config: &AppConfig,
+        active_provider: Option<ProviderId>,
+        discovered_models: Option<&(ProviderId, Vec<String>)>,
+    ) -> Self {
         let skill_names = list_embedded_skills()
             .iter()
             .map(|s| s.name.to_string())
             .collect();
         let agent_names = format_agent_list_names(config);
-        let model_names = active_provider
-            .map(|p| {
-                p.suggested_models()
-                    .iter()
-                    .map(|m| (*m).to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let model_names = match (active_provider, discovered_models) {
+            (Some(provider), Some((cached_provider, models))) if *cached_provider == provider => {
+                models.clone()
+            }
+            (Some(provider), _) => provider
+                .suggested_models()
+                .iter()
+                .map(|m| (*m).to_string())
+                .collect(),
+            (None, _) => Vec::new(),
+        };
         Self {
             skill_names,
             agent_names,
@@ -270,6 +278,7 @@ struct InteractiveState {
     active_source: SecretSource,
     active_thinking: ThinkingLevel,
     active_routes: Vec<ModelRoute>,
+    discovered_models: Option<(ProviderId, Vec<String>)>,
     session: Option<AgentSession>,
 }
 
@@ -323,6 +332,7 @@ impl InteractiveState {
             active_source: SecretSource::None,
             active_thinking: resolved.thinking_level,
             active_routes: resolved.routes,
+            discovered_models: None,
             session: None,
         };
         state.rebuild_session();
@@ -334,6 +344,7 @@ impl InteractiveState {
 
     fn reload_config(&mut self, reset_overrides: bool) {
         self.config = load_app_config(&self.paths.config_path).unwrap_or_default();
+        self.discovered_models = None;
         if reset_overrides {
             self.provider_override = None;
             self.model_override = None;
@@ -546,6 +557,7 @@ pub async fn run_interactive_repl(opts: ReplLaunchOptions) -> AgentResult<()> {
     editor.set_helper(Some(ReplHelper::build(
         &state.config,
         state.active_provider,
+        state.discovered_models.as_ref(),
     )));
     if let Some(ref hp) = opts.history_path {
         let _ = editor.load_history(hp);
@@ -566,6 +578,7 @@ pub async fn run_interactive_repl(opts: ReplLaunchOptions) -> AgentResult<()> {
                     editor.set_helper(Some(ReplHelper::build(
                         &state.config,
                         state.active_provider,
+                        state.discovered_models.as_ref(),
                     )));
                     if should_exit {
                         break;
@@ -684,10 +697,10 @@ async fn handle_slash_command(line: &str, state: &mut InteractiveState) -> bool 
         "/connect" => handle_connect_slash(rest, state).await,
         "/keys" => handle_keys_slash(rest, state),
         "/provider" => handle_provider_slash(rest, state),
-        "/model" => handle_model_slash(rest, state),
-        "/routes" => handle_routes_slash(rest, state),
+        "/model" => handle_model_slash(rest, state).await,
+        "/routes" => handle_routes_slash(rest, state).await,
         "/thinking" => handle_thinking_slash(rest, state),
-        "/agent" => handle_agent_slash(rest, state),
+        "/agent" => handle_agent_slash(rest, state).await,
         "/mode" => handle_mode_slash(rest, state),
         "/auto" => {
             let next = if state.approval_mode == ApprovalMode::Auto {
@@ -971,7 +984,7 @@ fn handle_provider_slash(rest: &str, state: &mut InteractiveState) {
     }
 }
 
-fn handle_model_slash(rest: &str, state: &mut InteractiveState) {
+async fn handle_model_slash(rest: &str, state: &mut InteractiveState) {
     let Some(kind) = state.active_provider.or(state.provider_override) else {
         let chosen = match pick_backend_interactive(&state.paths, None) {
             Ok(Some(k)) => k,
@@ -983,11 +996,11 @@ fn handle_model_slash(rest: &str, state: &mut InteractiveState) {
         };
         state.provider_override = Some(chosen);
         state.rebuild_session();
-        apply_model_picker(chosen, state);
+        apply_model_picker(chosen, state).await;
         return;
     };
     if rest.is_empty() {
-        apply_model_picker(kind, state);
+        apply_model_picker(kind, state).await;
         return;
     }
     state.model_override = Some(rest.to_string());
@@ -999,13 +1012,27 @@ fn handle_model_slash(rest: &str, state: &mut InteractiveState) {
     );
 }
 
-fn apply_model_picker(kind: ProviderId, state: &mut InteractiveState) {
+async fn apply_model_picker(kind: ProviderId, state: &mut InteractiveState) {
+    let catalog = fetch_provider_models(
+        &state.config,
+        Some(&state.active_agent),
+        kind,
+        &state.paths.secrets_path,
+        DEFAULT_MODEL_LIST_TIMEOUT,
+    )
+    .await;
+    if catalog.source == ModelCatalogSource::Live {
+        state.discovered_models = Some((kind, catalog.models.clone()));
+    }
     match pick_model_or_route_interactive(
         &state.paths,
         kind,
+        &catalog,
         state.active_model.as_deref(),
         state.active_thinking,
-    ) {
+    )
+    .await
+    {
         Ok(ModelPickOutcome::SelectedModel(chosen)) => {
             state.model_override = Some(chosen.clone());
             state.rebuild_session();
@@ -1033,7 +1060,7 @@ fn apply_model_picker(kind: ProviderId, state: &mut InteractiveState) {
     }
 }
 
-fn handle_routes_slash(rest: &str, state: &mut InteractiveState) {
+async fn handle_routes_slash(rest: &str, state: &mut InteractiveState) {
     let target = rest.trim();
     if target == "list" {
         println!(
@@ -1057,7 +1084,7 @@ fn handle_routes_slash(rest: &str, state: &mut InteractiveState) {
             }
         }
     };
-    match run_agent_config_interactive(&state.paths, Some(&agent)) {
+    match run_agent_config_interactive(&state.paths, Some(&agent)).await {
         Ok(Some(saved)) => {
             state.reload_config(saved == state.active_agent);
         }
@@ -1114,7 +1141,7 @@ fn handle_mode_slash(rest: &str, state: &mut InteractiveState) {
     println!("  approval mode: {}", format_approval_badge(chosen));
 }
 
-fn handle_agent_slash(rest: &str, state: &mut InteractiveState) {
+async fn handle_agent_slash(rest: &str, state: &mut InteractiveState) {
     let mut parts = rest.split_whitespace();
     match parts.next() {
         None | Some("list") => {
@@ -1125,7 +1152,7 @@ fn handle_agent_slash(rest: &str, state: &mut InteractiveState) {
         }
         Some("set" | "edit" | "config") => {
             let target = parts.next();
-            match run_agent_config_interactive(&state.paths, target) {
+            match run_agent_config_interactive(&state.paths, target).await {
                 Ok(Some(saved_agent)) => {
                     state.active_agent = saved_agent;
                     state.reload_config(true);

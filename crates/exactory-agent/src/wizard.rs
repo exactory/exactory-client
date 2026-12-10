@@ -17,8 +17,8 @@ use exactory_core::market::{
 };
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, DEFAULT_AGENT_NAME, ExecutionTransport,
-    ModelRoute, ProviderId, ThinkingLevel, ZenodoCreator, describe_agent_role,
+    AppConfig, ApprovalMode, CANONICAL_AGENT_NAMES, DEFAULT_AGENT_NAME, DEFAULT_CLI_EXEC_MODEL,
+    ExecutionTransport, ModelRoute, ProviderId, ThinkingLevel, ZenodoCreator, describe_agent_role,
     effective_agent_routes, format_priority_label, load_app_config, move_agent_route,
     remove_agent_route, save_app_config, upsert_agent_route, validate_agent_name,
 };
@@ -30,7 +30,8 @@ use exactory_core::{PRIVACY_URL, TERMS_URL};
 use serde_json::json;
 
 use crate::probe::{
-    DEFAULT_PROBE_TIMEOUT_SECS, ProbeStatus, ProbeTarget, inspect_quick_status, run_live_probe,
+    DEFAULT_MODEL_LIST_TIMEOUT, DEFAULT_PROBE_TIMEOUT_SECS, ModelCatalog, ModelCatalogSource,
+    ProbeStatus, ProbeTarget, fetch_provider_models, inspect_quick_status, run_live_probe,
 };
 use crate::ui::{describe_provider_readiness, render_agent_routes_table, render_probe_table};
 
@@ -67,6 +68,8 @@ fn map_dialog_err(err: dialoguer::Error) -> CoreError {
     CoreError::Validation(format!("interactive prompt aborted: {err}"))
 }
 
+const MAX_SELECT_ROWS: usize = 15;
+
 fn select_opt_index<T: std::fmt::Display>(
     prompt: &str,
     items: &[T],
@@ -78,6 +81,7 @@ fn select_opt_index<T: std::fmt::Display>(
         .with_prompt(format!("{prompt} (Esc/q: back)"))
         .items(items)
         .default(bounded)
+        .max_length(MAX_SELECT_ROWS)
         .interact_opt()
     {
         Ok(choice) => Ok(choice),
@@ -513,17 +517,71 @@ pub fn pick_backend_interactive(
     }
 }
 
-pub fn pick_model_interactive(
+async fn load_model_catalog_for_paths(paths: &CliStoragePaths, kind: ProviderId) -> ModelCatalog {
+    let config = load_app_config(&paths.config_path).unwrap_or_default();
+    fetch_provider_models(
+        &config,
+        None,
+        kind,
+        &paths.secrets_path,
+        DEFAULT_MODEL_LIST_TIMEOUT,
+    )
+    .await
+}
+
+fn format_model_choice_label(kind: ProviderId, model_id: &str) -> String {
+    if kind.is_cli_exec() && model_id.eq_ignore_ascii_case(DEFAULT_CLI_EXEC_MODEL) {
+        format!("{model_id} (use {} default)", kind.as_str())
+    } else {
+        model_id.to_string()
+    }
+}
+
+fn print_model_catalog_status(kind: ProviderId, catalog: &ModelCatalog) {
+    let dim = Style::new().dim();
+    let message = match &catalog.source {
+        ModelCatalogSource::Live => {
+            let noun = if catalog.models.len() == 1 {
+                "model"
+            } else {
+                "models"
+            };
+            format!(
+                "Loaded {} live {noun} from {}.",
+                catalog.models.len(),
+                kind.as_str()
+            )
+        }
+        ModelCatalogSource::Fallback { reason } => format!(
+            "Live {} model list is unavailable ({reason}). Showing the fallback default.",
+            kind.as_str()
+        ),
+        ModelCatalogSource::CliDefaults => format!(
+            "Select default to use the configured {} model, or enter a model ID.",
+            kind.as_str()
+        ),
+    };
+    println!("  {}", dim.apply_to(message));
+}
+
+pub async fn pick_model_interactive(
+    paths: &CliStoragePaths,
     kind: ProviderId,
     current: Option<&str>,
 ) -> CoreResult<Option<String>> {
     require_interactive_tty("model selection")?;
     let theme = ColorfulTheme::default();
-    let mut items = build_model_items(kind, current);
-    items.push("Enter custom model ID...".into());
-    items.push("Back".into());
+    let catalog = load_model_catalog_for_paths(paths, kind).await;
+    print_model_catalog_status(kind, &catalog);
+    let model_ids = compose_model_picker_items(&catalog, current);
+    let mut labels: Vec<String> = model_ids
+        .iter()
+        .map(|id| format_model_choice_label(kind, id))
+        .collect();
+    labels.push("Enter custom model ID...".into());
+    labels.push("Back".into());
     let default_idx = current
-        .and_then(|cur| items.iter().position(|s| s == cur))
+        .and_then(|cur| model_ids.iter().position(|s| s == cur))
         .unwrap_or(0);
     let Some(picked) = select_opt_index(
         &format!(
@@ -531,16 +589,16 @@ pub fn pick_model_interactive(
             kind.as_str(),
             kind.transport().as_str()
         ),
-        &items,
+        &labels,
         default_idx,
     )?
     else {
         return Ok(None);
     };
-    if picked == items.len() - 1 {
+    if picked == labels.len() - 1 {
         return Ok(None);
     }
-    if picked == items.len() - 2 {
+    if picked == labels.len() - 2 {
         let entered: String = Input::with_theme(&theme)
             .with_prompt("Model ID (blank to go back)")
             .allow_empty(true)
@@ -550,27 +608,33 @@ pub fn pick_model_interactive(
         let trimmed = entered.trim();
         return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
     }
-    Ok(Some(items[picked].clone()))
+    Ok(Some(model_ids[picked].clone()))
 }
 
-pub fn pick_model_or_route_interactive(
+pub async fn pick_model_or_route_interactive(
     paths: &CliStoragePaths,
     kind: ProviderId,
+    catalog: &ModelCatalog,
     current_model: Option<&str>,
     current_thinking: ThinkingLevel,
 ) -> CoreResult<ModelPickOutcome> {
     require_interactive_tty("model selection")?;
     let theme = ColorfulTheme::default();
+    print_model_catalog_status(kind, catalog);
+    let model_ids = compose_model_picker_items(catalog, current_model);
     loop {
-        let mut items = build_model_items(kind, current_model);
-        let custom_idx = items.len();
-        items.push("Enter custom model ID...".into());
-        let switch_idx = items.len();
-        items.push("Switch transport / provider (api-key vs harness-exec)...".into());
-        let back_idx = items.len();
-        items.push("Back".into());
+        let mut labels: Vec<String> = model_ids
+            .iter()
+            .map(|id| format_model_choice_label(kind, id))
+            .collect();
+        let custom_idx = labels.len();
+        labels.push("Enter custom model ID...".into());
+        let switch_idx = labels.len();
+        labels.push("Switch transport / provider (api-key vs harness-exec)...".into());
+        let back_idx = labels.len();
+        labels.push("Back".into());
         let default_idx = current_model
-            .and_then(|cur| items.iter().position(|s| s == cur))
+            .and_then(|cur| model_ids.iter().position(|s| s == cur))
             .unwrap_or(0);
         let Some(picked) = select_opt_index(
             &format!(
@@ -578,7 +642,7 @@ pub fn pick_model_or_route_interactive(
                 kind.as_str(),
                 kind.transport().as_str()
             ),
-            &items,
+            &labels,
             default_idx,
         )?
         else {
@@ -607,21 +671,19 @@ pub fn pick_model_or_route_interactive(
                 model: current_model.unwrap_or(kind.default_model()).to_string(),
                 thinking_level: current_thinking,
             };
-            if let Some(route) = pick_route_interactive(paths, "Session route", Some(&seed))? {
+            if let Some(route) = pick_route_interactive(paths, "Session route", Some(&seed)).await?
+            {
                 return Ok(ModelPickOutcome::SwitchRoute(route));
             }
             continue;
         }
-        return Ok(ModelPickOutcome::SelectedModel(items[picked].clone()));
+        return Ok(ModelPickOutcome::SelectedModel(model_ids[picked].clone()));
     }
 }
 
-fn build_model_items(kind: ProviderId, current: Option<&str>) -> Vec<String> {
-    let mut items: Vec<String> = kind
-        .suggested_models()
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+#[must_use]
+pub fn compose_model_picker_items(catalog: &ModelCatalog, current: Option<&str>) -> Vec<String> {
+    let mut items = catalog.models.clone();
     if let Some(cur) = current
         && !cur.trim().is_empty()
         && !items.iter().any(|s| s == cur)
@@ -662,7 +724,7 @@ pub fn pick_approval_interactive(current: ApprovalMode) -> CoreResult<Option<App
     Ok(ApprovalMode::ALL.get(picked).copied())
 }
 
-pub fn pick_route_interactive(
+pub async fn pick_route_interactive(
     paths: &CliStoragePaths,
     slot_label: &str,
     current: Option<&ModelRoute>,
@@ -708,7 +770,8 @@ pub fn pick_route_interactive(
             }
             2 => {
                 let active_provider = provider.unwrap_or(ProviderId::OpenAi);
-                let Some(chosen) = pick_model_interactive(active_provider, model.as_deref())?
+                let Some(chosen) =
+                    pick_model_interactive(paths, active_provider, model.as_deref()).await?
                 else {
                     step = 1;
                     continue;
@@ -736,7 +799,7 @@ pub fn pick_route_interactive(
     }
 }
 
-pub fn run_agent_config_interactive(
+pub async fn run_agent_config_interactive(
     paths: &CliStoragePaths,
     initial_agent: Option<&str>,
 ) -> CoreResult<Option<String>> {
@@ -838,7 +901,7 @@ pub fn run_agent_config_interactive(
             }
             let label = format_priority_label(routes.len());
             if let Some(route) =
-                pick_route_interactive(paths, &format!("{agent_name} {label}"), None)?
+                pick_route_interactive(paths, &format!("{agent_name} {label}"), None).await?
             {
                 let placed = upsert_agent_route(&mut cfg, &agent_name, None, route.clone())?;
                 save_app_config(&paths.config_path, &cfg)?;
@@ -858,7 +921,9 @@ pub fn run_agent_config_interactive(
             let labels = format_route_choice_labels(&routes);
             if let Some(idx) = select_opt_index("Choose route to edit", &labels, 0)? {
                 let slot_label = format!("{agent_name} {}", format_priority_label(idx));
-                if let Some(route) = pick_route_interactive(paths, &slot_label, routes.get(idx))? {
+                if let Some(route) =
+                    pick_route_interactive(paths, &slot_label, routes.get(idx)).await?
+                {
                     if !has_own_routes && !routes.is_empty() {
                         cfg.agents.entry(agent_name.clone()).or_default().routes = routes.clone();
                     }
@@ -1151,7 +1216,7 @@ pub async fn run_setup_wizard(paths: &CliStoragePaths) -> CoreResult<()> {
         "\n{}",
         heading.apply_to("  [3/5] Default Agent Routes (Primary, Secondary, ...) & Approval")
     );
-    let _ = run_agent_config_interactive(paths, Some(DEFAULT_AGENT_NAME))?;
+    let _ = run_agent_config_interactive(paths, Some(DEFAULT_AGENT_NAME)).await?;
 
     println!(
         "\n{}",
@@ -1162,7 +1227,7 @@ pub async fn run_setup_wizard(paths: &CliStoragePaths) -> CoreResult<()> {
         false,
     )? == Some(true)
     {
-        if run_agent_config_interactive(paths, None)?.is_none() {
+        if run_agent_config_interactive(paths, None).await?.is_none() {
             break;
         }
     }

@@ -523,7 +523,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "exactory-agent"
-version = "0.95.0-alpha.4"
+version = "0.95.0-alpha.5"
 dependencies = [
  "async-trait",
  "console",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "exactory-cli"
-version = "0.95.0-alpha.4"
+version = "0.95.0-alpha.5"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "exactory-core"
-version = "0.95.0-alpha.4"
+version = "0.95.0-alpha.5"
 dependencies = [
  "chrono",
  "flate2",
