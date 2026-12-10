@@ -133,7 +133,12 @@ fn research_and_problem_examples_pass_live_v6_validators() -> Result<(), Box<dyn
             }
         }
     }
-    rev = extract_rev(&record_forming_call(ws.path(), forming, rev, "req-forming")?)?;
+    rev = extract_rev(&record_forming_call(
+        ws.path(),
+        forming,
+        rev,
+        "req-forming",
+    )?)?;
 
     // 6. form-outcome example (and close form later before report).
     rev = extract_rev(&record_form_outcome(

@@ -8159,6 +8159,10 @@ in `manifest.json`, and includes the full `readiness.json`. It writes under
 and a gate-bypassed post is recorded with `exactory problem post-external`
 (passing the canonical `statement_digest` from `problem_statement.statement_digest`
 or `manifest.statement_digest`; [Stops and overrides](research-workflow.md#stops-and-overrides)).
+If the `problem post-external` payload omits both `export_digest` and
+`export_directory`, Exactory links the digest when one verified export bundle in
+`final/problem/exports/` matches `statement_digest`. If two or more distinct
+verified export bundles match, pass `export_digest` or `export_directory`.
 
 Without `--destination` the export writes to
 `final/problem/exports/<export digest>/` under the workspace root, where the

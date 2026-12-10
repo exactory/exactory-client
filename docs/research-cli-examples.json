@@ -19,6 +19,9 @@
     "id": "problem-candidate-1",
     "previous": null,
     "statement": "For every admissible sequence of length $n$, does $B(n) \\leq n^2$ hold?",
+    "nearest_statements": ["For every admissible sequence of length $n$, does $B(n) \\leq 2n^2$ hold?"],
+    "open_item": "Exact quadratic constant for B(n) over all admissible sequences.",
+    "expected_tie": "Resolving the constant settles the remaining gap left by the cited survey.",
     "source": {
       "kind": "literature",
       "reference": "The cited survey states the bound as open beyond its checked range.",
@@ -115,6 +118,13 @@
   "problem-value": {
     "id": "problem-value-1",
     "statement_id": "statement-1",
+    "accounts_version": 2,
+    "open_item": "Exact quadratic bound B(n) <= n^2 over all admissible sequences.",
+    "tie": "Matches the open question recorded in the cited survey.",
+    "change_at_item": "Determines the sharp leading constant across all sequence lengths.",
+    "attempt_entry": "Reduction to balanced sequences checked for small lengths.",
+    "why_unasked": "The survey asks the question directly without settling general n.",
+    "compared_with": "The weaker upper bound B(n) <= 2n^2 noted as a neighbour.",
     "accounts": {
       "answer": {
         "id": "answer",
@@ -188,6 +198,7 @@
         }
       ],
       "refuted_conjectures": [],
+      "replacement": [],
       "places": [
         {
           "id": "place-source",
@@ -1185,6 +1196,7 @@
     "id": "reading-1",
     "version_id": "arxiv:2601.00001v1",
     "depth": "abstract",
+    "note": "Record a concise summary of what this inspection established.",
     "inspections": [
       {
         "unit_id": null,
@@ -1286,13 +1298,9 @@
     ],
     "impact": "State what the retrieved work changes about the comparison.",
     "gaps": [],
-    "dispositions": [
-      {
-        "work_id": "url:https://example.org/citing-paper",
-        "disposition": "relevant",
-        "reason": "The retrieved work addresses the same bound under the same assumptions."
-      }
-    ],
+    "dispositions": {
+      "url:https://example.org/citing-paper": "relevant"
+    },
     "resolved": [],
     "completes": [
       {
@@ -4862,8 +4870,10 @@
         "previous": null,
         "grounds": [
           {
-            "description": "The constructions known for small lengths attain $n^2$, and none exceeds it.",
-            "evidence": []
+            "kind": "record",
+            "record_kind": "reading",
+            "id": "full-reading-1",
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
         ],
         "nearest_alternatives": [],
@@ -4898,15 +4908,10 @@
     "form_id": "form-1",
     "target": {
       "kind": "form",
-      "id": null
+      "id": "form-1"
     },
     "standing": "unresolved",
-    "disposition": {
-      "status": "open",
-      "reason": "The planned check and a general argument are still to come.",
-      "form_id": null,
-      "candidate_id": null
-    },
+    "disposition": "open",
     "lack_of_means": null,
     "outcome": "The bound is unresolved: no check has contradicted it, and no general argument is known.",
     "evidence": [],
