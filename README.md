@@ -85,6 +85,32 @@ Start a new session. Invoke any Exactory skill with `/<skill-name>` or describe 
 Antigravity loads `.antigravity-plugin/plugin.json`, `skills/`, and the root `hooks.json` directly.
 See the [Antigravity guide](antigravity/README.md) for command paths, tool mappings, and hook limits.
 
+### Automatic updates
+
+The native `exactory` binary updates itself from published GitHub Releases under `exactory--v*` tags on macOS and Linux. Each download compares its SHA-256 digest against `SHA256SUMS` before atomic replacement. An update replaces only the executable file and leaves research stores, budgets, credentials, and secrets unchanged.
+
+Standalone runs track newer prereleases and higher stable releases when you run a prerelease binary. Standalone runs track only stable releases when you run a stable binary. Non-hook plugin commands synchronize `<plugin-root>/bin/exactory-native` to the version declared in `.claude-plugin/plugin.json`. Synchronous plugin hooks make no network calls.
+
+Three update modes control automatic behavior:
+
+- `auto` (default): Standalone runs download and install eligible updates in the background for the next start. Non-hook plugin commands install the manifest version into `<plugin-root>/bin/exactory-native` and re-run once.
+- `ask`: Interactive sessions ask before they replace the binary. Non-interactive runs write a one-line notice to stderr.
+- `off`: Automatic checks stop. Manual update commands still run.
+
+To change the saved mode or run an update directly, use these commands:
+
+```sh
+exactory config set-default --update-mode auto
+exactory config set-default --update-mode ask
+exactory config set-default --update-mode off
+exactory update
+exactory update --check
+exactory update --version 0.95.0-alpha.6
+exactory update --plugin-bin
+```
+
+Inside interactive `exactory` chat, run `/update`, `/update check`, `/update mode <auto|ask|off>`, or `/update <version>`. To override the configuration for one shell or command, set `EXACTORY_UPDATE_MODE` to `auto`, `ask`, or `off`. Automatic checks do not run when `EXACTORY_BIN` is set, in debug builds, or when `CI` is truthy without `EXACTORY_UPDATE_MODE`.
+
 ### If you installed exactory-verifier
 
 The `exactory-verifier` plugin is retired. The verifier workflow lives in this

@@ -32,6 +32,12 @@ If you prefer to build from source, compile the release binary with Cargo:
 cargo build --release --bin exactory
 ```
 
+## Automatic updates
+
+In the default `auto` update mode, non-hook commands invoked through `bin/exactory` compare the running binary against `.claude-plugin/plugin.json`. If the versions differ and `EXACTORY_BIN` is unset, `exactory` verifies and installs the declared release into `bin/exactory-native` and re-runs once. Synchronous hook calls through `bin/exactory-hook` never access the network or update state files.
+
+To change the update mode, run `exactory config set-default --update-mode <auto|ask|off>` or set `EXACTORY_UPDATE_MODE`. To install the plugin manifest binary manually, run `exactory update --plugin-bin` with `EXACTORY_PLUGIN_ROOT` set.
+
 ## Run a skill
 
 1. Run `/<name>` in chat, or read `skills/<name>/SKILL.md`.
