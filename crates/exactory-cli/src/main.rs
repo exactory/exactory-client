@@ -44,7 +44,43 @@ const RELOCATED_PROBLEM_SUBCOMMANDS: &[&str] = &[
     "value",
 ];
 
-const RELOCATED_REVIEW_SUBCOMMANDS: &[&str] = &["assignment", "budget", "run", "series", "stop"];
+const RELOCATED_REVIEW_SUBCOMMANDS: &[&str] = &[
+    "adjudication",
+    "assignment",
+    "attempt",
+    "budget",
+    "context",
+    "output-correction",
+    "probe",
+    "refusal",
+    "route",
+    "route-assess",
+    "run",
+    "series",
+    "state",
+    "stop",
+    "strategy-packet",
+    "value-review",
+];
+
+fn find_flag_value(args: &[String], flag: &str) -> Option<(usize, usize, String)> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if let Some(val) = tok.strip_prefix(&prefix) {
+            return Some((i, i + 1, val.to_string()));
+        }
+        if tok == flag && i + 1 < args.len() {
+            return Some((i, i + 2, args[i + 1].clone()));
+        }
+        i += 1;
+    }
+    None
+}
 
 fn find_first_subcommand_index(args: &[String]) -> Option<usize> {
     let mut i = 0;
@@ -101,6 +137,28 @@ fn rewrite_multicall_args(
             let first = rest[sub_idx].clone();
             if matches!(first.as_str(), "forming" | "form-outcome") {
                 target_group = "problem";
+            } else if first == "value-review" {
+                target_group = "review";
+            } else if first == "export"
+                && let Some((rel_start, rel_end, kind)) =
+                    find_flag_value(&rest[sub_idx + 1..], "--kind")
+            {
+                let start = sub_idx + 1 + rel_start;
+                let end = sub_idx + 1 + rel_end;
+                match kind.as_str() {
+                    "problem" | "problem-override" => {
+                        target_group = "problem";
+                    }
+                    "problem-openness" => {
+                        target_group = "problem";
+                        rest[sub_idx] = "openness-export".to_string();
+                        rest.drain(start..end);
+                    }
+                    "outputs" => {
+                        rest.drain(start..end);
+                    }
+                    _ => {}
+                }
             } else if let Some(stripped) = first.strip_prefix("problem-")
                 && RELOCATED_PROBLEM_SUBCOMMANDS.contains(&stripped)
             {

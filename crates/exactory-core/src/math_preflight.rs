@@ -1603,7 +1603,7 @@ pub fn check_math_page(
     });
     if has_linked_stylesheet {
         css_warnings.push(
-            "The public page has an unresolved linked stylesheet; computed CSS visibility cannot be verified offline. The offline CSS contract requires resolved embedded CSS, not trusted sheet names or URLs."
+            "Linked stylesheet retrieval was skipped during offline HTML verification; this informational notice does not indicate hidden problem content on the site, and computed CSS visibility remains unverified offline."
                 .into(),
         );
     }
@@ -1722,7 +1722,7 @@ pub fn check_math_page(
     }
     if bad_svg || non_empty_strut || has_unverifiable_sheet || has_unverifiable_inline {
         css_warnings.push(
-            "The public page has unsupported or hiding CSS; computed CSS visibility cannot be verified offline. The offline CSS contract requires supported literal visibility declarations."
+            "The public page uses CSS declarations or layout attributes outside the offline literal CSS parser subset; this does not by itself indicate hidden problem content, and computed CSS visibility remains unverified offline."
                 .into(),
         );
     }

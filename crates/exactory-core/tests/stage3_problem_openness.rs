@@ -10,8 +10,9 @@ use exactory_core::problem::{
 };
 use exactory_core::research::{evaluate_research_gate, record_reading};
 use exactory_core::review::{
-    EXCLUDED_SOURCES, build_strategy_packet, create_review_assignment, record_review_adjudication,
-    record_review_run, record_route_probe, record_value_review, register_review_route,
+    EXCLUDED_SOURCES, PROBLEM_REVIEW_PROTOCOL, build_strategy_packet, create_review_assignment,
+    record_review_adjudication, record_review_run, record_route_probe, record_value_review,
+    register_review_route,
 };
 use exactory_core::store::{ResearchStore, compute_canonical_digest};
 use serde_json::{Value, json};
@@ -73,7 +74,8 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
             "slug": "sharp-spectral-gap",
             "area": "math.CO",
             "field": "extremal combinatorics",
-            "authors": ["author-1"]
+            "authors": ["author-1"],
+            "review_protocol": PROBLEM_REVIEW_PROTOCOL
         }),
         0,
         "p-init",
@@ -483,23 +485,34 @@ fn exercises_full_problem_lifecycle_openness_v2_and_objection_carry()
                 "literature_search",
                 "ls-1",
                 json!({
-                    "id": "ls-1",
-                    "profile": "research",
-                    "purpose": "direct",
-                    "question": stmt_text,
-                    "queries": [stmt_text, neighbour],
-                    "coverage": [
-                        {"query": stmt_text, "kind": "complete", "inspected_count": 12},
-                        {"query": neighbour, "kind": "complete", "inspected_count": 8}
-                    ],
-                    "responses": [],
-                    "captured_at": "2026-12-08T12:00:00Z",
-                    "found_work_ids": ["w-1"],
-                    "verdict": "novel-confirmed",
-                    "cited_work_ids": ["w-1"],
-                    "impact": "baseline",
+                        "id": "ls-1",
+                        "profile": "research",
+                        "purpose": "direct",
+                        "question": stmt_text,
+                        "queries": [stmt_text, neighbour],
+                        "coverage": [
+                            {"query": stmt_text, "kind": "complete", "inspected_count": 12},
+                            {"query": neighbour, "kind": "complete", "inspected_count": 8}
+                        ],
+                        "responses": [],
+                        "captured_at": "2026-12-08T12:00:00Z",
+                        "found_work_ids": ["w-1"],
+                        "verdict": "novel-confirmed",
+                        "cited_work_ids": ["w-1"],
+                        "impact": "baseline",
                     "gaps": [],
                     "dispositions": {"w-1": "relevant"}
+                }),
+            )?;
+            tx.put_record(
+                "fulltext_capture",
+                "w-1",
+                json!({
+                    "id": "src-ft-w1",
+                    "provider": "fulltext",
+                    "requested_identifier": "w-1",
+                    "status": "captured",
+                    "text": ev_ref
                 }),
             )?;
             Ok(json!({}))

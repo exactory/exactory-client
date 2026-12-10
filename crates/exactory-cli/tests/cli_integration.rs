@@ -824,7 +824,7 @@ fn exercises_stage3_review_and_problem_cli_commands() -> Result<(), Box<dyn std:
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("exactory-problem-review-v5"));
+        .stdout(predicate::str::contains("exactory-problem-review-v6"));
     Ok(())
 }
 

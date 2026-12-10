@@ -1,4 +1,10 @@
+use serde_json::{Map, Value};
+
+use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::compute_sha256_hex;
+
+const RESEARCH_CLI_EXAMPLES_RAW_JSON: &str =
+    include_str!("../../../docs/research-cli-examples.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddedSkill {
@@ -105,6 +111,36 @@ pub fn extract_skill_description(skill: &EmbeddedSkill) -> String {
         }
     }
     String::new()
+}
+
+fn load_research_cli_examples_map() -> CoreResult<Map<String, Value>> {
+    let parsed: Value = serde_json::from_str(RESEARCH_CLI_EXAMPLES_RAW_JSON)
+        .map_err(|e| CoreError::Json(format!("invalid embedded research CLI examples: {e}")))?;
+    parsed.as_object().cloned().ok_or_else(|| {
+        CoreError::Json("embedded research CLI examples must be a JSON object".into())
+    })
+}
+
+pub fn list_research_cli_examples() -> CoreResult<Vec<String>> {
+    let mut keys: Vec<String> = load_research_cli_examples_map()?
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+pub fn lookup_research_cli_example(operation: &str) -> CoreResult<Option<Value>> {
+    let normalized = operation
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .replace('_', "-")
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    Ok(load_research_cli_examples_map()?.remove(&normalized))
 }
 
 #[cfg(test)]

@@ -32,7 +32,50 @@ pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2026-10-21";
 const PROVIDER_TIMEOUT_SECS: u64 = 180;
+const DOCTOR_AUTH_TIMEOUT_SECS: u64 = 10;
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
+const DIAGNOSTIC_TAIL_LINE_LIMIT: usize = 4;
+const DIAGNOSTIC_PRIORITY_TOKENS: &[&str] = &[
+    "error",
+    "usage limit",
+    "rate limit",
+    "quota",
+    "billing",
+    "payment",
+    "past due",
+    "unauthorized",
+    "forbidden",
+    "authentication",
+    "not logged in",
+    "login",
+    "credit",
+    "failed",
+    "overloaded",
+    "context length",
+    "too long",
+    "denied",
+    "invalid",
+    "subscription",
+];
+const SEVERE_AUTH_OR_QUOTA_TOKENS: &[&str] = &[
+    "usage limit",
+    "rate limit",
+    "quota",
+    "billing",
+    "payment",
+    "past due",
+    "unauthorized",
+    "forbidden",
+    "authentication",
+    "subscription",
+];
+const SECRET_TOKEN_PREFIXES: &[&str] = &["sk-", "exk_"];
+const SECRET_ASSIGNMENT_KEYS: &[&str] = &[
+    "OPENAI_API_KEY=",
+    "ANTHROPIC_API_KEY=",
+    "EXACTORY_API_KEY=",
+    "GEMINI_API_KEY=",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -626,6 +669,129 @@ fn build_canary_nonce() -> String {
     format!("EXCLUDED_PROJECT_{}", &digest[..16])
 }
 
+fn redact_inline_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redact_next = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            let _ = chars.next();
+            continue;
+        }
+        let mut end = text.len();
+        while let Some(&(idx, cur)) = chars.peek() {
+            if cur.is_whitespace() {
+                end = idx;
+                break;
+            }
+            let _ = chars.next();
+        }
+        let token = &text[start..end];
+        if redact_next {
+            out.push_str("[REDACTED]");
+            redact_next = false;
+            continue;
+        }
+        let trimmed = token
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '{' | '}'));
+        if trimmed.eq_ignore_ascii_case("bearer") {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        if SECRET_TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix) && trimmed.len() > prefix.len() + 3)
+        {
+            out.push_str("[REDACTED]");
+            continue;
+        }
+        if let Some(key) = SECRET_ASSIGNMENT_KEYS
+            .iter()
+            .find(|key| trimmed.starts_with(**key))
+        {
+            out.push_str(key);
+            out.push_str("[REDACTED]");
+            continue;
+        }
+        out.push_str(token);
+    }
+    out
+}
+
+fn extract_diagnostic_lines(stream: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stream);
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            let structured = val
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    (val.get("type").and_then(Value::as_str) == Some("error"))
+                        .then(|| val.get("message").and_then(Value::as_str))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (val.get("is_error").and_then(Value::as_bool) == Some(true))
+                        .then(|| val.get("result").and_then(Value::as_str))
+                        .flatten()
+                });
+            if let Some(msg) = structured.map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(msg.to_string());
+                continue;
+            }
+        }
+        lines.push(trimmed.to_string());
+    }
+    lines
+}
+
+#[must_use]
+pub fn format_subprocess_failure_output(stdout: &[u8], stderr: &[u8], max_chars: usize) -> String {
+    let mut unique = Vec::new();
+    for line in extract_diagnostic_lines(stderr)
+        .into_iter()
+        .chain(extract_diagnostic_lines(stdout))
+    {
+        if !unique.contains(&line) {
+            unique.push(line);
+        }
+    }
+    if unique.is_empty() {
+        return "(no stdout or stderr output)".into();
+    }
+    let prioritized: Vec<&str> = unique
+        .iter()
+        .map(String::as_str)
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            let is_warning_only = lower.starts_with("warning:")
+                && !SEVERE_AUTH_OR_QUOTA_TOKENS
+                    .iter()
+                    .any(|token| lower.contains(token));
+            !is_warning_only
+                && DIAGNOSTIC_PRIORITY_TOKENS
+                    .iter()
+                    .any(|token| lower.contains(token))
+        })
+        .collect();
+    let combined = if !prioritized.is_empty() {
+        prioritized.join(" | ")
+    } else {
+        let skip = unique.len().saturating_sub(DIAGNOSTIC_TAIL_LINE_LIMIT);
+        unique[skip..].join(" | ")
+    };
+    truncate_error_body(&redact_inline_secrets(&combined), max_chars)
+}
+
 async fn run_subprocess_with_stdin(
     binary: &str,
     mut cmd: Command,
@@ -669,10 +835,14 @@ async fn run_subprocess_with_stdin(
         .map_err(|_| AgentError::Network(format!("{binary} subprocess timed out")))?;
     let output = wait_res?;
     if !output.status.success() {
-        let err_text = String::from_utf8_lossy(&output.stderr);
-        return Err(AgentError::ProviderHttp {
-            status: output.status.code().unwrap_or(1) as u16,
-            message: truncate_error_body(&err_text, DEFAULT_ERROR_BODY_MAX_CHARS),
+        return Err(AgentError::SubprocessFailed {
+            binary: binary.to_string(),
+            exit_code: output.status.code(),
+            message: format_subprocess_failure_output(
+                &output.stdout,
+                &output.stderr,
+                DEFAULT_ERROR_BODY_MAX_CHARS,
+            ),
         });
     }
     write_res?;
@@ -1108,4 +1278,225 @@ pub fn build_provider_from_env(
             Ok(Box::new(SubprocessCliProvider::new_codex(model)))
         }
     }
+}
+
+fn classify_http_auth_status(status: u16) -> &'static str {
+    match status {
+        200..=299 => "ok",
+        401 | 403 => "auth_error",
+        429 => "quota_error",
+        _ => "error",
+    }
+}
+
+fn classify_cli_auth_status(detail: &str) -> &'static str {
+    let lower = detail.to_ascii_lowercase();
+    if ["usage limit", "rate limit", "quota", "credit"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        "quota_error"
+    } else if [
+        "unauthorized",
+        "not logged in",
+        "login",
+        "authentication",
+        "billing",
+        "payment",
+        "past due",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        "auth_error"
+    } else {
+        "error"
+    }
+}
+
+async fn probe_http_models_endpoint(client: &Client, endpoint: &str, headers: HeaderMap) -> Value {
+    match client.get(endpoint).headers(headers).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let category = classify_http_auth_status(status);
+            let body = resp.bytes().await.unwrap_or_default();
+            let detail = if category == "ok" {
+                format!("HTTP {status} reachable")
+            } else {
+                let summary =
+                    format_subprocess_failure_output(&body, &[], DEFAULT_ERROR_BODY_MAX_CHARS);
+                format!("HTTP {status}: {summary}")
+            };
+            json!({ "status": category, "http_status": status, "detail": detail })
+        }
+        Err(err) => json!({
+            "status": "error",
+            "detail": redact_inline_secrets(&err.to_string()),
+        }),
+    }
+}
+
+async fn probe_cli_auth_status(
+    binary: &str,
+    args: &[&str],
+    is_available: bool,
+    ok_suffix: &str,
+) -> Value {
+    if !is_available {
+        return json!({
+            "status": "unconfigured",
+            "detail": format!("{binary} binary not found on PATH"),
+        });
+    }
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output =
+        match tokio::time::timeout(Duration::from_secs(DOCTOR_AUTH_TIMEOUT_SECS), cmd.output())
+            .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                return json!({
+                    "status": "error",
+                    "detail": format!("failed to run {binary}: {err}"),
+                });
+            }
+            Err(_) => {
+                return json!({
+                    "status": "error",
+                    "detail": format!("{binary} status probe timed out"),
+                });
+            }
+        };
+    let summary = format_subprocess_failure_output(
+        &output.stdout,
+        &output.stderr,
+        DEFAULT_ERROR_BODY_MAX_CHARS,
+    );
+    if output.status.success() {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&output.stdout)
+            && parsed.get("loggedIn").and_then(Value::as_bool) == Some(false)
+        {
+            return json!({
+                "status": "auth_error",
+                "detail": format!("{binary} reports loggedIn=false"),
+            });
+        }
+        json!({
+            "status": "ok",
+            "detail": format!("{summary} ({ok_suffix})"),
+        })
+    } else {
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        json!({
+            "status": classify_cli_auth_status(&summary),
+            "exit_code": output.status.code(),
+            "detail": format!("exit code {code}: {summary}"),
+        })
+    }
+}
+
+pub async fn probe_model_providers_auth(has_codex_cli: bool, has_claude_cli: bool) -> Value {
+    let client = match Client::builder()
+        .user_agent(format!("exactory-cli/{CLI_VERSION_STR}"))
+        .timeout(Duration::from_secs(DOCTOR_AUTH_TIMEOUT_SECS))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("failed to build auth-check HTTP client: {err}");
+            return json!({
+                "openai": { "status": "error", "detail": msg },
+                "anthropic": { "status": "error", "detail": msg },
+                "claude_cli": { "status": "error", "detail": msg },
+                "codex_cli": { "status": "error", "detail": msg },
+            });
+        }
+    };
+
+    let openai_check = match std::env::var("OPENAI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(key) => {
+            let base = std::env::var("EXACTORY_OPENAI_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into());
+            let endpoint = format!("{}/v1/models", base.trim_end_matches('/'));
+            let mut headers = HeaderMap::new();
+            match HeaderValue::from_str(&format!("Bearer {key}")) {
+                Ok(hv) => {
+                    headers.insert(AUTHORIZATION, hv);
+                    probe_http_models_endpoint(&client, &endpoint, headers).await
+                }
+                Err(_) => json!({
+                    "status": "auth_error",
+                    "detail": "OPENAI_API_KEY contains invalid header bytes",
+                }),
+            }
+        }
+        None => json!({ "status": "unconfigured", "detail": "OPENAI_API_KEY is not set" }),
+    };
+
+    let anthropic_check = match std::env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(key) => {
+            let base = std::env::var("EXACTORY_ANTHROPIC_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.into());
+            let version = std::env::var("EXACTORY_ANTHROPIC_VERSION")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_VERSION.into());
+            let endpoint = format!("{}/v1/models", base.trim_end_matches('/'));
+            let mut headers = HeaderMap::new();
+            match (HeaderValue::from_str(&key), HeaderValue::from_str(&version)) {
+                (Ok(key_hv), Ok(ver_hv)) => {
+                    headers.insert("x-api-key", key_hv);
+                    headers.insert("anthropic-version", ver_hv);
+                    probe_http_models_endpoint(&client, &endpoint, headers).await
+                }
+                _ => json!({
+                    "status": "auth_error",
+                    "detail": "ANTHROPIC_API_KEY or EXACTORY_ANTHROPIC_VERSION contains invalid header bytes",
+                }),
+            }
+        }
+        None => json!({ "status": "unconfigured", "detail": "ANTHROPIC_API_KEY is not set" }),
+    };
+
+    let claude_check = probe_cli_auth_status(
+        "claude",
+        &["auth", "status", "--json"],
+        has_claude_cli,
+        "auth status only; does not probe billing or message quota",
+    )
+    .await;
+    let codex_check = probe_cli_auth_status(
+        "codex",
+        &["login", "status"],
+        has_codex_cli,
+        "session status only; does not probe completion quota",
+    )
+    .await;
+
+    json!({
+        "openai": openai_check,
+        "anthropic": anthropic_check,
+        "claude_cli": claude_check,
+        "codex_cli": codex_check,
+    })
 }
