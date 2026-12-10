@@ -9,9 +9,11 @@ use exactory_core::credentials::save_api_key;
 use exactory_core::draft::ZenodoEnvironment;
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
-    AgentProfile, AppConfig, ApprovalMode, ProviderId, ProviderSettings, ThinkingLevel,
-    ZenodoCreator, ZenodoSettings, format_zenodo_creator_names, load_app_config,
-    resolve_agent_settings, save_app_config, validate_agent_name,
+    AgentProfile, AppConfig, ApprovalMode, ExecutionTransport, ModelRoute, ProviderId,
+    ProviderSettings, ThinkingLevel, ZenodoCreator, ZenodoSettings, format_priority_label,
+    format_zenodo_creator_names, load_app_config, move_agent_route, parse_priority_index,
+    remove_agent_route, resolve_agent_settings, save_app_config, upsert_agent_route,
+    validate_agent_name,
 };
 use exactory_core::vault::{
     SecretSource, list_secret_statuses, normalize_secret_key, remove_vault_secret,
@@ -66,6 +68,7 @@ fn persists_and_resolves_agent_provider_and_zenodo_settings()
             model: Some("gpt-6-astra".into()),
             thinking_level: Some(ThinkingLevel::Xhigh),
             approval_mode: Some(ApprovalMode::Auto),
+            routes: Vec::new(),
         },
     );
 
@@ -207,5 +210,74 @@ fn stores_resolves_and_protects_vault_secrets() -> Result<(), Box<dyn std::error
         fs::set_permissions(&vault_path, fs::Permissions::from_mode(0o644))?;
         assert!(resolve_secret_with_source("ZENODO_TOKEN", None, &vault_path).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn manages_prioritized_agent_routes_and_validates_transport()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(format_priority_label(0), "Primary");
+    assert_eq!(format_priority_label(1), "Secondary");
+    assert_eq!(format_priority_label(2), "Tertiary");
+    assert_eq!(format_priority_label(3), "#4");
+    assert_eq!(parse_priority_index("primary")?, 0);
+    assert_eq!(parse_priority_index("secondary")?, 1);
+    assert_eq!(parse_priority_index("tertiary")?, 2);
+    assert_eq!(parse_priority_index("2")?, 1);
+    assert!(parse_priority_index("0").is_err());
+    assert_eq!(
+        ExecutionTransport::parse_label("harness")?,
+        ExecutionTransport::HarnessExec
+    );
+    assert_eq!(
+        ExecutionTransport::parse_label("api-key")?,
+        ExecutionTransport::ApiKey
+    );
+
+    let primary = ModelRoute::new(
+        ExecutionTransport::HarnessExec,
+        ProviderId::CodexCli,
+        "gpt-6-astra".into(),
+        ThinkingLevel::Xhigh,
+    )?;
+    let secondary = ModelRoute::new(
+        ExecutionTransport::ApiKey,
+        ProviderId::OpenAi,
+        "gpt-6.1-sol".into(),
+        ThinkingLevel::High,
+    )?;
+    assert!(
+        ModelRoute::new(
+            ExecutionTransport::ApiKey,
+            ProviderId::CodexCli,
+            "gpt-6-astra".into(),
+            ThinkingLevel::Medium,
+        )
+        .is_err()
+    );
+
+    let mut cfg = AppConfig::default();
+    upsert_agent_route(&mut cfg, "research", Some(0), primary.clone())?;
+    upsert_agent_route(&mut cfg, "research", None, secondary.clone())?;
+    let resolved = resolve_agent_settings(&cfg, Some("research"), None, None, None, None);
+    assert_eq!(resolved.routes, vec![primary.clone(), secondary.clone()]);
+    assert_eq!(resolved.provider, Some(ProviderId::CodexCli));
+    assert_eq!(resolved.model.as_deref(), Some("gpt-6-astra"));
+    assert_eq!(resolved.thinking_level, ThinkingLevel::Xhigh);
+
+    move_agent_route(&mut cfg, "research", 1, 0)?;
+    let swapped = resolve_agent_settings(&cfg, Some("research"), None, None, None, None);
+    assert_eq!(swapped.routes, vec![secondary.clone(), primary.clone()]);
+    assert_eq!(swapped.provider, Some(ProviderId::OpenAi));
+
+    let dir = tempdir()?;
+    let path = dir.path().join("config.json");
+    save_app_config(&path, &cfg)?;
+    assert_eq!(load_app_config(&path)?, cfg);
+
+    let removed = remove_agent_route(&mut cfg, "research", 0)?;
+    assert_eq!(removed, secondary);
+    let after = resolve_agent_settings(&cfg, Some("research"), None, None, None, None);
+    assert_eq!(after.routes, vec![primary]);
     Ok(())
 }

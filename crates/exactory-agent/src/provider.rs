@@ -17,7 +17,8 @@ pub use exactory_core::settings::{
     ApprovalMode, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_VERSION,
     DEFAULT_CUSTOM_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_BASE_URL,
     DEFAULT_OPENAI_MODEL, DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_MODEL,
-    ProviderId as ProviderKind, ResolvedAgentSettings, ThinkingLevel,
+    ExecutionTransport, ModelRoute, ProviderId as ProviderKind, ResolvedAgentSettings,
+    ThinkingLevel, format_priority_label,
 };
 use exactory_core::store::compute_canonical_digest;
 use exactory_core::vault::{SecretSource, resolve_secret_with_source};
@@ -1721,19 +1722,169 @@ pub fn resolve_provider_secret(
     }
 }
 
+struct RouteCandidate {
+    priority_label: String,
+    kind: ProviderKind,
+    transport: ExecutionTransport,
+    provider: Box<dyn ModelProvider>,
+}
+
+pub struct FailoverProvider {
+    candidates: Vec<RouteCandidate>,
+    active_index: std::sync::atomic::AtomicUsize,
+}
+
+impl FailoverProvider {
+    fn new(candidates: Vec<RouteCandidate>) -> AgentResult<Self> {
+        if candidates.is_empty() {
+            return Err(AgentError::NotConfigured(
+                "no configured route candidates available".into(),
+            ));
+        }
+        Ok(Self {
+            candidates,
+            active_index: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn current_candidate(&self) -> &RouteCandidate {
+        let idx = self
+            .active_index
+            .load(Ordering::Relaxed)
+            .min(self.candidates.len() - 1);
+        &self.candidates[idx]
+    }
+}
+
+#[async_trait]
+impl ModelProvider for FailoverProvider {
+    fn provider_name(&self) -> &str {
+        self.current_candidate().provider.provider_name()
+    }
+
+    fn model_name(&self) -> &str {
+        self.current_candidate().provider.model_name()
+    }
+
+    fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.current_candidate().provider.thinking_level()
+    }
+
+    fn approval_mode(&self) -> Option<ApprovalMode> {
+        self.current_candidate().provider.approval_mode()
+    }
+
+    async fn generate_turn(
+        &self,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> AgentResult<ProviderTurn> {
+        let mut last_error: Option<AgentError> = None;
+        for (idx, candidate) in self.candidates.iter().enumerate() {
+            match candidate
+                .provider
+                .generate_turn(system_prompt, messages, tools)
+                .await
+            {
+                Ok(turn) => {
+                    self.active_index.store(idx, Ordering::Relaxed);
+                    return Ok(turn);
+                }
+                Err(err) => {
+                    if let Some(next) = self.candidates.get(idx + 1) {
+                        eprintln!(
+                            "  [failover] {} ({} / {} via {}) failed: {err}; trying {} ({} / {} via {})",
+                            candidate.priority_label,
+                            candidate.kind.as_str(),
+                            candidate.provider.model_name(),
+                            candidate.transport.as_str(),
+                            next.priority_label,
+                            next.kind.as_str(),
+                            next.provider.model_name(),
+                            next.transport.as_str(),
+                        );
+                    }
+                    last_error = Some(err);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            AgentError::NotConfigured("all configured model routes failed".into())
+        }))
+    }
+}
+
 pub fn build_provider_from_settings(
     resolved: &ResolvedAgentSettings,
     vault_path: &Path,
 ) -> AgentResult<(Box<dyn ModelProvider>, ProviderKind, SecretSource)> {
-    let kind = match resolved.provider {
-        Some(k) => k,
-        None => detect_available_provider(Some(vault_path), resolved.base_url.as_deref())
-            .ok_or_else(|| {
-                AgentError::NotConfigured(
-                    "no model provider configured; run `exactory setup`, store an API key, or pass --provider codex-cli / claude-cli".into(),
-                )
-            })?,
-    };
+    if !resolved.routes.is_empty() {
+        let mut candidates = Vec::new();
+        let mut first_meta: Option<(ProviderKind, SecretSource)> = None;
+        let mut failures = Vec::new();
+        let is_multi = resolved.routes.len() > 1;
+        for (idx, route) in resolved.routes.iter().enumerate() {
+            let label = format_priority_label(idx);
+            let prov_cfg = resolved.provider_settings.get(route.provider.as_str());
+            if is_multi && route.provider.is_cli_exec() {
+                let binary = prov_cfg
+                    .and_then(|p| p.binary.as_deref())
+                    .or_else(|| route.provider.default_binary())
+                    .unwrap_or(route.provider.as_str());
+                if resolve_executable_path(binary).is_none() {
+                    failures.push(format!(
+                        "{label} ({}): '{binary}' not found",
+                        route.provider.as_str()
+                    ));
+                    continue;
+                }
+            }
+            let route_resolved = ResolvedAgentSettings {
+                agent_name: resolved.agent_name.clone(),
+                transport: Some(route.transport),
+                provider: Some(route.provider),
+                model: Some(route.model.clone()),
+                thinking_level: route.thinking_level,
+                approval_mode: resolved.approval_mode,
+                routes: Vec::new(),
+                base_url: prov_cfg.and_then(|p| p.base_url.clone()),
+                binary: prov_cfg.and_then(|p| p.binary.clone()),
+                api_version: prov_cfg.and_then(|p| p.api_version.clone()),
+                provider_settings: std::collections::BTreeMap::new(),
+            };
+            match build_provider_instance(route.provider, Some(&route_resolved), Some(vault_path)) {
+                Ok((provider, kind, source)) => {
+                    if first_meta.is_none() {
+                        first_meta = Some((kind, source));
+                    }
+                    candidates.push(RouteCandidate {
+                        priority_label: label,
+                        kind,
+                        transport: route.transport,
+                        provider,
+                    });
+                }
+                Err(err) => failures.push(format!("{label} ({}): {err}", route.provider.as_str())),
+            }
+        }
+        if let Some((kind, source)) = first_meta {
+            if candidates.len() == 1
+                && let Some(single) = candidates.pop()
+            {
+                return Ok((single.provider, kind, source));
+            }
+            return Ok((Box::new(FailoverProvider::new(candidates)?), kind, source));
+        }
+        return Err(AgentError::NotConfigured(failures.join("; ")));
+    }
+
+    let kind = detect_available_provider(Some(vault_path), resolved.base_url.as_deref())
+        .ok_or_else(|| {
+            AgentError::NotConfigured(
+                "no model provider configured; run `exactory setup`, store an API key, or pass --provider codex-cli / claude-cli".into(),
+            )
+        })?;
     build_provider_instance(kind, Some(resolved), Some(vault_path))
 }
 
@@ -1873,13 +2024,16 @@ pub fn build_provider_from_env(
     };
     let stub = ResolvedAgentSettings {
         agent_name: "default".into(),
+        transport: Some(kind.transport()),
         provider: Some(kind),
         model: model_override.map(str::to_string),
         thinking_level: ThinkingLevel::Off,
         approval_mode: ApprovalMode::ReadOnly,
+        routes: Vec::new(),
         base_url: None,
         binary: None,
         api_version: None,
+        provider_settings: std::collections::BTreeMap::new(),
     };
     let (provider, _, _) = build_provider_instance(kind, Some(&stub), None)?;
     Ok(provider)

@@ -1735,9 +1735,11 @@ pub enum AgentConfigCommand {
     },
     /// Show resolved defaults for one agent profile as JSON
     Show { name: String },
-    /// Configure an agent profile (interactive menu when no flags are provided)
+    /// Configure an agent profile (interactive priority route editor when no flags are provided)
     Set {
         name: String,
+        #[arg(long)]
+        transport: Option<String>,
         #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
@@ -1747,8 +1749,63 @@ pub enum AgentConfigCommand {
         #[arg(long)]
         approval: Option<String>,
     },
+    /// Manage prioritized routes (Primary, Secondary, ...) for an agent profile
+    Route {
+        #[command(subcommand)]
+        action: AgentRouteCommand,
+    },
     /// Remove a saved agent profile override
     Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentRouteCommand {
+    /// List prioritized routes for an agent
+    List {
+        agent: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a route at a priority slot (primary, secondary, tertiary, or 1, 2, 3, ...)
+    Set {
+        agent: String,
+        #[arg(long)]
+        priority: String,
+        #[arg(long)]
+        transport: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value = "medium")]
+        thinking: String,
+    },
+    /// Append a fallback route after existing routes for an agent
+    Add {
+        agent: String,
+        #[arg(long)]
+        transport: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value = "medium")]
+        thinking: String,
+    },
+    /// Move a route from one priority slot to another
+    Move {
+        agent: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Remove the route at a priority slot
+    Remove {
+        agent: String,
+        #[arg(long)]
+        priority: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
