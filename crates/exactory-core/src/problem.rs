@@ -281,7 +281,7 @@ fn is_admissible_evidence_entry(entry: &Value) -> bool {
     }
 }
 
-fn resolve_relation_kind<'a>(obj: &'a Map<String, Value>) -> CoreResult<&'a str> {
+fn resolve_relation_kind(obj: &Map<String, Value>) -> CoreResult<&str> {
     let has_relation = obj.get("relation").is_some_and(|v| !v.is_null());
     let has_kind = obj.get("kind").is_some_and(|v| !v.is_null());
     match (has_relation, has_kind) {

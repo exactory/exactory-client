@@ -1690,7 +1690,8 @@ and it is honest about its outcome.
    can read in full.
 2. For a literature attempt, read every work of the attempt in full and record
    `exactory-research problem-attempt` with `kind: "literature"`, `solver: null` and
-   `literature: {readings, description}`. The `description` is your critical assessment of the
+   `literature: {readings, description}`, where `readings` is a non-empty array of
+   `{reading_id, version_id}` objects referring to fulltext reading records in the store. The `description` is your critical assessment of the
    attempt on the exact statement: what it proved, what it left unresolved, what it demonstrated
    as a limitation and on what scope.
 3. Otherwise run one math-solver objective with the `math-solver` skill. Make its contract claim
@@ -2667,7 +2668,7 @@ Every problem holds the first tier:
   reason that none exists.
 - `relations`, what is at stake: each relation of the statement to a named statement or body
   of facts. Entries `{id, relation, target, alternative_id, standing, scope, evidence,
-  evidence_ids, earlier_statement, consequence}` with the optional `date`. `relation` is
+  evidence_ids, earlier_statement, consequence}` with the optional `date` (`kind` is also accepted as a legacy alias for `relation` when it does not conflict). `relation` is
   `implies`, `follows_from`, `equivalent_to`, `incompatible_with`, `strengthens`, `generalizes`
   or `presents_anew`. `standing` is `established` or `expected`. An established relation cites
   a full reading, an admitted computation or an accepted result that shows it for the current
@@ -2788,7 +2789,7 @@ The replacement part, `replacement`, is required in two cases (`problem_replacem
 The first is a form in the correction chain of the statement that the record held as its
 expected statement (purpose `expected_statement`) and that an outcome records as refuted. The
 second is each entry of `refuted_conjectures`. A replacement entry is
-`{id, refuted_id, form_id, evidence_ids, account}`. It names exactly one refuted statement, by
+`{id, refuted_id, form_id, evidence_ids, account}` (inline `evidence` entries consisting of admissible `reading`, `computation`, `result`, or matching `record` references are also accepted). It names exactly one refuted statement, by
 `refuted_id` (an entry of `refuted_conjectures`) or by `form_id` (the refuted form), and sets
 the other to null. `evidence_ids` cites entries whose admissible evidence shows the refutation
 (`problem_replacement_evidence_missing`). A refutation that rests on a probe needs a bounded
@@ -3531,7 +3532,10 @@ where the export digest is the digest of all exported files, the value that
 `destination` in its output. A directory that already holds exactly the same
 files is returned as it is; one that holds other files is refused with
 `review_destination_exists`. A `--destination` outside `final/problem/exports/`
-is refused (`export_destination_outside_final`). Use the exported `title.txt`,
+is refused (`export_destination_outside_final`). On the native Rust CLI (`0.95.x`),
+`exactory problem export` writes `statement.json`, `readiness.json`, `value.json`,
+optional `citations.json`, and `manifest.json` under `final/problem/exports/<short_digest>/`.
+On legacy Python v0.94 exports, use the exported `title.txt`,
 `statement.md`, `motivation.md`, `state.md`, `criteria.md` and `citations.json`;
 `problem-export.json` identifies the approved claim, evidence, decision and area.
 Keep an exported `formal-statement.txt` when the record includes one. The export

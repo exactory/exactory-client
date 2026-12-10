@@ -74,6 +74,40 @@ The wrapper runs `exactory plugin hook --host antigravity ...` synchronously wit
 - If `fullyIdle` is `false` or `terminationReason` is terminal or canceled, the `Stop` hook bypasses continuation.
 - Five shared skills exceed the 24,000-byte inline body cap in Antigravity: `ai-science`, `evaluate`, `math-conjecturer`, `math-solver`, and `verify`. When you use one of those five skills, read the full `skills/<name>/SKILL.md` file with `read_file` line ranges.
 
+## Blind-review credentials and isolation status
+
+Instrumented blind reviews (`bar`, `slate`, `native_math`, `result`, and `adjudicator`) currently support four adapters: `openai`, `anthropic`, `claude-cli`, and `codex-cli`.
+Running those reviews from Antigravity requires active OpenAI or Anthropic credentials.
+Local `exactory doctor` checks environment variable and binary presence only; run `exactory doctor --check-auth` for non-secret live auth status checks.
+
+Antigravity does not ship a Gemini or local `agy` blind-review adapter yet.
+The current `agy --print` interface exposes `--disable-slash-commands`, `--new-project`, and `--sandbox`, without flags matching `--tools ""` or user-config/rule exclusion needed to attest `EXCLUDED_SOURCES` in `crates/exactory-core/src/review.rs`.
+Adding a zero-tool Gemini API transport remains an explicit product decision on acceptable blind-review isolation and request attestation.
+
+## Native CLI mapping and store layout notes
+
+The `exactory-research` wrapper forwards legacy hyphenated commands into the nested `exactory` subcommands:
+
+| Legacy `exactory-research` form | Native `exactory` command |
+| --- | --- |
+| `exactory-research example <OP>` / `--list` | `exactory research example <OP>` / `--list` |
+| `exactory-research problem-<subcmd>` | `exactory problem <subcmd>` |
+| `exactory-research forming` / `form-outcome` | `exactory problem forming` / `form-outcome` |
+| `exactory-research review-<subcmd>` | `exactory review <subcmd>` |
+| `exactory-research value-review` | `exactory review value-review` |
+| `exactory-research export --kind problem\|problem-override` | `exactory problem export --kind problem\|problem-override` |
+| `exactory-research export --kind problem-openness` | `exactory problem openness-export` |
+| `exactory-research export --kind outputs` | `exactory research export` |
+| `exactory-research collect` | `exactory cohort collect` |
+
+Additional `0.95.0-alpha.1` runtime notes:
+
+- Legacy v0.94.x subcommands `fulltext`, `import-response`, `select-main-capture`, and `forming-import` are not exposed in the Rust CLI. Import local PDF or UTF-8 plain text files with `exactory research import-fulltext --identifier <arxiv:|crossref:|datacite:|doi:|openalex:|url:>...`.
+- `exactory review probe` and `exactory review run` accept `--live` as an alias for `--execute`.
+- `exactory problem openness-export --preview` renders the schema-2 openness packet and gap forecast without `assignment_id` or `reviewer_id` and without writing artifacts under `.exactory/`.
+- `exactory problem export` writes JSON bundle files (`statement.json`, `readiness.json`, `value.json`, optional `citations.json`, and `manifest.json`) under `final/problem/exports/<short_digest>/`.
+- `fulltext_capture` records store extracted text artifact metadata at `value.text.path` (and raw files at `value.original.path`), unlike `local_artifact`, which stores it at `value.artifact.path`.
+
 ## Maintain generated files
 
 After you edit a hook definition or skill description, regenerate and check the files from the plugin root:
