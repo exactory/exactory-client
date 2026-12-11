@@ -16,7 +16,8 @@ use exactory_core::CLI_VERSION_STR;
 use exactory_core::acquisition::{
     CollectCohortOptions, FulltextImportOptions, FulltextOrigin, LiveQueryRequest,
     ResumeCohortOptions, acquire_work, collect_cohort, execute_live_source_query,
-    import_fulltext_file_with_options, read_collection_status, resume_cohort,
+    import_fulltext_file_with_options, list_live_query_providers, preview_live_source_query,
+    read_collection_status, resume_cohort,
 };
 use exactory_core::assets::{
     compute_constitution_sha256, extract_skill_description, find_embedded_skill,
@@ -57,13 +58,13 @@ use exactory_core::lab::{
 use exactory_core::market::{MarketClient, Method};
 use exactory_core::math_preflight::{
     format_origin, format_retry_advice, load_math_receipt_for_verify,
-    post_math_problem_with_receipt, verify_math_receipt,
+    post_math_problem_with_receipt, run_math_problem_preflight_only, verify_math_receipt,
 };
 use exactory_core::math_search::{
     SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
     check_problem, compute_attack_budget, compute_attack_status, execute_search_command,
-    finish_attack, init_attack, manage_attack_task, mark_strategy_failed, plan_attack, rank_attack,
-    stall_attack, verify_attack_step,
+    finish_attack, format_search_command_help, init_attack, manage_attack_task,
+    mark_strategy_failed, plan_attack, rank_attack, stall_attack, verify_attack_step,
 };
 use exactory_core::openness::{export_openness_packet_with_options, record_problem_openness};
 use exactory_core::package::build_deposit_package;
@@ -72,10 +73,11 @@ use exactory_core::problem::{
     export_problem_bundle_with_kind, init_problem_workspace, preview_problem_post_external,
     preview_problem_value, record_form_outcome, record_forming_call, record_problem_assessment,
     record_problem_attempt, record_problem_candidate, record_problem_candidate_transfer,
-    record_problem_decision, record_problem_post_external, record_problem_post_fact,
-    record_problem_posted, record_problem_report, record_problem_search_step, record_problem_slate,
-    record_problem_statement, record_problem_value, stage_claim_links,
-    validate_pinned_github_proof_url, verify_claim_links_against_github_links,
+    record_problem_citation_metadata, record_problem_decision, record_problem_post_external,
+    record_problem_post_fact, record_problem_posted, record_problem_report,
+    record_problem_search_step, record_problem_slate, record_problem_statement,
+    record_problem_value, stage_claim_links, validate_pinned_github_proof_url,
+    verify_claim_links_against_github_links,
 };
 use exactory_core::research::{
     check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
@@ -98,9 +100,10 @@ use exactory_core::settings::{
 use exactory_core::store::{ResearchStore, encode_canonical_json, find_research_workspace};
 use exactory_core::update::scan_shadow_binaries;
 use exactory_core::validation::{
-    DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path, normalize_paper_identifier,
-    parse_citations_json, parse_strict_json, split_math_statement, validate_evidence_url,
-    validate_lean_source_url, validate_lean_theorem_name, validate_math_area, validate_plain_text,
+    DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_identifier_path,
+    is_supported_math_paper_identifier, normalize_paper_identifier, parse_citations_json,
+    parse_strict_json, split_math_statement, validate_evidence_url, validate_lean_source_url,
+    validate_lean_theorem_name, validate_math_area, validate_plain_text,
     validate_plain_text_bounds, validate_posted_github_url, validate_utf16_bounds,
     validate_versioned_writeup,
 };
@@ -1511,6 +1514,13 @@ async fn dispatch_research(
         return Ok(EXIT_CODE_OK);
     }
 
+    if let ResearchCommand::Query(args) = &action
+        && args.list_providers
+    {
+        print_json(&list_live_query_providers())?;
+        return Ok(EXIT_CODE_OK);
+    }
+
     if let ResearchCommand::Example { operation, list } = action {
         if list {
             print_json(&json!({ "operations": list_research_cli_examples()? }))?;
@@ -1612,6 +1622,7 @@ async fn dispatch_research(
         ResearchCommand::Query(boxed_args) => {
             let ResearchQueryArgs {
                 provider,
+                list_providers,
                 endpoint,
                 q,
                 title,
@@ -1627,7 +1638,18 @@ async fn dispatch_research(
                 question,
                 request_id,
                 expected_revision,
+                check,
             } = *boxed_args;
+            if list_providers {
+                print_json(&list_live_query_providers())?;
+                return Ok(EXIT_CODE_OK);
+            }
+            let provider = provider.ok_or_else(|| {
+                CoreError::Usage("--provider is required unless --list-providers is set".into())
+            })?;
+            let endpoint = endpoint.unwrap_or_else(|| {
+                exactory_core::sources::default_live_query_endpoint(&provider).to_string()
+            });
             let rev = match expected_revision {
                 Some(rev) => rev,
                 None => match ResearchStore::open(&ws, false) {
@@ -1690,6 +1712,10 @@ async fn dispatch_research(
                 base_url_override: None,
                 pace_ms_override: None,
             };
+            if check {
+                print_json(&preview_live_source_query(&ws, &req, rev)?)?;
+                return Ok(EXIT_CODE_OK);
+            }
             let out = execute_live_source_query(&ws, req, rev, &request_id).await?;
             print_json(&out)?;
             Ok(EXIT_CODE_OK)
@@ -2252,16 +2278,29 @@ async fn dispatch_problem(
         }
         ProblemCommand::Openness {
             assignment_id,
+            file,
             request_id,
             expected_revision,
+            check,
         } => {
+            let file_obj = read_optional_payload_object(file.as_deref(), "problem openness file")?;
+            let assignment_id = resolve_flag_or_file_str(assignment_id, &file_obj, "assignment_id")?
+                .ok_or_else(|| {
+                    CoreError::Usage(
+                        "problem openness requires --assignment-id or --file with a non-empty 'assignment_id'"
+                            .into(),
+                    )
+                })?;
             let rev = resolve_expected_revision(&ws, expected_revision, false)?;
-            print_json(&record_problem_openness(
-                &ws,
-                &assignment_id,
-                rev,
-                &request_id,
-            )?)?;
+            let req_id = resolve_mutation_request_id(request_id.as_deref(), check)?;
+            let out = if check {
+                run_with_dry_run_workspace(&ws, "problem openness", |dry_ws| {
+                    record_problem_openness(dry_ws, &assignment_id, rev, req_id)
+                })?
+            } else {
+                record_problem_openness(&ws, &assignment_id, rev, req_id)?
+            };
+            print_json(&out)?;
             Ok(EXIT_CODE_OK)
         }
         ProblemCommand::OpennessExport {
@@ -2270,7 +2309,19 @@ async fn dispatch_problem(
             accept_gaps,
             preview,
         } => {
-            let spec_val = read_json_payload_file(&spec)?;
+            let (spec_val, accept_gaps) = match spec {
+                Some(path) => (read_json_payload_file(&path)?, accept_gaps),
+                None => (
+                    json!({
+                        "minimum": {
+                            "schema_version": 3,
+                            "domain_profiles": ["mathematics"],
+                            "searches": []
+                        }
+                    }),
+                    true,
+                ),
+            };
             print_json(&export_openness_packet_with_options(
                 &ws,
                 spec_val,
@@ -2321,6 +2372,12 @@ async fn dispatch_problem(
         ProblemCommand::SearchStep(args) => {
             execute_json_mutation(&ws, "problem search-step", args, record_problem_search_step)
         }
+        ProblemCommand::CitationMetadata(args) => execute_json_mutation(
+            &ws,
+            "problem citation-metadata",
+            args,
+            record_problem_citation_metadata,
+        ),
         ProblemCommand::Readiness => {
             let report = assess_problem_post_readiness(&ws)?;
             print_json(&report)?;
@@ -2491,6 +2548,10 @@ async fn dispatch_math(
             json: compact,
             check,
         } => {
+            if command == "help" {
+                print_json(&format_search_command_help(target.as_deref())?)?;
+                return Ok(EXIT_CODE_OK);
+            }
             let spec_val = match spec {
                 Some(path) => read_json_payload_file(&path)?,
                 None => json!({}),
@@ -3163,6 +3224,15 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
             "at most 10 --paper values are allowed".into(),
         ));
     }
+    if let Some(bad) = args
+        .papers
+        .iter()
+        .find(|paper| !is_supported_math_paper_identifier(paper))
+    {
+        return Err(CoreError::Usage(format!(
+            "--paper '{bad}' is not supported: the server links only arxiv identifiers (for example 2401.12345v1, arxiv:2401.12345, https://arxiv.org/abs/2401.12345) and zenodo DOIs or record URLs (10.5281/zenodo.N, https://zenodo.org/records/N). Put journal DOIs in --citations-file. No request was sent."
+        )));
+    }
     if !args.github_links.len().is_multiple_of(2)
         || !args.proof_github_links.len().is_multiple_of(2)
         || args
@@ -3263,6 +3333,10 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
         }
     }
 
+    if args.preflight_only {
+        print_json(&run_math_problem_preflight_only(client, &payload).await?)?;
+        return Ok(EXIT_CODE_OK);
+    }
     let outcome =
         post_math_problem_with_receipt(client, &payload, args.receipt_file.as_deref()).await?;
     print_json(&outcome.creation_response)?;

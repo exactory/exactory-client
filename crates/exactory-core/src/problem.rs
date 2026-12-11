@@ -32,9 +32,9 @@ pub use crate::problem_v7::{
     verify_claim_links_against_github_links,
 };
 use crate::problem_v7::{
-    inspect_v7_auxiliary_readiness, parse_stored_v7_auxiliary_claims, validate_auxiliary_claims,
+    inspect_v7_auxiliary_standing, parse_stored_v7_auxiliary_claims, validate_auxiliary_claims,
     validate_classical_contrast, validate_community_size, validate_optional_origin_mode,
-    validate_scarcity_ground,
+    validate_scarcity_ground_with_known,
 };
 use crate::review::{
     IndependenceStanding, ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6,
@@ -3261,12 +3261,24 @@ fn validate_v7_replacement_bijection(
     Ok(())
 }
 
+fn format_collected_validation_errors(mut errors: Vec<String>) -> CoreError {
+    if errors.len() == 1 {
+        return CoreError::Validation(errors.remove(0));
+    }
+    CoreError::Validation(format!(
+        "{} validation errors in problem value:\n- {}",
+        errors.len(),
+        errors.join("\n- ")
+    ))
+}
+
 fn validate_v7_value_fields(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     obj: &Map<String, Value>,
     validated_accounts: &ValidatedAccountIds,
-) -> CoreResult<ValidatedV7ValueFields> {
+) -> Result<ValidatedV7ValueFields, Vec<String>> {
+    let mut errors = Vec::new();
     let require_field = |field: &str| -> CoreResult<&Value> {
         obj.get(field).ok_or_else(|| {
             CoreError::Validation(format!(
@@ -3274,56 +3286,132 @@ fn validate_v7_value_fields(
             ))
         })
     };
-    let auxiliary_claims =
-        validate_auxiliary_claims(require_field("auxiliary_claims")?, snap, artifacts)?;
-    let classical_contrast = validate_classical_contrast(
-        require_field("classical_contrast")?,
-        &validated_accounts.all_ids,
-        snap,
-        artifacts,
-    )?;
-    let scarcity_ground = validate_scarcity_ground(
-        require_field("scarcity_ground")?,
-        &validated_accounts.admissible_entry_ids,
-    )?;
-    let community_size =
-        validate_community_size(require_field("community_size")?, "community_size")?;
-    let origin_mode = validate_optional_origin_mode(obj.get("origin_mode"))?;
+    let auxiliary_claims = match require_field("auxiliary_claims")
+        .and_then(|raw| validate_auxiliary_claims(raw, snap, artifacts))
+    {
+        Ok(val) => Some(val),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
+    let classical_contrast = match require_field("classical_contrast").and_then(|raw| {
+        validate_classical_contrast(raw, &validated_accounts.all_ids, snap, artifacts)
+    }) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
+    let scarcity_ground = match require_field("scarcity_ground").and_then(|raw| {
+        validate_scarcity_ground_with_known(
+            raw,
+            &validated_accounts.admissible_entry_ids,
+            Some(&validated_accounts.all_ids),
+        )
+    }) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
+    let community_size = match require_field("community_size")
+        .and_then(|raw| validate_community_size(raw, "community_size"))
+    {
+        Ok(val) => Some(val),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
+    let origin_mode = match validate_optional_origin_mode(obj.get("origin_mode")) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
 
-    let raw_forming_call_ids = obj
+    let forming_ids = match obj
         .get("forming_call_ids")
         .filter(|v| !v.is_null())
         .ok_or_else(|| {
             CoreError::Validation(format!(
                 "problem_value_forming_call_ids_required: problem value requires explicit 'forming_call_ids' array under {PROBLEM_REVIEW_PROTOCOL_V7}"
             ))
-        })?;
-    let forming_ids = parse_unique_non_empty_string_array(
-        raw_forming_call_ids,
-        "forming_call_ids",
-        Some("problem_value_forming_call_ids_required"),
-    )?;
-    let forming_calls = snap.records.get("forming_call");
-    for fid in &forming_ids {
-        if !forming_calls.is_some_and(|calls| calls.contains_key(fid)) {
-            return Err(CoreError::Validation(format!(
-                "unknown forming_call '{fid}'"
-            )));
+        })
+        .and_then(|raw| {
+            parse_unique_non_empty_string_array(
+                raw,
+                "forming_call_ids",
+                Some("problem_value_forming_call_ids_required"),
+            )
+        }) {
+        Ok(ids) => {
+            let forming_calls = snap.records.get("forming_call");
+            for fid in &ids {
+                if !forming_calls.is_some_and(|calls| calls.contains_key(fid)) {
+                    errors.push(format!("unknown forming_call '{fid}'"));
+                }
+            }
+            Some(ids)
         }
-    }
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
 
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let (
+        Some(auxiliary_claims),
+        Some(classical_contrast),
+        Some(scarcity_ground),
+        Some(community_size),
+        Some(origin_mode),
+        Some(forming_ids),
+    ) = (
+        auxiliary_claims,
+        classical_contrast,
+        scarcity_ground,
+        community_size,
+        origin_mode,
+        forming_ids,
+    )
+    else {
+        return Err(vec!["invalid v7 problem value fields".into()]);
+    };
+
+    let serialize = |res: CoreResult<Value>| res.map_err(|err| vec![err.to_string()]);
+    let serialized_origin = match origin_mode.as_ref() {
+        Some(mode) => Some(serialize(serialize_validated_v7_field(
+            "origin_mode",
+            mode,
+        ))?),
+        None => None,
+    };
     Ok(ValidatedV7ValueFields {
-        auxiliary_claims: serialize_validated_v7_field("auxiliary_claims", &auxiliary_claims)?,
-        classical_contrast: serialize_validated_v7_field(
+        auxiliary_claims: serialize(serialize_validated_v7_field(
+            "auxiliary_claims",
+            &auxiliary_claims,
+        ))?,
+        classical_contrast: serialize(serialize_validated_v7_field(
             "classical_contrast",
             &classical_contrast,
-        )?,
-        scarcity_ground: serialize_validated_v7_field("scarcity_ground", &scarcity_ground)?,
-        community_size: serialize_validated_v7_field("community_size", &community_size)?,
-        origin_mode: origin_mode
-            .as_ref()
-            .map(|mode| serialize_validated_v7_field("origin_mode", mode))
-            .transpose()?,
+        ))?,
+        scarcity_ground: serialize(serialize_validated_v7_field(
+            "scarcity_ground",
+            &scarcity_ground,
+        ))?,
+        community_size: serialize(serialize_validated_v7_field(
+            "community_size",
+            &community_size,
+        ))?,
+        origin_mode: serialized_origin,
         forming_call_ids: json!(forming_ids),
     })
 }
@@ -3402,40 +3490,62 @@ fn validate_problem_value_payload(
                 .collect()
         })
         .unwrap_or_default();
+    let mut errors = Vec::new();
     if is_v7
         && accounts
             .get("refuted_conjectures")
             .is_some_and(Value::is_array)
+        && let Err(err) = validate_v7_replacement_bijection(snap, accounts)
     {
-        validate_v7_replacement_bijection(snap, accounts)?;
+        errors.push(err.to_string());
     }
-    let validated_accounts = validate_accounts_v2(accounts, &neighbours, is_v7)?;
+    let validated_accounts = match validate_accounts_v2(accounts, &neighbours, is_v7) {
+        Ok(acc) => acc,
+        Err(err) => {
+            errors.push(err.to_string());
+            return Err(format_collected_validation_errors(errors));
+        }
+    };
 
-    validate_value_section(
-        "motivation",
-        obj.get("motivation").unwrap_or(&Value::Null),
-        100,
-        10_000,
-        &validated_accounts,
-    )?;
-    validate_value_section(
-        "current_state",
-        obj.get("current_state").unwrap_or(&Value::Null),
-        100,
-        10_000,
-        &validated_accounts,
-    )?;
-    validate_value_section(
-        "changes_if_resolved",
-        obj.get("changes_if_resolved").unwrap_or(&Value::Null),
-        100,
-        5_000,
-        &validated_accounts,
-    )?;
-    let v7_fields = is_v7
-        .then(|| validate_v7_value_fields(snap, artifacts, obj, &validated_accounts))
-        .transpose()?;
-    let forming_evidence = resolve_forming_evidence_for_value(&src, artifacts, obj)?;
+    for (sec_name, min_len, max_len) in [
+        ("motivation", 100, 10_000),
+        ("current_state", 100, 10_000),
+        ("changes_if_resolved", 100, 5_000),
+    ] {
+        if let Err(err) = validate_value_section(
+            sec_name,
+            obj.get(sec_name).unwrap_or(&Value::Null),
+            min_len,
+            max_len,
+            &validated_accounts,
+        ) {
+            errors.push(err.to_string());
+        }
+    }
+    let v7_fields = if is_v7 {
+        match validate_v7_value_fields(snap, artifacts, obj, &validated_accounts) {
+            Ok(fields) => Some(fields),
+            Err(mut v7_errs) => {
+                errors.append(&mut v7_errs);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let forming_evidence = match resolve_forming_evidence_for_value(&src, artifacts, obj) {
+        Ok(ev) => Some(ev),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
+    if !errors.is_empty() {
+        return Err(format_collected_validation_errors(errors));
+    }
+    let Some(forming_evidence) = forming_evidence else {
+        return Err(CoreError::Validation("invalid forming evidence".into()));
+    };
     Ok((id, forming_evidence, v7_fields))
 }
 
@@ -4015,8 +4125,8 @@ pub fn record_problem_decision(
         obs.extend(evaluate_problem_reviews(&snap));
         if is_v7 {
             let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
-            append_v7_auxiliary_obligations(&mut obs, &aux_status);
             let verified_families = collect_verified_live_model_families(&snap);
+            append_v7_auxiliary_obligations(&mut obs, &aux_status, verified_families.len());
             if verified_families.len() >= 3 {
                 let panel = compute_problem_panel_independence(&snap, false);
                 match panel.standing {
@@ -4623,7 +4733,20 @@ fn resolve_selected_candidate_source_kind(snap: &StoreSnapshot) -> Option<String
 struct V7AuxiliaryStatus {
     has_unsurvived_strong_local: bool,
     has_session_only_strong_local: bool,
+    has_isolated_same_family_strong_local: bool,
     parse_error: Option<String>,
+}
+
+impl V7AuxiliaryStatus {
+    fn standing_label(&self) -> Option<&'static str> {
+        if self.has_session_only_strong_local {
+            Some("unrefereed_session_only")
+        } else if self.has_isolated_same_family_strong_local {
+            Some("single_family_degraded")
+        } else {
+            None
+        }
+    }
 }
 
 fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
@@ -4656,6 +4779,7 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
         return V7AuxiliaryStatus {
             has_unsurvived_strong_local: false,
             has_session_only_strong_local: false,
+            has_isolated_same_family_strong_local: false,
             parse_error: None,
         };
     }
@@ -4663,28 +4787,34 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
         return V7AuxiliaryStatus {
             has_unsurvived_strong_local: false,
             has_session_only_strong_local: false,
+            has_isolated_same_family_strong_local: false,
             parse_error: None,
         };
     };
     match parse_stored_v7_auxiliary_claims(value_rec) {
         Ok(claims) => {
-            let (has_unsurvived_strong_local, has_session_only_strong_local) =
-                inspect_v7_auxiliary_readiness(&claims);
+            let flags = inspect_v7_auxiliary_standing(&claims);
             V7AuxiliaryStatus {
-                has_unsurvived_strong_local,
-                has_session_only_strong_local,
+                has_unsurvived_strong_local: flags.has_unsurvived,
+                has_session_only_strong_local: flags.has_session_only,
+                has_isolated_same_family_strong_local: flags.has_isolated_same_family,
                 parse_error: None,
             }
         }
         Err(err) => V7AuxiliaryStatus {
             has_unsurvived_strong_local: true,
             has_session_only_strong_local: false,
+            has_isolated_same_family_strong_local: false,
             parse_error: Some(err.to_string()),
         },
     }
 }
 
-fn append_v7_auxiliary_obligations(obligations: &mut Vec<Value>, status: &V7AuxiliaryStatus) {
+fn append_v7_auxiliary_obligations(
+    obligations: &mut Vec<Value>,
+    status: &V7AuxiliaryStatus,
+    verified_family_count: usize,
+) {
     if status.has_unsurvived_strong_local {
         let mut entry = Map::new();
         entry.insert(
@@ -4698,6 +4828,8 @@ fn append_v7_auxiliary_obligations(obligations: &mut Vec<Value>, status: &V7Auxi
     }
     if status.has_session_only_strong_local {
         obligations.push(json!({"code": "problem_auxiliary_claim_session_only"}));
+    } else if status.has_isolated_same_family_strong_local && verified_family_count >= 3 {
+        obligations.push(json!({"code": "problem_auxiliary_claim_single_family_only"}));
     }
 }
 
@@ -5009,7 +5141,8 @@ fn build_problem_post_readiness(
     let panel = compute_problem_panel_independence(snap, false);
 
     if is_v7 {
-        append_v7_auxiliary_obligations(&mut rev_obs, aux_status);
+        let verified_family_count = collect_verified_live_model_families(snap).len();
+        append_v7_auxiliary_obligations(&mut rev_obs, aux_status, verified_family_count);
         if is_v7_cross_family_review_missing(snap, panel, active_post_decision) {
             rev_obs.push(json!({"code": "problem_cross_family_review_required"}));
         }
@@ -5067,10 +5200,10 @@ fn build_problem_post_readiness(
         "revision": snap.revision,
     });
     if let Some(readiness_obj) = readiness.as_object_mut() {
-        if aux_status.has_session_only_strong_local {
+        if let Some(standing_label) = aux_status.standing_label() {
             readiness_obj.insert(
                 "auxiliary_claim_standing".into(),
-                Value::String("unrefereed_session_only".into()),
+                Value::String(standing_label.into()),
             );
         }
         if is_beta_deferred {
@@ -5383,6 +5516,37 @@ fn resolve_export_citation_bindings_prioritized(
         } else {
             (false, None)
         };
+
+        let matching_citation_meta = snap
+            .list_kind("problem_citation_metadata")
+            .into_values()
+            .rfind(|meta| {
+                meta.get("verification_status").and_then(Value::as_str)
+                    == Some("verified_by_record")
+                    && ["work_id", "version_id"].iter().any(|field| {
+                        meta.get(*field).and_then(Value::as_str).is_some_and(|val| {
+                            val.eq_ignore_ascii_case(wid)
+                                || val.eq_ignore_ascii_case(&canonical_key)
+                                || val.eq_ignore_ascii_case(&version_id)
+                        })
+                    })
+            });
+        if let Some(meta) = matching_citation_meta {
+            if let Some(override_title) = meta
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                title = Some(override_title.to_string());
+            }
+            if let Some(override_authors) = meta
+                .get("authors")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+            {
+                authors = Value::Array(override_authors.clone());
+            }
+        }
 
         let norm_doi = doi
             .as_deref()
@@ -5976,13 +6140,21 @@ fn extract_export_binding_year(snap: &StoreSnapshot, identifier: &str) -> Option
         .list_kind("problem_citation_metadata")
         .into_values()
         .rfind(|m| {
-            m.get("version_id")
-                .and_then(Value::as_str)
-                .is_some_and(|vid| vid == identifier || vid == canonical_key.as_str())
+            ["work_id", "version_id"].iter().any(|field| {
+                m.get(*field).and_then(Value::as_str).is_some_and(|vid| {
+                    vid.eq_ignore_ascii_case(identifier) || vid.eq_ignore_ascii_case(&canonical_key)
+                })
+            })
         });
-    meta_match
-        .and_then(|m| m.get("year").and_then(Value::as_str).map(str::to_string))
-        .filter(|s| !s.trim().is_empty())
+    meta_match.and_then(|m| {
+        m.get("year").and_then(|y| {
+            y.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| y.as_i64().map(|n| n.to_string()))
+        })
+    })
 }
 
 fn format_post_ready_locator(binding: &Value) -> Option<String> {
@@ -6747,12 +6919,16 @@ pub fn export_problem_bundle_with_kind(
         "is_author_family_disjoint".into(),
         Value::Bool(panel.is_author_family_disjoint),
     );
-    if is_v7 && is_override_export {
-        manifest_obj.insert("gate".into(), Value::String("bypassed".into()));
-        if aux_status.has_session_only_strong_local {
+    if is_v7 {
+        if is_override_export {
+            manifest_obj.insert("gate".into(), Value::String("bypassed".into()));
+        }
+        if let Some(standing_label) = aux_status.standing_label()
+            && (is_override_export || standing_label == "single_family_degraded")
+        {
             manifest_obj.insert(
                 "auxiliary_claim_standing".into(),
-                Value::String("unrefereed_session_only".into()),
+                Value::String(standing_label.into()),
             );
         }
     }
@@ -6882,6 +7058,13 @@ pub fn record_problem_citation_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let year_opt = obj.get("year").and_then(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+    });
     let obj_for_span = obj.clone();
 
     let store = ResearchStore::open(workspace, false)?;
@@ -6935,6 +7118,9 @@ pub fn record_problem_citation_metadata(
                 }
                 if let Some(source_id) = source_id_opt {
                     map.insert("source_id".into(), Value::String(source_id));
+                }
+                if let Some(year) = year_opt {
+                    map.insert("year".into(), Value::String(year));
                 }
             }
             put_immutable_record(tx, "problem_citation_metadata", &id, rec.clone())?;

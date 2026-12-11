@@ -123,7 +123,15 @@ pub enum ProbeKind {
 #[serde(rename_all = "snake_case")]
 pub enum PerformerIndependence {
     IndependentRoute,
+    IsolatedSameFamily,
     SessionOnly,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuxiliaryReadinessFlags {
+    pub has_unsurvived: bool,
+    pub has_session_only: bool,
+    pub has_isolated_same_family: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,6 +1091,13 @@ pub fn validate_auxiliary_claims(
                     false,
                 )?;
             }
+            if claim.verification_standing == VerificationStanding::CrossFamilyAttested
+                && audit.performer_independence != PerformerIndependence::IndependentRoute
+            {
+                return Err(CoreError::Validation(format!(
+                    "{audit_field}.performer_independence must be 'independent_route' when verification_standing is 'cross_family_attested'"
+                )));
+            }
             let expected_outcome = compute_audit_outcome(&audit.checks);
             if audit.outcome != expected_outcome {
                 return Err(CoreError::Validation(format!(
@@ -1140,6 +1155,14 @@ pub fn validate_scarcity_ground(
     raw: &Value,
     admissible_account_ids: &BTreeSet<String>,
 ) -> CoreResult<ScarcityGround> {
+    validate_scarcity_ground_with_known(raw, admissible_account_ids, None)
+}
+
+pub fn validate_scarcity_ground_with_known(
+    raw: &Value,
+    admissible_account_ids: &BTreeSet<String>,
+    known_account_ids: Option<&BTreeSet<String>>,
+) -> CoreResult<ScarcityGround> {
     let ground: ScarcityGround = serde_json::from_value(raw.clone())
         .map_err(|err| CoreError::Validation(format!("scarcity is invalid: {err}")))?;
     if ground.evidence_ids.is_empty() {
@@ -1157,8 +1180,29 @@ pub fn validate_scarcity_ground(
             )));
         }
         if !admissible_account_ids.contains(evidence_id) {
+            let reason = match known_account_ids {
+                Some(known) if known.contains(evidence_id) => {
+                    "account exists but its 'evidence' array is missing, empty, or contains entries outside admissible kinds [reading, computation, result]"
+                }
+                Some(_) => {
+                    "no account array entry has this id; supply an account entry backed by non-empty admissible 'evidence' of kind [reading, computation, result]"
+                }
+                None => {
+                    "account must be an array entry backed by non-empty admissible 'evidence' of kind [reading, computation, result]"
+                }
+            };
+            let sample: Vec<&str> = admissible_account_ids
+                .iter()
+                .take(10)
+                .map(String::as_str)
+                .collect();
+            let sample_hint = if sample.is_empty() {
+                "none currently admissible".to_string()
+            } else {
+                sample.join(", ")
+            };
             return Err(CoreError::Validation(format!(
-                "scarcity.evidence_ids[{idx}] references inadmissible account id '{evidence_id}'"
+                "scarcity.evidence_ids[{idx}] references inadmissible account id '{evidence_id}' ({reason}; admissible ids: {sample_hint})"
             )));
         }
     }
@@ -1182,36 +1226,39 @@ pub fn validate_optional_origin_mode(raw: Option<&Value>) -> CoreResult<Option<O
 }
 
 #[must_use]
-pub fn inspect_v7_auxiliary_readiness(claims: &[AuxiliaryClaim]) -> (bool, bool) {
-    let mut has_unsurvived = false;
-    let mut has_session_only = false;
+pub fn inspect_v7_auxiliary_standing(claims: &[AuxiliaryClaim]) -> AuxiliaryReadinessFlags {
+    let mut flags = AuxiliaryReadinessFlags::default();
     for claim in claims {
         if claim
             .falsification_audit
             .as_ref()
             .is_some_and(|audit| audit.outcome == AuditOutcome::Refuted)
         {
-            has_unsurvived = true;
+            flags.has_unsurvived = true;
         }
         if !is_unformalized_strong_local(claim) {
             continue;
         }
-        if claim
-            .falsification_audit
-            .as_ref()
-            .is_none_or(|audit| audit.outcome != AuditOutcome::Survived)
-        {
-            has_unsurvived = true;
+        let Some(audit) = claim.falsification_audit.as_ref() else {
+            flags.has_unsurvived = true;
+            continue;
+        };
+        if audit.outcome != AuditOutcome::Survived {
+            flags.has_unsurvived = true;
         }
-        if claim
-            .falsification_audit
-            .as_ref()
-            .is_some_and(|audit| audit.performer_independence == PerformerIndependence::SessionOnly)
-        {
-            has_session_only = true;
+        match audit.performer_independence {
+            PerformerIndependence::SessionOnly => flags.has_session_only = true,
+            PerformerIndependence::IsolatedSameFamily => flags.has_isolated_same_family = true,
+            PerformerIndependence::IndependentRoute => {}
         }
     }
-    (has_unsurvived, has_session_only)
+    flags
+}
+
+#[must_use]
+pub fn inspect_v7_auxiliary_readiness(claims: &[AuxiliaryClaim]) -> (bool, bool) {
+    let flags = inspect_v7_auxiliary_standing(claims);
+    (flags.has_unsurvived, flags.has_session_only)
 }
 
 pub fn parse_stored_v7_auxiliary_claims(value_rec: &Value) -> CoreResult<Vec<AuxiliaryClaim>> {

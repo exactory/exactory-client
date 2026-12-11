@@ -845,6 +845,108 @@ pub fn match_normalized_excerpt(
     })
 }
 
+/// Returns non-blocking encoding warnings when metadata text contains Unicode replacement
+/// characters (`U+FFFD`) or common UTF-8-decoded-as-Latin-1/CP1252 mojibake sequences.
+#[must_use]
+pub fn detect_text_encoding_warnings(label: &str, text: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let replacement_count = text.chars().filter(|&ch| ch == '\u{fffd}').count();
+    if replacement_count > 0 {
+        warnings.push(format!(
+            "{label} contains {replacement_count} Unicode replacement character(s) (U+FFFD); verify upstream encoding or record UTF-8 metadata via `exactory problem citation-metadata`"
+        ));
+    }
+    let has_mojibake = text.contains("\u{00c2}\u{00a0}")
+        || text.contains("\u{00c2} ")
+        || text.contains("â€")
+        || text
+            .chars()
+            .zip(text.chars().skip(1))
+            .any(|(first, second)| {
+                first == '\u{00c3}' && ('\u{0080}'..='\u{00bf}').contains(&second)
+            });
+    if has_mojibake {
+        warnings.push(format!(
+            "{label} contains suspected Latin-1/UTF-8 mojibake sequence (for example 'Â\\u{{00a0}}' or 'Ã…'); verify upstream encoding or record UTF-8 metadata via `exactory problem citation-metadata`"
+        ));
+    }
+    warnings
+}
+
+/// Checks whether a `--paper` identifier matches the backend's `arxiv` or `zenodo` sources
+/// (`apps/web/src/server/sources/{arxiv,zenodo}.ts`).
+#[must_use]
+pub fn is_supported_math_paper_identifier(raw: &str) -> bool {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.is_empty() {
+        return false;
+    }
+    if let Some(rest) = lowered.strip_prefix("10.5281/zenodo.") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    for prefix in [
+        "https://zenodo.org/records/",
+        "https://www.zenodo.org/records/",
+        "http://zenodo.org/records/",
+        "http://www.zenodo.org/records/",
+        "https://zenodo.org/record/",
+        "https://www.zenodo.org/record/",
+        "http://zenodo.org/record/",
+        "http://www.zenodo.org/record/",
+    ] {
+        if let Some(rest) = lowered.strip_prefix(prefix) {
+            let trimmed = rest.strip_suffix('/').unwrap_or(rest);
+            return !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    let without_host = [
+        "https://arxiv.org/abs/",
+        "https://www.arxiv.org/abs/",
+        "http://arxiv.org/abs/",
+        "http://www.arxiv.org/abs/",
+    ]
+    .iter()
+    .find_map(|prefix| lowered.strip_prefix(prefix))
+    .unwrap_or(&lowered);
+    let without_prefix = without_host
+        .strip_prefix("10.48550/arxiv.")
+        .or_else(|| without_host.strip_prefix("arxiv:"))
+        .unwrap_or(without_host);
+    let base = strip_version_suffix(without_prefix);
+    is_valid_arxiv_bare_base(&base)
+}
+
+fn is_valid_arxiv_bare_base(base: &str) -> bool {
+    if let Some((yymm, number)) = base.split_once('.') {
+        return yymm.len() == 4
+            && yymm.bytes().all(|b| b.is_ascii_digit())
+            && (4..=5).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some((archive, number)) = base.split_once('/') {
+        let valid_number = number.len() == 7 && number.bytes().all(|b| b.is_ascii_digit());
+        if !valid_number || archive.is_empty() {
+            return false;
+        }
+        return match archive.split_once('.') {
+            Some((group, subject)) => {
+                !group.is_empty()
+                    && group.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                    && subject.len() == 2
+                    && subject.bytes().all(|b| b.is_ascii_lowercase())
+            }
+            None => archive.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+        };
+    }
+    false
+}
+
+/// Collapses runs of Unicode whitespace to single ASCII spaces and trims leading/trailing space.
+#[must_use]
+pub fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

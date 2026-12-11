@@ -927,13 +927,17 @@ pub struct ResearchImportFulltextArgs {
 
 #[derive(Debug, Args)]
 pub struct ResearchQueryArgs {
-    /// Registered scholarly source ID supporting live queries (for example hexagon)
+    /// Registered scholarly source ID with live queries enabled: arxiv, crossref, hexagon, or openalex (run --list-providers)
+    #[arg(long, required_unless_present = "list_providers")]
+    pub provider: Option<String>,
+    /// Print the live-query capability of every registered source as JSON and exit
     #[arg(long)]
-    pub provider: String,
-    /// Provider query endpoint (for example works or atom)
-    #[arg(long, default_value = "works")]
-    pub endpoint: String,
+    pub list_providers: bool,
+    /// Provider query endpoint (arxiv: atom; crossref and openalex: works; hexagon: works or atom). Defaults per provider
     #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Free-text query (alias --query). Hexagon matches literal contiguous substrings; prefer short single tokens
+    #[arg(long, visible_alias = "query")]
     pub q: Option<String>,
     #[arg(long)]
     pub title: Option<String>,
@@ -964,6 +968,9 @@ pub struct ResearchQueryArgs {
     pub request_id: Option<String>,
     #[arg(long)]
     pub expected_revision: Option<u64>,
+    /// Validate the query and build its URL without sending HTTP requests or writing the store
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1009,7 +1016,7 @@ pub enum ResearchCommand {
         provider: String,
         #[arg(long)]
         identifier: String,
-        #[arg(long)]
+        #[arg(long, visible_alias = "id")]
         request_id: String,
         #[arg(long)]
         expected_revision: Option<u64>,
@@ -1215,7 +1222,7 @@ pub enum ProblemCommand {
     Init {
         #[arg(long)]
         dir: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, visible_alias = "input")]
         file: PathBuf,
         #[arg(long)]
         request_id: String,
@@ -1240,24 +1247,31 @@ pub enum ProblemCommand {
     Statement(ResearchJsonMutationArgs),
     /// Record a solver or literature attempt on the current statement
     Attempt(ResearchJsonMutationArgs),
-    /// Record an audited schema-2/v7 openness finding from a ready native_math assignment
+    /// Record an audited schema-2/v7 openness finding from a ready native_math assignment (pass --assignment-id, or --file with {"assignment_id": ...}; --check validates without writing)
     Openness {
+        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+        assignment_id: Option<String>,
+        /// JSON file with {"assignment_id": "..."} (the shape printed by `research example problem-openness`)
         #[arg(long)]
-        assignment_id: String,
-        #[arg(long)]
-        request_id: String,
+        file: Option<PathBuf>,
+        #[arg(long, required_unless_present = "check")]
+        request_id: Option<String>,
         #[arg(long)]
         expected_revision: Option<u64>,
-    },
-    /// Build and optionally export a schema-2 openness review packet with gap forecast
-    OpennessExport {
+        /// Validate in a scratch copy of the workspace without mutating the store
         #[arg(long)]
-        spec: PathBuf,
+        check: bool,
+    },
+    /// Build and optionally export an openness review packet (openness-minimum-v3 by default) with gap forecast
+    OpennessExport {
+        /// Openness export spec (see `research example problem-openness-export`); optional with --preview, which then binds the current statement and reports every search as a gap
+        #[arg(long, required_unless_present = "preview")]
+        spec: Option<PathBuf>,
         #[arg(long)]
         destination: Option<PathBuf>,
         #[arg(long)]
         accept_gaps: bool,
-        /// Render the schema-2 openness packet without assignment_id or writing CAS artifacts
+        /// Render the openness packet without assignment_id or writing CAS artifacts
         #[arg(long)]
         preview: bool,
     },
@@ -1277,8 +1291,10 @@ pub enum ProblemCommand {
     Report(ResearchJsonMutationArgs),
     /// Record a post-slate search continuation step
     SearchStep(ResearchJsonMutationArgs),
-    /// Report current milestone, post readiness, and unresolved obligations
+    /// Report current milestone, post readiness, and unresolved obligations as JSON. Exit status: 0 when ready is true, 1 when ready is false (including terminal problem_already_posted) or on error
     Readiness,
+    /// Record provenance-backed UTF-8 citation metadata (title, authors, year) for an acquired work; export citations.json uses it in place of registry metadata
+    CitationMetadata(ResearchJsonMutationArgs),
     /// Export the problem bundle under final/problem/exports/ (--kind problem requires readiness=true; --kind problem-override allows unready override exports)
     Export {
         #[arg(long)]
@@ -1461,6 +1477,7 @@ pub struct PostProblemArgs {
     pub changes_if_resolved_file: Option<PathBuf>,
     #[arg(long)]
     pub citations_file: PathBuf,
+    /// Related paper identifiers linked by the server: arXiv ids or URLs (2401.12345v1, arxiv:..., https://arxiv.org/abs/...) and Zenodo DOIs or record URLs only (max 10). Journal DOIs belong in --citations-file
     #[arg(long = "paper")]
     pub papers: Vec<String>,
     #[arg(long = "github-link", num_args = 2, value_names = ["URL", "LABEL"])]
@@ -1470,9 +1487,12 @@ pub struct PostProblemArgs {
     /// Path to a staged public-claim-links.json sidecar verified against posted GitHub links
     #[arg(long)]
     pub claim_links: Option<PathBuf>,
-    /// Path for a new durable submission receipt (defaults to XDG state directory)
+    /// Path for a new durable submission receipt (defaults to XDG state directory). An existing receipt is reused only when it records rejected_rate_limited with no public_id
     #[arg(long)]
     pub receipt_file: Option<PathBuf>,
+    /// Run the remote math render preflight only; write no receipt and send no creation request
+    #[arg(long)]
+    pub preflight_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1617,7 +1637,7 @@ pub enum MathCommand {
     },
     /// Event-sourced managed objective search controller (.search/tree.json)
     Search {
-        /// Controller command (init, status, guard-status, next, strategy-context, review-packet, propose, review, admit, begin, reconcile, checkpoint, accept, invalidate, refresh, retreat, replan, focus, pause, resume, side-interval, set-aside, end-objective, audit, render, interpret, complete, deliver-attempt, deliver-closure)
+        /// Controller command (init, status, guard-status, next, strategy-context, review-packet, propose, review, admit, begin, reconcile, checkpoint, accept, invalidate, refresh, retreat, replan, focus, pause, resume, side-interval, set-aside, end-objective, audit, render, interpret, complete, deliver-attempt, deliver-closure). Run `exactory math search help [COMMAND]` for flags and flat --spec fields
         command: String,
         /// Optional target identifier (proposal_id, node_id, checkpoint_id, or acceptance_id)
         target: Option<String>,
