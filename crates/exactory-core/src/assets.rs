@@ -198,6 +198,7 @@ pub fn lookup_research_cli_example(operation: &str) -> CoreResult<Option<Value>>
     }
     let canonical = match normalized.as_str() {
         "form-outcome" => "problem-form-outcome",
+        "problem-forming" => "forming",
         other => other,
     };
     Ok(load_research_cli_examples_map()?.remove(canonical))

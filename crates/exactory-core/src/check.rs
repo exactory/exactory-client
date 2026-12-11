@@ -131,6 +131,8 @@ pub struct CitationEntryReport {
     pub detail: String,
     #[serde(default)]
     pub searches: Vec<SearchCoverage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1818,11 +1820,29 @@ fn resolve_entry_record_id(hexagon_id: &str, record: Option<&RegistryRecord>) ->
     }
 }
 
+fn collect_bib_entry_encoding_warnings(entry: &BibEntry) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (field, value) in &entry.fields {
+        warnings.extend(crate::validation::detect_text_encoding_warnings(
+            &format!("field '{field}'"),
+            value,
+        ));
+    }
+    for (idx, author) in entry.structured_authors.iter().flatten().enumerate() {
+        warnings.extend(crate::validation::detect_text_encoding_warnings(
+            &format!("authors[{idx}]"),
+            author,
+        ));
+    }
+    warnings
+}
+
 fn summarize_entries(
     entries: &[CitationEntryReport],
     uncited_count: usize,
 ) -> (CitationCounts, Vec<String>, bool, bool, bool, usize, bool) {
     let mut counts = CitationCounts::default();
+    let mut year_mismatch_count = 0usize;
     let mut incomplete_keys = Vec::new();
     for entry in entries {
         match entry.status.as_str() {
@@ -1830,16 +1850,20 @@ fn summarize_entries(
             "not_found" | "unresolved" | "title_mismatch" | "author_mismatch" => {
                 counts.blocking += 1;
             }
-            "year_mismatch" => counts.warning += 1,
+            "year_mismatch" => {
+                counts.warning += 1;
+                year_mismatch_count += 1;
+            }
             _ => {
                 counts.incomplete += 1;
                 incomplete_keys.push(entry.key.clone());
             }
         }
+        counts.warning += entry.warnings.len();
     }
     let lookup_complete = counts.incomplete == 0;
     let all_verified = !entries.is_empty() && counts.verified == entries.len();
-    let nothing_verified = counts.verified == 0 && counts.warning == 0;
+    let nothing_verified = counts.verified == 0 && year_mismatch_count == 0;
     let blocking = counts.blocking + uncited_count;
     let ok = blocking == 0 && !nothing_verified && lookup_complete;
     (
@@ -2374,6 +2398,7 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
             };
             if !(status == "title_mismatch" && cached.registry_title.is_empty()) {
                 let record_id = resolve_entry_record_id(&hexagon_id, Some(cached));
+                let warnings = collect_bib_entry_encoding_warnings(entry);
                 entry_reports.push(CitationEntryReport {
                     key: entry.key.clone(),
                     doi,
@@ -2383,6 +2408,7 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
                     status,
                     detail,
                     searches: Vec::new(),
+                    warnings,
                 });
                 continue;
             }
@@ -2406,6 +2432,7 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
             cache.records.insert(ck, rec);
         }
 
+        let warnings = collect_bib_entry_encoding_warnings(entry);
         entry_reports.push(CitationEntryReport {
             key: entry.key.clone(),
             doi,
@@ -2415,6 +2442,7 @@ pub async fn lookup_citations(options: &LookupOptions) -> CoreResult<CitationRep
             status,
             detail,
             searches,
+            warnings,
         });
     }
 
@@ -3225,6 +3253,9 @@ pub fn format_lookup_report(report: &CitationReport, out_path: &Path) -> String 
                     entry.key, entry.status, entry.detail
                 ));
             }
+        }
+        for warning in &entry.warnings {
+            lines.push(format!("[warning] {}: {warning}", entry.key));
         }
     }
     if !report.manuscript.tex_sha256.is_empty() {

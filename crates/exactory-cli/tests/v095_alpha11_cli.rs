@@ -2,6 +2,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use assert_cmd::cargo::cargo_bin_cmd;
+use exactory_core::math_preflight::{MATH_PREFLIGHT_PROTOCOL, build_expected_math_renderer};
 use exactory_core::review::REVIEW_ADAPTERS;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -117,7 +118,13 @@ fn problem_openness_file_check_openness_export_preview_and_citation_metadata_cli
         .success();
 
     let preview_out = cargo_bin_cmd!("exactory")
-        .args(["problem", "--workspace", ws_str, "openness-export", "--preview"])
+        .args([
+            "problem",
+            "--workspace",
+            ws_str,
+            "openness-export",
+            "--preview",
+        ])
         .assert()
         .success()
         .get_output()
@@ -125,7 +132,10 @@ fn problem_openness_file_check_openness_export_preview_and_citation_metadata_cli
         .clone();
     let preview: Value = serde_json::from_slice(&preview_out)?;
     assert_eq!(preview["preview"], json!(true));
-    assert_eq!(preview["packet"]["minimum"]["schema_version"], json!(3));
+    assert_eq!(
+        preview["packet"]["scientific_context"]["openness_minimum"]["schema_version"],
+        json!(3)
+    );
 
     let openness_file = ws.path().join("openness.json");
     std::fs::write(
@@ -274,9 +284,27 @@ async fn post_problem_rejects_non_arxiv_zenodo_paper_and_supports_preflight_only
     Mock::given(method("POST"))
         .and(path("/api/v1/math-problems/preflight"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "protocol": MATH_PREFLIGHT_PROTOCOL,
             "valid": true,
             "errors": [],
-            "unsupported_fields": []
+            "unsupported_fields": [],
+            "renderer": build_expected_math_renderer(),
+            "math_fields": [
+                "statement",
+                "statementDetails",
+                "motivation",
+                "currentState",
+                "resolutionCriteria",
+                "changesIfResolved"
+            ],
+            "fields": {
+                "statement": {"present": true, "formulas": []},
+                "statementDetails": {"present": false, "formulas": []},
+                "motivation": {"present": true, "formulas": []},
+                "currentState": {"present": true, "formulas": []},
+                "resolutionCriteria": {"present": true, "formulas": []},
+                "changesIfResolved": {"present": true, "formulas": []}
+            }
         })))
         .expect(1)
         .mount(&server)
@@ -298,15 +326,15 @@ async fn post_problem_rejects_non_arxiv_zenodo_paper_and_supports_preflight_only
             "--area",
             "math.CO",
             "--statement",
-            "Does $n = n$ hold?",
+            "Does the uniform linear bound hold for every positive integer across all admissible inputs of the sequence family?",
             "--motivation",
-            "Motivation.",
+            "This problem establishes the sharp linear constant for the admissible sequence family discussed in the literature.",
             "--current-state",
-            "Current state.",
+            "Only quadratic upper bounds are currently published; the linear bound has been verified for small lengths.",
             "--resolution-criteria",
-            "Proof.",
+            "Provide either a complete proof for all lengths or an explicit finite counterexample violating the bound.",
             "--changes-if-resolved",
-            "Changes.",
+            "Resolving this question determines the sharp asymptotic growth rate of the extremal sequence invariant.",
             "--citations-file",
             citations.to_str().ok_or("utf8")?,
             "--paper",
@@ -339,7 +367,10 @@ fn help_texts_math_search_help_example_alias_and_antigravity_readme_stay_synced(
             .stdout
             .clone(),
     )?;
-    assert!(openness_help.contains("openness-minimum-v3"), "{openness_help}");
+    assert!(
+        openness_help.contains("openness-minimum-v3"),
+        "{openness_help}"
+    );
 
     let readiness_help = String::from_utf8(
         cargo_bin_cmd!("exactory")
@@ -390,7 +421,12 @@ fn help_texts_math_search_help_example_alias_and_antigravity_readme_stay_synced(
             "antigravity/README.md missing adapter '{adapter}'"
         );
     }
-    for flag in ["--saved-by", "--obtained-from", "--obtained-at", "--statement"] {
+    for flag in [
+        "--saved-by",
+        "--obtained-from",
+        "--obtained-at",
+        "--statement",
+    ] {
         assert!(
             ag_readme.contains(flag),
             "antigravity/README.md missing import-fulltext flag '{flag}'"

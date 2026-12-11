@@ -799,7 +799,7 @@ first root obligation is fixed; proposals never edit it. The service assigns
 `objective_id` when it initializes this contract. The reducer accepts a nonempty
 objective ID supplied by that service. Slugs use `[a-z0-9][a-z0-9_-]*`.
 
-Claim fields are `statement: Text`, `quantifiers: Text`, `assumption_ids: [ID]`,
+Claim fields are `statement: Text`, `quantifiers: [Text]` (a JSON array of strings), `assumption_ids: [ID]`,
 `proof_policy: Policy`, and `scope: Scope`. Assumptions name contract assumptions
 or already declared obligations. An added assumption is explicit in the claim;
 it does not discharge an unconditional target.
@@ -825,11 +825,11 @@ author: Provenance
 category: "main" | "coverage" | "standalone"
 relationship: "main" | "prerequisite" | "coverage" | "alternative" |
               "continuation" | "standalone"
-attack_slug: Slug
+attack_slug: Slug (sent as the flat field `slug` in the `propose` spec)
 role: "research" | "verification"
 claim: Claim
 target_obligation: ObligationRef | null
-logical_predecessor: NodeID | null
+logical_predecessor: NodeID | null (sent as `logical_parent` in the `propose` spec)
 native_parent: NodeID | null
 anchor: {kind: "objective", digest: ContractDigest} |
         {kind: "checkpoint", checkpoint_id: CheckpointID, digest: CheckpointDigest}
@@ -2253,9 +2253,10 @@ is `Store(root / ".search")`. The service exports
 `cli.install_parser(commands, strategies_default)` installs the nested `search`
 parser while retaining global `--attack-root` and `--strategies` placement.
 
-Public mutations require `--expected-revision N --request-id ID`. Specs are read
+Public commands take `--request-id ID`; `--expected-revision N` is optional and, when given, must equal the current revision. Specs are read
 with `--spec FILE`. `--json` and human-readable output contain the same JSON
-decision; human output is indented. Errors are JSON on stderr:
+decision; human output is indented. In the `0.95.x` Rust CLI, errors print as plain text on stderr with exit 1.
+Run `exactory math search help [COMMAND]` for the flags and flat spec fields that the compiled binary accepts; it is the authority when this section and the binary disagree. Errors are documented as JSON on stderr:
 `{"error":{"code":Text,"message":Text,"details":JSON|null,"stop_class":Text}}`,
 with exit 1. `stop_class` is `waiting`, `harness_defect` or `decision`,
 derived from `code` by the shared policy of the research harness
@@ -2266,7 +2267,7 @@ request IDs fail without committing a prefix. There is no arbitrary-event comman
 `begin` reserves a legal native entry, `run` executes a bounded admitted workload,
 and `reconcile` recovers original recorded effects without rerunning a mathematical job.
 
-Public command specs are closed records:
+Public command specs are closed records. In the `0.95.x` Rust CLI, `init`, `propose`, `review`, and `checkpoint` take the inner record as a flat JSON object (for example the bare Contract for `init`, and a Proposal with `slug` for `propose`), not the wrapper objects in this table; `--check` is accepted only on `pause`, `side-interval`, `retreat`, `interpret`, `render`, `set-aside`, and `end-objective`; `render` requires `--request-id`; `audit` is read-only; and `run`, `amend-computation`, `amend-foundation`, `adopt`, and `reassess` are not implemented:
 
 | Command | Spec |
 | --- | --- |

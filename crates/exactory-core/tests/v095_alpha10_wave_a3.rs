@@ -2046,13 +2046,13 @@ async fn hexagon_query_rejects_51_byte_utf8_filter_before_http_call() -> TestRes
     assert_err_contains(
         execute_live_source_query(
             ws.path(),
-            build_hexagon_request("arxiv", "atom", "graphs", &base_url, "q-arxiv"),
+            build_hexagon_request("pubmed", "works", "graphs", &base_url, "q-pubmed"),
             0,
-            "req-arxiv",
+            "req-pubmed",
         )
         .await,
         "live_query_unsupported",
-        "unsupported arxiv live query",
+        "unsupported pubmed live query",
     )?;
     Ok(())
 }

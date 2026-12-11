@@ -563,6 +563,9 @@ pub fn prepare_math_receipt(
 
     let reserve_result = (|| -> CoreResult<()> {
         ensure_private_dir_chain(parent)?;
+        if is_reusable_rate_limited_receipt(&path) {
+            return write_math_receipt(&path, &receipt);
+        }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -580,6 +583,23 @@ pub fn prepare_math_receipt(
         )));
     }
     Ok((path, receipt))
+}
+
+fn is_reusable_rate_limited_receipt(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    parsed.get("submission_state").and_then(Value::as_str) == Some("rejected_rate_limited")
+        && parsed.get("public_id") == Some(&Value::Null)
 }
 
 fn quote_shell_arg(raw: &str) -> String {
@@ -2185,6 +2205,31 @@ fn extract_created_public_id(answer: &Value) -> Option<String> {
     };
     let id = first.get("id")?.as_str()?;
     (!id.trim().is_empty()).then(|| id.to_string())
+}
+
+/// Runs only the remote math-render preflight contract for `post-problem` without reserving
+/// a submission receipt file or sending a creation request.
+pub async fn run_math_problem_preflight_only(
+    client: &MarketClient,
+    payload: &Value,
+) -> CoreResult<Value> {
+    let preflight_resp = client.post_math_preflight(payload).await?;
+    if preflight_resp.status != 200 {
+        return Err(CoreError::Validation(format!(
+            "Preflight returned HTTP {} instead of HTTP 200. No creation request was sent. Check the deployed preflight contract.",
+            preflight_resp.status
+        )));
+    }
+    validate_math_preflight(&preflight_resp.body, payload).map_err(|err| {
+        CoreError::Validation(format!(
+            "{err} No creation request was sent. Check the deployed preflight contract."
+        ))
+    })?;
+    Ok(json!({
+        "preflight_only": true,
+        "valid": true,
+        "preflight": preflight_resp.body,
+    }))
 }
 
 pub async fn post_math_problem_with_receipt(

@@ -78,7 +78,7 @@ pub const SCHOLARLY_SOURCES: &[ScholarlySourceSpec] = &[
         is_empty_200_atom_feed: true,
         allows_fulltext_import: true,
         allows_automated_fulltext_fetch: false,
-        allows_live_query: false,
+        allows_live_query: true,
         is_persistent_locator: true,
         abs_base_url: Some("https://arxiv.org/abs/"),
         default_pace_ms: 3000,
@@ -106,10 +106,10 @@ pub const SCHOLARLY_SOURCES: &[ScholarlySourceSpec] = &[
         is_empty_200_atom_feed: false,
         allows_fulltext_import: true,
         allows_automated_fulltext_fetch: false,
-        allows_live_query: false,
+        allows_live_query: true,
         is_persistent_locator: true,
         abs_base_url: Some("https://doi.org/"),
-        default_pace_ms: 0,
+        default_pace_ms: 500,
         max_filter_value_bytes: None,
         license_policy_note: "Metadata is retrieved via the Crossref API; full text must be imported explicitly under the publisher license.",
     },
@@ -148,10 +148,10 @@ pub const SCHOLARLY_SOURCES: &[ScholarlySourceSpec] = &[
         is_empty_200_atom_feed: false,
         allows_fulltext_import: true,
         allows_automated_fulltext_fetch: false,
-        allows_live_query: false,
+        allows_live_query: true,
         is_persistent_locator: true,
         abs_base_url: None,
-        default_pace_ms: 0,
+        default_pace_ms: 500,
         max_filter_value_bytes: None,
         license_policy_note: "Metadata is retrieved via the OpenAlex API; full text must be imported explicitly under the work license.",
     },
@@ -648,6 +648,95 @@ fn read_optional_works_id_field<'a>(
             "invalid_works_response: item at index {idx} field '{field}' must be a string or null"
         ))),
     }
+}
+
+/// Returns the query endpoints supported by `execute_live_source_query` for a registered source.
+#[must_use]
+pub fn live_query_endpoints_for_source(source_id: &str) -> &'static [&'static str] {
+    match source_id.trim().to_ascii_lowercase().as_str() {
+        "arxiv" => &["atom"],
+        "hexagon" => &["works", "atom"],
+        "crossref" | "openalex" => &["works"],
+        _ => &[],
+    }
+}
+
+/// Returns the default query endpoint for a registered scholarly source.
+#[must_use]
+pub fn default_live_query_endpoint(source_id: &str) -> &'static str {
+    match source_id.trim().to_ascii_lowercase().as_str() {
+        "arxiv" => "atom",
+        _ => "works",
+    }
+}
+
+pub(crate) fn extract_crossref_works_json_ids(body: &Value) -> CoreResult<Vec<String>> {
+    let items = body
+        .get("message")
+        .and_then(|m| m.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "invalid_works_response: expected Crossref JSON object with array 'message.items'"
+                    .into(),
+            )
+        })?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(CoreError::Validation(format!(
+                "invalid_works_response: Crossref item at index {idx} must be a JSON object"
+            )));
+        };
+        let Some(raw_doi) = obj.get("DOI").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if raw_doi.is_empty() {
+            continue;
+        }
+        let lower_doi = raw_doi.to_ascii_lowercase();
+        let canonical = format!("crossref:{lower_doi}");
+        if seen.insert(lower_doi) {
+            ids.push(canonical);
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) fn extract_openalex_works_json_ids(body: &Value) -> CoreResult<Vec<String>> {
+    let items = body
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "invalid_works_response: expected OpenAlex JSON object with array 'results'".into(),
+            )
+        })?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(CoreError::Validation(format!(
+                "invalid_works_response: OpenAlex item at index {idx} must be a JSON object"
+            )));
+        };
+        let Some(raw_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if raw_id.is_empty() {
+            continue;
+        }
+        let canonical = if raw_id.to_ascii_lowercase().starts_with("openalex:") {
+            raw_id.to_string()
+        } else {
+            format!("openalex:{raw_id}")
+        };
+        if seen.insert(canonical.to_ascii_lowercase()) {
+            ids.push(canonical);
+        }
+    }
+    Ok(ids)
 }
 
 pub(crate) fn extract_hexagon_works_json_ids(body: &Value) -> CoreResult<Vec<String>> {
@@ -1547,7 +1636,13 @@ mod tests {
         );
         for spec in SCHOLARLY_SOURCES {
             assert!(!spec.allows_automated_fulltext_fetch);
-            assert_eq!(spec.allows_live_query, spec.source_id == "hexagon");
+            assert_eq!(
+                spec.allows_live_query,
+                matches!(
+                    spec.source_id,
+                    "arxiv" | "crossref" | "hexagon" | "openalex"
+                )
+            );
             assert!(spec.is_persistent_locator);
             assert!(!spec.license_policy_note.is_empty());
         }

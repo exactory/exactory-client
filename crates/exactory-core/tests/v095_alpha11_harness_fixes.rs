@@ -17,9 +17,7 @@ use exactory_core::problem::{
     preview_problem_value, record_problem_citation_metadata, record_problem_statement,
     record_problem_value,
 };
-use exactory_core::research::{
-    record_literature_search, record_reading, record_reading_batch,
-};
+use exactory_core::research::{record_literature_search, record_reading, record_reading_batch};
 use exactory_core::store::{ResearchStore, compute_canonical_digest};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -150,7 +148,9 @@ fn seed_v7_statement_and_cas(dir: &Path, rev: u64) -> Result<(u64, Value), Box<d
     let cas_ref = store
         .build_artifact_store()
         .put_bytes(b"{\"checked\":true}", "application/json")?;
-    Ok((next_rev, serde_json::to_value(cas_ref)?))
+    let mut cas_val = serde_json::to_value(cas_ref)?;
+    cas_val["kind"] = json!("cas_artifact");
+    Ok((next_rev, cas_val))
 }
 
 #[tokio::test]
@@ -197,7 +197,10 @@ async fn live_query_enables_arxiv_crossref_and_openalex_with_unscreened_empty_ve
     )
     .await?;
     rev = extract_rev(&arxiv)?;
-    assert_eq!(arxiv["result"]["captured_work_ids"], json!(["arxiv:2601.12345v1"]));
+    assert_eq!(
+        arxiv["result"]["captured_work_ids"],
+        json!(["arxiv:2601.12345v1"])
+    );
     assert_eq!(arxiv["result"]["provenance"], json!("cli_captured"));
 
     let crossref = execute_live_source_query(
@@ -397,7 +400,15 @@ async fn acquire_returns_metadata_and_encoding_warnings_and_import_sets_version_
         .ok_or("expected encoding_warnings for Crossref payload containing U+FFFD and mojibake")?;
     assert!(!enc_warnings.is_empty());
 
-    let ax = acquire_work(ws.path(), "arxiv", "2601.00001v1", "req-acq-ax", rev, &endpoints).await?;
+    let ax = acquire_work(
+        ws.path(),
+        "arxiv",
+        "2601.00001v1",
+        "req-acq-ax",
+        rev,
+        &endpoints,
+    )
+    .await?;
     let rev = extract_rev(&ax)?;
     assert_eq!(
         ax["result"]["title"],
@@ -408,7 +419,10 @@ async fn acquire_returns_metadata_and_encoding_warnings_and_import_sets_version_
     assert!(ax["result"].get("encoding_warnings").is_none());
 
     let tex_path = ws.path().join("paper.tex");
-    std::fs::write(&tex_path, "\\documentclass{article}\\begin{document}Hi\\end{document}")?;
+    std::fs::write(
+        &tex_path,
+        "\\documentclass{article}\\begin{document}Hi\\end{document}",
+    )?;
     let imp = import_fulltext_file_with_options(
         ws.path(),
         "arxiv:2601.00001v1",
@@ -537,8 +551,8 @@ fn isolated_same_family_standing_scarcity_hint_and_multi_error_problem_value() -
     )?;
     let (rev, cas_ref) = seed_v7_statement_and_cas(ws.path(), rev)?;
 
-    let mut pv = lookup_research_cli_example("problem-value-v7")?
-        .ok_or("missing problem-value-v7")?;
+    let mut pv =
+        lookup_research_cli_example("problem-value-v7")?.ok_or("missing problem-value-v7")?;
     pv["auxiliary_claims"][0]["verification_standing"] = json!("single_family_degraded");
     pv["auxiliary_claims"][0]["falsification_audit"]["performer_independence"] =
         json!("isolated_same_family");
@@ -663,7 +677,11 @@ async fn citation_metadata_overlays_export_and_lookup_warns_on_mojibake() -> Tes
     )?;
     let _rev = extract_rev(&stmt)?;
     let exported = export_problem_bundle_with_kind(ws.path(), None, "problem-override")?;
-    let dest = Path::new(exported["destination"].as_str().ok_or("missing destination")?);
+    let dest = Path::new(
+        exported["destination"]
+            .as_str()
+            .ok_or("missing destination")?,
+    );
     let citations_text = std::fs::read_to_string(dest.join("citations.json"))?;
     assert!(
         citations_text.contains("Die Signatur von Flächenbündeln"),
@@ -838,8 +856,8 @@ fn examples_include_expected_aliases_and_v7_fields() -> TestResult {
         lookup_research_cli_example("problem-forming")?,
         lookup_research_cli_example("forming")?
     );
-    let assessment = lookup_research_cli_example("problem-assessment")?
-        .ok_or("missing problem-assessment")?;
+    let assessment =
+        lookup_research_cli_example("problem-assessment")?.ok_or("missing problem-assessment")?;
     let nat = assessment["grades"]["naturalness"]
         .as_u64()
         .ok_or("missing integer grades.naturalness in problem-assessment example")?;
@@ -857,8 +875,8 @@ fn examples_include_expected_aliases_and_v7_fields() -> TestResult {
     assert_eq!(candidate["disposition"], json!("taken_up_as_candidate"));
     assert!(candidate["candidate_id"].as_str().is_some());
 
-    let stmt = lookup_research_cli_example("problem-statement")?
-        .ok_or("missing problem-statement")?;
+    let stmt =
+        lookup_research_cli_example("problem-statement")?.ok_or("missing problem-statement")?;
     assert!(stmt["statement_details"].as_str().is_some());
 
     let cm = lookup_research_cli_example("problem-citation-metadata")?
@@ -866,8 +884,8 @@ fn examples_include_expected_aliases_and_v7_fields() -> TestResult {
     assert!(cm["work_id"].as_str().is_some());
     assert!(cm["title_byte_end"].as_u64().is_some());
 
-    let import_ft = lookup_research_cli_example("import-fulltext")?
-        .ok_or("missing import-fulltext")?;
+    let import_ft =
+        lookup_research_cli_example("import-fulltext")?.ok_or("missing import-fulltext")?;
     assert!(import_ft["usage"].as_str().is_some());
     assert!(import_ft.get("origin").is_none());
     Ok(())

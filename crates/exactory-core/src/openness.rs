@@ -1238,6 +1238,15 @@ pub fn validate_openness_minimum(minimum: &Value) -> CoreResult<()> {
         let sobj = require_obj(s, "openness_minimum.searches[]")?;
         let _ = require_str(sobj, "formulation")?;
         validate_sha256_hex(require_str(sobj, "search_digest")?)?;
+        if let Some(note_val) = sobj.get("coverage_note")
+            && !note_val.is_null()
+            && note_val.as_str().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(CoreError::Validation(
+                "openness_minimum.searches[].coverage_note must be a non-empty string when present"
+                    .into(),
+            ));
+        }
     }
 
     for field in ["reading_digests", "supporting_reading_digests"] {
@@ -1371,17 +1380,39 @@ fn validate_minimum_bindings_inner(
             })?;
             if !formulations.contains(form) {
                 return Err(CoreError::Validation(format!(
-                    "openness_search_missing: formulation '{form}' not in statement or neighbours"
+                    "openness_search_missing: formulation '{form}' not in statement or neighbours (match against the core problem_statement.statement section before '\\n\\n---\\n\\n' when statement_details is separated, or an entry of minimum.neighbours)"
                 )));
             }
-            let matches_q = search.get("question").and_then(Value::as_str) == Some(form);
+            let form_norm = crate::validation::collapse_whitespace(form);
+            let matches_q = search
+                .get("question")
+                .and_then(Value::as_str)
+                .is_some_and(|q| {
+                    q == form || crate::validation::collapse_whitespace(q) == form_norm
+                });
             let in_queries = search
                 .get("queries")
                 .and_then(Value::as_array)
-                .is_some_and(|qs| qs.iter().any(|q| q.as_str() == Some(form)));
-            if !matches_q && !in_queries {
+                .is_some_and(|qs| {
+                    qs.iter().filter_map(Value::as_str).any(|q| {
+                        q == form || crate::validation::collapse_whitespace(q) == form_norm
+                    })
+                });
+            let has_explicit_coverage_note = item
+                .get("coverage_note")
+                .and_then(Value::as_str)
+                .is_some_and(|note| !note.trim().is_empty())
+                && search
+                    .get("queries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|qs| {
+                        qs.iter()
+                            .filter_map(Value::as_str)
+                            .any(|q| !q.trim().is_empty())
+                    });
+            if !matches_q && !in_queries && !has_explicit_coverage_note {
                 return Err(CoreError::Validation(format!(
-                    "openness_statement_mismatch: bound search '{}' does not address formulation '{form}' (an exact string match is required on either literature_search.question or an element of literature_search.queries)",
+                    "openness_statement_mismatch: bound search '{}' does not address formulation '{form}' (an exact or whitespace-normalized string match is required on either literature_search.question or an element of literature_search.queries, or supply a non-empty coverage_note on the minimum.searches[] binding for a short keyword search)",
                     search["id"].as_str().unwrap_or("")
                 )));
             }
@@ -1917,10 +1948,26 @@ pub fn export_openness_packet_with_options(
                 max_capture_date = d.to_string();
             }
         }
-        bound_searches.push(json!({
+        let mut bound_entry = json!({
             "formulation": formulation,
             "search_digest": stored.digest,
-        }));
+        });
+        if let Some(note_val) = eobj.get("coverage_note")
+            && !note_val.is_null()
+        {
+            let note = note_val.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(
+                || {
+                    CoreError::Validation(
+                        "spec.minimum.searches[].coverage_note must be a non-empty string when present"
+                            .into(),
+                    )
+                },
+            )?;
+            if let Some(bobj) = bound_entry.as_object_mut() {
+                bobj.insert("coverage_note".into(), Value::String(note.to_string()));
+            }
+        }
+        bound_searches.push(bound_entry);
         if seen_digests.insert(stored.digest.clone()) {
             evidence_entries.push(json!({
                 "kind": "literature_search",

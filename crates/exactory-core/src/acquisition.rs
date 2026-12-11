@@ -53,14 +53,15 @@ const MAX_LIVE_QUERY_ERROR_BODY_BYTES: usize = DEFAULT_ERROR_BODY_MAX_CHARS * 4;
 const STORE_MISSING_ERR_PREFIX: &str = "store_missing:";
 const REQUEST_ID_CONFLICT_ERR_PREFIX: &str = "request_id_conflict:";
 const LIVE_QUERY_WORKS_ENDPOINT_STR: &str = "works";
-const LIVE_QUERY_ATOM_ENDPOINT_STR: &str = "atom";
-const LIVE_QUERY_WORKS_PATH_STR: &str = "/api/v1/works";
+const LIVE_QUERY_HEXAGON_WORKS_PATH_STR: &str = "/api/v1/works";
+const LIVE_QUERY_REST_WORKS_PATH_STR: &str = "/works";
 const LIVE_QUERY_ATOM_PATH_STR: &str = "/api/query";
 const LIVE_QUERY_SEARCH_PROFILE_ID: &str = "live_query";
 const LIVE_QUERY_SEARCH_PURPOSE_STR: &str = "direct";
 const LIVE_QUERY_COVERAGE_KIND_STR: &str = "bounded_unordered";
 const LIVE_QUERY_UNSCREENED_DISPOSITION_STR: &str = "unresolved";
-const LIVE_QUERY_EMPTY_VERDICT_STR: &str = "novel-confirmed";
+const MAX_LIVE_QUERY_AUTO_RETRY_SECS: u64 = 5;
+const HEXAGON_LIVE_SEARCH_PATTERN_WARN_BYTES: usize = 32;
 const LIVE_QUERY_DEFAULT_IMPACT_MSG: &str =
     "Live query response captured; results are not yet screened.";
 const PDFTOTEXT_BIN_NAME: &str = if cfg!(windows) {
@@ -139,6 +140,70 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
+fn format_enabled_live_query_providers() -> String {
+    SCHOLARLY_SOURCES
+        .iter()
+        .filter(|spec| spec.allows_live_query)
+        .map(|spec| spec.source_id)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Returns capability metadata for every registered scholarly source used by `research query`.
+#[must_use]
+pub fn list_live_query_providers() -> Value {
+    Value::Array(
+        SCHOLARLY_SOURCES
+            .iter()
+            .map(|spec| {
+                json!({
+                    "source_id": spec.source_id,
+                    "allows_live_query": spec.allows_live_query,
+                    "default_endpoint": spec.allows_live_query.then(|| sources::default_live_query_endpoint(spec.source_id)),
+                    "endpoints": sources::live_query_endpoints_for_source(spec.source_id),
+                    "default_pace_ms": spec.default_pace_ms,
+                    "max_filter_value_bytes": spec.max_filter_value_bytes,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn collect_live_query_warnings(
+    spec: &ScholarlySourceSpec,
+    filter_params: &[(&str, &str)],
+) -> Vec<String> {
+    if spec.source_id != "hexagon" {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    for (key, value) in filter_params {
+        if value.contains(['-', '\u{2013}', '\u{2014}']) || value.chars().any(char::is_whitespace) {
+            warnings.push(format!(
+                "hexagon filter '{key}' contains punctuation or multiple whitespace-separated terms ('{value}'); Hexagon applies literal contiguous substring matching without Unicode punctuation folding, so broad single-token queries improve recall"
+            ));
+        }
+        if value.len() > HEXAGON_LIVE_SEARCH_PATTERN_WARN_BYTES {
+            warnings.push(format!(
+                "hexagon filter '{key}' is {} UTF-8 bytes; the client limit is 50 bytes, but the live Hexagon server may reject search patterns longer than {HEXAGON_LIVE_SEARCH_PATTERN_WARN_BYTES} characters with HTTP 400",
+                value.len()
+            ));
+        }
+    }
+    warnings
+}
+
+fn parse_retry_after_header_seconds(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
 fn resolve_live_query_base_url(
     spec: &ScholarlySourceSpec,
     override_url: Option<&str>,
@@ -153,14 +218,21 @@ fn resolve_live_query_base_url(
             }
             trimmed.to_string()
         }
-        None => match spec.source_id {
-            "hexagon" => RegistryEndpoints::default().hexagon_base,
-            other => {
-                return Err(CoreError::Validation(format!(
-                    "live_query_unsupported: source '{other}' has no configured live query base URL"
-                )));
+        None => {
+            let defaults = RegistryEndpoints::default();
+            match spec.source_id {
+                "hexagon" => defaults.hexagon_base,
+                "arxiv" => defaults.arxiv_base,
+                "crossref" => defaults.crossref_base,
+                "openalex" => defaults.openalex_base,
+                other => {
+                    return Err(CoreError::Validation(format!(
+                        "live_query_unsupported: source '{other}' has no configured live query base URL (enabled providers: {}; use `exactory research acquire` for single-record fetches)",
+                        format_enabled_live_query_providers()
+                    )));
+                }
             }
-        },
+        }
     };
     let parsed = Url::parse(&raw_base)
         .map_err(|err| CoreError::Validation(format!("invalid base_url_override: {err}")))?;
@@ -197,19 +269,90 @@ fn build_live_query_url(
     let mut url = resolve_live_query_base_url(spec, base_url_override)?;
     if endpoint == LIVE_QUERY_WORKS_ENDPOINT_STR {
         sources::validate_filter_byte_limits(spec, filter_params)?;
-        url.set_path(LIVE_QUERY_WORKS_PATH_STR);
-        let mut pairs = url.query_pairs_mut();
-        for (key, value) in filter_params {
-            pairs.append_pair(key, value);
+        let contact_email = RegistryEndpoints::default().contact_email;
+        match spec.source_id {
+            "hexagon" => {
+                url.set_path(LIVE_QUERY_HEXAGON_WORKS_PATH_STR);
+                let mut pairs = url.query_pairs_mut();
+                for (key, value) in filter_params {
+                    pairs.append_pair(key, value);
+                }
+                if let Some(max_items) = limit {
+                    pairs.append_pair("limit", &max_items.to_string());
+                }
+                if let Some(cursor_val) = cursor {
+                    pairs.append_pair("cursor", cursor_val);
+                }
+            }
+            "crossref" => {
+                url.set_path(LIVE_QUERY_REST_WORKS_PATH_STR);
+                let mut pairs = url.query_pairs_mut();
+                for (key, value) in filter_params {
+                    match *key {
+                        "q" => pairs.append_pair("query", value),
+                        "title" => pairs.append_pair("query.title", value),
+                        "author" => pairs.append_pair("query.author", value),
+                        "abstract" => pairs.append_pair("query.bibliographic", value),
+                        "identifier" => {
+                            pairs.append_pair("filter", &format!("doi:{}", clean_doi(value)))
+                        }
+                        other => {
+                            return Err(CoreError::Validation(format!(
+                                "filter parameter '{other}' is not supported for provider 'crossref'"
+                            )));
+                        }
+                    };
+                }
+                if let Some(max_items) = limit {
+                    pairs.append_pair("rows", &max_items.to_string());
+                }
+                if let Some(cursor_val) = cursor {
+                    pairs.append_pair("cursor", cursor_val);
+                }
+                if let Some(email) = contact_email.as_deref().filter(|s| !s.trim().is_empty()) {
+                    pairs.append_pair("mailto", email.trim());
+                }
+            }
+            "openalex" => {
+                url.set_path(LIVE_QUERY_REST_WORKS_PATH_STR);
+                let mut oa_filters = Vec::new();
+                let mut pairs = url.query_pairs_mut();
+                for (key, value) in filter_params {
+                    match *key {
+                        "q" => {
+                            pairs.append_pair("search", value);
+                        }
+                        "title" => oa_filters.push(format!("title.search:{value}")),
+                        "author" => oa_filters.push(format!("raw_author_name.search:{value}")),
+                        "abstract" => oa_filters.push(format!("abstract.search:{value}")),
+                        "identifier" => oa_filters.push(format!("doi:{}", clean_doi(value))),
+                        other => {
+                            return Err(CoreError::Validation(format!(
+                                "filter parameter '{other}' is not supported for provider 'openalex'"
+                            )));
+                        }
+                    }
+                }
+                if !oa_filters.is_empty() {
+                    pairs.append_pair("filter", &oa_filters.join(","));
+                }
+                if let Some(max_items) = limit {
+                    pairs.append_pair("per-page", &max_items.to_string());
+                }
+                if let Some(cursor_val) = cursor {
+                    pairs.append_pair("cursor", cursor_val);
+                }
+                if let Some(email) = contact_email.as_deref().filter(|s| !s.trim().is_empty()) {
+                    pairs.append_pair("mailto", email.trim());
+                }
+            }
+            other => {
+                return Err(CoreError::Validation(format!(
+                    "invalid_query_endpoint: endpoint '{endpoint}' is not supported for provider '{other}' (supported endpoints: {})",
+                    sources::live_query_endpoints_for_source(other).join(", ")
+                )));
+            }
         }
-        if let Some(max_items) = limit {
-            let limit_str = max_items.to_string();
-            pairs.append_pair("limit", &limit_str);
-        }
-        if let Some(cursor_val) = cursor {
-            pairs.append_pair("cursor", cursor_val);
-        }
-        drop(pairs);
         return Ok(url);
     }
     if cursor.is_some() {
@@ -370,7 +513,11 @@ fn extract_live_query_work_ids(
                 "invalid_works_response: failed to parse JSON body: {err}"
             ))
         })?;
-        return sources::extract_hexagon_works_json_ids(&json_body);
+        return match spec.source_id {
+            "crossref" => sources::extract_crossref_works_json_ids(&json_body),
+            "openalex" => sources::extract_openalex_works_json_ids(&json_body),
+            _ => sources::extract_hexagon_works_json_ids(&json_body),
+        };
     }
     let feed = sources::parse_atom_feed(text, spec)?;
     let mut seen = BTreeSet::new();
@@ -381,6 +528,127 @@ fn extract_live_query_work_ids(
         }
     }
     Ok(ids)
+}
+
+/// Validates a `LiveQueryRequest` and store `expected_rev` without sending HTTP requests or
+/// creating/mutating `.exactory/store-v2.json`.
+pub fn preview_live_source_query(
+    workspace: &Path,
+    req: &LiveQueryRequest,
+    expected_rev: u64,
+) -> CoreResult<Value> {
+    let provider_trimmed = req.provider.trim();
+    let spec = sources::find_scholarly_source(provider_trimmed)
+        .filter(|candidate| candidate.allows_live_query)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "live_query_unsupported: live queries are not enabled for provider '{provider_trimmed}' (enabled providers: {}; use `exactory research acquire` for single-record fetches)",
+                format_enabled_live_query_providers()
+            ))
+        })?;
+    let endpoint = req.endpoint.trim().to_ascii_lowercase();
+    let allowed_endpoints = sources::live_query_endpoints_for_source(spec.source_id);
+    if !allowed_endpoints.contains(&endpoint.as_str()) {
+        return Err(CoreError::Validation(format!(
+            "invalid_query_endpoint: unsupported endpoint '{endpoint}' for provider '{}' (expected: {})",
+            spec.source_id,
+            allowed_endpoints.join(", ")
+        )));
+    }
+    if let Some(limit) = req.limit
+        && (limit == 0 || limit > MAX_LIVE_QUERY_LIMIT_COUNT)
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid query limit {limit}: must be between 1 and {MAX_LIVE_QUERY_LIMIT_COUNT}"
+        )));
+    }
+    let cursor = match req.cursor.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(
+                    "filter parameter 'cursor' must not be blank".into(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let filter_params = collect_live_query_filter_params(req)?;
+    let url = build_live_query_url(
+        spec,
+        &endpoint,
+        &filter_params,
+        req.limit,
+        cursor,
+        req.base_url_override.as_deref(),
+    )?;
+    match ResearchStore::open(workspace, false) {
+        Ok(store) => {
+            let snapshot = store.load_snapshot()?;
+            if snapshot.revision != expected_rev {
+                return Err(CoreError::Validation(format!(
+                    "revision_conflict: expected revision {expected_rev}, actual revision {}",
+                    snapshot.revision
+                )));
+            }
+        }
+        Err(CoreError::Validation(msg)) if msg.starts_with(STORE_MISSING_ERR_PREFIX) => {
+            if expected_rev != 0 {
+                return Err(CoreError::Validation(format!(
+                    "revision_conflict: expected revision {expected_rev}, actual revision 0"
+                )));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    let warnings = collect_live_query_warnings(spec, &filter_params);
+    let mut out = json!({
+        "valid": true,
+        "check_only": true,
+        "provider": spec.source_id,
+        "endpoint": endpoint,
+        "url": url.as_str(),
+        "question": req.question.trim(),
+        "expected_revision": expected_rev,
+    });
+    if !warnings.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("warnings".into(), json!(warnings));
+    }
+    Ok(out)
+}
+
+fn collect_live_query_filter_params(req: &LiveQueryRequest) -> CoreResult<Vec<(&str, &str)>> {
+    let raw_filters: [(&str, Option<&str>); 8] = [
+        ("q", req.q.as_deref()),
+        ("title", req.title.as_deref()),
+        ("author", req.author.as_deref()),
+        ("abstract", req.r#abstract.as_deref()),
+        ("sponsor", req.sponsor.as_deref()),
+        ("identifier", req.identifier.as_deref()),
+        ("tool", req.tool.as_deref()),
+        ("msc", req.msc.as_deref()),
+    ];
+    let mut filter_params = Vec::new();
+    for (key, maybe_val) in raw_filters {
+        if let Some(raw_val) = maybe_val {
+            let trimmed = raw_val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "filter parameter '{key}' must not be blank"
+                )));
+            }
+            filter_params.push((key, trimmed));
+        }
+    }
+    if filter_params.is_empty() {
+        return Err(CoreError::Validation(
+            "at least one search filter parameter is required".into(),
+        ));
+    }
+    Ok(filter_params)
 }
 
 pub async fn execute_live_source_query(
@@ -409,13 +677,17 @@ pub async fn execute_live_source_query(
         .filter(|candidate| candidate.allows_live_query)
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "live_query_unsupported: live queries are not enabled for provider '{provider_trimmed}'"
+                "live_query_unsupported: live queries are not enabled for provider '{provider_trimmed}' (enabled providers: {}; use `exactory research acquire` for single-record fetches)",
+                format_enabled_live_query_providers()
             ))
         })?;
     let endpoint = req.endpoint.trim().to_ascii_lowercase();
-    if endpoint != LIVE_QUERY_WORKS_ENDPOINT_STR && endpoint != LIVE_QUERY_ATOM_ENDPOINT_STR {
+    let allowed_endpoints = sources::live_query_endpoints_for_source(spec.source_id);
+    if !allowed_endpoints.contains(&endpoint.as_str()) {
         return Err(CoreError::Validation(format!(
-            "invalid_query_endpoint: unsupported endpoint '{endpoint}' (expected '{LIVE_QUERY_WORKS_ENDPOINT_STR}' or '{LIVE_QUERY_ATOM_ENDPOINT_STR}')"
+            "invalid_query_endpoint: unsupported endpoint '{endpoint}' for provider '{}' (expected: {})",
+            spec.source_id,
+            allowed_endpoints.join(", ")
         )));
     }
     if let Some(limit) = req.limit
@@ -437,33 +709,8 @@ pub async fn execute_live_source_query(
         }
         None => None,
     };
-    let raw_filters: [(&str, Option<&str>); 8] = [
-        ("q", req.q.as_deref()),
-        ("title", req.title.as_deref()),
-        ("author", req.author.as_deref()),
-        ("abstract", req.r#abstract.as_deref()),
-        ("sponsor", req.sponsor.as_deref()),
-        ("identifier", req.identifier.as_deref()),
-        ("tool", req.tool.as_deref()),
-        ("msc", req.msc.as_deref()),
-    ];
-    let mut filter_params = Vec::new();
-    for (key, maybe_val) in raw_filters {
-        if let Some(raw_val) = maybe_val {
-            let trimmed = raw_val.trim();
-            if trimmed.is_empty() {
-                return Err(CoreError::Validation(format!(
-                    "filter parameter '{key}' must not be blank"
-                )));
-            }
-            filter_params.push((key, trimmed));
-        }
-    }
-    if filter_params.is_empty() {
-        return Err(CoreError::Validation(
-            "at least one search filter parameter is required".into(),
-        ));
-    }
+    let filter_params = collect_live_query_filter_params(&req)?;
+    let query_warnings = collect_live_query_warnings(spec, &filter_params);
     let url = build_live_query_url(
         spec,
         &endpoint,
@@ -513,9 +760,19 @@ pub async fn execute_live_source_query(
         Duration::from_secs(ACQUISITION_TIMEOUT_SECS),
         pace_ms,
     )?;
-    let response = client.send_paced_get(&url).await?;
+    let mut response = client.send_paced_get(&url).await?;
+    if response.status().as_u16() == 429
+        && let Some(delay_secs) = parse_retry_after_header_seconds(&response)
+        && delay_secs <= MAX_LIVE_QUERY_AUTO_RETRY_SECS
+    {
+        if delay_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
+        response = client.send_paced_get(&url).await?;
+    }
     let http_status = response.status().as_u16();
     if http_status != 200 {
+        let retry_after_seconds = parse_retry_after_header_seconds(&response);
         let (error_bytes, was_truncated) =
             read_error_response_prefix_bytes(response, MAX_LIVE_QUERY_ERROR_BODY_BYTES).await?;
         let mut detail = truncate_error_body(
@@ -525,16 +782,19 @@ pub async fn execute_live_source_query(
         if was_truncated && !detail.ends_with("...[truncated]") {
             detail.push_str("...[truncated]");
         }
+        let retry_suffix = retry_after_seconds
+            .map(|secs| format!("; retry after {secs} seconds"))
+            .unwrap_or_default();
         return Err(CoreError::Http {
             status: http_status,
             message: format!(
-                "{} live query failed on endpoint '{endpoint}' (HTTP {http_status})",
+                "{} live query failed on endpoint '{endpoint}' (HTTP {http_status}){retry_suffix}",
                 spec.source_id
             ),
             detail,
             error_code: None,
             successor_id: None,
-            retry_after_seconds: None,
+            retry_after_seconds,
         });
     }
     let raw_bytes = read_bounded_response_bytes(response, MAX_LIVE_QUERY_RESPONSE_BYTES).await?;
@@ -565,11 +825,7 @@ pub async fn execute_live_source_query(
             )
         })
         .collect();
-    let verdict = if captured_work_ids.is_empty() {
-        LIVE_QUERY_EMPTY_VERDICT_STR
-    } else {
-        CLI_CAPTURED_UNSCREENED_VERDICT_STR
-    };
+    let verdict = CLI_CAPTURED_UNSCREENED_VERDICT_STR;
     let search_payload = json!({
         "id": search_id,
         "profile": LIVE_QUERY_SEARCH_PROFILE_ID,
@@ -615,7 +871,14 @@ pub async fn execute_live_source_query(
         request_id,
         true,
     ) {
-        Ok(receipt) => Ok(receipt),
+        Ok(mut receipt) => {
+            if !query_warnings.is_empty()
+                && let Some(obj) = receipt.as_object_mut()
+            {
+                obj.insert("warnings".into(), json!(query_warnings));
+            }
+            Ok(receipt)
+        }
         Err(CoreError::Validation(msg)) if msg.starts_with(REQUEST_ID_CONFLICT_ERR_PREFIX) => {
             let snapshot = ResearchStore::open(workspace, false)?.load_snapshot()?;
             if let Some(replayed) =
@@ -676,6 +939,7 @@ struct ParsedWorkMetadata {
     doi: Option<String>,
     version_id: Option<String>,
     url: Option<String>,
+    primary_category: Option<String>,
 }
 
 struct AtomAcquisitionTarget {
@@ -893,6 +1157,10 @@ fn parse_atom_work_metadata(
         doi,
         version_id: (!entry.canonical_id.is_empty()).then_some(entry.canonical_id),
         url: format_persistent_abs_url(spec, bare_id),
+        primary_category: entry
+            .primary_category
+            .map(|val| val.trim().to_string())
+            .filter(|val| !val.is_empty()),
     })
 }
 
@@ -1687,11 +1955,20 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let primary_category = msg
+                .get("subject")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             ParsedWorkMetadata {
                 title,
                 authors,
                 doi,
                 version_id,
+                primary_category,
                 ..ParsedWorkMetadata::default()
             }
         }
@@ -1753,11 +2030,24 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let primary_category = attrs
+                .and_then(|a| a.get("subjects"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| {
+                    item.get("subject")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             ParsedWorkMetadata {
                 title,
                 authors,
                 doi,
                 version_id,
+                primary_category,
                 ..ParsedWorkMetadata::default()
             }
         }
@@ -1798,11 +2088,19 @@ fn parse_work_metadata(provider: &str, body: &[u8]) -> ParsedWorkMetadata {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let primary_category = root
+                .get("primary_topic")
+                .and_then(|topic| topic.get("display_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             ParsedWorkMetadata {
                 title,
                 authors,
                 doi,
                 version_id,
+                primary_category,
                 ..ParsedWorkMetadata::default()
             }
         }
@@ -2031,13 +2329,50 @@ pub async fn acquire_work(
                 }
                 tx.put_record("work", &work_key, work_record)?;
             }
-            Ok(json!({
+            let mut result_summary = json!({
                 "source_id": source_id,
                 "work_id": work_key,
                 "provider": active_provider,
                 "http_status": status,
                 "artifact": artifact,
-            }))
+            });
+            let mut encoding_warnings = Vec::new();
+            if status == 200
+                && let Some(obj) = result_summary.as_object_mut()
+                && let Some(stored_work) = tx.get_record("work", &work_key)
+            {
+                if let Some(title) = stored_work.get("title").and_then(Value::as_str) {
+                    encoding_warnings.extend(crate::validation::detect_text_encoding_warnings(
+                        "title", title,
+                    ));
+                    obj.insert("title".into(), Value::String(title.to_string()));
+                }
+                if let Some(authors) = stored_work.get("authors").and_then(Value::as_array)
+                    && !authors.is_empty()
+                {
+                    for (idx, author) in authors.iter().enumerate() {
+                        if let Some(name) = author.as_str() {
+                            encoding_warnings.extend(
+                                crate::validation::detect_text_encoding_warnings(
+                                    &format!("authors[{idx}]"),
+                                    name,
+                                ),
+                            );
+                        }
+                    }
+                    obj.insert("authors".into(), Value::Array(authors.clone()));
+                }
+                if let Some(category) = parsed_meta.primary_category.as_deref() {
+                    obj.insert(
+                        "primary_category".into(),
+                        Value::String(category.to_string()),
+                    );
+                }
+                if !encoding_warnings.is_empty() {
+                    obj.insert("encoding_warnings".into(), json!(encoding_warnings));
+                }
+            }
+            Ok(result_summary)
         },
     )
 }
@@ -2447,9 +2782,7 @@ pub fn import_fulltext_file_with_options(
                     "note": supplied_note,
                 }
             });
-            if capture_key != trimmed_id
-                && let Some(obj) = record.as_object_mut()
-            {
+            if let Some(obj) = record.as_object_mut() {
                 obj.insert("version_id".into(), Value::String(capture_key.clone()));
             }
             if let Some(encoding) = validated.source_encoding
@@ -2460,7 +2793,20 @@ pub fn import_fulltext_file_with_options(
             apply_fulltext_import_option_fields(&mut record, options);
             tx.put_record("source", &source_id, record.clone())?;
             tx.put_record("fulltext_capture", &capture_key, record.clone())?;
-            Ok(record)
+            let mut result_record = record;
+            if let Some(work_rec) = tx.get_record("work", &capture_key)
+                && let Some(obj) = result_record.as_object_mut()
+            {
+                if let Some(title) = work_rec.get("title").and_then(Value::as_str) {
+                    obj.insert("title".into(), Value::String(title.to_string()));
+                }
+                if let Some(authors) = work_rec.get("authors").and_then(Value::as_array)
+                    && !authors.is_empty()
+                {
+                    obj.insert("authors".into(), Value::Array(authors.clone()));
+                }
+            }
+            Ok(result_record)
         },
     )
 }

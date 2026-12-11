@@ -659,6 +659,125 @@ fn require_fulltext_capture_for_reading(
     )))
 }
 
+fn collect_artifact_sha256s_for_record(record: &Value, out: &mut BTreeSet<String>) {
+    let Some(obj) = record.as_object() else {
+        return;
+    };
+    for field in ["original", "text", "response", "artifact", "pdf"] {
+        if let Some(sha) = obj
+            .get(field)
+            .and_then(|v| v.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(sha.to_ascii_lowercase());
+        }
+    }
+}
+
+fn validate_reading_inspections_binding(
+    tx: &crate::store::StoreTx,
+    version_id: &str,
+    reading_obj: &Map<String, Value>,
+) -> CoreResult<()> {
+    let Some(inspections) = reading_obj.get("inspections").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut linked_ids: Vec<String> = vec![version_id.to_string()];
+    let mut linked_source_ids: BTreeSet<String> = BTreeSet::new();
+    let mut linked_sha256s: BTreeSet<String> = BTreeSet::new();
+    for (work_id, work) in tx.list_kind("work") {
+        let matches_work = matches_identifier_or_doi(&work_id, version_id)
+            || work
+                .get("version_id")
+                .and_then(Value::as_str)
+                .is_some_and(|cand| matches_identifier_or_doi(cand, version_id));
+        if matches_work {
+            linked_ids.push(work_id);
+            if let Some(wvid) = work.get("version_id").and_then(Value::as_str) {
+                linked_ids.push(wvid.to_string());
+            }
+            if let Some(sid) = work.get("source_id").and_then(Value::as_str) {
+                linked_source_ids.insert(sid.to_string());
+            }
+            collect_artifact_sha256s_for_record(&work, &mut linked_sha256s);
+        }
+    }
+    let matches_any_linked_id = |candidate: &str| {
+        linked_ids
+            .iter()
+            .any(|expected| matches_identifier_or_doi(candidate, expected))
+    };
+    for (key, capture) in tx.list_kind("fulltext_capture") {
+        if matches_any_linked_id(&key)
+            || linked_ids
+                .iter()
+                .any(|expected| matches_capture_version_id(&capture, expected))
+        {
+            if let Some(sid) = capture.get("id").and_then(Value::as_str) {
+                linked_source_ids.insert(sid.to_string());
+            }
+            collect_artifact_sha256s_for_record(&capture, &mut linked_sha256s);
+        }
+    }
+    for (sid, src) in tx.list_kind("source") {
+        let matches_src = linked_source_ids.contains(&sid)
+            || src
+                .get("requested_identifier")
+                .and_then(Value::as_str)
+                .is_some_and(&matches_any_linked_id)
+            || linked_ids
+                .iter()
+                .any(|expected| matches_capture_version_id(&src, expected));
+        if matches_src {
+            linked_source_ids.insert(sid);
+            collect_artifact_sha256s_for_record(&src, &mut linked_sha256s);
+        }
+    }
+
+    for (idx, item) in inspections.iter().enumerate() {
+        let Some(link) = item.get("link").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(link_vid) = link
+            .get("version_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches_any_linked_id(link_vid)
+        {
+            return Err(CoreError::Validation(format!(
+                "reading_inspection_mismatch: inspections[{idx}].link.version_id '{link_vid}' does not match reading version_id '{version_id}'"
+            )));
+        }
+        if let Some(link_sid) = link
+            .get("source_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !linked_source_ids.contains(link_sid)
+        {
+            return Err(CoreError::Validation(format!(
+                "reading_inspection_mismatch: inspections[{idx}].link.source_id '{link_sid}' does not belong to reading version_id '{version_id}'"
+            )));
+        }
+        if let Some(link_sha) = link
+            .get("artifact")
+            .and_then(|a| a.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !linked_sha256s.contains(&link_sha.to_ascii_lowercase())
+        {
+            return Err(CoreError::Validation(format!(
+                "reading_inspection_mismatch: inspections[{idx}].link.artifact.sha256 '{link_sha}' is not linked to any captured artifact for '{version_id}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn record_reading(
     workspace: &Path,
     payload: Value,
@@ -685,6 +804,9 @@ pub fn record_reading(
             if depth == "fulltext" {
                 require_fulltext_capture_for_reading(tx, &version_id)?;
             }
+            if let Some(reading_obj) = payload.as_object() {
+                validate_reading_inspections_binding(tx, &version_id, reading_obj)?;
+            }
             tx.put_record("reading", &id, payload.clone())?;
             Ok(payload)
         },
@@ -697,7 +819,16 @@ pub fn record_reading_batch(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
-    let obj = require_object(&payload, "reading batch payload")?;
+    let Some(obj) = payload.as_object() else {
+        return Err(CoreError::Validation(
+            "reading batch payload must be a JSON object with shape {\"id\": \"<batch-id>\", \"depth\": \"<depth>\", \"items\": [...]} (run `exactory research example read-batch`)".into(),
+        ));
+    };
+    if !obj.contains_key("items") && obj.contains_key("readings") {
+        return Err(CoreError::Validation(
+            "invalid reading batch root shape: found 'readings', expected top-level object {\"id\": \"<batch-id>\", \"depth\": \"<depth>\", \"items\": [...]} (run `exactory research example read-batch`)".into(),
+        ));
+    }
     let batch_id = require_non_empty_str(obj, "id")?.to_string();
     let depth = require_enum_str(obj, "depth", READING_DEPTHS)?.to_string();
     let items = obj
@@ -758,6 +889,12 @@ pub fn record_reading_batch(
                 }
             }
             for (rid, rec) in &prepared {
+                if let (Some(vid), Some(rec_obj)) = (
+                    rec.get("version_id").and_then(Value::as_str),
+                    rec.as_object(),
+                ) {
+                    validate_reading_inspections_binding(tx, vid, rec_obj)?;
+                }
                 tx.put_record("reading", rid, rec.clone())?;
             }
             tx.put_record("reading_batch", &batch_id, batch_record.clone())?;

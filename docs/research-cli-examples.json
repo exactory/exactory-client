@@ -49,6 +49,7 @@
     "area": "math.CO",
     "statement": "For every admissible sequence of length $n$, does the following bound hold?\n$$B(n) \\leq n^2$$",
     "resolution_criteria": "Prove the bound for every admissible sequence or exhibit a counterexample.",
+    "statement_details": "Optional background, definitions, and partial results. The export joins 'statement' and 'statement_details' with a line of three hyphens in statement.md; openness bindings match only 'statement'.",
     "neighbours": [],
     "formal_statement": null,
     "candidate_id": "problem-candidate-1"
@@ -348,18 +349,13 @@
   },
   "problem-citation-metadata": {
     "id": "citation-metadata-1",
-    "version_id": "url:https://example.org/repository/paper.pdf",
-    "title": "Finite bounds",
-    "authors": ["Ada Lovelace", "Grace Hopper"],
-    "year": "2026",
-    "evidence": {
-      "title": {"kind": "fulltext", "source_id": "paper-fulltext-1", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "start": 0, "end": 13},
-      "authors": [
-        {"kind": "response", "source_id": "readme-response-1", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "start": 0, "end": 12},
-        {"kind": "response", "source_id": "readme-response-1", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "start": 13, "end": 25}
-      ],
-      "year": {"kind": "response", "source_id": "readme-response-1", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "start": 26, "end": 30}
-    }
+    "work_id": "crossref:10.1007/bf01427946",
+    "title": "Die Signatur von Flächenbündeln",
+    "authors": ["Werner Meyer"],
+    "year": "1973",
+    "source_id": "paper-fulltext-1",
+    "title_byte_start": 0,
+    "title_byte_end": 33
   },
   "problem-citation-locator": {
     "id": "citation-locator-1",
@@ -375,7 +371,8 @@
     "grades": {
       "admission": {"A1": "pass", "A2": "pass", "A3": "pass", "A4": "pass", "A5": "pass", "A6": "pass", "A7": "pass"},
       "significance": {"B1": 2, "B2": 0},
-      "priority": 2, "attempt": "pass", "accessibility": "E-F", "calibration": "pass"
+      "priority": 2, "attempt": "pass", "accessibility": "E-F", "calibration": "pass",
+      "naturalness": 2
     },
     "items": {
       "A1": {
@@ -429,6 +426,10 @@
       "calibration": {
         "evidence": [{"kind": "record", "record_kind": "reading", "id": "full-reading-1", "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
         "note": "The cited evidence supports this judgment within its recorded scope."
+      },
+      "naturalness": {
+        "evidence": [{"kind": "record", "record_kind": "reading", "id": "full-reading-1", "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+        "note": "Integer 0..=3 under exactory-problem-review-v7 (map a 1..5 rubric explicitly before recording)."
       }
     },
     "primary": {"ground": "B1", "criterion": "V3"}
@@ -1136,15 +1137,8 @@
     "max_requests": 2
   },
   "import-fulltext": {
-    "identifier": "doi:10.1234/example",
-    "file": "inputs/survey.pdf",
-    "origin": {
-      "saved_by": "A reader",
-      "obtained_from": "https://publisher.example/survey.pdf",
-      "obtained_at": "2026-11-12T16:30:00-08:00",
-      "statement": "Saved the complete publisher PDF using a browser."
-    },
-    "extraction_options": {"layout": false}
+    "usage": "exactory research import-fulltext --workspace <WS> --identifier doi:10.1234/example --file inputs/survey.pdf --saved-by 'A reader' --obtained-from https://publisher.example/survey.pdf --obtained-at 2026-11-12T16:30:00-08:00 --statement 'Saved the complete publisher PDF using a browser.' --request-id req-import-1 [--expected-revision N] [--ocr] [--visual-inspection-required] [--check]",
+    "note": "import-fulltext takes command-line flags, not a JSON payload file. The four provenance flags --saved-by, --obtained-from, --obtained-at and --statement are required."
   },
   "roots": {
     "profile": "research",
@@ -1241,29 +1235,7 @@
     "version_id": "arxiv:2601.00001v1",
     "depth": "abstract",
     "note": "Record a concise summary of what this inspection established.",
-    "inspections": [
-      {
-        "unit_id": null,
-        "link": {
-          "version_id": "arxiv:2601.00001v1",
-          "source_id": "SOURCE_ID",
-          "artifact": {
-            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-            "path": "research/sources/objects/0000000000000000000000000000000000000000000000000000000000000000",
-            "size": 15,
-            "media_type": "text/plain"
-          },
-          "locator": {
-            "kind": "span",
-            "start": 0,
-            "end": 15,
-            "sha256": "012bf3924437baf5382a1783506c0eb7c5a1f9926a1f047ca4be7ed992bed9f9",
-            "excerpt": "Source passage."
-          }
-        },
-        "note": "Replace with the actual inspection."
-      }
-    ],
+    "inspections": [],
     "notes": {
       "problem": {
         "text": "Record what the source says about problem.",
@@ -4934,7 +4906,39 @@
     "lack_of_means": null,
     "outcome": "The bound is unresolved: no check has contradicted it, and no general argument is known.",
     "evidence": [],
+    "counterexample": null,
     "reason": "The record holds neither a proof nor a counterexample."
+  },
+  "problem-form-outcome-refuted": {
+    "id": "outcome-2",
+    "form_id": "form-2",
+    "target": {
+      "kind": "form",
+      "id": "form-2"
+    },
+    "standing": "refuted",
+    "disposition": "set_aside",
+    "lack_of_means": null,
+    "outcome": "The naive bound B(n) <= n^2 / 2 fails at n = 2.",
+    "evidence": [{"kind": "record", "record_kind": "local_artifact", "id": "art-verify-output", "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+    "counterexample": "The balanced sequence of length 2 attains B(2) = 4 > 2.",
+    "reason": "standing 'refuted' needs non-empty evidence and, unless an entry is an admissible reading, computation or result, a non-null counterexample. A local_artifact ref alone does not count as admissible."
+  },
+  "problem-form-outcome-candidate": {
+    "id": "outcome-3",
+    "form_id": "form-3",
+    "target": {
+      "kind": "form",
+      "id": "form-3"
+    },
+    "standing": "unresolved",
+    "disposition": "taken_up_as_candidate",
+    "candidate_id": "problem-candidate-1",
+    "lack_of_means": null,
+    "outcome": "The form is taken up as the candidate of the slate.",
+    "evidence": [],
+    "counterexample": null,
+    "reason": "disposition 'taken_up_as_candidate' requires candidate_id. Allowed dispositions: open, superseded, taken_up_as_candidate, set_aside."
   },
   "problem-candidate-transfer": {
     "id": "transfer-001",
@@ -5534,5 +5538,55 @@
     "question": "Which Hexagon works study extremal sequence bounds?",
     "request_id": "req-hexagon-works-query-1",
     "expected_revision": 0
+  },
+  "read-inspection-link": {
+    "note": "Optional entry of reading.inspections[]. Since 0.95.0-alpha.11, link.version_id must match the reading's version_id (or its work/DOI alias), link.source_id must be a source or fulltext capture of that work, and link.artifact.sha256 must be a captured artifact of that work; otherwise `research read` fails with reading_inspection_mismatch. Do not copy inspections between readings of different works.",
+    "inspection": {
+      "unit_id": null,
+      "link": {
+        "version_id": "arxiv:2601.00001v1",
+        "source_id": "<id of the fulltext_capture or source record of arxiv:2601.00001v1>",
+        "artifact": {"sha256": "<sha256 of that record's original or text artifact>", "path": "research/sources/objects/<sha256>", "size": 15, "media_type": "text/plain"},
+        "locator": {"kind": "span", "start": 0, "end": 15, "sha256": "<sha256 of the excerpt>", "excerpt": "Source passage."}
+      },
+      "note": "What this inspection established."
+    }
+  },
+  "research-query-providers": {
+    "note": "Run `exactory research query --list-providers` for the live list. Live queries are enabled for arxiv (endpoint atom), crossref (endpoint works, sends mailto when EXACTORY_CONTACT_EMAIL is set), openalex (endpoint works) and hexagon (works or atom). Other registries are acquire-only through `exactory research acquire`. Zero-hit captures record verdict 'unscreened'. Hexagon matches literal contiguous substrings: prefer short single-token queries (the live server may reject patterns longer than 32 characters).",
+    "examples": [
+      "exactory research query --workspace <WS> --provider arxiv --query 'weak tiling' --limit 20",
+      "exactory research query --workspace <WS> --provider crossref --query 'weak tiling' --limit 20",
+      "exactory research query --workspace <WS> --provider openalex --query 'weak tiling' --limit 20",
+      "exactory research query --workspace <WS> --provider hexagon --query tiling --limit 50 --check"
+    ]
+  },
+  "problem-value-v7-replacement-form": {
+    "note": "accounts.replacement must form two independent bijections: one entry with 'refuted_id' for each accounts.refuted_conjectures[].id, and one entry with 'form_id' for each forming item whose latest form_outcome has standing 'refuted'. Each entry sets exactly one of 'refuted_id' or 'form_id'. Evidence entries must be reading, computation (id/digest or 4-field artifact) or result refs; a local_artifact record ref is not admissible here.",
+    "replacement_entry": {
+      "id": "replacement-form-2",
+      "form_id": "form-2",
+      "all_objects": "Applies to every admissible sequence of length $n$.",
+      "no_restored_clause": "Retains no restricted subclass carrying the refuted form.",
+      "threshold_ground": "Fixes the constant from the exact value of the counterexample.",
+      "evidence": [
+        {"kind": "reading", "version_id": "arxiv:2501.00001v1", "reading_id": "full-reading-1"}
+      ],
+      "evidence_ids": []
+    }
+  },
+  "problem-value-v7-enums": {
+    "origin_mode": ["unconstrained_exploration", "post_proof_boundary", "survey_or_wishlist", "specialist_referral"],
+    "community_size.band": ["narrow_specialist", "subfield", "multi_subfield", "unknown"],
+    "accounts.alternatives[].role": ["stronger", "weaker", "same_assertion", "other_assertion", "no_alternative"],
+    "accounts.relations[].relation": ["implies", "follows_from", "equivalent_to", "incompatible_with", "strengthens", "generalizes", "presents_anew"],
+    "accounts.relations[].standing": ["established", "expected"],
+    "auxiliary_claims[].strength_class": ["strong_local", "directional_or_witness_local", "computational_observation", "external_theorem"],
+    "auxiliary_claims[].verification_standing": ["formally_checked", "cross_family_attested", "single_family_degraded", "unrefereed_session_only", "bypassed", "unknown_isolation", "contaminated", "external_fulltext"],
+    "auxiliary_claims[].falsification_audit.performer_independence": ["independent_route", "isolated_same_family", "session_only"],
+    "auxiliary_claims[].falsification_audit.checks[].probe_kind": ["perturbation", "boundary", "converse", "scaling", "computation", "other"],
+    "scarcity_ground.evidence_ids": "Ids of accounts array entries whose 'evidence' is a non-empty list of admissible reading, computation or result refs.",
+    "auxiliary_claims[].support_ref (cas_artifact)": "Fields kind, path, sha256, size, media_type only; 'locator' is accepted on reading refs, not on cas_artifact refs.",
+    "notes": "Pair 'isolated_same_family' with verification_standing 'single_family_degraded' for audits run by fresh-context same-family subagents. 'cross_family_attested' requires 'independent_route'."
   }
 }
