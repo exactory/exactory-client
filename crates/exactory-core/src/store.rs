@@ -40,7 +40,7 @@ pub(crate) fn is_sealed_source_rel_path(rel: &str) -> bool {
     trimmed == SEALED_DIR_REL || trimmed.starts_with(&format!("{SEALED_DIR_REL}/"))
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut normalized = PathBuf::new();
     for comp in path.components() {
@@ -88,13 +88,17 @@ fn is_probe_run_sealed_in_store(workspace: &Path, probe_id: &str, run_tag: &str)
     let expected_run_dir = format!("research/probes/{probe_id}/{run_tag}");
     let run_key = format!("{probe_id}:{run_tag}");
     let mut confirmed_unsealed_launch = false;
+    let mut legacy_launch_without_seal_flags = false;
+    let mut legacy_probe_unsealed = false;
+    let mut legacy_artifact_unsealed = false;
     for kind in ["probe_launch", "probe_intent", "probe", "probe_artifact"] {
-        for (_rec_key, rec) in snap.list_kind(kind) {
+        for (rec_key, rec) in snap.list_kind(kind) {
             let rec_id = rec.get("id").and_then(Value::as_str).unwrap_or("");
             let rec_probe_id = rec.get("probe_id").and_then(Value::as_str).unwrap_or("");
             let rec_run_dir = rec.get("run_dir").and_then(Value::as_str).unwrap_or("");
             let rec_run_key = rec.get("run_key").and_then(Value::as_str).unwrap_or("");
             let matches_run = rec_run_dir == expected_run_dir
+                || rec_key == run_key
                 || rec_id == run_key
                 || rec_run_key == run_key
                 || (rec_run_dir.is_empty() && (rec_id == probe_id || rec_probe_id == probe_id));
@@ -107,18 +111,45 @@ fn is_probe_run_sealed_in_store(workspace: &Path, probe_id: &str, run_tag: &str)
             {
                 return true;
             }
-            if kind == "probe_launch"
-                && rec_run_dir == expected_run_dir
+            if kind == "probe_launch" && rec_run_dir == expected_run_dir {
+                let has_unread = rec.get("outputs_unread").is_some_and(|v| !v.is_null());
+                let has_sealed_dir = rec.get("sealed_run_dir").is_some_and(|v| !v.is_null());
+                if rec.get("outputs_unread").and_then(Value::as_bool) == Some(false)
+                    && rec.get("sealed_run_dir").and_then(Value::as_bool) == Some(false)
+                {
+                    confirmed_unsealed_launch = true;
+                } else if !has_unread
+                    && !has_sealed_dir
+                    && rec_key == run_key
+                    && rec_id == run_key
+                    && rec_probe_id == probe_id
+                {
+                    // Genuine 0.95.0 probe_launch schema lacks outputs_unread/sealed_run_dir;
+                    // permit unsealed classification only when terminal probe and probe_artifact
+                    // agree on exact run_key with affirmative unsealed standing (P2-2).
+                    legacy_launch_without_seal_flags = true;
+                }
+            } else if kind == "probe"
+                && rec_id == probe_id
+                && rec_run_key == run_key
                 && rec.get("outputs_unread").and_then(Value::as_bool) == Some(false)
-                && rec.get("sealed_run_dir").and_then(Value::as_bool) == Some(false)
             {
-                confirmed_unsealed_launch = true;
+                legacy_probe_unsealed = true;
+            } else if kind == "probe_artifact"
+                && rec_key == run_key
+                && rec_id == run_key
+                && rec_probe_id == probe_id
+                && rec.get("sealed").and_then(Value::as_bool) == Some(false)
+            {
+                legacy_artifact_unsealed = true;
             }
         }
     }
-    // Fail closed unless a committed probe_launch affirmatively classifies this exact run directory
-    // as non-sealed (outputs_unread=false, sealed_run_dir=false) (P1-6).
-    !confirmed_unsealed_launch
+    let confirmed_legacy_unsealed =
+        legacy_launch_without_seal_flags && legacy_probe_unsealed && legacy_artifact_unsealed;
+    // Fail closed unless a committed launch affirmatively classifies this exact run directory
+    // as non-sealed under either current (0.95.1) or verified historical (0.95.0) schema (P1-6, P2-2).
+    !(confirmed_unsealed_launch || confirmed_legacy_unsealed)
 }
 
 fn has_sealed_path_components(path: &Path) -> bool {
@@ -644,7 +675,7 @@ impl ArtifactStore {
             let obj_fd = openat(
                 &dir_fd,
                 sha256,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                 Mode::empty(),
             )
             .map_err(|err| {
@@ -778,7 +809,7 @@ impl ArtifactStore {
             match openat(
                 &dir_fd,
                 sha.as_str(),
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                 Mode::empty(),
             ) {
                 Ok(existing_fd) => {

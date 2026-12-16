@@ -34,14 +34,18 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils bubblewrap
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+            dpkg-query -W -f='${Package} ${Version}\n' bubblewrap poppler-utils
             bwrap --version
+            bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/sh -c 'exit 0'
           elif [ "$RUNNER_OS" = "macOS" ]; then
             brew list poppler >/dev/null 2>&1 || brew install poppler
           fi
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/lake" --version
-          "$HOME/.elan/bin/lean" --version
+          lean_ver="$("$HOME/.elan/bin/lean" --version)"
+          echo "$lean_ver"
+          echo "$lean_ver" | grep -Fq "4.37.0"
           pdfinfo -v 2>&1 | head -n 1 || true
       - name: Check formatting
         run: cargo fmt --all -- --check

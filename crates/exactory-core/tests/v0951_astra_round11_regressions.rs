@@ -225,7 +225,7 @@ fn record_attested_review(
         .to_string();
     let reviewer_id = format!("rev-{}", spec.asg_id);
 
-    let out_payload = json!({
+    let mut out_payload = json!({
         "decision": "approve",
         "objective_id": objective_id,
         "contract_digest": spec.contract_digest,
@@ -235,6 +235,18 @@ fn record_attested_review(
         "blocking_objections": [],
         "findings": {"openness": {"outcome": "supported_open"}}
     });
+    if spec.target_id.starts_with("checkpoint-")
+        && let Some(ft) = pkt
+            .pointer("/packet/result_candidate/formal_target")
+            .filter(|v| !v.is_null())
+        && let Some(dig) = ft.get("formal_target_digest").and_then(Value::as_str)
+    {
+        out_payload["formal_correspondence"] = json!({
+            "approved": true,
+            "formal_target_digest": dig,
+            "assumption_ids": ft.get("assumption_ids").cloned().unwrap_or_else(|| json!([]))
+        });
+    }
     let out_bytes = serde_json::to_vec(&out_payload)?;
     let store = ResearchStore::open(ws, false)?;
     let out_ref = store
@@ -321,21 +333,45 @@ fn write_self_consistent_unregistered_lean_step(
     let axioms_lean_bytes = b"import Main\n#print axioms Main.r11_forged\n";
     let axioms_out_bytes = b"'Main.r11_forged' depends on axioms: [propext, Quot.sound]\n";
     let log_bytes = axioms_out_bytes.to_vec();
+    let prop = if claim_statement.starts_with("∀ ") {
+        claim_statement
+    } else {
+        "∀ n : Nat, n ≥ 1 → n + 0 = n"
+    };
+    let ob_expr = format!("({prop})");
+    let ob_digest = compute_canonical_digest(&json!({
+        "outcome": "proof",
+        "formal_obligation_expression": ob_expr,
+        "premise_propositions": [],
+    }))?;
     let ft_core = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "Main.r11_forged",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": prop,
+        "premise_propositions": [],
+        "formal_obligation_expression": ob_expr,
+        "formal_obligation_digest": ob_digest,
         "claim_statement": claim_statement,
         "assumption_ids": []
     });
     let ft_digest = compute_canonical_digest(&ft_core)?;
+    let corr_standing = if claim_statement == prop {
+        "direct_formal_proposition"
+    } else {
+        "requires_correspondence_review"
+    };
     let formal_target = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "Main.r11_forged",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": prop,
+        "premise_propositions": [],
+        "formal_obligation_expression": ob_expr,
+        "formal_obligation_digest": ob_digest,
         "claim_statement": claim_statement,
         "assumption_ids": [],
-        "correspondence_standing": "natural_language_review_attested",
+        "correspondence_standing": corr_standing,
         "formal_target_digest": ft_digest
     });
     let formal_target_bytes = encode_canonical_json(&formal_target)?.into_bytes();
@@ -420,7 +456,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
-    let stmt = "For every integer n >= 1, authentic formal standing F_r11(n) holds.";
+    let stmt = "∀ n m : Nat, n ≥ 1 → m ≥ 1 → (n + 0 = n ∧ m + 0 = m)";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
@@ -498,9 +534,10 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
     let (forged_sha, forged_rcpt_sha) =
         write_self_consistent_unregistered_lean_step(&attack_root, "n-root", "step-forged", stmt)?;
     let forged_ft = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "Main.r11_forged",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": stmt,
         "claim_statement": stmt,
         "assumption_ids": []
     });
@@ -569,9 +606,10 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
         b"import Main\n#print axioms Main.r11_sim\n",
     )?;
     let sim_ft = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "Main.r11_sim",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": stmt,
         "claim_statement": stmt,
         "assumption_ids": []
     });
@@ -582,7 +620,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
     let fake_lake = td.path().join("sim-lake.sh");
     fs::write(
         &fake_lake,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake 5.0'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ] && [ \"$3\" = \"_exactory_target_check.lean\" ]; then echo \"'_exactory_target_check' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nif [ \"$1\" = \"env\" ]; then echo \"'Main.r11_sim' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nexit 1\n",
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake 5.0'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ]; then\n  case \"$3\" in\n    *exactory_target_check_*.lean) decl=\"$(basename \"$3\" .lean)\"; echo \"'$decl' depends on axioms: [propext, Quot.sound]\"; exit 0 ;;\n    *) echo \"'Main.r11_sim' depends on axioms: [propext, Quot.sound]\"; exit 0 ;;\n  esac\nfi\nexit 1\n",
     )?;
     #[cfg(unix)]
     {
@@ -2512,9 +2550,10 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
         }))?,
     )?;
     let forged_ft = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "Main.r11_forged",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": stmt,
         "claim_statement": stmt,
         "assumption_ids": []
     });

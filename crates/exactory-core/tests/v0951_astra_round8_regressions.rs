@@ -108,10 +108,16 @@ fn write_step_evidence(
 ) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
+    let proposition = if claim_statement.starts_with("∀ n : Nat, n ≥ ") {
+        claim_statement
+    } else {
+        "∀ n : Nat, n ≥ 1 → n + 0 = n"
+    };
     let formal_target = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "verified_prop",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": proposition,
         "claim_statement": claim_statement,
         "assumption_ids": assumption_ids
     });
@@ -136,7 +142,9 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
+            format!(
+                "theorem verified_prop : {proposition} := by\n  intro n _\n  exact Nat.add_zero n\n"
+            ),
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
@@ -1227,7 +1235,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     // Part B (P1-A): Stored v7 formally_checked auxiliary_claims must be live-revalidated at readiness/decision!
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
-    let aux_stmt = "Every prime p >= 2 divides p! exactly once.";
+    let aux_stmt = "∀ n : Nat, n ≥ 1 → n + 0 = n";
     let aux_step = build_authenticated_lean_step_record(
         &td.path().join("r8-aux-lean"),
         "obj-aux",
@@ -1388,8 +1396,11 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
-    let stmt = "Every bounded lattice L has a unique bottom element.";
-    let _ws_rev = init_problem_with_openai_route(&ws, stmt)?;
+    let stmt = "∀ n : Nat, n ≥ 1 → n + 0 = n";
+    let _ws_rev = init_problem_with_openai_route(
+        &ws,
+        "Every bounded lattice L has a unique bottom element and finite chains.",
+    )?;
     let store = ResearchStore::open(&ws, false)?;
     let artifacts = store.build_artifact_store();
 
@@ -1406,21 +1417,21 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         &diamond_dir,
         "obj-diamond",
         "step-base",
-        "Base lemma B.",
+        "∀ n : Nat, n ≥ 2 → n + 0 = n",
         &verifier_dir,
     )?;
     let diamond_left = build_authenticated_lean_step_record(
         &diamond_dir,
         "obj-diamond",
         "step-left",
-        "Left lemma L.",
+        "∀ n : Nat, n ≥ 3 → n + 0 = n",
         &verifier_dir,
     )?;
     let diamond_right = build_authenticated_lean_step_record(
         &diamond_dir,
         "obj-diamond",
         "step-right",
-        "Right lemma R.",
+        "∀ n : Nat, n ≥ 4 → n + 0 = n",
         &verifier_dir,
     )?;
     let diamond_top = build_authenticated_lean_step_record(
@@ -1505,9 +1516,9 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "independence_standing": "cross_family_attested",
         "axiom_check_status": diamond_top.axiom_status,
         "acceptances": [
-            mk_lean("acc-base", "Base lemma B.", "step-base", json!([]), &diamond_base),
-            mk_lean("acc-left", "Left lemma L.", "step-left", json!(["acc-base"]), &diamond_left),
-            mk_lean("acc-right", "Right lemma R.", "step-right", json!(["acc-base"]), &diamond_right),
+            mk_lean("acc-base", "∀ n : Nat, n ≥ 2 → n + 0 = n", "step-base", json!([]), &diamond_base),
+            mk_lean("acc-left", "∀ n : Nat, n ≥ 3 → n + 0 = n", "step-left", json!(["acc-base"]), &diamond_left),
+            mk_lean("acc-right", "∀ n : Nat, n ≥ 4 → n + 0 = n", "step-right", json!(["acc-base"]), &diamond_right),
             mk_lean("acc-top", stmt, "step-top", json!(["acc-left", "acc-right"]), &diamond_top)
         ]
     });

@@ -92,9 +92,8 @@ const STORE_FILE_REL_PATH: &str = ".exactory/store-v2.json";
 const LEAN_AXIOMS_CHECK_FILE_NAME: &str = "axioms-check.lean";
 const LEAN_AXIOMS_OUTPUT_FILE_NAME: &str = "axioms-check.stdout";
 pub const LEAN_FORMAL_TARGET_FILE_NAME: &str = "formal-target.json";
-const LEAN_TARGET_CHECK_TEMP_FILE_NAME: &str = "_exactory_target_check.lean";
-const LEAN_TARGET_CHECK_DECL_NAME: &str = "_exactory_target_check";
 pub const FORMAL_CORRESPONDENCE_DIRECT: &str = "direct_formal_proposition";
+pub const FORMAL_CORRESPONDENCE_REQUIRES_REVIEW: &str = "requires_correspondence_review";
 pub const FORMAL_CORRESPONDENCE_REVIEW_ATTESTED: &str = "natural_language_review_attested";
 const STEP_VERIFICATION_RECEIPT_FILE_NAME: &str = "verification-receipt.json";
 const STEP_VERIFICATION_RUNNER_ID: &str = "exactory-math-verify";
@@ -102,9 +101,12 @@ const STEP_VERIFICATION_RECEIPT_SCHEMA_VERSION: u64 = 1;
 const STEP_VERIFICATION_REGISTRY_SCHEMA_VERSION: u64 = 2;
 const VERIFIED_STEPS_DIR_NAME: &str = "verified-steps";
 const VERIFIER_LEDGER_DIR_NAME: &str = "verifier";
+const VERIFIER_SIMULATED_SUBDIR_NAME: &str = "simulated-non-production";
+const VERIFIER_STEP_LOCKS_DIR_NAME: &str = "step-locks";
 const VERIFIER_KEY_FILE_NAME: &str = "verifier-key-v1.bin";
 const VERIFIER_LOCK_FILE_NAME: &str = "verifier.lock";
 const VERIFIER_MAC_DOMAIN_PREFIX: &[u8] = b"exactory-verifier-record-v2\0";
+const VERIFIER_SIMULATED_MAC_DOMAIN_PREFIX: &[u8] = b"exactory-verifier-simulated-v2\0";
 pub const STEP_VERIFIER_STANDING_PRODUCTION: &str = "production_verified";
 pub const STEP_VERIFIER_STANDING_HOST_LOCAL_UNISOLATED: &str = "host_local_unisolated";
 pub const STEP_VERIFIER_STANDING_SIMULATED: &str = "simulated_non_production";
@@ -155,6 +157,7 @@ const ACCEPT_ADMISSION_FIELD_KEYS: &[&str] = &[
     "axiom_check_status",
     "formal_target",
     "formal_correspondence_standing",
+    "formal_correspondence_attestation_digest",
     "standing",
     "provenance",
     "isolated_subagent_verified",
@@ -315,6 +318,14 @@ pub struct AttestationLookup<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormalCorrespondenceApproval {
+    pub approved: bool,
+    pub formal_target_digest: String,
+    #[serde(default)]
+    pub assumption_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedReviewAttestation {
     pub assignment_id: String,
     pub invocation_id: String,
@@ -340,6 +351,8 @@ pub struct VerifiedReviewAttestation {
     pub output_reviewer_id: Option<String>,
     #[serde(default)]
     pub output_classification: Option<String>,
+    #[serde(default)]
+    pub output_formal_correspondence: Option<FormalCorrespondenceApproval>,
     #[serde(default)]
     pub output_is_structured_json: bool,
 }
@@ -1777,6 +1790,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
         output_contract_digest: parsed_output.output_contract_digest,
         output_reviewer_id: parsed_output.output_reviewer_id,
         output_classification: parsed_output.output_classification,
+        output_formal_correspondence: parsed_output.output_formal_correspondence,
         output_is_structured_json: parsed_output.output_is_structured_json,
     })
 }
@@ -1809,6 +1823,7 @@ struct ParsedAttemptOutput {
     output_contract_digest: Option<String>,
     output_reviewer_id: Option<String>,
     output_classification: Option<String>,
+    output_formal_correspondence: Option<FormalCorrespondenceApproval>,
     output_is_structured_json: bool,
 }
 
@@ -1851,6 +1866,70 @@ struct ParsedRefereeEnvelope {
     reviewer_id: Option<String>,
     subagent_id: Option<String>,
     classification: Option<String>,
+    formal_correspondence: Option<FormalCorrespondenceApproval>,
+}
+
+pub(crate) fn parse_optional_formal_correspondence(
+    parsed_obj: &Map<String, Value>,
+    err_prefix: &str,
+    label: &str,
+) -> CoreResult<Option<FormalCorrespondenceApproval>> {
+    let Some(raw) = parsed_obj
+        .get("formal_correspondence")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let obj = raw.as_object().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "{err_prefix}_invalid: {label} formal_correspondence must be a JSON object"
+        ))
+    })?;
+    let approved = obj
+        .get("approved")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} formal_correspondence.approved must be a boolean"
+            ))
+        })?;
+    let digest = obj
+        .get("formal_target_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} formal_correspondence.formal_target_digest must be a 64-hex string"
+            ))
+        })?;
+    validate_sha256_hex(digest)?;
+    let arr = obj
+        .get("assumption_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} formal_correspondence.assumption_ids must be an array of strings"
+            ))
+        })?;
+    let mut assumptions = BTreeSet::new();
+    for item in arr {
+        let aid = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "{err_prefix}_invalid: {label} formal_correspondence.assumption_ids entries must be non-empty strings"
+                ))
+            })?;
+        assumptions.insert(aid.to_string());
+    }
+    Ok(Some(FormalCorrespondenceApproval {
+        approved,
+        formal_target_digest: digest.to_string(),
+        assumption_ids: assumptions.into_iter().collect(),
+    }))
 }
 
 fn parse_referee_envelope_object(
@@ -1927,6 +2006,8 @@ fn parse_referee_envelope_object(
         (a, b, c) => a.or(b).or(c),
     };
     let classification = extract_review_classification_strict(parsed, label)?;
+    let formal_correspondence =
+        parse_optional_formal_correspondence(parsed_obj, err_prefix, label)?;
     Ok(ParsedRefereeEnvelope {
         decision,
         blocking_objections,
@@ -1938,6 +2019,7 @@ fn parse_referee_envelope_object(
         reviewer_id: opt_str("reviewer_id")?,
         subagent_id: opt_str("subagent_id")?,
         classification,
+        formal_correspondence,
     })
 }
 
@@ -1980,6 +2062,7 @@ fn read_and_parse_attempt_output(
             output_contract_digest: None,
             output_reviewer_id: None,
             output_classification: None,
+            output_formal_correspondence: None,
             output_is_structured_json: false,
         });
     }
@@ -2020,6 +2103,7 @@ fn read_and_parse_attempt_output(
         output_contract_digest: env.contract_digest,
         output_reviewer_id: env.reviewer_id,
         output_classification: env.classification,
+        output_formal_correspondence: env.formal_correspondence,
         output_is_structured_json: true,
     })
 }
@@ -2511,19 +2595,50 @@ fn validate_lean_formal_proposition_expr(prop: &str, claim_statement: &str) -> C
     Ok(trimmed.to_string())
 }
 
-/// Validates and canonicalizes a `formal_target` specification (P0-1), binding module,
-/// declaration, Lean proposition, claim statement, sorted assumptions, correspondence standing,
-/// and canonical `formal_target_digest`.
-pub(crate) fn canonicalize_formal_target(
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FormalTargetCheckOptions<'a> {
+    pub expected_claim_statement: Option<&'a str>,
+    pub expected_assumptions: Option<&'a BTreeSet<String>>,
+    pub expected_outcome: Option<&'a str>,
+    pub allow_promoted_correspondence: bool,
+}
+
+/// Validates and canonicalizes a `formal_target` specification (P0-1, P0-3, P1-2), binding
+/// outcome, module, declaration, Lean proposition, premise propositions (for reductions),
+/// outcome-specific formal obligation expression/digest, claim statement, sorted assumptions,
+/// correspondence standing, and canonical `formal_target_digest`.
+pub(crate) fn canonicalize_formal_target_with_options(
     raw: &Value,
-    expected_claim_stmt_opt: Option<&str>,
-    expected_assumptions_opt: Option<&BTreeSet<String>>,
+    opts: FormalTargetCheckOptions<'_>,
 ) -> CoreResult<Value> {
     let obj = raw.as_object().ok_or_else(|| {
         CoreError::Validation(
             "evidence_formal_target_invalid: formal_target must be a JSON object".into(),
         )
     })?;
+    let outcome = match obj.get("outcome").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v.as_str().map(str::trim).ok_or_else(|| {
+                CoreError::Validation(
+                    "evidence_formal_target_invalid: formal_target.outcome must be a string".into(),
+                )
+            })?;
+            if !ACCEPTANCE_OUTCOMES.contains(&s) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_invalid: formal_target.outcome '{s}' is unrecognized"
+                )));
+            }
+            s.to_string()
+        }
+        None => "proof".to_string(),
+    };
+    if let Some(exp_outcome) = opts.expected_outcome
+        && outcome != exp_outcome
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_target_outcome_mismatch: formal_target.outcome '{outcome}' cannot support '{exp_outcome}' standing"
+        )));
+    }
     let module = match obj.get("module").filter(|v| !v.is_null()) {
         Some(v) => {
             let s = v.as_str().map(str::trim).ok_or_else(|| {
@@ -2572,7 +2687,7 @@ pub(crate) fn canonicalize_formal_target(
                 })
         })
         .transpose()?;
-    let claim_statement = match (expected_claim_stmt_opt, raw_claim_stmt) {
+    let claim_statement = match (opts.expected_claim_statement, raw_claim_stmt) {
         (Some(exp), Some(actual)) => {
             let exp_norm = collapse_whitespace_str(exp);
             let act_norm = collapse_whitespace_str(actual);
@@ -2624,7 +2739,7 @@ pub(crate) fn canonicalize_formal_target(
         }
         None => None,
     };
-    let assumptions_set = match (expected_assumptions_opt, raw_assumptions) {
+    let assumptions_set = match (opts.expected_assumptions, raw_assumptions) {
         (Some(exp), Some(actual)) => {
             if &actual != exp {
                 return Err(CoreError::Validation(format!(
@@ -2653,23 +2768,97 @@ pub(crate) fn canonicalize_formal_target(
             )
         })?;
     let proposition = validate_lean_formal_proposition_expr(raw_prop, &claim_statement)?;
-    let correspondence_standing =
+    let premise_propositions: Vec<String> = match obj
+        .get("premise_propositions")
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                CoreError::Validation(
+                    "evidence_formal_target_invalid: formal_target.premise_propositions must be an array of strings".into(),
+                )
+            })?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw_p = item.as_str().ok_or_else(|| {
+                    CoreError::Validation(
+                        "evidence_formal_target_invalid: formal_target.premise_propositions entries must be strings".into(),
+                    )
+                })?;
+                out.push(validate_lean_formal_proposition_expr(raw_p, raw_p)?);
+            }
+            out
+        }
+        None => Vec::new(),
+    };
+    if outcome == "reduction" && premise_propositions.is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_formal_target_invalid: reduction formal_target requires non-empty 'premise_propositions'".into(),
+        ));
+    }
+    if outcome != "reduction" && !premise_propositions.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_target_invalid: formal_target.premise_propositions is only valid for outcome 'reduction', not '{outcome}'"
+        )));
+    }
+    let formal_obligation_expression = match outcome.as_str() {
+        "proof" | "obstruction" => format!("({proposition})"),
+        "counterexample" => format!("Not ({proposition})"),
+        "reduction" => {
+            let chain = premise_propositions
+                .iter()
+                .map(|p| format!("({p})"))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            format!("{chain} -> ({proposition})")
+        }
+        _ => format!("({proposition})"),
+    };
+    let formal_obligation_digest = compute_canonical_digest(&json!({
+        "outcome": outcome,
+        "formal_obligation_expression": formal_obligation_expression,
+        "premise_propositions": premise_propositions,
+    }))?;
+    if let Some(declared_ob_dig) = obj.get("formal_obligation_digest").filter(|v| !v.is_null())
+        && declared_ob_dig.as_str() != Some(formal_obligation_digest.as_str())
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_target_mismatch: formal_obligation_digest {declared_ob_dig} disagrees with computed '{formal_obligation_digest}'"
+        )));
+    }
+
+    let base_correspondence =
         if collapse_whitespace_str(&proposition) == collapse_whitespace_str(&claim_statement) {
             FORMAL_CORRESPONDENCE_DIRECT
         } else {
-            FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
+            FORMAL_CORRESPONDENCE_REQUIRES_REVIEW
         };
-    if let Some(declared_corr) = obj.get("correspondence_standing").filter(|v| !v.is_null())
-        && declared_corr.as_str() != Some(correspondence_standing)
+    let correspondence_standing = match obj.get("correspondence_standing").filter(|v| !v.is_null())
     {
-        return Err(CoreError::Validation(format!(
-            "evidence_formal_target_mismatch: formal_target.correspondence_standing {declared_corr} disagrees with computed '{correspondence_standing}'"
-        )));
-    }
+        None => base_correspondence,
+        Some(declared_corr) => match declared_corr.as_str() {
+            Some(s) if s == base_correspondence => base_correspondence,
+            Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED)
+                if opts.allow_promoted_correspondence
+                    && base_correspondence == FORMAL_CORRESPONDENCE_REQUIRES_REVIEW =>
+            {
+                FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
+            }
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: formal_target.correspondence_standing {declared_corr} is invalid for base standing '{base_correspondence}'"
+                )));
+            }
+        },
+    };
     let core_for_digest = json!({
+        "outcome": outcome,
         "module": module,
         "declaration": declaration,
         "proposition": proposition,
+        "premise_propositions": premise_propositions,
+        "formal_obligation_expression": formal_obligation_expression,
+        "formal_obligation_digest": formal_obligation_digest,
         "claim_statement": claim_statement,
         "assumption_ids": assumption_ids,
     });
@@ -2682,14 +2871,34 @@ pub(crate) fn canonicalize_formal_target(
         )));
     }
     Ok(json!({
+        "outcome": outcome,
         "module": module,
         "declaration": declaration,
         "proposition": proposition,
+        "premise_propositions": premise_propositions,
+        "formal_obligation_expression": formal_obligation_expression,
+        "formal_obligation_digest": formal_obligation_digest,
         "claim_statement": claim_statement,
         "assumption_ids": assumption_ids,
         "correspondence_standing": correspondence_standing,
         "formal_target_digest": formal_target_digest,
     }))
+}
+
+pub(crate) fn canonicalize_formal_target(
+    raw: &Value,
+    expected_claim_stmt_opt: Option<&str>,
+    expected_assumptions_opt: Option<&BTreeSet<String>>,
+) -> CoreResult<Value> {
+    canonicalize_formal_target_with_options(
+        raw,
+        FormalTargetCheckOptions {
+            expected_claim_statement: expected_claim_stmt_opt,
+            expected_assumptions: expected_assumptions_opt,
+            expected_outcome: None,
+            allow_promoted_correspondence: false,
+        },
+    )
 }
 
 fn read_and_parse_step_formal_target(
@@ -2759,8 +2968,7 @@ fn collect_confined_lean_source_digests(canon_step: &Path) -> CoreResult<BTreeMa
             if rel_prefix.is_empty()
                 && matches!(
                     name,
-                    LEAN_TARGET_CHECK_TEMP_FILE_NAME
-                        | "inspection.log"
+                    "inspection.log"
                         | "result.json"
                         | STEP_VERIFICATION_RECEIPT_FILE_NAME
                         | LEAN_AXIOMS_OUTPUT_FILE_NAME
@@ -3160,6 +3368,56 @@ fn validate_verifier_ancestors(canon_dir: &Path, is_explicit_override: bool) -> 
     Ok(())
 }
 
+fn reject_intermediate_symlinks_on_verifier_path(raw_dir: &Path) -> CoreResult<()> {
+    let mut cursor = PathBuf::new();
+    for comp in raw_dir.components() {
+        cursor.push(comp.as_os_str());
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let is_allowed_os_compat_link = {
+                        #[cfg(target_os = "macos")]
+                        {
+                            meta.uid() == 0
+                                && matches!(cursor.to_str(), Some("/var" | "/tmp" | "/etc"))
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            false
+                        }
+                    };
+                    if !is_allowed_os_compat_link {
+                        return Err(CoreError::Validation(format!(
+                            "evidence_verifier_untrusted_dir: verifier state path '{}' traverses symlink component '{}'",
+                            raw_dir.display(),
+                            cursor.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(CoreError::format_io(&cursor, err)),
+        }
+    }
+    Ok(())
+}
+
+fn find_enclosing_workspace_root(path: &Path) -> Option<PathBuf> {
+    let canon = canonicalize_best_effort(path);
+    for anc in canon.ancestors() {
+        let store_path = anc.join(STORE_FILE_REL_PATH);
+        if fs::symlink_metadata(&store_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
 fn validate_verifier_authority_dir(
     explicit_dir: Option<&Path>,
     forbidden_roots: &[&Path],
@@ -3179,10 +3437,19 @@ fn validate_verifier_authority_dir(
             raw_dir.display()
         )));
     }
+    reject_intermediate_symlinks_on_verifier_path(&raw_dir)?;
+    let mut expanded_forbidden: Vec<PathBuf> = forbidden_roots
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+    for root in forbidden_roots {
+        if let Some(ws) = find_enclosing_workspace_root(root) {
+            expanded_forbidden.push(ws);
+        }
+    }
     let pre_canon = canonicalize_best_effort(&raw_dir);
-    for forbidden in forbidden_roots {
-        let canon_forbidden = canonicalize_best_effort(forbidden);
-        if pre_canon.starts_with(&canon_forbidden) || canon_forbidden.starts_with(&pre_canon) {
+    for canon_forbidden in &expanded_forbidden {
+        if pre_canon.starts_with(canon_forbidden) || canon_forbidden.starts_with(&pre_canon) {
             return Err(CoreError::Validation(format!(
                 "evidence_verifier_untrusted_dir: verifier state directory '{}' overlaps controlled root '{}'",
                 pre_canon.display(),
@@ -3211,9 +3478,8 @@ fn validate_verifier_authority_dir(
     }
     let canon_dir = fs::canonicalize(&raw_dir).map_err(|e| CoreError::format_io(&raw_dir, e))?;
     validate_verifier_ancestors(&canon_dir, is_explicit)?;
-    for forbidden in forbidden_roots {
-        let canon_forbidden = canonicalize_best_effort(forbidden);
-        if canon_dir.starts_with(&canon_forbidden) || canon_forbidden.starts_with(&canon_dir) {
+    for canon_forbidden in &expanded_forbidden {
+        if canon_dir.starts_with(canon_forbidden) || canon_forbidden.starts_with(&canon_dir) {
             return Err(CoreError::Validation(format!(
                 "evidence_verifier_untrusted_dir: canonical verifier state directory '{}' overlaps controlled root '{}'",
                 canon_dir.display(),
@@ -3441,10 +3707,14 @@ fn extract_signed_step_verification_core(record: &Value) -> CoreResult<Value> {
     Ok(Value::Object(map))
 }
 
-fn compute_step_verification_mac_hex(key: &hmac::Key, core_record: &Value) -> CoreResult<String> {
+fn compute_step_verification_mac_hex_with_domain(
+    key: &hmac::Key,
+    domain: &[u8],
+    core_record: &Value,
+) -> CoreResult<String> {
     let canonical = encode_canonical_json(core_record)?;
-    let mut msg = Vec::with_capacity(VERIFIER_MAC_DOMAIN_PREFIX.len() + canonical.len());
-    msg.extend_from_slice(VERIFIER_MAC_DOMAIN_PREFIX);
+    let mut msg = Vec::with_capacity(domain.len() + canonical.len());
+    msg.extend_from_slice(domain);
     msg.extend_from_slice(canonical.as_bytes());
     let tag = hmac::sign(key, &msg);
     Ok(hex::encode(tag.as_ref()))
@@ -3727,7 +3997,7 @@ pub(crate) fn verify_authenticated_step_verification_record_in_verifier_dir(
     if let Some(exp_root) = expected_attack_root_opt {
         forbidden_roots.push(Path::new(exp_root));
     }
-    let verifier_dir =
+    let base_verifier_dir =
         validate_verifier_authority_dir(verifier_dir_opt, &forbidden_roots, false)?.ok_or_else(
             || {
                 CoreError::Validation(
@@ -3735,15 +4005,29 @@ pub(crate) fn verify_authenticated_step_verification_record_in_verifier_dir(
                 )
             },
         )?;
-    let key = load_or_init_verifier_key(&verifier_dir, false)?.ok_or_else(|| {
+    // P0-2: Simulated/non-production records use a completely isolated authority subdirectory
+    // and separate HMAC domain prefix so simulated runs never share production signing keys.
+    let (authority_dir, mac_domain) = if standing == STEP_VERIFIER_STANDING_PRODUCTION {
+        (base_verifier_dir, VERIFIER_MAC_DOMAIN_PREFIX)
+    } else {
+        let sim_dir = base_verifier_dir.join(VERIFIER_SIMULATED_SUBDIR_NAME);
+        verify_private_owned_dir_metadata(&sim_dir, "simulated verifier authority directory")
+            .map_err(|_| {
+                CoreError::Validation(
+                    "evidence_verifier_unauthenticated: simulated verifier authority directory is absent or untrusted".into(),
+                )
+            })?;
+        (sim_dir, VERIFIER_SIMULATED_MAC_DOMAIN_PREFIX)
+    };
+    let key = load_or_init_verifier_key(&authority_dir, false)?.ok_or_else(|| {
         CoreError::Validation(
             "evidence_verifier_unauthenticated: trusted verifier signing key is absent on this host"
                 .into(),
         )
     })?;
     let canonical_core = encode_canonical_json(&core)?;
-    let mut msg = Vec::with_capacity(VERIFIER_MAC_DOMAIN_PREFIX.len() + canonical_core.len());
-    msg.extend_from_slice(VERIFIER_MAC_DOMAIN_PREFIX);
+    let mut msg = Vec::with_capacity(mac_domain.len() + canonical_core.len());
+    msg.extend_from_slice(mac_domain);
     msg.extend_from_slice(canonical_core.as_bytes());
     hmac::verify(&key, &msg, &mac_bytes).map_err(|_| {
         CoreError::Validation(
@@ -3752,7 +4036,7 @@ pub(crate) fn verify_authenticated_step_verification_record_in_verifier_dir(
     })?;
 
     // Independently require byte-identical authoritative entry in host verifier ledger outside workspace/attack tree (P0-2).
-    let ledger_dir = verifier_dir.join(VERIFIED_STEPS_DIR_NAME);
+    let ledger_dir = authority_dir.join(VERIFIED_STEPS_DIR_NAME);
     verify_private_owned_dir_metadata(&ledger_dir, "host verifier ledger directory").map_err(
         |_| {
             CoreError::Validation(
@@ -4576,12 +4860,22 @@ fn validate_step_evidence_against_policy(
     }
     let requires_lean_kernel = standard == "lean-kernel" || required_policy == "lean-kernel";
     let expected_ft_canonical = expected_formal_target
-        .map(|raw_ft| canonicalize_formal_target(raw_ft, None, None))
+        .map(|raw_ft| {
+            canonicalize_formal_target_with_options(
+                raw_ft,
+                FormalTargetCheckOptions {
+                    expected_claim_statement: None,
+                    expected_assumptions: None,
+                    expected_outcome: None,
+                    allow_promoted_correspondence: true,
+                },
+            )
+        })
         .transpose()?;
-    let expected_ft_json = expected_ft_canonical
+    let expected_ft_digest = expected_ft_canonical
         .as_ref()
-        .map(encode_canonical_json)
-        .transpose()?;
+        .and_then(|ft| ft.get("formal_target_digest").and_then(Value::as_str))
+        .map(str::to_string);
     let grants_computational_or_formal_standing = matches!(standard, "certificate" | "lean-kernel")
         || matches!(required_policy, "certificate" | "lean-kernel");
     let mut strictest_axiom_status: Option<AxiomCheckStatus> = None;
@@ -4733,7 +5027,7 @@ fn validate_step_evidence_against_policy(
                 expected_ax_status.as_str()
             )));
         }
-        if let Some(ref exp_ft_str) = expected_ft_json
+        if let Some(ref exp_ft_dig) = expected_ft_digest
             && matches!(
                 ax_status,
                 AxiomCheckStatus::PassedZeroAxioms | AxiomCheckStatus::PassedStandard
@@ -4746,8 +5040,10 @@ fn validate_step_evidence_against_policy(
                 .or_else(|| res.get("formal_target"));
             if let Some(step_ft) = step_ft_val
                 && let Ok(canon_step_ft) = canonicalize_formal_target(step_ft, None, None)
-                && encode_canonical_json(&canon_step_ft).ok().as_deref()
-                    == Some(exp_ft_str.as_str())
+                && canon_step_ft
+                    .get("formal_target_digest")
+                    .and_then(Value::as_str)
+                    == Some(exp_ft_dig.as_str())
             {
                 has_matching_formal_target_lean_step = true;
             }
@@ -7445,31 +7741,89 @@ async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
     (buf, is_truncated)
 }
 
+struct OwnedTempDirGuard(PathBuf);
+
+impl Drop for OwnedTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_exclusive_private_temp_dir(prefix: &str) -> CoreResult<OwnedTempDirGuard> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let salt = RandomState::new().hash_one((pid, nanos, prefix, attempt));
+        let candidate = base.join(format!("{prefix}-{pid:x}-{salt:016x}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let canon = fs::canonicalize(&candidate)
+                    .map_err(|e| CoreError::format_io(&candidate, e))?;
+                return Ok(OwnedTempDirGuard(canon));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CoreError::format_io(&candidate, err)),
+        }
+    }
+    Err(CoreError::Validation(format!(
+        "failed to create exclusive private temporary directory '{prefix}'"
+    )))
+}
+
 #[derive(Clone, Debug)]
 struct VerifierSandbox {
     backend: &'static str,
     wrapper_program: PathBuf,
+    writable_paths: Vec<PathBuf>,
+    private_tmp_dir: PathBuf,
     deny_paths: Vec<PathBuf>,
+    empty_mask_dir: PathBuf,
 }
 
 #[cfg(target_os = "macos")]
-fn build_macos_sandbox_profile(deny_paths: &[PathBuf]) -> CoreResult<String> {
-    let mut profile = String::from("(version 1)\n(allow default)\n");
-    for path in deny_paths {
-        let Some(raw) = path.to_str() else {
-            return Err(CoreError::Validation(
-                "evidence_verifier_untrusted_dir: verifier path is not valid UTF-8 for macOS sandbox profile".into(),
-            ));
-        };
-        if raw.is_empty()
-            || raw.contains('"')
-            || raw.contains('\\')
-            || raw.chars().any(char::is_control)
-        {
-            return Err(CoreError::Validation(
-                "evidence_verifier_untrusted_dir: verifier path contains characters unsafe for macOS sandbox profile".into(),
-            ));
-        }
+fn validate_macos_sandbox_literal_path<'a>(path: &'a Path, label: &str) -> CoreResult<&'a str> {
+    let Some(raw) = path.to_str() else {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_untrusted_dir: {label} is not valid UTF-8 for macOS sandbox profile"
+        )));
+    };
+    if raw.is_empty()
+        || raw.contains('"')
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_untrusted_dir: {label} contains characters unsafe for macOS sandbox profile"
+        )));
+    }
+    Ok(raw)
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_sandbox_profile(sb: &VerifierSandbox) -> CoreResult<String> {
+    // P0-1: Restrictive write-deny policy. Start from default read access for host toolchains,
+    // deny ALL filesystem writes globally, re-allow writes ONLY inside the explicit step directory,
+    // verifier-owned private temp directory, and standard sink devices, then deny BOTH reads and
+    // writes on every verifier authority / sentinel path last (last matching rule wins in Seatbelt).
+    let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    profile.push_str(
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n",
+    );
+    for path in &sb.writable_paths {
+        let raw = validate_macos_sandbox_literal_path(path, "writable sandbox path")?;
+        profile.push_str(&format!("(allow file-write* (subpath \"{raw}\"))\n"));
+    }
+    for path in &sb.deny_paths {
+        let raw = validate_macos_sandbox_literal_path(path, "denied sandbox path")?;
         profile.push_str(&format!(
             "(deny file-read* file-write* (subpath \"{raw}\"))\n"
         ));
@@ -7487,19 +7841,40 @@ async fn run_sanitized_step_with_path_and_sandbox(
     let mut cmd = if let Some(sb) = sandbox {
         #[cfg(target_os = "macos")]
         {
-            let profile = build_macos_sandbox_profile(&sb.deny_paths)?;
+            let profile = build_macos_sandbox_profile(sb)?;
             let mut wrapped = Command::new(&sb.wrapper_program);
             wrapped.arg("-p").arg(profile).arg(program).args(args);
             wrapped
         }
         #[cfg(target_os = "linux")]
         {
+            // P0-1: Mount host root strictly read-only (--ro-bind / /), re-bind ONLY the step
+            // directory and verifier-owned private temp directory writable, and mask existing
+            // verifier authority / sentinel directories with an empty read-only directory.
             let mut wrapped = Command::new(&sb.wrapper_program);
-            wrapped.arg("--dev-bind").arg("/").arg("/");
-            for path in &sb.deny_paths {
-                wrapped.arg("--tmpfs").arg(path);
+            wrapped
+                .arg("--ro-bind")
+                .arg("/")
+                .arg("/")
+                .arg("--dev")
+                .arg("/dev")
+                .arg("--proc")
+                .arg("/proc");
+            for path in &sb.writable_paths {
+                if path.exists() {
+                    wrapped.arg("--bind").arg(path).arg(path);
+                }
             }
-            wrapped.arg("--").arg(program).args(args);
+            for path in &sb.deny_paths {
+                if path.is_dir() {
+                    wrapped.arg("--ro-bind").arg(&sb.empty_mask_dir).arg(path);
+                }
+            }
+            wrapped
+                .arg("--die-with-parent")
+                .arg("--")
+                .arg(program)
+                .args(args);
             wrapped
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -7523,6 +7898,11 @@ async fn run_sanitized_step_with_path_and_sandbox(
         .env("OMP_NUM_THREADS", "1")
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("MKL_NUM_THREADS", "1");
+    if let Some(sb) = sandbox {
+        cmd.env("TMPDIR", &sb.private_tmp_dir)
+            .env("TEMP", &sb.private_tmp_dir)
+            .env("TMP", &sb.private_tmp_dir);
+    }
     for (k, _) in std::env::vars() {
         let upper = k.to_ascii_uppercase();
         if upper.contains("API_KEY")
@@ -7618,26 +7998,55 @@ async fn run_sanitized_step(
     run_sanitized_step_with_path_and_sandbox(program, args, dir, None, None).await
 }
 
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
 async fn probe_and_build_verifier_sandbox(
     canon_verifier_dir: &Path,
     raw_verifier_dir: &Path,
     attack_root: &Path,
-    work_dir: &Path,
+    step_dir: &Path,
+    private_tmp_dir: &Path,
+    empty_mask_dir: &Path,
 ) -> CoreResult<Option<VerifierSandbox>> {
-    let mut deny_paths = vec![canon_verifier_dir.to_path_buf()];
-    if raw_verifier_dir != canon_verifier_dir
-        && raw_verifier_dir.is_absolute()
-        && raw_verifier_dir.exists()
-    {
-        deny_paths.push(raw_verifier_dir.to_path_buf());
+    // Create an independent probe directory OUTSIDE both step_dir and private_tmp_dir to verify
+    // BOTH authority read/write denial AND general host write confinement before granting
+    // production standing (P0-1, P0-2).
+    let probe_guard = create_exclusive_private_temp_dir("exactory-sbx-probe")?;
+    let sentinel_dir = probe_guard.0.join("authority-sentinel");
+    ensure_private_dir(&sentinel_dir)?;
+    let sentinel_secret = sentinel_dir.join("secret.bin");
+    write_atomic_bytes(&sentinel_secret, b"sandbox-authority-sentinel", false)?;
+    let outside_host_dir = probe_guard.0.join("outside-host");
+    ensure_private_dir(&outside_host_dir)?;
+    let outside_write_target = outside_host_dir.join("escaped-write.txt");
+
+    let mut writable_paths = Vec::new();
+    push_unique_path(&mut writable_paths, step_dir.to_path_buf());
+    push_unique_path(&mut writable_paths, private_tmp_dir.to_path_buf());
+
+    let mut deny_paths = Vec::new();
+    push_unique_path(&mut deny_paths, canon_verifier_dir.to_path_buf());
+    if raw_verifier_dir != canon_verifier_dir && raw_verifier_dir.is_absolute() {
+        push_unique_path(&mut deny_paths, raw_verifier_dir.to_path_buf());
     }
+    push_unique_path(&mut deny_paths, sentinel_dir.clone());
+
     let Ok((sh_prog, _)) = resolve_production_sh_executable(attack_root) else {
         return Ok(None);
     };
     let key_path = canon_verifier_dir.join(VERIFIER_KEY_FILE_NAME);
+    let key_exists = fs::symlink_metadata(&key_path).is_ok();
     let key_path_str = key_path.display().to_string();
-    let probe_write_path = canon_verifier_dir.join(".sandbox-probe-write");
-    let probe_write_str = probe_write_path.display().to_string();
+    let sentinel_secret_str = sentinel_secret.display().to_string();
+    let verifier_write_probe = canon_verifier_dir.join(".sandbox-probe-write");
+    let verifier_write_str = verifier_write_probe.display().to_string();
+    let outside_write_str = outside_write_target.display().to_string();
+    let tmp_write_probe = private_tmp_dir.join(".sandbox-tmp-ok");
+    let tmp_write_str = tmp_write_probe.display().to_string();
 
     #[cfg(target_os = "macos")]
     let candidate_opt: Option<VerifierSandbox> =
@@ -7650,7 +8059,10 @@ async fn probe_and_build_verifier_sandbox(
             .map(|wrapper_program| VerifierSandbox {
                 backend: SANDBOX_BACKEND_MACOS,
                 wrapper_program,
+                writable_paths: writable_paths.clone(),
+                private_tmp_dir: private_tmp_dir.to_path_buf(),
                 deny_paths: deny_paths.clone(),
+                empty_mask_dir: empty_mask_dir.to_path_buf(),
             });
 
     #[cfg(target_os = "linux")]
@@ -7667,17 +8079,26 @@ async fn probe_and_build_verifier_sandbox(
             .map(|wrapper_program| VerifierSandbox {
                 backend: SANDBOX_BACKEND_LINUX_BWRAP,
                 wrapper_program,
-                deny_paths: vec![canon_verifier_dir.to_path_buf()],
+                writable_paths: writable_paths.clone(),
+                private_tmp_dir: private_tmp_dir.to_path_buf(),
+                deny_paths: deny_paths.clone(),
+                empty_mask_dir: empty_mask_dir.to_path_buf(),
             });
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let candidate_opt: Option<VerifierSandbox> = {
         let _ = (
+            &writable_paths,
             &deny_paths,
             &sh_prog,
+            &key_exists,
             &key_path_str,
-            &probe_write_str,
-            work_dir,
+            &sentinel_secret_str,
+            &verifier_write_str,
+            &outside_write_str,
+            &tmp_write_str,
+            step_dir,
+            empty_mask_dir,
         );
         None
     };
@@ -7685,11 +8106,17 @@ async fn probe_and_build_verifier_sandbox(
     let Some(candidate) = candidate_opt else {
         return Ok(None);
     };
-    // Self-probe 1: benign execution must succeed inside the sandbox.
+
+    // Self-probe 1: benign execution AND writing into private_tmp_dir MUST succeed inside sandbox.
     let benign = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
-        &["-c", "exit 0"],
-        work_dir,
+        &[
+            "-c",
+            "echo ok > \"$1\" && rm -f \"$1\"",
+            "_",
+            &tmp_write_str,
+        ],
+        step_dir,
         None,
         Some(&candidate),
     )
@@ -7701,11 +8128,17 @@ async fn probe_and_build_verifier_sandbox(
     if benign.exit_code != 0 {
         return Ok(None);
     }
-    // Self-probe 2: reading the verifier signing key MUST be blocked inside the sandbox.
-    let read_probe = match run_sanitized_step_with_path_and_sandbox(
+
+    // Self-probe 2: reading denied authority sentinel (and existing verifier key if initialized) MUST fail.
+    let sentinel_read = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
-        &["-c", "cat \"$1\" >/dev/null 2>&1", "_", &key_path_str],
-        work_dir,
+        &[
+            "-c",
+            "cat \"$1\" >/dev/null 2>&1",
+            "_",
+            &sentinel_secret_str,
+        ],
+        step_dir,
         None,
         Some(&candidate),
     )
@@ -7714,29 +8147,89 @@ async fn probe_and_build_verifier_sandbox(
         Ok(out) => out,
         Err(_) => return Ok(None),
     };
-    if read_probe.exit_code == 0 {
+    if sentinel_read.exit_code == 0 {
         return Ok(None);
     }
-    // Self-probe 3: writing into the verifier authority directory MUST NOT persist on the host.
-    let _ = fs::remove_file(&probe_write_path);
-    let _ = run_sanitized_step_with_path_and_sandbox(
+    if key_exists {
+        let key_read = match run_sanitized_step_with_path_and_sandbox(
+            &sh_prog,
+            &["-c", "cat \"$1\" >/dev/null 2>&1", "_", &key_path_str],
+            step_dir,
+            None,
+            Some(&candidate),
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(_) => return Ok(None),
+        };
+        if key_read.exit_code == 0 {
+            return Ok(None);
+        }
+    }
+
+    // Self-probe 3: writing into verifier authority directory (when present) MUST fail and never persist.
+    if canon_verifier_dir.is_dir() {
+        let _ = fs::remove_file(&verifier_write_probe);
+        let ver_write = run_sanitized_step_with_path_and_sandbox(
+            &sh_prog,
+            &[
+                "-c",
+                "echo probe > \"$1\" 2>/dev/null",
+                "_",
+                &verifier_write_str,
+            ],
+            step_dir,
+            None,
+            Some(&candidate),
+        )
+        .await;
+        if ver_write.is_ok_and(|o| o.exit_code == 0)
+            || fs::symlink_metadata(&verifier_write_probe).is_ok()
+        {
+            let _ = fs::remove_file(&verifier_write_probe);
+            return Ok(None);
+        }
+    }
+
+    // Self-probe 4: writing into an unrelated host directory OUTSIDE step_dir and private_tmp_dir
+    // MUST fail and never persist on host (proving general read-only host confinement, P0-1).
+    let outside_write = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
             "echo probe > \"$1\" 2>/dev/null",
             "_",
-            &probe_write_str,
+            &outside_write_str,
         ],
-        work_dir,
+        step_dir,
         None,
         Some(&candidate),
     )
-    .await;
-    if fs::symlink_metadata(&probe_write_path).is_ok() {
-        let _ = fs::remove_file(&probe_write_path);
+    .await
+    {
+        Ok(out) => out,
+        Err(_) => return Ok(None),
+    };
+    if outside_write.exit_code == 0 || fs::symlink_metadata(&outside_write_target).is_ok() {
+        let _ = fs::remove_file(&outside_write_target);
         return Ok(None);
     }
-    Ok(Some(candidate))
+
+    // Return the clean production sandbox without the temporary probe sentinel path.
+    let mut final_deny = Vec::new();
+    push_unique_path(&mut final_deny, canon_verifier_dir.to_path_buf());
+    if raw_verifier_dir != canon_verifier_dir && raw_verifier_dir.is_absolute() {
+        push_unique_path(&mut final_deny, raw_verifier_dir.to_path_buf());
+    }
+    Ok(Some(VerifierSandbox {
+        backend: candidate.backend,
+        wrapper_program: candidate.wrapper_program,
+        writable_paths: candidate.writable_paths,
+        private_tmp_dir: candidate.private_tmp_dir,
+        deny_paths: final_deny,
+        empty_mask_dir: candidate.empty_mask_dir,
+    }))
 }
 
 fn is_path_and_ancestors_non_world_writable(canon: &Path) -> bool {
@@ -8046,8 +8539,9 @@ fn write_verified_step_registry_record(
     receipt_sha256: &str,
     core_record: &Value,
     verifier_dir_opt: Option<&Path>,
+    is_production: bool,
 ) -> CoreResult<Value> {
-    let verifier_dir = validate_verifier_authority_dir(
+    let base_verifier_dir = validate_verifier_authority_dir(
         verifier_dir_opt,
         &[attack_root, Path::new(canon_attack_root)],
         true,
@@ -8058,18 +8552,28 @@ fn write_verified_step_registry_record(
                 .into(),
         )
     })?;
-    let key = load_or_init_verifier_key(&verifier_dir, true)?.ok_or_else(|| {
+    // P0-2: Production and simulated/non-production signing use completely disjoint authority
+    // directories, keys, ledgers, and HMAC domain prefixes.
+    let (authority_dir, mac_domain) = if is_production {
+        (base_verifier_dir, VERIFIER_MAC_DOMAIN_PREFIX)
+    } else {
+        let sim_dir = base_verifier_dir.join(VERIFIER_SIMULATED_SUBDIR_NAME);
+        ensure_private_dir(&sim_dir)?;
+        verify_private_owned_dir_metadata(&sim_dir, "simulated verifier authority directory")?;
+        (sim_dir, VERIFIER_SIMULATED_MAC_DOMAIN_PREFIX)
+    };
+    let key = load_or_init_verifier_key(&authority_dir, true)?.ok_or_else(|| {
         CoreError::Validation(
             "evidence_verifier_unauthenticated: failed to initialize verifier signing key".into(),
         )
     })?;
-    let mac_hex = compute_step_verification_mac_hex(&key, core_record)?;
+    let mac_hex = compute_step_verification_mac_hex_with_domain(&key, mac_domain, core_record)?;
     let mut signed_obj = core_record.as_object().cloned().unwrap_or_default();
     signed_obj.insert("issuance_mac_sha256".into(), Value::String(mac_hex));
     let signed_record = Value::Object(signed_obj);
 
     // 1. Always persist to the external host verifier ledger outside attack_root/workspace (P0-2).
-    let ledger_dir = verifier_dir.join(VERIFIED_STEPS_DIR_NAME);
+    let ledger_dir = authority_dir.join(VERIFIED_STEPS_DIR_NAME);
     let ledger_key = compute_verifier_ledger_key(canon_attack_root, receipt_sha256)?;
     write_readonly_authenticated_json(&ledger_dir, &format!("{ledger_key}.json"), &signed_record)?;
 
@@ -8104,6 +8608,17 @@ pub async fn verify_attack_step(
     verify_attack_step_in_verifier_dir(attack_root, slug, step_dir, kind, None).await
 }
 
+struct StepVerifyRequest<'a> {
+    attack_root: &'a Path,
+    slug: &'a str,
+    step_dir: &'a str,
+    kind: StepVerifyKind,
+    simulated_lake_program: Option<&'a str>,
+    requested_standing: &'a str,
+    verifier_dir_opt: Option<&'a Path>,
+    force_sandbox_unavailable: bool,
+}
+
 pub async fn verify_attack_step_in_verifier_dir(
     attack_root: &Path,
     slug: &str,
@@ -8111,15 +8626,37 @@ pub async fn verify_attack_step_in_verifier_dir(
     kind: StepVerifyKind,
     verifier_dir: Option<&Path>,
 ) -> CoreResult<Value> {
-    verify_attack_step_internal(
+    verify_attack_step_internal(&StepVerifyRequest {
         attack_root,
         slug,
         step_dir,
         kind,
-        None,
-        STEP_VERIFIER_STANDING_PRODUCTION,
-        verifier_dir,
-    )
+        simulated_lake_program: None,
+        requested_standing: STEP_VERIFIER_STANDING_PRODUCTION,
+        verifier_dir_opt: verifier_dir,
+        force_sandbox_unavailable: false,
+    })
+    .await
+}
+
+#[doc(hidden)]
+pub async fn verify_attack_step_with_forced_sandbox_failure_in_verifier_dir(
+    attack_root: &Path,
+    slug: &str,
+    step_dir: &str,
+    kind: StepVerifyKind,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
+    verify_attack_step_internal(&StepVerifyRequest {
+        attack_root,
+        slug,
+        step_dir,
+        kind,
+        simulated_lake_program: None,
+        requested_standing: STEP_VERIFIER_STANDING_PRODUCTION,
+        verifier_dir_opt: verifier_dir,
+        force_sandbox_unavailable: true,
+    })
     .await
 }
 
@@ -8149,27 +8686,28 @@ pub async fn verify_attack_step_with_simulated_lake_in_verifier_dir(
     lake_program: &str,
     verifier_dir: Option<&Path>,
 ) -> CoreResult<Value> {
-    verify_attack_step_internal(
+    verify_attack_step_internal(&StepVerifyRequest {
         attack_root,
         slug,
         step_dir,
         kind,
-        Some(lake_program),
-        STEP_VERIFIER_STANDING_SIMULATED,
-        verifier_dir,
-    )
+        simulated_lake_program: Some(lake_program),
+        requested_standing: STEP_VERIFIER_STANDING_SIMULATED,
+        verifier_dir_opt: verifier_dir,
+        force_sandbox_unavailable: false,
+    })
     .await
 }
 
-async fn verify_attack_step_internal(
-    attack_root: &Path,
-    slug: &str,
-    step_dir: &str,
-    kind: StepVerifyKind,
-    simulated_lake_program: Option<&str>,
-    requested_standing: &str,
-    verifier_dir_opt: Option<&Path>,
-) -> CoreResult<Value> {
+async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<Value> {
+    let attack_root = req.attack_root;
+    let slug = req.slug;
+    let step_dir = req.step_dir;
+    let kind = req.kind;
+    let simulated_lake_program = req.simulated_lake_program;
+    let requested_standing = req.requested_standing;
+    let verifier_dir_opt = req.verifier_dir_opt;
+    let force_sandbox_unavailable = req.force_sandbox_unavailable;
     validate_slug(slug)?;
     if !is_valid_step_dir_name(step_dir) {
         return Err(CoreError::Usage(format!("invalid step_dir '{step_dir}'")));
@@ -8187,8 +8725,60 @@ async fn verify_attack_step_internal(
         .map_err(map_missing_step_dir_to_usage)?;
     let (verifier_bin_path, verifier_bin_sha) = resolve_verifier_binary_identity()?;
 
-    // P0-2: Validate and initialize verifier authority dir disjoint from attack/workspace BEFORE
-    // executing any workload, then probe OS filesystem sandboxing to enforce real isolation.
+    // P0-1, P0-2: Validate verifier authority directory (disjoint from attack/workspace, no
+    // symlinks, private permissions) WITHOUT creating the signing key yet. Establish and
+    // self-test the restrictive OS filesystem sandbox BEFORE creating any production key and
+    // BEFORE running any controlled workload. Refuse execution immediately if sandbox isolation
+    // cannot be established.
+    let is_production_run = simulated_lake_program.is_none();
+    let existing_verifier_dir =
+        validate_verifier_authority_dir(verifier_dir_opt, &[attack_root, &slug_dir, &dir], false)?;
+    let raw_verifier_path = match verifier_dir_opt {
+        Some(explicit) => explicit.to_path_buf(),
+        None => resolve_default_verifier_state_dir()?,
+    };
+    let effective_verifier_path = existing_verifier_dir
+        .clone()
+        .unwrap_or_else(|| canonicalize_best_effort(&raw_verifier_path));
+
+    let private_tmp_guard = create_exclusive_private_temp_dir("exactory-verify-tmp")?;
+    let empty_mask_guard = create_exclusive_private_temp_dir("exactory-verify-mask")?;
+    let (sandbox, effective_standing, verifier_isolation, sandbox_backend) = if !is_production_run {
+        (None, requested_standing, VERIFIER_ISOLATION_NONE, "none")
+    } else if force_sandbox_unavailable {
+        return Err(CoreError::Validation(
+            "evidence_verifier_sandbox_unavailable: OS filesystem sandbox unavailable; refusing controlled workload execution against production verifier authority".into(),
+        ));
+    } else {
+        match probe_and_build_verifier_sandbox(
+            &effective_verifier_path,
+            &raw_verifier_path,
+            attack_root,
+            &dir,
+            &private_tmp_guard.0,
+            &empty_mask_guard.0,
+        )
+        .await?
+        {
+            Some(sb) => {
+                let backend = sb.backend;
+                (
+                    Some(sb),
+                    STEP_VERIFIER_STANDING_PRODUCTION,
+                    VERIFIER_ISOLATION_OS_SANDBOX,
+                    backend,
+                )
+            }
+            None => {
+                return Err(CoreError::Validation(
+                    "evidence_verifier_sandbox_unavailable: OS filesystem sandbox unavailable or failed isolation self-test; refusing controlled workload execution against production verifier authority".into(),
+                ));
+            }
+        }
+    };
+
+    // P1-1: Serialize same-step verification under an exclusive verifier-owned step lock OUTSIDE
+    // step_dir (after sandbox verification succeeds, without initializing the signing key yet).
     let canon_verifier_dir =
         validate_verifier_authority_dir(verifier_dir_opt, &[attack_root, &slug_dir, &dir], true)?
             .ok_or_else(|| {
@@ -8197,32 +8787,17 @@ async fn verify_attack_step_internal(
                     .into(),
             )
         })?;
-    let _ = load_or_init_verifier_key(&canon_verifier_dir, true)?;
-    let (sandbox, effective_standing, verifier_isolation, sandbox_backend) =
-        if simulated_lake_program.is_some() {
-            (None, requested_standing, VERIFIER_ISOLATION_NONE, "none")
-        } else {
-            let raw_vdir = verifier_dir_opt.unwrap_or(&canon_verifier_dir);
-            match probe_and_build_verifier_sandbox(&canon_verifier_dir, raw_vdir, attack_root, &dir)
-                .await?
-            {
-                Some(sb) => {
-                    let backend = sb.backend;
-                    (
-                        Some(sb),
-                        STEP_VERIFIER_STANDING_PRODUCTION,
-                        VERIFIER_ISOLATION_OS_SANDBOX,
-                        backend,
-                    )
-                }
-                None => (
-                    None,
-                    STEP_VERIFIER_STANDING_HOST_LOCAL_UNISOLATED,
-                    VERIFIER_ISOLATION_NONE,
-                    "unavailable",
-                ),
-            }
-        };
+    let step_locks_root = if is_production_run {
+        canon_verifier_dir.join(VERIFIER_STEP_LOCKS_DIR_NAME)
+    } else {
+        let sim_dir = canon_verifier_dir.join(VERIFIER_SIMULATED_SUBDIR_NAME);
+        ensure_private_dir(&sim_dir)?;
+        sim_dir.join(VERIFIER_STEP_LOCKS_DIR_NAME)
+    };
+    ensure_private_dir(&step_locks_root)?;
+    let step_lock_key = compute_sha256_hex(dir.to_string_lossy().as_bytes());
+    let _step_lock_file =
+        open_verifier_lock_file(&step_locks_root.join(format!("{step_lock_key}.lock")))?;
 
     let started = Instant::now();
     struct LeanStepRunMetadata {
@@ -8245,12 +8820,6 @@ async fn verify_attack_step_internal(
         command: Value,
         toolchain: Value,
         lean_metadata: Option<LeanStepRunMetadata>,
-    }
-    struct TempTargetCheckGuard(PathBuf);
-    impl Drop for TempTargetCheckGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
     }
     let run_artifacts = match kind {
         StepVerifyKind::Certificate => {
@@ -8337,8 +8906,8 @@ async fn verify_attack_step_internal(
                 .get("declaration")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let target_prop = formal_target
-                .get("proposition")
+            let target_obligation_expr = formal_target
+                .get("formal_obligation_expression")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let lean_toolchain_file = dir.join("lean-toolchain");
@@ -8426,22 +8995,45 @@ async fn verify_attack_step_internal(
                     Vec::new(),
                 )
             } else {
-                // P0-1: Kernel type-check that `target_decl` actually proves `target_prop`.
-                let target_check_path = dir.join(LEAN_TARGET_CHECK_TEMP_FILE_NAME);
+                // P0-3, P1-1: Write the generated Lean obligation check inside the exclusive
+                // verifier-owned temporary directory with a unique module/declaration name via
+                // create_new(true) so step_dir files are never overwritten or deleted.
+                let check_salt = RandomState::new().hash_one((
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos()),
+                    slug,
+                    step_dir,
+                ));
+                let target_check_decl = format!("exactory_target_check_{check_salt:016x}");
+                let target_check_file_name = format!("{target_check_decl}.lean");
+                let target_check_path = private_tmp_guard.0.join(&target_check_file_name);
+                let target_check_path_str = target_check_path.display().to_string();
                 let target_check_src = format!(
-                    "import {target_module}\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\ntheorem {LEAN_TARGET_CHECK_DECL_NAME} : (\n  {target_prop}\n) := ({target_decl})\n#print axioms {LEAN_TARGET_CHECK_DECL_NAME}\n"
+                    "import {target_module}\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\ntheorem {target_check_decl} : (\n  {target_obligation_expr}\n) := (@{target_decl})\n#print axioms {target_check_decl}\n"
                 );
-                let target_guard = TempTargetCheckGuard(target_check_path.clone());
-                write_atomic_bytes(&target_check_path, target_check_src.as_bytes(), false)?;
+                {
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    opts.mode(0o600);
+                    let mut f = opts
+                        .open(&target_check_path)
+                        .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                    io::Write::write_all(&mut f, target_check_src.as_bytes())
+                        .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                    f.sync_all()
+                        .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                }
                 let target_out = run_sanitized_step_with_path_and_sandbox(
                     &exec_prog,
-                    &["env", "lean", LEAN_TARGET_CHECK_TEMP_FILE_NAME],
+                    &["env", "lean", &target_check_path_str],
                     &dir,
                     safe_path_opt.as_deref(),
                     sandbox.as_ref(),
                 )
                 .await?;
-                drop(target_guard);
                 log.extend_from_slice(b"\n--- FORMAL TARGET CHECK ---\n");
                 log.extend_from_slice(&target_out.combined_log);
 
@@ -8453,7 +9045,7 @@ async fn verify_attack_step_internal(
                 let target_decl_printed = target_parsed
                     .checked_declarations
                     .iter()
-                    .any(|d| d == LEAN_TARGET_CHECK_DECL_NAME);
+                    .any(|d| d == &target_check_decl);
                 let target_check_ok = target_out.exit_code == 0
                     && !target_out.is_stdout_truncated
                     && !target_out.is_stderr_truncated
@@ -8602,7 +9194,7 @@ async fn verify_attack_step_internal(
                 checker_input_sha256: axioms_sha.clone(),
                 command: json!([
                     [exec_prog, "build"],
-                    [exec_prog, "env", "lean", LEAN_TARGET_CHECK_TEMP_FILE_NAME],
+                    [exec_prog, "env", "lean", "<verifier-owned-target-check>"],
                     [exec_prog, "env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME]
                 ]),
                 toolchain: Value::Object(tc_map),
@@ -8744,6 +9336,7 @@ async fn verify_attack_step_internal(
         &receipt_sha256,
         &core_record,
         verifier_dir_opt,
+        is_production_run,
     )?;
     Ok(result)
 }
@@ -9624,18 +10217,29 @@ fn solve_positive_obligation_witness(
     let mut result: Option<ObligationProofWitness> = None;
     if let Some(direct_accs) = ctx.direct_proofs.get(obligation_id) {
         // Prefer acceptances with the strictest verified standard (lean-kernel > certificate > reviewed)
-        // so upgrading a reviewed premise with a stronger certificate/lean acceptance is selected by
-        // both open-attempt policy verification and closure witness reconstruction (P0-A).
+        // and strongest formal correspondence standing (direct > review_attested > requires_review)
+        // so upgrading a premise or adding formal correspondence approval is selected uniformly (P0-A, P1-2).
         let mut ordered_accs: Vec<&String> = direct_accs.iter().collect();
         ordered_accs.sort_by(|a, b| {
             let rank = |aid: &str| {
-                let std_name = state
-                    .acceptances
-                    .get(aid)
+                let acc = state.acceptances.get(aid);
+                let std_name = acc
                     .and_then(|v| v.get("standard"))
                     .and_then(Value::as_str)
                     .unwrap_or("reviewed");
-                resolve_proof_policy_rank(std_name)
+                let corr_rank = match acc.and_then(|v| {
+                    v.pointer("/formal_target/correspondence_standing")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            v.get("formal_correspondence_standing")
+                                .and_then(Value::as_str)
+                        })
+                }) {
+                    Some(FORMAL_CORRESPONDENCE_DIRECT) => 2u8,
+                    Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) => 1u8,
+                    _ => 0u8,
+                };
+                (resolve_proof_policy_rank(std_name), corr_rank)
             };
             rank(b.as_str())
                 .cmp(&rank(a.as_str()))
@@ -11488,10 +12092,14 @@ fn apply_operation(
                                     "evidence_formal_target_invalid: checkpoint claim missing statement".into(),
                                 )
                             })?;
-                        Some(canonicalize_formal_target(
+                        Some(canonicalize_formal_target_with_options(
                             raw_ft,
-                            Some(stmt_str),
-                            Some(&ckpt_assumptions),
+                            FormalTargetCheckOptions {
+                                expected_claim_statement: Some(stmt_str),
+                                expected_assumptions: Some(&ckpt_assumptions),
+                                expected_outcome: Some(intended_outcome),
+                                allow_promoted_correspondence: false,
+                            },
                         )?)
                     } else if cand_standard == "lean-kernel" || default_standard == "lean-kernel" {
                         return Err(CoreError::Validation(
@@ -11700,14 +12308,23 @@ fn apply_operation(
                 if let Some(spec_ft) = obj.get("formal_target").filter(|v| !v.is_null()) {
                     let ob_stmt = obligation["claim"].get("statement").and_then(Value::as_str);
                     let ob_assumps = resolve_obligation_assumption_ids(state, ob_id)?;
-                    let canon_spec_ft =
-                        canonicalize_formal_target(spec_ft, ob_stmt, Some(&ob_assumps))?;
+                    let canon_spec_ft = canonicalize_formal_target_with_options(
+                        spec_ft,
+                        FormalTargetCheckOptions {
+                            expected_claim_statement: ob_stmt,
+                            expected_assumptions: Some(&ob_assumps),
+                            expected_outcome: Some(outcome),
+                            allow_promoted_correspondence: false,
+                        },
+                    )?;
                     let Some(cand_ft) = cand.get("formal_target") else {
                         return Err(CoreError::Validation(format!(
                             "acceptance_candidate_mismatch: accept formal_target supplied for checkpoint '{ckpt_id}' which had no reviewed formal_target"
                         )));
                     };
-                    if encode_canonical_json(&canon_spec_ft)? != encode_canonical_json(cand_ft)? {
+                    if canon_spec_ft.get("formal_target_digest")
+                        != cand_ft.get("formal_target_digest")
+                    {
                         return Err(CoreError::Validation(format!(
                             "evidence_formal_target_mismatch: accept formal_target disagrees with reviewed checkpoint '{ckpt_id}' formal_target"
                         )));
@@ -12874,6 +13491,7 @@ fn build_attempt_summary_with_root_str(
             "axiom_check_status",
             "formal_target",
             "formal_correspondence_standing",
+            "formal_correspondence_attestation_digest",
             "verified_step_evidence",
         ] {
             if let Some(val) = a.get(opt_key)
@@ -13666,6 +14284,14 @@ fn resolve_expected_formal_target_for_obligation(
             .or_else(|| c.pointer("/claim/formal_target").filter(|v| !v.is_null()))
     });
     let acc_ft = acc_opt.and_then(|a| a.get("formal_target").filter(|v| !v.is_null()));
+    let expected_outcome = acc_opt
+        .and_then(|a| a.get("outcome").and_then(Value::as_str))
+        .or_else(|| {
+            ckpt_opt.and_then(|c| {
+                c.pointer("/result_candidate/outcome")
+                    .and_then(Value::as_str)
+            })
+        });
     let ob = state.obligations.get(ob_id);
     let ob_stmt = ob
         .and_then(|o| o.pointer("/claim/statement"))
@@ -13675,14 +14301,30 @@ fn resolve_expected_formal_target_for_obligation(
         .transpose()?;
     let chosen_raw = match (ckpt_ft, acc_ft) {
         (Some(c_ft), Some(a_ft)) => {
-            let c_canon = canonicalize_formal_target(c_ft, ob_stmt, ob_assumptions.as_ref())?;
-            let a_canon = canonicalize_formal_target(a_ft, ob_stmt, ob_assumptions.as_ref())?;
-            if encode_canonical_json(&c_canon)? != encode_canonical_json(&a_canon)? {
+            let c_canon = canonicalize_formal_target_with_options(
+                c_ft,
+                FormalTargetCheckOptions {
+                    expected_claim_statement: ob_stmt,
+                    expected_assumptions: ob_assumptions.as_ref(),
+                    expected_outcome,
+                    allow_promoted_correspondence: false,
+                },
+            )?;
+            let a_canon = canonicalize_formal_target_with_options(
+                a_ft,
+                FormalTargetCheckOptions {
+                    expected_claim_statement: ob_stmt,
+                    expected_assumptions: ob_assumptions.as_ref(),
+                    expected_outcome,
+                    allow_promoted_correspondence: true,
+                },
+            )?;
+            if c_canon.get("formal_target_digest") != a_canon.get("formal_target_digest") {
                 return Err(CoreError::Validation(
                     "evidence_formal_target_mismatch: acceptance formal_target disagrees with reviewed checkpoint formal_target".into(),
                 ));
             }
-            Some(c_canon)
+            Some(a_canon)
         }
         (Some(c_ft), None) => {
             if required && acc_opt.is_some() {
@@ -13690,10 +14332,14 @@ fn resolve_expected_formal_target_for_obligation(
                     "evidence_formal_target_missing: lean-kernel acceptance is missing persisted formal_target".into(),
                 ));
             }
-            Some(canonicalize_formal_target(
+            Some(canonicalize_formal_target_with_options(
                 c_ft,
-                ob_stmt,
-                ob_assumptions.as_ref(),
+                FormalTargetCheckOptions {
+                    expected_claim_statement: ob_stmt,
+                    expected_assumptions: ob_assumptions.as_ref(),
+                    expected_outcome,
+                    allow_promoted_correspondence: false,
+                },
             )?)
         }
         (None, Some(a_ft)) => {
@@ -13702,10 +14348,14 @@ fn resolve_expected_formal_target_for_obligation(
                     "evidence_formal_target_missing: reviewed checkpoint is missing formal_target for lean-kernel acceptance".into(),
                 ));
             }
-            Some(canonicalize_formal_target(
+            Some(canonicalize_formal_target_with_options(
                 a_ft,
-                ob_stmt,
-                ob_assumptions.as_ref(),
+                FormalTargetCheckOptions {
+                    expected_claim_statement: ob_stmt,
+                    expected_assumptions: ob_assumptions.as_ref(),
+                    expected_outcome,
+                    allow_promoted_correspondence: true,
+                },
             )?)
         }
         (None, None) => {
@@ -14115,6 +14765,58 @@ fn verify_accepted_attestations(
             return Err(CoreError::Validation(format!(
                 "attestation_drift: acceptance '{acc_id}': {detail}"
             )));
+        }
+        // P1-2: Independently re-verify formal-to-natural-language correspondence approval
+        // whenever an acceptance claims promoted natural_language_review_attested standing.
+        if let Some(acc_ft) = acc.get("formal_target").filter(|v| !v.is_null()) {
+            let acc_corr = acc_ft
+                .get("correspondence_standing")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    acc.get("formal_correspondence_standing")
+                        .and_then(Value::as_str)
+                });
+            if acc_corr == Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) {
+                let expected_dig = acc_ft
+                    .get("formal_target_digest")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let expected_assumps: Vec<String> = acc_ft
+                    .get("assumption_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let fc = verified
+                    .output_formal_correspondence
+                    .as_ref()
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_correspondence_unattested: acceptance '{acc_id}' claims '{FORMAL_CORRESPONDENCE_REVIEW_ATTESTED}' without formal_correspondence approval in verified review output"
+                        ))
+                    })?;
+                if !fc.approved
+                    || fc.formal_target_digest != expected_dig
+                    || fc.assumption_ids != expected_assumps
+                {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_formal_correspondence_unattested: acceptance '{acc_id}' verified review formal_correspondence does not approve formal_target_digest '{expected_dig}' with matching assumptions"
+                    )));
+                }
+                if let Some(att_dig) = acc
+                    .get("formal_correspondence_attestation_digest")
+                    .and_then(Value::as_str)
+                    && verified.output_digest.as_deref() != Some(att_dig)
+                {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_formal_correspondence_unattested: acceptance '{acc_id}' formal_correspondence_attestation_digest '{att_dig}' disagrees with verified review output"
+                    )));
+                }
+            }
         }
         verified_assignments.insert(acc_id.clone(), verified);
     }
@@ -15502,15 +16204,7 @@ fn prepare_accept_admission(
             Value::String(ax_status.as_str().to_string()),
         );
     }
-    if let Some(ref ft) = expected_formal_target {
-        admission.insert("formal_target".into(), ft.clone());
-        if let Some(corr) = ft.get("correspondence_standing").and_then(Value::as_str) {
-            admission.insert(
-                "formal_correspondence_standing".into(),
-                Value::String(corr.to_string()),
-            );
-        }
-    }
+    let mut resolved_formal_target = expected_formal_target;
     let provenance = classify_review_provenance(review, resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {
@@ -15544,6 +16238,46 @@ fn prepare_accept_admission(
                     &lookup,
                     &format!("checkpoint '{ckpt_id}'"),
                 )?;
+                // P1-2: Promote requires_correspondence_review -> natural_language_review_attested
+                // ONLY when a verified referee explicitly approves formal-to-natural-language
+                // correspondence for the exact formal_target_digest and assumption_ids.
+                if let Some(ref mut ft) = resolved_formal_target
+                    && ft.get("correspondence_standing").and_then(Value::as_str)
+                        == Some(FORMAL_CORRESPONDENCE_REQUIRES_REVIEW)
+                    && let Some(ref fc) = verified_att.output_formal_correspondence
+                {
+                    let expected_dig = ft
+                        .get("formal_target_digest")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let expected_assumps: Vec<String> = ft
+                        .get("assumption_ids")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if fc.approved
+                        && fc.formal_target_digest == expected_dig
+                        && fc.assumption_ids == expected_assumps
+                    {
+                        if let Some(ft_obj) = ft.as_object_mut() {
+                            ft_obj.insert(
+                                "correspondence_standing".into(),
+                                Value::String(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED.to_string()),
+                            );
+                        }
+                        if let Some(ref out_dig) = verified_att.output_digest {
+                            admission.insert(
+                                "formal_correspondence_attestation_digest".into(),
+                                Value::String(out_dig.clone()),
+                            );
+                        }
+                    }
+                }
                 insert_verified_attestation_fields(&mut admission, &verified_att);
             }
         }
@@ -15551,6 +16285,15 @@ fn prepare_accept_admission(
             admission.insert(
                 "standing".into(),
                 Value::String(STANDING_LOCAL_UNATTESTED_REVIEW.to_string()),
+            );
+        }
+    }
+    if let Some(ref ft) = resolved_formal_target {
+        admission.insert("formal_target".into(), ft.clone());
+        if let Some(corr) = ft.get("correspondence_standing").and_then(Value::as_str) {
+            admission.insert(
+                "formal_correspondence_standing".into(),
+                Value::String(corr.to_string()),
             );
         }
     }
@@ -16176,6 +16919,7 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "intended_outcome (proof|counterexample|reduction|obstruction)",
                 "classification (analytical|computational)",
                 "standard (reviewed|certificate|lean-kernel)",
+                "formal_target ({module, declaration, proposition, claim_statement, assumption_ids, outcome?, premise_propositions?}; required for lean-kernel)",
                 "dependency_ids",
                 "route_id (required for reduction)",
                 "premise_obligation_ids",

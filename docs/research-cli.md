@@ -4081,41 +4081,39 @@ missing time as `null`; it never invents an execution time. The readiness export
 lists each disclosed run beside the admissions of its plan (see "Review,
 publication, and verification").
 
-A worker retains exclusive ownership independently of its launcher. The frozen
-`supervision.json` records worker and program identities, the process group and
-deadline. If the worker disappears, an independent watchdog process enforces
-that deadline even when nobody retries. It writes `supervisor-timeout.json`,
-terminates the original program group, verifies that the group has no running
-members, and writes `supervisor-terminal.json`. These files retain the frozen
-configuration and process identities and measured elapsed time. A later retry
-uses the terminal evidence to capture outputs, record the outcome, reconcile
-actual usage and release the reservation after verifying termination.
-
 Each invocation acquires an exclusive per-probe lock under
 `.exactory/probe-locks/ID.lock`, checks existing terminal `probe` records and
 non-terminal `probe_launch` records before reading live script files or staging
 directories, and executes fresh runs inside an isolated run directory under
-`research/probes/ID/run-<nanos>-<pid>`, verifying directory confinement and
-pinning directory device/inode identity across child execution before reading
-outputs once through confined `O_NOFOLLOW` descriptors. Repeating a terminal
-`--id` with matching parameters and inputs replays the committed outcome receipt
-without re-running the program (even if the original script file was later
-deleted); changing parameters or inputs under an existing `--id` fails with
+`research/probes/ID/run-<nanos>-<pid>` in its own Unix process group under the
+configured timeout and stream limit. Before reading outputs, the launcher
+verifies directory confinement, pins directory device/inode identity across
+child execution, and reads captured outputs once through confined `O_NOFOLLOW`
+descriptors. Terminal `probe` records persist full `request_identity` metadata
+(`interpreter`, `stream_limit_bytes`, `question`, `observation`, `output_dir`,
+`timeout_seconds`, `cycle_id`, `program_path`, `read_outputs`,
+`script_original_path`, `script_name`, `script_sha256`, and ordered `inputs`
+with `original_path`, `staged_name`, and `sha256`). Repeating a terminal `--id`
+with matching parameters, interpreter, stream limit, and inputs replays the
+committed outcome receipt envelope without re-running the program (permitting
+replay after the original script or input file was deleted only when the exact
+normalized path and filename match); changing any parameter, stream limit,
+filename, path, or input digest under an existing `--id` fails with
 `request_id_conflict`, and retrying an interrupted `--id` whose `probe_launch`
-has no terminal outcome fails with `probe_interrupted_recovery_required`; use a
+has no terminal outcome fails with `probe_interrupted_recovery_required`. Use a
 new `--id` for a new execution. Completion-only preplan probes (`--cycle-id`
 without `--read-output`) record `sealed_run_dir: true` in the store before
 launch alongside a `0o400` `.sealed` marker so the run directory remains sealed
 against ingestion even if `.sealed` is removed externally.
 
-Each captured stream is bounded at 32 MiB. Exceeding that bound terminates the
-process group and records `output_bound`; the bounded prefix is pinned, the raw
-file remains, and its full SHA identity retains exploratory provenance. Any
-post-launch failure (spawn error, pumped log integrity mismatch
-`execution_log_tampered`, replaced or symlinked output directory
-`unsafe_probe_output_directory`, unreadable output, artifact storage failure,
-or missing declared `read_outputs` path `probe_read_output_missing`) passes
-through one unified post-launch finalization path. That path writes
+Each captured stream is bounded at 32 MiB by default (`stream_limit_bytes`).
+Exceeding that bound terminates the process group and records `output_bound`;
+the bounded prefix is pinned, the raw file remains, and its full SHA identity
+retains exploratory provenance. Any post-launch failure (spawn error, pumped
+log integrity mismatch `execution_log_tampered`, replaced or symlinked output
+directory `unsafe_probe_output_directory`, unreadable output, artifact storage
+failure, or missing declared `read_outputs` path `probe_read_output_missing`)
+passes through one unified post-launch finalization path. That path writes
 `terminal.json` when the run directory remains confined, commits a durable
 failed `probe.record` whenever the store remains writable (recording
 `exit_status: "failed"` or `"output_bound"`, a `capture_failure` diagnostic
@@ -4125,17 +4123,16 @@ storage failure), and then returns the corresponding error so callers cannot
 treat an incomplete or unsafe probe capture as successful.
 
 The launcher prints JSON receipts for normal outcomes (including timed-out or
-non-zero program exits without capture/disclosure failures) and returns an error
-after durable failure accounting when a capture, integrity, storage, or
+non-zero program exits without capture or disclosure failures) and returns an
+error after durable failure accounting when a capture, integrity, storage, or
 `read_outputs` disclosure check fails. Its managed request IDs are
-`probe-intent:ID`, `probe-launch:ID` and `probe:ID`.
+`probe-launch:ID` and `probe:ID`.
 
 Errors include `configuration_missing`, `resource_budget_exhausted` before launch,
-`probe_intent_missing` for an outcome without an intent, `invalid_input`,
-`artifact_missing`, `artifact_corrupt`, `artifact_sealed`, `unsafe_path`,
-`unsafe_probe_output_directory`, `execution_log_tampered`,
+`invalid_input`, `artifact_missing`, `artifact_corrupt`, `artifact_sealed`,
+`unsafe_path`, `unsafe_probe_output_directory`, `execution_log_tampered`,
 `probe_read_output_missing`, `probe_interrupted_recovery_required`,
-`preplan_cycle_frozen`, `store_busy`, and normal immutable/revision/request
+`preplan_cycle_frozen`, `store_busy`, and normal immutable, revision, or request
 conflicts (`request_id_conflict`). Status adds `probes: {count, elapsed_seconds}`
 when probe history exists. Probes alone never form a result candidate.
 

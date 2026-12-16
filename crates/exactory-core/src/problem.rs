@@ -19,8 +19,9 @@ use crate::fs_atomic::{
     write_atomic_bytes,
 };
 use crate::math_search::{
-    STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
-    resolve_native_attempt_resolution_outcome,
+    FormalTargetCheckOptions, STANDING_LOCAL_UNATTESTED_REVIEW,
+    canonicalize_formal_target_with_options, compute_native_step_verification_key,
+    is_native_acceptance_eligible_for_credit, resolve_native_attempt_resolution_outcome,
 };
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
@@ -2494,6 +2495,105 @@ fn check_native_resolution_assumptions_for_statement(
     }
 }
 
+fn validate_native_lean_acceptance_formal_targets(
+    snap: &StoreSnapshot,
+    native: &Value,
+) -> CoreResult<()> {
+    let acceptances = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let attack_root = native
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    for acc in acceptances {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        if acc.get("standard").and_then(Value::as_str) != Some("lean-kernel") {
+            continue;
+        }
+        let acc_outcome = acc.get("outcome").and_then(Value::as_str).map(str::trim);
+        let raw_ft = acc.get("formal_target").filter(|v| !v.is_null());
+        let Some(ft_val) = raw_ft else {
+            if acc_outcome == Some("counterexample") {
+                return Err(CoreError::Validation(
+                    "evidence_formal_target_missing: lean-kernel counterexample acceptance requires an explicit counterexample formal_target".into(),
+                ));
+            }
+            continue;
+        };
+        let canon_ft = canonicalize_formal_target_with_options(
+            ft_val,
+            FormalTargetCheckOptions {
+                expected_claim_statement: None,
+                expected_assumptions: None,
+                expected_outcome: acc_outcome,
+                allow_promoted_correspondence: true,
+            },
+        )?;
+        if acc_outcome == Some("counterexample")
+            && !attack_root.is_empty()
+            && !objective_id.is_empty()
+            && let Some(entries) = acc
+                .pointer("/verified_step_evidence/entries")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        {
+            let expected_dig = canon_ft
+                .get("formal_target_digest")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut matched_step = false;
+            for item in entries {
+                let Some(rsha) = item
+                    .get("receipt_sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| validate_sha256_hex(s).is_ok())
+                else {
+                    continue;
+                };
+                let step_key =
+                    compute_native_step_verification_key(attack_root, objective_id, rsha)?;
+                if let Some(step_rec) = snap.get_record("native_step_verification", &step_key)
+                    && let Some(step_ft) = step_rec.get("formal_target")
+                    && let Ok(step_canon) = canonicalize_formal_target_with_options(
+                        step_ft,
+                        FormalTargetCheckOptions {
+                            expected_claim_statement: None,
+                            expected_assumptions: None,
+                            expected_outcome: Some("counterexample"),
+                            allow_promoted_correspondence: false,
+                        },
+                    )
+                    && step_canon
+                        .get("formal_target_digest")
+                        .and_then(Value::as_str)
+                        == Some(expected_dig)
+                {
+                    matched_step = true;
+                    break;
+                }
+            }
+            if !matched_step {
+                return Err(CoreError::Validation(
+                    "evidence_formal_target_mismatch: lean-kernel counterexample acceptance disagrees with store-pinned counterexample native_step_verification".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_native_attempt_resolved_for_statement(native: &Value, stmt: &Value) -> CoreResult<bool> {
     Ok(check_native_resolution_assumptions_for_statement(native, stmt)?.0)
 }
@@ -2640,6 +2740,7 @@ pub fn record_problem_attempt(
                 "problem_attempt_statement_mismatch: native attempt statement differs from current statement".into(),
             ));
         }
+        validate_native_lean_acceptance_formal_targets(&snap, native)?;
         let (effective_resolved, assumption_mismatch_reason) =
             check_native_resolution_assumptions_for_statement(native, &current)?;
         if resolved && let Some(reason) = assumption_mismatch_reason {
@@ -4382,7 +4483,9 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
                 let latest_stmt = latest_native
                     .pointer("/contract/original_claim/statement")
                     .and_then(Value::as_str);
-                if latest_stmt != current_stmt_text {
+                if latest_stmt != current_stmt_text
+                    || validate_native_lean_acceptance_formal_targets(snap, latest_native).is_err()
+                {
                     let mut entry = build_statement_obligation(
                         "problem_attempt_current_binding_invalid",
                         has_stmt,

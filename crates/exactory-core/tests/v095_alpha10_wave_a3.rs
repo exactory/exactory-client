@@ -1024,10 +1024,11 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
         "import Main\n#print axioms verified_prop\n",
     )?;
     let alpha10_ft = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "verified_prop",
         "proposition": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
-        "claim_statement": "For every integer n >= 2, B(n) >= n^2.",
+        "claim_statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
         "assumption_ids": []
     });
     fs::write(
@@ -1136,7 +1137,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "status": "accepted",
                         "standard": "lean-kernel",
                         "outcome": "proof",
-                        "claim": "For every integer n >= 2, B(n) >= n^2.",
+                        "claim": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
                         "isolation_assurance_tier": "harness_constructed_http_wire",
                         "independence_standing": "cross_family_attested",
                         "axiom_check_status": att_ax,
@@ -1166,10 +1167,10 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
     ] {
         let formal_claim = json!({
             "id": format!("aux-{native_id}"),
-            "statement": "For every integer n >= 2, B(n) >= n^2.",
+            "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
             "strength_class": "strong_local",
             "weakest_sufficient": {
-                "statement": "For every integer n >= 2, B(n) >= n^2.",
+                "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
                 "surplus_justification": null
             },
             "support_ref": {"kind": "result", "id": native_id},

@@ -215,24 +215,42 @@ struct AttestedReviewSpec<'a> {
     contract_digest: &'a str,
 }
 
-fn write_receipt_step_evidence(
+fn write_receipt_step_evidence_for_outcome(
     attack_root: &Path,
     slug: &str,
     step_name: &str,
-    kind: &str,
-    status: &str,
+    (kind, status, outcome): (&str, &str, &str),
     (claim_statement, assumption_ids): (&str, &[&str]),
     verifier_dir: &Path,
 ) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let formal_target = json!({
-        "module": "Main",
-        "declaration": "verified_prop",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-        "claim_statement": claim_statement,
-        "assumption_ids": assumption_ids
-    });
+    let (formal_target, main_lean) = if outcome == "reduction" {
+        (
+            json!({
+                "outcome": "reduction",
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "premise_propositions": ["∀ n : Nat, n ≥ 1 → n + 0 = n"],
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : (∀ n : Nat, n ≥ 1 → n + 0 = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := fun h => h\n",
+        )
+    } else {
+        (
+            json!({
+                "outcome": outcome,
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
+        )
+    };
     if status != "pass" {
         let log_bytes = format!("{kind} step ({status})\n").into_bytes();
         fs::write(step_dir.join("inspection.log"), &log_bytes)?;
@@ -252,10 +270,7 @@ fn write_receipt_step_evidence(
             step_dir.join("lakefile.toml"),
             "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
         )?;
-        fs::write(
-            step_dir.join("Main.lean"),
-            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
-        )?;
+        fs::write(step_dir.join("Main.lean"), main_lean)?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
@@ -300,6 +315,25 @@ fn write_receipt_step_evidence(
     ))
 }
 
+fn write_receipt_step_evidence(
+    attack_root: &Path,
+    slug: &str,
+    step_name: &str,
+    kind: &str,
+    status: &str,
+    claim_ctx: (&str, &[&str]),
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
+    write_receipt_step_evidence_for_outcome(
+        attack_root,
+        slug,
+        step_name,
+        (kind, status, "proof"),
+        claim_ctx,
+        verifier_dir,
+    )
+}
+
 fn record_attested_review(
     attack_root: &Path,
     ws: &Path,
@@ -333,6 +367,17 @@ fn record_attested_review(
     });
     if is_ckpt {
         out_doc["checkpoint_sha256"] = json!(pkt_sha);
+        if let Some(ft) = pkt
+            .pointer("/packet/result_candidate/formal_target")
+            .filter(|v| !v.is_null())
+            && let Some(dig) = ft.get("formal_target_digest").and_then(Value::as_str)
+        {
+            out_doc["formal_correspondence"] = json!({
+                "approved": true,
+                "formal_target_digest": dig,
+                "assumption_ids": ft.get("assumption_ids").cloned().unwrap_or_else(|| json!([]))
+            });
+        }
     }
     if params.review_role == "result" {
         out_doc["findings"] = json!({"openness": {"outcome": "supported_open"}});
@@ -673,7 +718,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
     let fake_lake = td.path().join("fake-lake.sh");
     fs::write(
         &fake_lake,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'Lake version 5.0.0-r10'\n  exit 0\nfi\nif [ \"$1\" = \"build\" ]; then\n  echo '[1/2] Building Main'\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ] && [ \"$3\" = \"_exactory_target_check.lean\" ]; then\n  echo \"'_exactory_target_check' depends on axioms: [propext, Quot.sound]\"\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ] && [ \"$3\" = \"axioms-check.lean\" ]; then\n  echo \"'Main.r10_thm' depends on axioms: [propext, Quot.sound]\"\n  exit 0\nfi\nexit 1\n",
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'Lake version 5.0.0-r10'\n  exit 0\nfi\nif [ \"$1\" = \"build\" ]; then\n  echo '[1/2] Building Main'\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ]; then\n  case \"$3\" in\n    *exactory_target_check_*.lean)\n      decl=\"$(basename \"$3\" .lean)\"\n      echo \"'$decl' depends on axioms: [propext, Quot.sound]\"\n      exit 0\n      ;;\n    axioms-check.lean)\n      echo \"'Main.r10_thm' depends on axioms: [propext, Quot.sound]\"\n      exit 0\n      ;;\n  esac\nfi\nexit 1\n",
     )?;
     #[cfg(unix)]
     {
@@ -1393,12 +1438,11 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let (ev_red, ft_red) = write_receipt_step_evidence(
+        let (ev_red, ft_red) = write_receipt_step_evidence_for_outcome(
             &attack_root,
             "n-root",
             "step-red",
-            strong_prem_kind,
-            "pass",
+            (strong_prem_kind, "pass", "reduction"),
             (&stmt, &[]),
             &verifier_dir,
         )?;

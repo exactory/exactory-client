@@ -228,6 +228,20 @@ fn record_attested_review(
     });
     if is_ckpt && let Some(map) = out_payload.as_object_mut() {
         map.insert("checkpoint_sha256".into(), json!(pkt_sha));
+        if let Some(ft) = pkt
+            .pointer("/packet/result_candidate/formal_target")
+            .filter(|v| !v.is_null())
+            && let Some(dig) = ft.get("formal_target_digest").and_then(Value::as_str)
+        {
+            map.insert(
+                "formal_correspondence".into(),
+                json!({
+                    "approved": true,
+                    "formal_target_digest": dig,
+                    "assumption_ids": ft.get("assumption_ids").cloned().unwrap_or_else(|| json!([]))
+                }),
+            );
+        }
     }
     let out_bytes = serde_json::to_vec(&out_payload)?;
     let store = ResearchStore::open(ws, false)?;
@@ -522,7 +536,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
     let fake_lake = td.path().join("sim-lake.sh");
     fs::write(
         &fake_lake,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake version 5.0 (Lean version 4.37.0)'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ] && [ \"$3\" = \"_exactory_target_check.lean\" ]; then echo \"'_exactory_target_check' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nif [ \"$1\" = \"env\" ]; then echo \"'Main.r12_sim' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nexit 1\n",
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake version 5.0 (Lean version 4.37.0)'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ]; then\n  case \"$3\" in\n    *exactory_target_check_*.lean) decl=\"$(basename \"$3\" .lean)\"; echo \"'$decl' depends on axioms: [propext, Quot.sound]\"; exit 0 ;;\n    *) echo \"'Main.r12_sim' depends on axioms: [propext, Quot.sound]\"; exit 0 ;;\n  esac\nfi\nexit 1\n",
     )?;
     #[cfg(unix)]
     {
@@ -1073,6 +1087,15 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
     forged_rec["receipt_sha256"] = json!(forged_rcpt);
     forged_rec["result_sha256"] = json!(forged_rcpt);
     forged_rec["issuance_mac_sha256"] = json!("2".repeat(64));
+    let forged_direct_stmt = "∀ n : Nat, n ≥ 1 → n + 0 = n";
+    let forged_direct_ft = json!({
+        "outcome": "proof",
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": forged_direct_stmt,
+        "claim_statement": forged_direct_stmt,
+        "assumption_ids": []
+    });
     let _ = store.mutate_serialized("test.seed_forged_sv", json!({}), "fsv", |tx, _| {
         tx.put_record("native_step_verification", &forged_sv_key, forged_rec)?;
         tx.put_record(
@@ -1087,8 +1110,8 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
                     "status": "accepted",
                     "standard": "lean-kernel",
                     "outcome": "proof",
-                    "claim": stmt,
-                    "formal_target": prod_ft,
+                    "claim": forged_direct_stmt,
+                    "formal_target": forged_direct_ft,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": "passed_zero_axioms",
@@ -1112,9 +1135,9 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
     let snap_forged = store.load_snapshot()?;
     let forged_aux = json!([{
         "id": "aux-forged",
-        "statement": stmt,
+        "statement": forged_direct_stmt,
         "strength_class": "strong_local",
-        "weakest_sufficient": {"statement": stmt, "surplus_justification": null},
+        "weakest_sufficient": {"statement": forged_direct_stmt, "surplus_justification": null},
         "support_ref": {"kind": "result", "id": "na-forged-r12"},
         "verification_standing": "formally_checked",
         "falsification_audit": null

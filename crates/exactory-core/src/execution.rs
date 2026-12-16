@@ -29,7 +29,7 @@ use crate::research::UNVERIFIED_HISTORICAL_RECOVERY_STANDING_STR;
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, SEALED_PROBE_MARKER_FILE_NAME, StoreSnapshot,
     compute_canonical_digest, encode_canonical_json, is_sealed_source_rel_path,
-    read_non_sealed_regular_file, reject_sealed_workspace_path,
+    normalize_lexical_path, read_non_sealed_regular_file, reject_sealed_workspace_path,
 };
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
@@ -777,7 +777,7 @@ fn write_confined_new_json_file_with_hook(
         let pub_fd = match openat(
             &dir_fd,
             file_name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
@@ -4209,6 +4209,23 @@ fn verify_and_build_execution_finalization(
         if legacy_0950_summary_shape && !expected_missing.is_empty() {
             obj.insert("legacy_missing_outputs".into(), json!(expected_missing));
         }
+        if prelaunch
+            .get("prospective_plan_pinned")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            obj.insert("prospective_plan_pinned".into(), Value::Bool(true));
+            for field in [
+                "prospective_plan_id",
+                "prospective_plan_digest",
+                "prospective_validation_requirement_ids",
+                "prospective_non_validation_requirement_ids",
+            ] {
+                if let Some(val) = prelaunch.get(field) {
+                    obj.insert(field.into(), val.clone());
+                }
+            }
+        }
     }
     let mut obs_doc = json!({
         "id": admission_id,
@@ -5837,6 +5854,7 @@ pub async fn run_admitted_experiment(
     // with the same request_id (same OR different admissions) from both executing (P0-1, P1-4).
     let claim_req = format!("{}:claim:{generation_id}", options.request_id);
     let mut claim_outcome: Option<LaunchClaim> = None;
+    let mut committed_prelaunch_doc = prelaunch_doc.clone();
     let mut check_and_claim = |tx: &mut crate::store::StoreTx| -> CoreResult<Value> {
         if let Some(existing_req_claim) =
             tx.get_record("execution_request_claim", &options.request_id)
@@ -5963,6 +5981,56 @@ pub async fn run_admitted_experiment(
                 )));
             }
         }
+        // P1-3: Pin the governing prospective cycle_plan (id, digest, and requirements) inside
+        // the serialized prelaunch transaction so retrospective plans added after execution cannot
+        // grant managed validation credit.
+        let tx_plans = tx.list_kind("cycle_plan");
+        let tx_cycle = tx.get_record("cycle", &binding.cycle_id);
+        let governing_plan =
+            if let Some(adm_rec) = tx.get_record("execution_admission", &options.admission_id) {
+                resolve_committed_cycle_plan(
+                    &tx_plans,
+                    adm_rec,
+                    &binding.cycle_id,
+                    &options.admission_id,
+                )?
+            } else {
+                None
+            };
+        let (prospective_plan_id, prospective_plan_digest, prospective_plan_val) =
+            match governing_plan {
+                Some((pid, pval)) => {
+                    let pdig = compute_canonical_digest(&pval)?;
+                    (Some(pid), Some(pdig), Some(pval))
+                }
+                None => (None, None, None),
+            };
+        let (prospective_val_ids, prospective_meas_ids) =
+            crate::research::extract_prospective_plan_requirements(
+                prospective_plan_val.as_ref(),
+                tx_cycle,
+            );
+        let mut pinned_prelaunch = prelaunch_doc.clone();
+        if let Some(obj) = pinned_prelaunch.as_object_mut() {
+            obj.insert("prospective_plan_pinned".into(), Value::Bool(true));
+            obj.insert(
+                "prospective_plan_id".into(),
+                prospective_plan_id.map_or(Value::Null, Value::String),
+            );
+            obj.insert(
+                "prospective_plan_digest".into(),
+                prospective_plan_digest.map_or(Value::Null, Value::String),
+            );
+            obj.insert(
+                "prospective_validation_requirement_ids".into(),
+                json!(prospective_val_ids),
+            );
+            obj.insert(
+                "prospective_non_validation_requirement_ids".into(),
+                json!(prospective_meas_ids),
+            );
+        }
+        committed_prelaunch_doc = pinned_prelaunch.clone();
         tx.put_record(
             "execution_request_claim",
             &options.request_id,
@@ -5971,9 +6039,9 @@ pub async fn run_admitted_experiment(
         tx.put_record(
             "execution_prelaunch",
             &options.admission_id,
-            prelaunch_doc.clone(),
+            pinned_prelaunch.clone(),
         )?;
-        Ok(prelaunch_doc.clone())
+        Ok(pinned_prelaunch)
     };
 
     let claim_result = if let Some(expected) = options.expected_revision {
@@ -5992,6 +6060,7 @@ pub async fn run_admitted_experiment(
             |tx, _| check_and_claim(tx),
         )
     };
+    let prelaunch_doc = committed_prelaunch_doc;
 
     let claim = match claim_result {
         Ok(_) => LaunchClaim::Acquired {
@@ -6507,7 +6576,7 @@ fn snapshot_probe_dir_fd_recursive(
                 let file_fd = openat(
                     dir_fd,
                     &name,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                     Mode::empty(),
                 )
                 .map_err(|e| {
@@ -6880,7 +6949,8 @@ fn remove_confined_probe_run_file(
         let Ok(file_st) = statat(&fd, file_name, AtFlags::SYMLINK_NOFOLLOW) else {
             return;
         };
-        if (u32::from(file_st.st_mode) & 0o170000) != 0o100000 {
+        if rustix::fs::FileType::from_raw_mode(file_st.st_mode) != rustix::fs::FileType::RegularFile
+        {
             return;
         }
         let _ = unlinkat(&fd, file_name, AtFlags::empty());
@@ -6965,23 +7035,51 @@ where
     let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
 
     // Check existing terminal probe replay / conflict BEFORE reading potentially deleted scripts
-    // or staging a new run directory (P1-5).
+    // or staging a new run directory (P1-5, P1-6).
+    let normalize_probe_caller_path = |raw_path: &Path| -> String {
+        let abs = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            cwd.join(raw_path)
+        };
+        let norm = normalize_lexical_path(&abs);
+        let ws_norm = normalize_lexical_path(workspace);
+        if let Ok(rel) = norm.strip_prefix(&ws_norm) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            norm.to_string_lossy().replace('\\', "/")
+        }
+    };
     if let Some(existing_probe) = snapshot.get_record("probe", &options.id) {
         let saved_id = existing_probe.get("request_identity");
         let saved_script_name = saved_id
             .and_then(|v| v.get("script_name"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let saved_script_orig_path = saved_id
+            .and_then(|v| v.get("script_original_path"))
+            .and_then(Value::as_str);
         let saved_script_sha = saved_id
             .and_then(|v| v.get("script_sha256"))
             .and_then(Value::as_str);
-        let saved_input_shas: Vec<String> = saved_id
-            .and_then(|v| v.get("input_sha256s"))
+        let saved_interpreter = saved_id
+            .and_then(|v| v.get("interpreter"))
+            .and_then(Value::as_str);
+        let saved_stream_limit = saved_id
+            .and_then(|v| v.get("stream_limit_bytes"))
+            .and_then(Value::as_u64);
+        let saved_inputs: Vec<(Option<&str>, Option<&str>, Option<&str>)> = saved_id
+            .and_then(|v| v.get("inputs"))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
+                    .map(|item| {
+                        (
+                            item.get("original_path").and_then(Value::as_str),
+                            item.get("staged_name").and_then(Value::as_str),
+                            item.get("sha256").and_then(Value::as_str),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -6990,6 +7088,7 @@ where
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
+        let req_script_orig_path = normalize_probe_caller_path(&options.script);
         let base_matches = existing_probe.get("question").and_then(Value::as_str)
             == Some(options.question.as_str())
             && existing_probe.get("observation").and_then(Value::as_str)
@@ -7007,9 +7106,10 @@ where
                 .and_then(Value::as_f64)
                 .map(f64::to_bits)
                 == Some(options.timeout_seconds.to_bits())
+            && saved_stream_limit == Some(options.stream_limit_bytes)
             && saved_id.and_then(|v| v.get("read_outputs")) == Some(&json!(validated_read_outputs))
             && saved_script_name == req_script_name
-            && saved_input_shas.len() == options.inputs.len();
+            && saved_inputs.len() == options.inputs.len();
         let files_match = if !base_matches {
             false
         } else {
@@ -7020,25 +7120,42 @@ where
                 "probe script",
             ) {
                 Ok((_, bytes)) => {
+                    let interp = detect_probe_interpreter(&options.script, &bytes);
                     saved_script_sha.is_some_and(|sha| compute_sha256_hex(&bytes) == sha)
+                        && saved_interpreter == Some(interp.as_str())
                 }
                 Err(CoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                    true
+                    // Deleted-file replay requires exact original recorded path identity (P1-6).
+                    saved_script_orig_path == Some(req_script_orig_path.as_str())
                 }
                 Err(err) => return Err(err),
             };
             let mut inputs_ok = script_ok;
             if inputs_ok {
                 for (idx, input_path) in options.inputs.iter().enumerate() {
+                    let (saved_orig_opt, saved_name_opt, saved_sha_opt) = saved_inputs[idx];
+                    let req_name = input_path.file_name().and_then(|s| s.to_str());
+                    let req_orig = normalize_probe_caller_path(input_path);
+                    if saved_name_opt != req_name {
+                        inputs_ok = false;
+                        break;
+                    }
                     match read_non_sealed_regular_file(workspace, &cwd, input_path, "probe input") {
                         Ok((_, bytes)) => {
-                            if compute_sha256_hex(&bytes) != saved_input_shas[idx] {
+                            if saved_sha_opt != Some(compute_sha256_hex(&bytes).as_str()) {
                                 inputs_ok = false;
                                 break;
                             }
                         }
                         Err(CoreError::Io { source, .. })
-                            if source.kind() == io::ErrorKind::NotFound => {}
+                            if source.kind() == io::ErrorKind::NotFound =>
+                        {
+                            // Deleted-input replay only permitted when original recorded path matches (P1-6).
+                            if saved_orig_opt != Some(req_orig.as_str()) {
+                                inputs_ok = false;
+                                break;
+                            }
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -7106,8 +7223,10 @@ where
         })?
         .to_string();
 
+    let script_original_path = normalize_probe_caller_path(&options.script);
+    let interpreter = detect_probe_interpreter(&options.script, &script_bytes);
     let mut staged_inputs: Vec<(String, Vec<u8>)> = Vec::with_capacity(options.inputs.len());
-    let mut input_sha256s: Vec<String> = Vec::with_capacity(options.inputs.len());
+    let mut input_identities: Vec<Value> = Vec::with_capacity(options.inputs.len());
     for (idx, input_path) in options.inputs.iter().enumerate() {
         let (resolved_input, bytes) =
             read_non_sealed_regular_file(workspace, &cwd, input_path, "probe input")?;
@@ -7120,7 +7239,12 @@ where
                     input_path.display()
                 ))
             })?;
-        input_sha256s.push(compute_sha256_hex(&bytes));
+        let sha = compute_sha256_hex(&bytes);
+        input_identities.push(json!({
+            "original_path": normalize_probe_caller_path(input_path),
+            "staged_name": name,
+            "sha256": sha,
+        }));
         staged_inputs.push((format!("inputs/{idx}/{name}"), bytes));
     }
     let request_identity = json!({
@@ -7129,12 +7253,15 @@ where
         "observation": options.observation,
         "output_dir": output_dir_rel,
         "timeout_seconds": options.timeout_seconds,
+        "stream_limit_bytes": options.stream_limit_bytes,
+        "interpreter": interpreter,
         "cycle_id": validated_cycle_id,
         "program_path": validated_program_path,
         "read_outputs": validated_read_outputs,
+        "script_original_path": script_original_path,
         "script_name": script_name,
         "script_sha256": script_sha256,
-        "input_sha256s": input_sha256s,
+        "inputs": input_identities,
     });
 
     let now_nanos = SystemTime::now()
@@ -7185,7 +7312,6 @@ where
     let (pinned_scan_identity, before_tree) =
         snapshot_output_tree_confined(workspace, &scan_root_components, None, false)?;
 
-    let interpreter = detect_probe_interpreter(&options.script, &script_bytes);
     let config_doc = json!({
         "id": options.id,
         "question": options.question,
@@ -8082,6 +8208,129 @@ fn classify_colab_job_error(err: &CoreError) -> &'static str {
     }
 }
 
+fn list_colab_started_markers(job_dir: &Path, job_id: &str) -> CoreResult<Vec<String>> {
+    let mut nonces = Vec::new();
+    for entry in fs::read_dir(job_dir).map_err(|e| CoreError::format_io(job_dir, e))? {
+        let entry = entry.map_err(|e| CoreError::format_io(job_dir, e))?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix("STARTED-") else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| CoreError::format_io(&path, e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: STARTED marker '{}' for colab job '{job_id}' must be a regular non-symlink file",
+                path.display()
+            )));
+        }
+        nonces.push(suffix.to_string());
+    }
+    nonces.sort();
+    Ok(nonces)
+}
+
+fn verify_colab_done_marker(
+    sync_root: &Path,
+    job_id: &str,
+    job_sha: &str,
+    expected_worker: Option<&Value>,
+) -> CoreResult<bool> {
+    let Some(res_dir) = verify_existing_confined_dir_chain(sync_root, &["results", job_id])? else {
+        return Ok(false);
+    };
+    let done_path = res_dir.join("DONE");
+    match fs::symlink_metadata(&done_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: DONE marker '{}' for colab job '{job_id}' must be a regular non-symlink file",
+                    done_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: failed to inspect DONE marker for colab job '{job_id}': {err}"
+            )));
+        }
+    }
+    let Some(worker) = expected_worker else {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: DONE marker exists for unclaimed colab job '{job_id}' without PROCESSED"
+        )));
+    };
+    let done_bytes = read_regular_file(&done_path).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: failed to read DONE marker for colab job '{job_id}': {err}"
+        ))
+    })?;
+    let done_sha = String::from_utf8(done_bytes)
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: DONE marker for colab job '{job_id}' is not valid UTF-8: {err}"
+            ))
+        })?
+        .trim()
+        .to_string();
+    if crate::store::validate_sha256_hex(&done_sha).is_err() {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: DONE marker for colab job '{job_id}' does not contain a valid SHA-256 manifest digest"
+        )));
+    }
+    let manifest_path = res_dir.join("manifest.json");
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: DONE marker for colab job '{job_id}' lacks manifest.json: {err}"
+        ))
+    })?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' must be a regular non-symlink file"
+        )));
+    }
+    let manifest_bytes = read_regular_file(&manifest_path).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: failed to read manifest.json for colab job '{job_id}': {err}"
+        ))
+    })?;
+    if compute_sha256_hex(&manifest_bytes) != done_sha {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: DONE digest for colab job '{job_id}' disagrees with manifest.json bytes"
+        )));
+    }
+    let manifest_raw = String::from_utf8(manifest_bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is not valid UTF-8: {err}"
+        ))
+    })?;
+    let manifest_doc = parse_strict_json(&manifest_raw, 64).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' contains invalid JSON: {err}"
+        ))
+    })?;
+    if manifest_doc.get("job_sha256").and_then(Value::as_str) != Some(job_sha) {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has mismatched job_sha256"
+        )));
+    }
+    let manifest_worker = manifest_doc.get("worker").ok_or_else(|| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing worker identity"
+        ))
+    })?;
+    if encode_canonical_json(manifest_worker)? != encode_canonical_json(worker)? {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' disagrees with verified PROCESSED worker identity"
+        )));
+    }
+    Ok(true)
+}
+
 fn verify_unclaimed_colab_claims_dir(
     sync_root: &Path,
     job_id: &str,
@@ -8243,7 +8492,38 @@ pub async fn serve_colab_once(
                 continue;
             }
         };
+        let started_markers = match list_colab_started_markers(&job_dir, job_id) {
+            Ok(markers) => markers,
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        };
         if !processed_present {
+            // P1-7: Unclaimed jobs must not have orphaned STARTED-*, claims/*, or DONE markers.
+            if !started_markers.is_empty() {
+                let err = CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: unclaimed colab job '{job_id}' has orphaned STARTED markers {started_markers:?} without PROCESSED"
+                ));
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+            if let Err(err) = verify_colab_done_marker(sync_root, job_id, &job_sha, None) {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
             if let Err(err) = verify_unclaimed_colab_claims_dir(sync_root, job_id, &job_sha) {
                 skipped_errors.push(json!({
                     "job_id": job_id,
@@ -8341,10 +8621,29 @@ pub async fn serve_colab_once(
             }
         };
 
-        let result_done = match verify_existing_confined_dir_chain(sync_root, &["results", job_id])
+        // P1-7: Reconcile all STARTED-* markers against the verified PROCESSED nonce before
+        // accepting completion or proceeding to reservation/execution.
+        let conflicting_started: Vec<&String> = started_markers
+            .iter()
+            .filter(|s| s.as_str() != nonce.as_str())
+            .collect();
+        if !conflicting_started.is_empty() {
+            let err = CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: colab job '{job_id}' has STARTED markers {conflicting_started:?} conflicting with PROCESSED worker_nonce '{nonce}'"
+            ));
+            skipped_errors.push(json!({
+                "job_id": job_id,
+                "classification": classify_colab_job_error(&err),
+                "error": err.to_string(),
+            }));
+            continue;
+        }
+
+        // P1-7: Validate DONE marker against manifest.json digest, job_sha256, and worker identity
+        // instead of blindly skipping on `DONE.is_file()`.
+        let result_done = match verify_colab_done_marker(sync_root, job_id, &job_sha, Some(&worker))
         {
-            Ok(Some(res_dir)) => res_dir.join("DONE").is_file(),
-            Ok(None) => false,
+            Ok(done) => done,
             Err(err) => {
                 skipped_errors.push(json!({
                     "job_id": job_id,

@@ -128,10 +128,16 @@ fn write_step_evidence(
     let assumption_ids = claim_opt
         .and_then(|c| c.get("assumption_ids").cloned())
         .unwrap_or_else(|| json!([]));
+    let proposition = if claim_statement.starts_with("∀ n : Nat, n ≥ ") {
+        claim_statement
+    } else {
+        "∀ n : Nat, n ≥ 1 → n + 0 = n"
+    };
     let formal_target = json!({
+        "outcome": "proof",
         "module": "Main",
         "declaration": "verified_prop",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "proposition": proposition,
         "claim_statement": claim_statement,
         "assumption_ids": assumption_ids
     });
@@ -156,7 +162,9 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
+            format!(
+                "theorem verified_prop : {proposition} := by\n  intro n _\n  exact Nat.add_zero n\n"
+            ),
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
@@ -683,7 +691,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     let ws = tempdir()?;
     let rev = init_problem_with_openai_route(ws.path())?;
     let store = ResearchStore::open(ws.path(), false)?;
-    let target_stmt = "Every balanced graph G has chromatic index at most Delta(G) + 1.";
+    let target_stmt = "∀ n : Nat, n ≥ 1 → n + 0 = n";
 
     let verifier_td = tempdir()?;
     let verifier_dir = verifier_td.path().join("verifier");
@@ -714,7 +722,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         .ok_or("axiom_check_status")?
         .to_string();
     let auth_formal_target = auth_res_doc["formal_target"].clone();
-    let unrelated_stmt = "For all x, x + 0 = x.";
+    let unrelated_stmt = "∀ n : Nat, n ≥ 2 → n + 0 = n";
     let unrelated_claim_val = json!({"statement": unrelated_stmt, "assumption_ids": []});
     let (unrel_res_sha, _) = write_step_evidence(
         &auth_att_dir,

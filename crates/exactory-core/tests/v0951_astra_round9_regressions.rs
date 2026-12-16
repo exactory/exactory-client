@@ -327,6 +327,21 @@ fn attest_workspace_review(
         if is_ckpt {
             obj.entry("checkpoint_sha256".to_string())
                 .or_insert_with(|| json!(spec.packet_sha));
+            if let Some(ft) = spec
+                .packet
+                .pointer("/packet/result_candidate/formal_target")
+                .filter(|v| !v.is_null())
+                && let Some(dig) = ft.get("formal_target_digest").and_then(Value::as_str)
+            {
+                obj.entry("formal_correspondence".to_string())
+                    .or_insert_with(|| {
+                        json!({
+                            "approved": true,
+                            "formal_target_digest": dig,
+                            "assumption_ids": ft.get("assumption_ids").cloned().unwrap_or_else(|| json!([]))
+                        })
+                    });
+            }
         }
         if spec.review_role == "result" {
             obj.entry("findings".to_string())

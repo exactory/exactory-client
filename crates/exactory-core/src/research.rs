@@ -3496,16 +3496,137 @@ fn value_declares_requirements(val: &Value) -> bool {
     })
 }
 
+pub(crate) fn extract_prospective_plan_requirements(
+    plan: Option<&Value>,
+    cycle: Option<&Value>,
+) -> (Vec<String>, Vec<String>) {
+    let mut index = PlannedRequirementsIndex::default();
+    if let Some(plan_val) = plan {
+        if value_declares_requirements(plan_val) {
+            collect_requirements_from_value(plan_val, &mut index);
+        } else if let Some(cyc) = cycle {
+            collect_requirements_from_value(cyc, &mut index);
+        }
+    } else if let Some(cyc) = cycle {
+        collect_requirements_from_value(cyc, &mut index);
+    }
+    (
+        index.validation_ids.into_iter().collect(),
+        index.non_validation_ids.into_iter().collect(),
+    )
+}
+
+fn parse_pinned_requirement_id_list(obj: &Value, field: &str) -> Option<BTreeSet<String>> {
+    let arr = obj.get(field)?.as_array()?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let s = item.as_str()?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        set.insert(s.to_string());
+    }
+    Some(set)
+}
+
 /// Resolves the prospective validation requirements strictly for the governing `cycle_plan`
-/// of a specific cited execution (P1-2). Rejects contradictory or ambiguous plans rather
-/// than unioning across unrelated plans.
-fn resolve_planned_requirements_for_execution(
+/// of a specific cited execution (P1-2, P1-3). For protocol v2 managed executions with
+/// prelaunch-pinned prospective plans, rejects retrospective plans inserted after execution.
+fn resolve_planned_requirements_for_execution<'a>(
     cycle_id: &str,
     cycle: Option<&Value>,
     plans: &BTreeMap<String, Value>,
     admissions: &BTreeMap<String, Value>,
     exec_rec: &Value,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<PlannedRequirementsIndex> {
+    let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
+        || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
+    if !is_imported
+        && let Some(adm_id) = exec_rec
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let prelaunch = lookup_record("execution_prelaunch", adm_id);
+        let pinned_on_prelaunch = prelaunch
+            .and_then(|p| p.get("prospective_plan_pinned"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let pinned_on_exec = exec_rec
+            .get("prospective_plan_pinned")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if pinned_on_prelaunch || pinned_on_exec {
+            let prelaunch_rec = prelaunch?;
+            let p_plan_id = prelaunch_rec
+                .get("prospective_plan_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let p_plan_dig = prelaunch_rec
+                .get("prospective_plan_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let p_val_ids = parse_pinned_requirement_id_list(
+                prelaunch_rec,
+                "prospective_validation_requirement_ids",
+            )?;
+            let p_non_val_ids = parse_pinned_requirement_id_list(
+                prelaunch_rec,
+                "prospective_non_validation_requirement_ids",
+            )?;
+            if pinned_on_exec {
+                let e_plan_id = exec_rec
+                    .get("prospective_plan_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let e_plan_dig = exec_rec
+                    .get("prospective_plan_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let e_val_ids = parse_pinned_requirement_id_list(
+                    exec_rec,
+                    "prospective_validation_requirement_ids",
+                )?;
+                let e_non_val_ids = parse_pinned_requirement_id_list(
+                    exec_rec,
+                    "prospective_non_validation_requirement_ids",
+                )?;
+                if e_plan_id != p_plan_id
+                    || e_plan_dig != p_plan_dig
+                    || e_val_ids != p_val_ids
+                    || e_non_val_ids != p_non_val_ids
+                {
+                    return None;
+                }
+            }
+            match (p_plan_id, p_plan_dig) {
+                (Some(pid), Some(expected_digest)) => {
+                    let plan_val = plans.get(pid)?;
+                    if !crate::execution::cycle_plan_owns_cycle(pid, plan_val, cycle_id, admissions)
+                    {
+                        return None;
+                    }
+                    let live_digest = crate::store::compute_canonical_digest(plan_val).ok()?;
+                    if live_digest != expected_digest {
+                        return None;
+                    }
+                }
+                (None, None) => {}
+                _ => return None,
+            }
+            return Some(PlannedRequirementsIndex {
+                validation_ids: p_val_ids,
+                non_validation_ids: p_non_val_ids,
+            });
+        }
+    }
+
     let governing_plan = crate::execution::resolve_governing_cycle_plan_for_execution(
         plans, admissions, cycle_id, exec_rec,
     )
@@ -3612,8 +3733,10 @@ fn resolve_cited_execution_record<'a>(
 }
 
 enum BindingOutputRequirementLookup {
-    NoBindingOutputs,
+    ImportedOrLegacyUnstructured,
+    MissingOrInvalidBinding,
     MatchedOutput(Option<String>),
+    ContradictedOrAmbiguous,
     UnmatchedOutput,
 }
 
@@ -3623,23 +3746,41 @@ fn lookup_binding_output_requirement_id<'a>(
     declared_path: Option<&str>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> BindingOutputRequirementLookup {
+    let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
+        || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
+    if is_imported {
+        return BindingOutputRequirementLookup::ImportedOrLegacyUnstructured;
+    }
     let Some(adm_id) = exec_rec
         .get("admission_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return BindingOutputRequirementLookup::NoBindingOutputs;
+        return BindingOutputRequirementLookup::MissingOrInvalidBinding;
     };
     let Some(binding) = lookup_record("execution_binding", adm_id) else {
-        return BindingOutputRequirementLookup::NoBindingOutputs;
+        return BindingOutputRequirementLookup::MissingOrInvalidBinding;
     };
-    let Some(outputs) = binding.get("outputs").and_then(Value::as_array) else {
-        return BindingOutputRequirementLookup::NoBindingOutputs;
+    let outputs = match binding.get("outputs") {
+        Some(Value::Array(arr)) => arr,
+        None | Some(Value::Null) => {
+            // Only genuine historical 0.95.0 bindings (lacking layout_version and structured outputs)
+            // may fall back to legacy declared_outputs matching (P1-4).
+            let is_legacy_v1 = binding.get("layout_version").is_none()
+                && binding.get("declared_outputs").is_some_and(Value::is_array);
+            if is_legacy_v1 {
+                return BindingOutputRequirementLookup::ImportedOrLegacyUnstructured;
+            }
+            return BindingOutputRequirementLookup::MissingOrInvalidBinding;
+        }
+        Some(_) => return BindingOutputRequirementLookup::MissingOrInvalidBinding,
     };
+
+    let mut matched: Option<Option<String>> = None;
     for entry in outputs {
         let Some(obj) = entry.as_object() else {
-            continue;
+            return BindingOutputRequirementLookup::MissingOrInvalidBinding;
         };
         let entry_id = obj
             .get("id")
@@ -3652,19 +3793,35 @@ fn lookup_binding_output_requirement_id<'a>(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let effective_key = entry_id.or(entry_path);
-        if effective_key == Some(output_key)
-            || (declared_path.is_some() && entry_path == declared_path)
-        {
-            let req = obj
-                .get("requirement_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            return BindingOutputRequirementLookup::MatchedOutput(req);
+        let key_matches = effective_key == Some(output_key);
+        let path_matches = declared_path.is_some() && entry_path == declared_path;
+        if !key_matches && !path_matches {
+            continue;
         }
+        // P1-4: Every supplied identifier (output_key and declared_path) MUST agree on the SAME
+        // binding entry; partial key-only or path-only disagreement fails closed.
+        if let Some(dp) = declared_path {
+            if !key_matches || entry_path != Some(dp) {
+                return BindingOutputRequirementLookup::ContradictedOrAmbiguous;
+            }
+        } else if !key_matches {
+            return BindingOutputRequirementLookup::ContradictedOrAmbiguous;
+        }
+        if matched.is_some() {
+            return BindingOutputRequirementLookup::ContradictedOrAmbiguous;
+        }
+        let req = obj
+            .get("requirement_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        matched = Some(req);
     }
-    BindingOutputRequirementLookup::UnmatchedOutput
+    match matched {
+        Some(req) => BindingOutputRequirementLookup::MatchedOutput(req),
+        None => BindingOutputRequirementLookup::UnmatchedOutput,
+    }
 }
 
 fn resolve_authoritative_output_requirement_id<'a>(
@@ -3675,7 +3832,9 @@ fn resolve_authoritative_output_requirement_id<'a>(
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> (Option<String>, bool) {
     match lookup_binding_output_requirement_id(exec_rec, output_key, declared_path, lookup_record) {
-        BindingOutputRequirementLookup::NoBindingOutputs => (recorded_req, false),
+        BindingOutputRequirementLookup::ImportedOrLegacyUnstructured => (recorded_req, false),
+        BindingOutputRequirementLookup::MissingOrInvalidBinding
+        | BindingOutputRequirementLookup::ContradictedOrAmbiguous => (None, true),
         BindingOutputRequirementLookup::MatchedOutput(binding_req) => {
             if recorded_req.is_some() && recorded_req != binding_req {
                 // Reject post-hoc requirement substitution that contradicts the immutable binding.
@@ -3684,8 +3843,8 @@ fn resolve_authoritative_output_requirement_id<'a>(
             (binding_req, false)
         }
         BindingOutputRequirementLookup::UnmatchedOutput => {
-            // An output absent from the immutable binding cannot acquire a post-hoc requirement.
-            (None, recorded_req.is_some())
+            // An output absent from the immutable binding cannot acquire any requirement.
+            (None, true)
         }
     }
 }
@@ -3776,8 +3935,22 @@ fn resolve_execution_log_artifact(exec_rec: &Value) -> Option<ArtifactRef> {
         .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
 }
 
-/// Executes a subprocess under one shared deadline covering BOTH process exit and bounded
-/// stdout drainage (P2-1), ensuring an inherited open stdout descriptor cannot hang the caller.
+fn kill_child_process_group_and_reap(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = i32::try_from(child.id())
+            && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
+        {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Executes a subprocess in its own process group under one shared deadline covering BOTH process
+/// exit and bounded stdout drainage (P2-1), terminating the entire process group on timeout or
+/// overflow and joining the reader thread cleanly without leaking descendants or threads.
 pub fn run_command_with_bounded_stdout_deadline(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
@@ -3788,6 +3961,12 @@ pub fn run_command_with_bounded_stdout_deadline(
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3796,7 +3975,7 @@ pub fn run_command_with_bounded_stdout_deadline(
         .ok()?;
     let mut stdout_pipe = child.stdout.take()?;
     let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
-    std::thread::spawn(move || {
+    let reader_handle = std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let mut ok = true;
@@ -3817,6 +3996,7 @@ pub fn run_command_with_bounded_stdout_deadline(
                 }
             }
         }
+        drop(stdout_pipe);
         let _ = tx.send(ok.then_some(out));
     });
 
@@ -3827,8 +4007,11 @@ pub fn run_command_with_bounded_stdout_deadline(
             None => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process_group_and_reap(&mut child);
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                    if reader_handle.is_finished() {
+                        let _ = reader_handle.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -3837,8 +4020,20 @@ pub fn run_command_with_bounded_stdout_deadline(
     };
 
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let stdout_bytes = rx.recv_timeout(remaining).ok().flatten()?;
-    Some((status, stdout_bytes))
+    match rx.recv_timeout(remaining) {
+        Ok(Some(stdout_bytes)) => {
+            let _ = reader_handle.join();
+            Some((status, stdout_bytes))
+        }
+        Ok(None) | Err(_) => {
+            kill_child_process_group_and_reap(&mut child);
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+            if reader_handle.is_finished() {
+                let _ = reader_handle.join();
+            }
+            None
+        }
+    }
 }
 
 fn count_pdf_pages_via_pdfinfo(bytes: &[u8]) -> Option<u64> {
@@ -4088,12 +4283,33 @@ struct ValidatedEvidenceBinding<'a> {
     bound_execution_output: Option<ResolvedExecutionOutput<'a>>,
 }
 
+fn collect_authoritative_source_artifacts(record: &Value) -> Vec<ArtifactRef> {
+    let Some(obj) = record.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for field in ["original", "text", "response", "artifact", "pdf"] {
+        if let Some(val) = obj.get(field).filter(|v| v.is_object())
+            && let Ok(aref) = serde_json::from_value::<ArtifactRef>(val.clone())
+        {
+            out.push(aref);
+        }
+    }
+    out
+}
+
 fn validate_source_link_evidence<'a>(
     item_obj: &Map<String, Value>,
     link_obj: &Map<String, Value>,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<()> {
+    // Reject contradictory top-level artifact/sha256/artifact_id aliases alongside link (P1-5).
+    for forbidden in ["artifact", "artifact_id", "sha256"] {
+        if item_obj.contains_key(forbidden) {
+            return None;
+        }
+    }
     let source_id = link_obj
         .get("source_id")
         .and_then(Value::as_str)
@@ -4107,18 +4323,41 @@ fn validate_source_link_evidence<'a>(
     if source_id.is_none() && version_id.is_none() {
         return None;
     }
-    let source_record_exists = source_id
-        .and_then(|sid| lookup_record("source", sid))
-        .or_else(|| version_id.and_then(|vid| lookup_record("source", vid)))
-        .or_else(|| version_id.and_then(|vid| lookup_record("fulltext_capture", vid)))
-        .or_else(|| source_id.and_then(|sid| lookup_record("fulltext_capture", sid)))
-        .or_else(|| source_id.and_then(|sid| lookup_record("reading", sid)))
-        .is_some();
-    if !source_record_exists {
-        return None;
-    }
+
+    // P1-5: Resolve one authoritative source/version record, enforce source_id/version_id
+    // agreement when both are supplied, and verify link.artifact matches an authoritative
+    // artifact recorded on that exact source/capture record.
+    let authoritative_record: &'a Value = match (source_id, version_id) {
+        (Some(sid), Some(vid)) => {
+            let src_rec = lookup_record("source", sid)?;
+            if !matches_capture_version_id(src_rec, vid) {
+                return None;
+            }
+            if let Some(cap_rec) = lookup_record("fulltext_capture", vid)
+                && let Some(cap_sid) = cap_rec
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && cap_sid != sid
+            {
+                return None;
+            }
+            src_rec
+        }
+        (Some(sid), None) => lookup_record("source", sid)?,
+        (None, Some(vid)) => {
+            lookup_record("fulltext_capture", vid).or_else(|| lookup_record("source", vid))?
+        }
+        (None, None) => return None,
+    };
+
     let art_val = link_obj.get("artifact").filter(|v| v.is_object())?;
     let aref = serde_json::from_value::<ArtifactRef>(art_val.clone()).ok()?;
+    let recorded_artifacts = collect_authoritative_source_artifacts(authoritative_record);
+    if !recorded_artifacts.contains(&aref) {
+        return None;
+    }
     if crate::store::validate_sha256_hex(&aref.sha256).is_err()
         || crate::store::is_sealed_source_rel_path(&aref.path)
     {
@@ -4837,6 +5076,7 @@ fn is_positive_validity_check_object_with_lookup<'a>(
             plans,
             admissions,
             out.execution_record,
+            lookup_record,
         ) else {
             return false;
         };

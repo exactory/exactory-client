@@ -17,9 +17,10 @@ use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomi
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{
     AttestationLookup, AxiomCheckStatus, FORMAL_CORRESPONDENCE_DIRECT,
-    FORMAL_CORRESPONDENCE_REVIEW_ATTESTED, STANDING_LOCAL_UNATTESTED_REVIEW,
-    STEP_VERIFIER_STANDING_PRODUCTION, canonicalize_formal_target,
-    compute_native_step_verification_key, is_native_acceptance_eligible_for_credit,
+    FORMAL_CORRESPONDENCE_REQUIRES_REVIEW, FORMAL_CORRESPONDENCE_REVIEW_ATTESTED,
+    FormalTargetCheckOptions, STANDING_LOCAL_UNATTESTED_REVIEW, STEP_VERIFIER_STANDING_PRODUCTION,
+    canonicalize_formal_target_with_options, compute_native_step_verification_key,
+    is_native_acceptance_eligible_for_credit, parse_optional_formal_correspondence,
     resolve_review_attestation_in_snapshot,
     verify_authenticated_step_verification_record_in_verifier_dir,
 };
@@ -30,8 +31,8 @@ use crate::review::{
 };
 use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
 use crate::store::{
-    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
-    validate_media_type, validate_sha256_hex,
+    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
+    validate_sha256_hex,
 };
 use crate::validation::{
     DEFAULT_JSON_MAX_DEPTH, POSTED_LINK_MAX_UTF16_LEN, count_utf16_units, is_format_char,
@@ -695,7 +696,7 @@ fn validate_live_native_acceptance_review_standing(
     native: &Value,
     acc: &Value,
     require_cross_family: bool,
-) -> CoreResult<()> {
+) -> CoreResult<Option<(serde_json::Map<String, Value>, String)>> {
     let matching_links = collect_native_acceptance_review_links(snap, native, acc);
     let expected_invocation_id = acc
         .get("attestation_invocation_id")
@@ -712,7 +713,7 @@ fn validate_live_native_acceptance_review_standing(
         || expected_invocation_id.is_some()
         || !matching_links.is_empty();
     if !is_delivered_attempt {
-        return Ok(());
+        return Ok(None);
     }
     let acc_id = acc
         .get("id")
@@ -1083,7 +1084,9 @@ fn validate_live_native_acceptance_review_standing(
             )));
         }
     }
-    Ok(())
+    Ok(parsed_output_opt
+        .and_then(|v| v.as_object().cloned())
+        .map(|obj| (obj, output_ref.sha256)))
 }
 
 fn validate_formal_acceptance_standing(
@@ -1167,12 +1170,29 @@ fn validate_formal_acceptance_standing(
                 "evidence_formal_target_missing: {field} formally_checked solver proof entry is missing formal_target binding declaration and proposition"
             ))
         })?;
-    let acc_formal_target = canonicalize_formal_target(
+    let acc_formal_target = canonicalize_formal_target_with_options(
         raw_acc_ft,
-        Some(&proved_claim.statement),
-        proved_claim.assumption_ids.as_ref(),
+        FormalTargetCheckOptions {
+            expected_claim_statement: Some(&proved_claim.statement),
+            expected_assumptions: proved_claim.assumption_ids.as_ref(),
+            expected_outcome: Some("proof"),
+            allow_promoted_correspondence: true,
+        },
     )?;
-    let acc_ft_json = encode_canonical_json(&acc_formal_target)?;
+    let acc_ft_digest = acc_formal_target
+        .get("formal_target_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let acc_ft_assumptions: Vec<String> = acc_formal_target
+        .get("assumption_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let acc_ft_decl = acc_formal_target
         .get("declaration")
         .and_then(Value::as_str)
@@ -1181,6 +1201,11 @@ fn validate_formal_acceptance_standing(
         .get("correspondence_standing")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if acc_corr == FORMAL_CORRESPONDENCE_REQUIRES_REVIEW {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_correspondence_unattested: {field} formally_checked entry still has correspondence_standing '{FORMAL_CORRESPONDENCE_REQUIRES_REVIEW}' and requires explicit referee formal_correspondence approval"
+        )));
+    }
     if !matches!(
         acc_corr,
         FORMAL_CORRESPONDENCE_DIRECT | FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
@@ -1307,12 +1332,29 @@ fn validate_formal_acceptance_standing(
         if !matches_lean_base {
             continue;
         }
-        // P0-1: Require exact formal_target agreement between acceptance and authenticated Lean record.
+        // P0-1 / P0-3 / P1-2: Require exact outcome-bound formal_target_digest agreement between
+        // acceptance and authenticated Lean record (which stays unpromoted pre-review).
         let step_ft_matches = step_rec
             .get("formal_target")
-            .and_then(|ft| canonicalize_formal_target(ft, None, None).ok())
-            .and_then(|canon| encode_canonical_json(&canon).ok())
-            .is_some_and(|s| s == acc_ft_json);
+            .and_then(|ft| {
+                canonicalize_formal_target_with_options(
+                    ft,
+                    FormalTargetCheckOptions {
+                        expected_claim_statement: Some(&proved_claim.statement),
+                        expected_assumptions: proved_claim.assumption_ids.as_ref(),
+                        expected_outcome: Some("proof"),
+                        allow_promoted_correspondence: false,
+                    },
+                )
+                .ok()
+            })
+            .and_then(|canon| {
+                canon
+                    .get("formal_target_digest")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .is_some_and(|dig| dig == acc_ft_digest);
         let decl_present = step_rec
             .get("checked_declarations")
             .and_then(Value::as_array)
@@ -1349,7 +1391,43 @@ fn validate_formal_acceptance_standing(
             "evidence_formal_lean_required: {field} formally_checked standing requires at least one production-verified Lean step verification record"
         )));
     }
-    validate_live_native_acceptance_review_standing(field, snap, artifacts, parent, entry, false)?;
+    let live_review_output = validate_live_native_acceptance_review_standing(
+        field, snap, artifacts, parent, entry, false,
+    )?;
+    if acc_corr == FORMAL_CORRESPONDENCE_REVIEW_ATTESTED {
+        let (out_obj, out_sha) = live_review_output.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: {field} correspondence_standing '{FORMAL_CORRESPONDENCE_REVIEW_ATTESTED}' requires a live verified structured review output"
+            ))
+        })?;
+        let fc = parse_optional_formal_correspondence(
+            &out_obj,
+            "evidence_formal_correspondence",
+            field,
+        )?
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: {field} verified review output is missing explicit formal_correspondence approval"
+            ))
+        })?;
+        if !fc.approved
+            || fc.formal_target_digest != acc_ft_digest
+            || fc.assumption_ids != acc_ft_assumptions
+        {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: {field} verified review formal_correspondence does not approve formal_target_digest '{acc_ft_digest}' with matching assumptions"
+            )));
+        }
+        if let Some(att_dig) = entry
+            .get("formal_correspondence_attestation_digest")
+            .and_then(Value::as_str)
+            && att_dig != out_sha
+        {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: {field} formal_correspondence_attestation_digest '{att_dig}' disagrees with live verified review output '{out_sha}'"
+            )));
+        }
+    }
     Ok(acc_formal_target)
 }
 
@@ -1531,9 +1609,16 @@ fn validate_formal_acceptance(
         let expected_assumps = claim_assumps_opt
             .as_ref()
             .or(proved.assumption_ids.as_ref());
-        let claim_ft =
-            canonicalize_formal_target(raw_claim_ft, Some(&claim.statement), expected_assumps)?;
-        if encode_canonical_json(&claim_ft)? != encode_canonical_json(&acc_formal_target)? {
+        let claim_ft = canonicalize_formal_target_with_options(
+            raw_claim_ft,
+            FormalTargetCheckOptions {
+                expected_claim_statement: Some(&claim.statement),
+                expected_assumptions: expected_assumps,
+                expected_outcome: Some("proof"),
+                allow_promoted_correspondence: true,
+            },
+        )?;
+        if claim_ft.get("formal_target_digest") != acc_formal_target.get("formal_target_digest") {
             return Err(CoreError::Validation(format!(
                 "evidence_formal_target_mismatch: {field} auxiliary claim formal_target disagrees with verified solver acceptance formal_target"
             )));
@@ -2954,7 +3039,7 @@ fn validate_cross_family_native_acceptance_standing(
             ))
         })?;
     let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
-    validate_live_native_acceptance_review_standing(
+    let _ = validate_live_native_acceptance_review_standing(
         field_prefix,
         snap,
         artifacts,
@@ -4135,15 +4220,16 @@ mod tests {
             "status": "accepted",
             "standard": "lean-kernel",
             "outcome": "proof",
-            "claim": "Every valid witness satisfies the bound.",
+            "claim": "∀ n : Nat, n ≥ 1 → n + 0 = n",
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
             "axiom_check_status": "passed_zero_axioms",
             "formal_target": {
+                "outcome": "proof",
                 "module": "Main",
                 "declaration": "verified_prop",
                 "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-                "claim_statement": "Every valid witness satisfies the bound.",
+                "claim_statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
                 "assumption_ids": []
             },
             "verified_step_evidence": {
@@ -4164,10 +4250,10 @@ mod tests {
     fn make_formal_claim_json(result_id: &str) -> Value {
         json!([{
             "id": "c-formal",
-            "statement": "Every valid witness satisfies the bound.",
+            "statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
             "strength_class": "strong_local",
             "weakest_sufficient": {
-                "statement": "Every valid witness satisfies the bound.",
+                "statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
                 "surplus_justification": null
             },
             "support_ref": {"kind": "result", "id": result_id},
@@ -4263,10 +4349,11 @@ mod tests {
         fs::write(
             step_dir.join(crate::math_search::LEAN_FORMAL_TARGET_FILE_NAME),
             serde_json::to_vec(&json!({
+                "outcome": "proof",
                 "module": "Main",
                 "declaration": "verified_prop",
                 "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-                "claim_statement": "Every valid witness satisfies the bound.",
+                "claim_statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
                 "assumption_ids": []
             }))?,
         )?;

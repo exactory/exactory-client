@@ -192,11 +192,12 @@ fn init_problem_with_openai_route(
     Ok(rev)
 }
 
-fn write_step_evidence(
+fn write_step_evidence_for_outcome(
     attack_root: &Path,
     slug: &str,
     step: &str,
     kind: &str,
+    outcome: &str,
     claim_opt: Option<&Value>,
     verifier_dir: &Path,
 ) -> Result<(String, Value), Box<dyn Error>> {
@@ -212,22 +213,38 @@ fn write_step_evidence(
     let assumption_ids = claim_opt
         .and_then(|c| c.get("assumption_ids").cloned())
         .unwrap_or_else(|| json!([]));
-    let formal_target = json!({
-        "module": "Main",
-        "declaration": "verified_prop",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-        "claim_statement": claim_statement,
-        "assumption_ids": assumption_ids
-    });
+    let (formal_target, main_lean) = if outcome == "reduction" {
+        (
+            json!({
+                "outcome": "reduction",
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "premise_propositions": ["∀ n : Nat, n ≥ 1 → n + 0 = n"],
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : (∀ n : Nat, n ≥ 1 → n + 0 = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := fun h => h\n",
+        )
+    } else {
+        (
+            json!({
+                "outcome": outcome,
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
+        )
+    };
     let verify_kind = if kind == "lean" {
         fs::write(
             step_dir.join("lakefile.toml"),
             "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
         )?;
-        fs::write(
-            step_dir.join("Main.lean"),
-            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
-        )?;
+        fs::write(step_dir.join("Main.lean"), main_lean)?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
@@ -272,6 +289,25 @@ fn write_step_evidence(
         compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
         formal_target,
     ))
+}
+
+fn write_step_evidence(
+    attack_root: &Path,
+    slug: &str,
+    step: &str,
+    kind: &str,
+    claim_opt: Option<&Value>,
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
+    write_step_evidence_for_outcome(
+        attack_root,
+        slug,
+        step,
+        kind,
+        "proof",
+        claim_opt,
+        verifier_dir,
+    )
 }
 
 struct ReviewParams<'a> {
@@ -2017,11 +2053,12 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let (ev_r, ft_r) = write_step_evidence(
+    let (ev_r, ft_r) = write_step_evidence_for_outcome(
         &attack_root2,
         "n-root",
         "step-1",
         "lean",
+        "reduction",
         Some(&claim_root2),
         &verifier2_dir,
     )?;

@@ -95,10 +95,11 @@ fn build_proposal(
     prop
 }
 
-fn write_lean_step_evidence(
+fn write_lean_step_evidence_for_outcome(
     attack_root: &Path,
     slug: &str,
     step_name: &str,
+    outcome: &str,
     claim: &Value,
     verifier_dir: &Path,
 ) -> Result<(String, Value), Box<dyn Error>> {
@@ -113,21 +114,36 @@ fn write_lean_step_evidence(
         .get("assumption_ids")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let formal_target = json!({
-        "module": "Main",
-        "declaration": "verified_prop",
-        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-        "claim_statement": claim_statement,
-        "assumption_ids": assumption_ids
-    });
+    let (formal_target, main_lean) = if outcome == "counterexample" {
+        (
+            json!({
+                "outcome": "counterexample",
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∃ n : Nat, n + 1 = 0",
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : Not (∃ n : Nat, n + 1 = 0) := by\n  rintro ⟨n, h⟩\n  exact Nat.succ_ne_zero n h\n",
+        )
+    } else {
+        (
+            json!({
+                "outcome": outcome,
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
+        )
+    };
     fs::write(
         step_dir.join("lakefile.toml"),
         "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
     )?;
-    fs::write(
-        step_dir.join("Main.lean"),
-        "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
-    )?;
+    fs::write(step_dir.join("Main.lean"), main_lean)?;
     fs::write(
         step_dir.join("axioms-check.lean"),
         "import Main\n#print axioms verified_prop\n",
@@ -164,6 +180,16 @@ fn write_lean_step_evidence(
         compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
         formal_target,
     ))
+}
+
+fn write_lean_step_evidence(
+    attack_root: &Path,
+    slug: &str,
+    step_name: &str,
+    claim: &Value,
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
+    write_lean_step_evidence_for_outcome(attack_root, slug, step_name, "proof", claim, verifier_dir)
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -421,6 +447,17 @@ fn record_ws_attested_review(
     });
     if is_ckpt {
         out_doc["checkpoint_sha256"] = json!(pkt_sha);
+        if let Some(ft) = pkt
+            .pointer("/packet/result_candidate/formal_target")
+            .filter(|v| !v.is_null())
+            && let Some(dig) = ft.get("formal_target_digest").and_then(Value::as_str)
+        {
+            out_doc["formal_correspondence"] = json!({
+                "approved": true,
+                "formal_target_digest": dig,
+                "assumption_ids": ft.get("assumption_ids").cloned().unwrap_or_else(|| json!([]))
+            });
+        }
     }
     if let Some(op) = openness {
         out_doc["findings"] = json!({"openness": {"outcome": op}});
@@ -693,8 +730,14 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         )?;
 
         // Now accept a counterexample on the SAME root obligation -> root is CONFLICTED!
-        let (dig_s2, ft_s2) =
-            write_lean_step_evidence(&att, "root-a", "s2", &root_claim, &verifier_dir)?;
+        let (dig_s2, ft_s2) = write_lean_step_evidence_for_outcome(
+            &att,
+            "root-a",
+            "s2",
+            "counterexample",
+            &root_claim,
+            &verifier_dir,
+        )?;
         let ck2 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
@@ -1281,8 +1324,14 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let (dig_slcex, ft_slcex) =
-            write_lean_step_evidence(&att, "lem-l-cex", "slcex", &lem_claim, &verifier_dir)?;
+        let (dig_slcex, ft_slcex) = write_lean_step_evidence_for_outcome(
+            &att,
+            "lem-l-cex",
+            "slcex",
+            "counterexample",
+            &lem_claim,
+            &verifier_dir,
+        )?;
         let ck_lcex = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
