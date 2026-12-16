@@ -85,6 +85,202 @@ fn try_acquire_admission_lock(workspace: &Path, admission_id: &str) -> CoreResul
     }
 }
 
+fn try_inspect_admission_lock_readonly(
+    workspace: &Path,
+    admission_id: &str,
+) -> CoreResult<Option<File>> {
+    let key = compute_sha256_hex(admission_id.as_bytes());
+    let lock_path = workspace
+        .join(".exactory")
+        .join("run-locks")
+        .join(format!("{key}.lock"));
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CoreError::Validation(format!(
+                    "execution_lock_invalid: lock path '{}' is not a regular file",
+                    lock_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::format_io(&lock_path, err)),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .open(&lock_path)
+        .map_err(|e| CoreError::format_io(&lock_path, e))?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Err(CoreError::Validation(format!(
+            "execution_in_progress: cannot reconcile admission '{admission_id}' while its worker lock is active"
+        ))),
+        Err(TryLockError::Error(err)) => Err(CoreError::format_io(&lock_path, err)),
+    }
+}
+
+fn check_path_exists_strict(path: &Path) -> CoreResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::format_io(path, err)),
+    }
+}
+
+fn is_process_pid_alive(pid: u32) -> CoreResult<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_liveness_check_failed: failed to probe child pid {pid}: {e}"
+                ))
+            })?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if stderr_lower.contains("no such process") || stderr_lower.contains("esrch") {
+            return Ok(false);
+        }
+        // Operation not permitted (EPERM) or unknown status: fail closed as potentially alive.
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Ok(true)
+    }
+}
+
+fn read_spawn_marker_pid(run_dir: &Path, prelaunch: &Value) -> CoreResult<Option<u32>> {
+    let mut pid: Option<u32> = None;
+    if let Some(bytes) = read_confined_regular_file(run_dir, "spawn.json")? {
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            CoreError::Validation(format!(
+                "execution_spawn_marker_invalid: spawn.json invalid UTF-8: {e}"
+            ))
+        })?;
+        let val = parse_strict_json(text, DEFAULT_JSON_MAX_DEPTH)?;
+        let obj = val.as_object().ok_or_else(|| {
+            CoreError::Validation(
+                "execution_spawn_marker_invalid: spawn.json must be a JSON object".into(),
+            )
+        })?;
+        if let Some(pid_val) = obj.get("pid").filter(|v| !v.is_null()) {
+            let parsed = pid_val
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "execution_spawn_marker_invalid: spawn.json pid must be a positive u32"
+                            .into(),
+                    )
+                })?;
+            pid = Some(parsed);
+        }
+    }
+    if pid.is_none()
+        && let Some(pid_val) = prelaunch.get("child_pid").filter(|v| !v.is_null())
+    {
+        let parsed = pid_val
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_spawn_marker_invalid: prelaunch child_pid must be a positive u32"
+                        .into(),
+                )
+            })?;
+        pid = Some(parsed);
+    }
+    Ok(pid)
+}
+
+fn validate_staging_and_output_namespaces(
+    staged_paths: &[String],
+    declared_outputs: &[String],
+    metric_output: Option<&str>,
+    stem: &str,
+) -> CoreResult<()> {
+    let mut output_collision_pool: Vec<String> = Vec::new();
+    for out_path in declared_outputs
+        .iter()
+        .filter(|p| *p != "stdout" && *p != "stderr")
+    {
+        if staged_paths
+            .iter()
+            .any(|staged| paths_collide_in_stage_tree(staged, out_path))
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: output path '{out_path}' collides with staged script or input"
+            )));
+        }
+        if output_collision_pool
+            .iter()
+            .any(|existing| paths_collide_in_stage_tree(existing, out_path))
+        {
+            return Err(CoreError::Validation(format!(
+                "output_collision: output path '{out_path}' collides with another declared output"
+            )));
+        }
+        output_collision_pool.push(out_path.clone());
+    }
+    if let Some(metric_rel) = metric_output {
+        if staged_paths
+            .iter()
+            .any(|staged| paths_collide_in_stage_tree(staged, metric_rel))
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: metric_output '{metric_rel}' collides with staged script or input"
+            )));
+        }
+        let metric_exact_declared = declared_outputs.iter().any(|p| p == metric_rel);
+        if !metric_exact_declared
+            && output_collision_pool
+                .iter()
+                .any(|existing| paths_collide_in_stage_tree(existing, metric_rel))
+        {
+            return Err(CoreError::Validation(format!(
+                "output_collision: metric_output '{metric_rel}' collides with a different declared output path"
+            )));
+        }
+    }
+    // Always reserve the implicit fallback metric output path `results/{stem}.json` against staged inputs
+    // and conflicting output prefixes so a staged historical file can never supply a run metric (P0-B).
+    let implicit_metric_rel = format!("results/{stem}.json");
+    if staged_paths
+        .iter()
+        .any(|staged| paths_collide_in_stage_tree(staged, &implicit_metric_rel))
+    {
+        return Err(CoreError::Validation(format!(
+            "staging_collision: implicit fallback metric path '{implicit_metric_rel}' collides with staged script or input"
+        )));
+    }
+    let implicit_exact_declared = declared_outputs.iter().any(|p| p == &implicit_metric_rel)
+        || metric_output == Some(implicit_metric_rel.as_str());
+    if !implicit_exact_declared
+        && output_collision_pool
+            .iter()
+            .any(|existing| paths_collide_in_stage_tree(existing, &implicit_metric_rel))
+    {
+        return Err(CoreError::Validation(format!(
+            "output_collision: implicit fallback metric path '{implicit_metric_rel}' collides with a declared output path"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBindingInput {
     pub admission_id: String,
@@ -202,6 +398,12 @@ pub struct ColabScanResult {
     pub executed: Option<String>,
 }
 
+struct SpawnMarkerSpec<'a> {
+    path: &'a Path,
+    run_id: &'a str,
+    generation_id: &'a str,
+}
+
 struct CappedCommandParams<'a> {
     program: &'a str,
     args: &'a [String],
@@ -211,6 +413,7 @@ struct CappedCommandParams<'a> {
     timeout_seconds: f64,
     stream_limit_bytes: u64,
     seed: Option<i64>,
+    spawn_marker: Option<SpawnMarkerSpec<'a>>,
 }
 
 struct StreamPumpOutcome {
@@ -529,7 +732,14 @@ fn normalize_experiment_script_rel(workspace: &Path, raw: &str) -> CoreResult<St
             .to_string()
     } else {
         let pre = normalize_safe_rel_path("script", raw, false)?;
-        pre.strip_prefix("experiment/").unwrap_or(&pre).to_string()
+        if let Some(stripped) = pre.strip_prefix("experiment/")
+            && !exp_root.join(&pre).exists()
+            && exp_root.join(stripped).exists()
+        {
+            stripped.to_string()
+        } else {
+            pre
+        }
     };
     normalize_safe_rel_path("script", &trimmed_rel, false)
 }
@@ -697,6 +907,7 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .env_remove("PYTHONPATH");
 
     if let Some(seed) = params.seed {
@@ -709,6 +920,16 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
     let mut child = cmd.spawn().map_err(|err| {
         CoreError::Validation(format!("failed to spawn '{}': {err}", params.program))
     })?;
+
+    if let Some(marker) = params.spawn_marker {
+        let marker_doc = json!({
+            "run_id": marker.run_id,
+            "generation_id": marker.generation_id,
+            "status": "spawned",
+            "pid": child.id(),
+        });
+        let _ = write_canonical_json_file(marker.path, &marker_doc, true)?;
+    }
 
     let stdout_pipe = child
         .stdout
@@ -940,23 +1161,148 @@ fn build_output_seal(
     )
 }
 
+fn validate_plan_matches_admission(
+    plan_id: &str,
+    plan: &Value,
+    cycle_id: &str,
+    admission_id: &str,
+) -> CoreResult<()> {
+    let plan_obj = plan.as_object().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "cycle_plan_invalid: cycle_plan '{plan_id}' must be a JSON object"
+        ))
+    })?;
+    let mut cycle_bound = false;
+    if let Some(cycle_val) = plan_obj.get("cycle_id").filter(|v| !v.is_null()) {
+        let plan_cycle = cycle_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "cycle_plan_invalid: cycle_plan '{plan_id}' cycle_id must be a non-empty string"
+                ))
+            })?;
+        if plan_cycle != cycle_id {
+            return Err(CoreError::Validation(format!(
+                "cycle_plan_mismatch: cycle_plan '{plan_id}' belongs to cycle '{plan_cycle}', not '{cycle_id}'"
+            )));
+        }
+        cycle_bound = true;
+    }
+    let mut admission_explicitly_checked = false;
+    if let Some(adm_val) = plan_obj.get("admissions").filter(|v| !v.is_null()) {
+        let adm_arr = adm_val.as_array().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "cycle_plan_invalid: cycle_plan '{plan_id}' admissions must be an array of strings"
+            ))
+        })?;
+        let mut admitted_ids: Vec<&str> = Vec::with_capacity(adm_arr.len());
+        for entry in adm_arr {
+            let aid = entry
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "cycle_plan_invalid: cycle_plan '{plan_id}' admissions entries must be non-empty strings"
+                    ))
+                })?;
+            admitted_ids.push(aid);
+        }
+        if !admitted_ids.contains(&admission_id) {
+            return Err(CoreError::Validation(format!(
+                "cycle_plan_admission_excluded: cycle_plan '{plan_id}' does not admit '{admission_id}'"
+            )));
+        }
+        admission_explicitly_checked = true;
+    }
+    if !cycle_bound && plan_id != cycle_id && !admission_explicitly_checked {
+        return Err(CoreError::Validation(format!(
+            "cycle_plan_mismatch: cycle_plan '{plan_id}' declares neither cycle_id '{cycle_id}' nor admission '{admission_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_typed_admission_command_shape(cmd: &Value) -> CoreResult<()> {
+    let argv_opt = if let Some(cmd_obj) = cmd.as_object() {
+        if let Some(prog_val) = cmd_obj.get("program").filter(|v| !v.is_null()) {
+            let prog_obj = prog_val.as_object().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.program must be a JSON object".into(),
+                )
+            })?;
+            if let Some(sha_val) = prog_obj.get("sha256").filter(|v| !v.is_null()) {
+                let sha = sha_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "execution_admission_invalid: execution_admission command.program.sha256 must be a non-empty string".into(),
+                        )
+                    })?;
+                crate::store::validate_sha256_hex(sha)?;
+            }
+        }
+        if let Some(seed_val) = cmd_obj.get("seed").filter(|v| !v.is_null())
+            && seed_val.as_i64().is_none()
+        {
+            return Err(CoreError::Validation(
+                "execution_admission_invalid: execution_admission command.seed must be an integer"
+                    .into(),
+            ));
+        }
+        match cmd_obj.get("argv").filter(|v| !v.is_null()) {
+            Some(argv_val) => Some(argv_val.as_array().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.argv must be an array of strings".into(),
+                )
+            })?),
+            None => None,
+        }
+    } else if let Some(cmd_arr) = cmd.as_array() {
+        Some(cmd_arr)
+    } else {
+        return Err(CoreError::Validation(
+            "execution_admission_invalid: execution_admission command must be a JSON object or argv array".into(),
+        ));
+    };
+    if let Some(argv) = argv_opt {
+        for (idx, item) in argv.iter().enumerate() {
+            if item.as_str().is_none() {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_invalid: execution_admission command.argv[{idx}] must be a string"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_committed_cycle_plan(
     plans: &BTreeMap<String, Value>,
     admission: &Value,
     cycle_id: &str,
     admission_id: &str,
 ) -> CoreResult<Option<(String, Value)>> {
-    if let Some(plan_id) = admission
-        .get("plan_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(plan_id_val) = admission.get("plan_id").filter(|v| !v.is_null()) {
+        let plan_id = plan_id_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "execution_admission_invalid: execution_admission '{admission_id}' plan_id must be a non-empty string"
+                ))
+            })?;
         let plan = plans.get(plan_id).ok_or_else(|| {
             CoreError::Validation(format!(
                 "cycle_plan_missing: execution_admission '{admission_id}' references unknown cycle_plan '{plan_id}'"
             ))
         })?;
+        validate_plan_matches_admission(plan_id, plan, cycle_id, admission_id)?;
         return Ok(Some((plan_id.to_string(), plan.clone())));
     }
     let mut matches: Vec<(String, Value)> = Vec::new();
@@ -969,35 +1315,60 @@ fn resolve_committed_cycle_plan(
         }
     }
     if matches.len() > 1 {
-        let narrowed: Vec<(String, Value)> = matches
-            .iter()
-            .filter(|(_, val)| {
-                val.get("admissions")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .any(|aid| aid == admission_id)
-                    })
-            })
-            .cloned()
-            .collect();
+        let mut narrowed: Vec<(String, Value)> = Vec::new();
+        for (pid, val) in &matches {
+            if let Some(adm_val) = val.get("admissions").filter(|v| !v.is_null()) {
+                let adm_arr = adm_val.as_array().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "cycle_plan_invalid: cycle_plan '{pid}' admissions must be an array of strings"
+                    ))
+                })?;
+                let mut contains = false;
+                for entry in adm_arr {
+                    let aid = entry
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "cycle_plan_invalid: cycle_plan '{pid}' admissions entries must be non-empty strings"
+                            ))
+                        })?;
+                    if aid == admission_id {
+                        contains = true;
+                    }
+                }
+                if contains {
+                    narrowed.push((pid.clone(), val.clone()));
+                }
+            }
+        }
         if narrowed.len() == 1 {
-            return Ok(narrowed.into_iter().next());
+            let (pid, val) = narrowed.into_iter().next().ok_or_else(|| {
+                CoreError::Validation("cycle_plan_missing: unexpected empty narrowed plan".into())
+            })?;
+            validate_plan_matches_admission(&pid, &val, cycle_id, admission_id)?;
+            return Ok(Some((pid, val)));
         }
         return Err(CoreError::Validation(format!(
             "cycle_plan_ambiguous: multiple cycle_plan records match cycle_id '{cycle_id}' for admission '{admission_id}'; specify explicit 'plan_id'"
         )));
     }
-    if let Some(found) = matches.into_iter().next() {
-        return Ok(Some(found));
+    if let Some((pid, val)) = matches.into_iter().next() {
+        validate_plan_matches_admission(&pid, &val, cycle_id, admission_id)?;
+        return Ok(Some((pid, val)));
     }
-    let has_plan_digest = admission
-        .get("plan_digest")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if has_plan_digest {
+    if let Some(digest_val) = admission.get("plan_digest").filter(|v| !v.is_null()) {
+        let digest_str = digest_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "execution_admission_invalid: execution_admission '{admission_id}' plan_digest must be a non-empty string"
+                ))
+            })?;
+        let _ = digest_str;
         return Err(CoreError::Validation(format!(
             "cycle_plan_missing: execution_admission '{admission_id}' specifies 'plan_digest' for cycle '{cycle_id}' but no committed cycle_plan matches"
         )));
@@ -1069,12 +1440,19 @@ fn verify_binding_against_admission(
     )?;
     let resolved_plan_id = resolved_plan.as_ref().map(|(pid, _)| pid.clone());
     if let Some((_, ref plan_val)) = resolved_plan
-        && let Some(adm_plan_digest) = existing_admission
+        && let Some(digest_val) = existing_admission
             .get("plan_digest")
-            .and_then(Value::as_str)
+            .filter(|v| !v.is_null())
+    {
+        let adm_plan_digest = digest_val
+            .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission plan_digest must be a non-empty string".into(),
+                )
+            })?;
         let canonical_plan_digest = compute_canonical_digest(plan_val)?;
         if canonical_plan_digest != adm_plan_digest {
             return Err(CoreError::Validation(format!(
@@ -1089,7 +1467,7 @@ fn verify_binding_against_admission(
         .map(str::to_string);
     let mut resolved_args = ctx.extra_args.map(<[String]>::to_vec).unwrap_or_default();
 
-    let Some(cmd) = existing_admission.get("command") else {
+    let Some(cmd) = existing_admission.get("command").filter(|v| !v.is_null()) else {
         return Ok(VerifiedAdmissionCommand {
             resolved_plan_id,
             resolved_interpreter,
@@ -1097,30 +1475,58 @@ fn verify_binding_against_admission(
         });
     };
     let argv_opt: Option<&Vec<Value>> = if let Some(cmd_obj) = cmd.as_object() {
-        if let Some(expected_prog_sha) = cmd_obj
-            .get("program")
-            .and_then(|p| p.get("sha256"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && expected_prog_sha != ctx.program_sha256
-        {
-            return Err(CoreError::Validation(format!(
-                "program_digest_mismatch: experiment script '{}' SHA-256 '{}' does not match execution_admission command.program.sha256 '{expected_prog_sha}'",
-                ctx.script_rel, ctx.program_sha256
-            )));
+        if let Some(prog_val) = cmd_obj.get("program").filter(|v| !v.is_null()) {
+            let prog_obj = prog_val.as_object().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.program must be a JSON object".into(),
+                )
+            })?;
+            if let Some(sha_val) = prog_obj.get("sha256").filter(|v| !v.is_null()) {
+                let expected_prog_sha = sha_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "execution_admission_invalid: execution_admission command.program.sha256 must be a non-empty string".into(),
+                        )
+                    })?;
+                crate::store::validate_sha256_hex(expected_prog_sha)?;
+                if expected_prog_sha != ctx.program_sha256 {
+                    return Err(CoreError::Validation(format!(
+                        "program_digest_mismatch: experiment script '{}' SHA-256 '{}' does not match execution_admission command.program.sha256 '{expected_prog_sha}'",
+                        ctx.script_rel, ctx.program_sha256
+                    )));
+                }
+            }
         }
-        if let Some(expected_seed) = cmd_obj.get("seed").and_then(Value::as_i64)
-            && ctx.seed != Some(expected_seed)
-        {
-            return Err(CoreError::Validation(format!(
-                "seed_mismatch: bind-run seed {:?} does not match execution_admission command.seed {expected_seed}",
-                ctx.seed
-            )));
+        if let Some(seed_val) = cmd_obj.get("seed").filter(|v| !v.is_null()) {
+            let expected_seed = seed_val.as_i64().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.seed must be an integer".into(),
+                )
+            })?;
+            if ctx.seed != Some(expected_seed) {
+                return Err(CoreError::Validation(format!(
+                    "seed_mismatch: bind-run seed {:?} does not match execution_admission command.seed {expected_seed}",
+                    ctx.seed
+                )));
+            }
         }
-        cmd_obj.get("argv").and_then(Value::as_array)
+        match cmd_obj.get("argv").filter(|v| !v.is_null()) {
+            Some(argv_val) => Some(argv_val.as_array().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.argv must be an array of strings".into(),
+                )
+            })?),
+            None => None,
+        }
+    } else if let Some(cmd_arr) = cmd.as_array() {
+        Some(cmd_arr)
     } else {
-        cmd.as_array()
+        return Err(CoreError::Validation(
+            "execution_admission_invalid: execution_admission command must be a JSON object or argv array".into(),
+        ));
     };
 
     if let Some(argv) = argv_opt {
@@ -1129,21 +1535,24 @@ fn verify_binding_against_admission(
                 "command_argv_invalid: execution_admission command argv must include interpreter and script".into(),
             ));
         }
-        let argv_strs: Vec<&str> = argv
+        let argv_raw: Vec<&str> = argv
             .iter()
             .map(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(
-                            "command_argv_invalid: execution_admission command argv entries must be non-empty strings".into(),
-                        )
-                    })
+                v.as_str().ok_or_else(|| {
+                    CoreError::Validation(
+                        "command_argv_invalid: execution_admission command argv entries must be strings".into(),
+                    )
+                })
             })
             .collect::<CoreResult<Vec<&str>>>()?;
 
-        let admitted_prog = argv_strs[0];
+        let admitted_prog = argv_raw[0].trim();
+        let admitted_script_raw = argv_raw[1].trim();
+        if admitted_prog.is_empty() || admitted_script_raw.is_empty() {
+            return Err(CoreError::Validation(
+                "command_argv_invalid: execution_admission command argv interpreter and script must be non-empty strings".into(),
+            ));
+        }
         if let Some(ref bound_interp) = resolved_interpreter {
             if !executables_strictly_match(admitted_prog, bound_interp) {
                 return Err(CoreError::Validation(format!(
@@ -1154,21 +1563,22 @@ fn verify_binding_against_admission(
             resolved_interpreter = Some(admitted_prog.to_string());
         }
 
-        let admitted_script_rel = normalize_experiment_script_rel(ctx.workspace, argv_strs[1])
+        let admitted_script_rel = normalize_experiment_script_rel(ctx.workspace, admitted_script_raw)
             .map_err(|_| {
                 CoreError::Validation(format!(
                     "script_mismatch: execution_admission command.argv[1] '{}' is not a valid experiment script path matching '{}'",
-                    argv_strs[1], ctx.script_rel
+                    admitted_script_raw, ctx.script_rel
                 ))
             })?;
         if admitted_script_rel != ctx.script_rel {
             return Err(CoreError::Validation(format!(
                 "script_mismatch: bind-run script '{}' does not match execution_admission command.argv[1] '{}' ('{admitted_script_rel}')",
-                ctx.script_rel, argv_strs[1]
+                ctx.script_rel, admitted_script_raw
             )));
         }
 
-        let admitted_extra: Vec<String> = argv_strs[2..].iter().map(|s| (*s).to_string()).collect();
+        // Preserve exact raw bytes of admitted extra arguments without trimming (P1-J).
+        let admitted_extra: Vec<String> = argv_raw[2..].iter().map(|s| (*s).to_string()).collect();
         if let Some(bound_args) = ctx.extra_args {
             if bound_args != admitted_extra.as_slice() {
                 return Err(CoreError::Validation(format!(
@@ -1274,6 +1684,9 @@ pub fn record_execution_admission(
                     "execution_admission_conflict: execution_admission '{id}' already exists and is immutable"
                 )));
             }
+            if let Some(cmd) = payload.get("command").filter(|v| !v.is_null()) {
+                validate_typed_admission_command_shape(cmd)?;
+            }
             let plans = tx.list_kind("cycle_plan");
             if let Some((_, plan_val)) =
                 resolve_committed_cycle_plan(&plans, &payload, &cycle_id, &id)?
@@ -1302,13 +1715,14 @@ struct VerifiedExecutionFinalization {
     obs_doc: Value,
     summary_doc: Value,
     terminal_doc: Value,
+    terminal_missing_on_disk: bool,
+    summary_missing_on_disk: bool,
 }
 
 fn verify_and_build_execution_finalization(
     run_dir: &Path,
     prelaunch: &Value,
     artifacts: &ArtifactStore,
-    require_summary_on_disk: bool,
 ) -> CoreResult<VerifiedExecutionFinalization> {
     let req_str = |obj: &Value, field: &str, ctx: &str| -> CoreResult<String> {
         obj.get(field)
@@ -1395,18 +1809,119 @@ fn verify_and_build_execution_finalization(
         )));
     }
 
-    // 2. Read and strictly validate terminal.json identity and outcome fields.
-    let term_bytes = read_confined_regular_file(run_dir, "terminal.json")?.ok_or_else(|| {
-        CoreError::Validation(
-            "execution_terminal_evidence_invalid: missing terminal.json in run directory".into(),
-        )
-    })?;
-    let term_str = std::str::from_utf8(&term_bytes).map_err(|e| {
-        CoreError::Validation(format!(
-            "execution_terminal_evidence_invalid: terminal.json invalid UTF-8: {e}"
-        ))
-    })?;
-    let terminal_doc = parse_strict_json(term_str, DEFAULT_JSON_MAX_DEPTH)?;
+    // 2. Read and strictly validate terminal.json + independently pinned completion receipt (P1-A).
+    let pinned_receipt: Option<(ArtifactRef, Value)> = match prelaunch
+        .get("terminal_receipt")
+        .filter(|v| !v.is_null())
+    {
+        Some(ref_val) => {
+            let aref: ArtifactRef = serde_json::from_value(ref_val.clone()).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: invalid prelaunch terminal_receipt: {e}"
+                ))
+            })?;
+            let cas_bytes = artifacts.read_verified(&aref).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: pinned terminal_receipt CAS verification failed: {e}"
+                ))
+            })?;
+            let cas_str = std::str::from_utf8(&cas_bytes).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: pinned terminal_receipt invalid UTF-8: {e}"
+                ))
+            })?;
+            let core_val = parse_strict_json(cas_str, DEFAULT_JSON_MAX_DEPTH)?;
+            Some((aref, core_val))
+        }
+        None => None,
+    };
+
+    let disk_term_opt = read_confined_regular_file(run_dir, "terminal.json")?;
+    let terminal_missing_on_disk = disk_term_opt.is_none();
+    let terminal_doc: Value = match (disk_term_opt, pinned_receipt) {
+        (Some(term_bytes), pinned_opt) => {
+            let term_str = std::str::from_utf8(&term_bytes).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: terminal.json invalid UTF-8: {e}"
+                ))
+            })?;
+            let disk_doc = parse_strict_json(term_str, DEFAULT_JSON_MAX_DEPTH)?;
+            let mut core_without_receipt = disk_doc
+                .as_object()
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "execution_terminal_evidence_invalid: terminal.json must be a JSON object"
+                            .into(),
+                    )
+                })?
+                .clone();
+            let disk_receipt_val = core_without_receipt.remove("receipt_artifact");
+            let core_doc = Value::Object(core_without_receipt);
+            let core_canonical = encode_canonical_json(&core_doc)?;
+
+            if let Some((ref pinned_ref, ref pinned_core)) = pinned_opt {
+                let pinned_canonical = encode_canonical_json(pinned_core)?;
+                if core_canonical != pinned_canonical {
+                    return Err(CoreError::Validation(
+                        "execution_terminal_evidence_invalid: terminal.json does not match independently pinned terminal_receipt".into(),
+                    ));
+                }
+                let disk_ref_val = disk_receipt_val.ok_or_else(|| {
+                    CoreError::Validation(
+                        "execution_terminal_evidence_invalid: terminal.json missing receipt_artifact matching pinned terminal_receipt".into(),
+                    )
+                })?;
+                let disk_ref: ArtifactRef = serde_json::from_value(disk_ref_val).map_err(|e| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: invalid terminal.json receipt_artifact: {e}"
+                    ))
+                })?;
+                if disk_ref != *pinned_ref {
+                    return Err(CoreError::Validation(
+                        "execution_terminal_evidence_invalid: terminal.json receipt_artifact differs from pinned terminal_receipt".into(),
+                    ));
+                }
+            } else if let Some(disk_ref_val) = disk_receipt_val.filter(|v| !v.is_null()) {
+                let disk_ref: ArtifactRef = serde_json::from_value(disk_ref_val).map_err(|e| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: invalid terminal.json receipt_artifact: {e}"
+                    ))
+                })?;
+                let cas_bytes = artifacts.read_verified(&disk_ref).map_err(|e| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: terminal.json receipt_artifact CAS verification failed: {e}"
+                    ))
+                })?;
+                if cas_bytes != core_canonical.as_bytes() {
+                    return Err(CoreError::Validation(
+                        "execution_terminal_evidence_invalid: terminal.json fields diverge from verified receipt_artifact".into(),
+                    ));
+                }
+            }
+            disk_doc
+        }
+        (None, Some((pinned_ref, pinned_core))) => {
+            let mut reconstructed = pinned_core
+                .as_object()
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "execution_terminal_evidence_invalid: pinned terminal_receipt must be a JSON object".into(),
+                    )
+                })?
+                .clone();
+            reconstructed.insert(
+                "receipt_artifact".into(),
+                serde_json::to_value(&pinned_ref).map_err(|e| CoreError::Json(e.to_string()))?,
+            );
+            Value::Object(reconstructed)
+        }
+        (None, None) => {
+            return Err(CoreError::Validation(
+                "execution_terminal_evidence_invalid: missing terminal.json in run directory"
+                    .into(),
+            ));
+        }
+    };
     if req_str(&terminal_doc, "admission_id", "terminal.json")? != admission_id
         || req_str(&terminal_doc, "cycle_id", "terminal.json")? != cycle_id
         || req_str(&terminal_doc, "run_id", "terminal.json")? != run_id
@@ -1732,12 +2247,27 @@ fn verify_and_build_execution_finalization(
         "status": status,
     });
 
-    if require_summary_on_disk {
-        let sum_bytes = read_confined_regular_file(run_dir, "summary.json")?.ok_or_else(|| {
+    let summary_sha256 = compute_canonical_digest(&summary_doc)?;
+    if let Some(expected_summary_sha_val) =
+        terminal_doc.get("summary_sha256").filter(|v| !v.is_null())
+    {
+        let expected_summary_sha = expected_summary_sha_val.as_str().ok_or_else(|| {
             CoreError::Validation(
-                "execution_terminal_evidence_invalid: missing summary.json in run directory".into(),
+                "execution_terminal_evidence_invalid: terminal.json summary_sha256 must be a string"
+                    .into(),
             )
         })?;
+        crate::store::validate_sha256_hex(expected_summary_sha)?;
+        if expected_summary_sha != summary_sha256 {
+            return Err(CoreError::Validation(format!(
+                "execution_terminal_evidence_invalid: terminal.json summary_sha256 '{expected_summary_sha}' does not match recomputed summary digest '{summary_sha256}'"
+            )));
+        }
+    }
+
+    let summary_missing_on_disk = if let Some(sum_bytes) =
+        read_confined_regular_file(run_dir, "summary.json")?
+    {
         let sum_str = std::str::from_utf8(&sum_bytes).map_err(|e| {
             CoreError::Validation(format!(
                 "execution_terminal_evidence_invalid: summary.json invalid UTF-8: {e}"
@@ -1746,10 +2276,13 @@ fn verify_and_build_execution_finalization(
         let disk_summary = parse_strict_json(sum_str, DEFAULT_JSON_MAX_DEPTH)?;
         if encode_canonical_json(&disk_summary)? != encode_canonical_json(&summary_doc)? {
             return Err(CoreError::Validation(
-                "execution_terminal_evidence_invalid: summary.json does not match deterministically verified terminal evidence".into(),
-            ));
+                    "execution_terminal_evidence_invalid: summary.json does not match deterministically verified terminal evidence".into(),
+                ));
         }
-    }
+        false
+    } else {
+        true
+    };
 
     let exec_key = format!("launched-{run_id}");
     let mut exec_doc = json!({
@@ -1783,29 +2316,83 @@ fn verify_and_build_execution_finalization(
         obs_doc,
         summary_doc,
         terminal_doc,
+        terminal_missing_on_disk,
+        summary_missing_on_disk,
     })
 }
 
-fn inspect_interrupted_run_dir(run_dir: &Path) -> (bool, &'static str) {
-    if !run_dir.is_dir() {
-        return (false, "claimed");
+fn inspect_interrupted_run_dir(run_dir: &Path) -> CoreResult<(bool, &'static str)> {
+    match fs::symlink_metadata(run_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(CoreError::Validation(format!(
+                    "execution_run_dir_invalid: run path '{}' is not a directory",
+                    run_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, "claimed")),
+        Err(err) => return Err(CoreError::format_io(run_dir, err)),
     }
-    let has_terminal_or_summary = fs::symlink_metadata(run_dir.join("terminal.json")).is_ok()
-        || fs::symlink_metadata(run_dir.join("summary.json")).is_ok();
-    if has_terminal_or_summary {
-        return (true, "terminal_present");
-    }
-    if fs::symlink_metadata(run_dir.join("stdout")).is_ok()
-        || fs::symlink_metadata(run_dir.join("stderr")).is_ok()
+    if check_path_exists_strict(&run_dir.join("terminal.json"))?
+        || check_path_exists_strict(&run_dir.join("summary.json"))?
     {
-        return (false, "spawned");
+        return Ok((true, "terminal_present"));
     }
-    if fs::symlink_metadata(run_dir.join("config.json")).is_ok()
-        || fs::symlink_metadata(run_dir.join("work")).is_ok()
+    if check_path_exists_strict(&run_dir.join("spawn.json"))?
+        || check_path_exists_strict(&run_dir.join("stdout"))?
+        || check_path_exists_strict(&run_dir.join("stderr"))?
     {
-        return (false, "staged");
+        return Ok((false, "spawned"));
     }
-    (false, "claimed")
+    if check_path_exists_strict(&run_dir.join("config.json"))?
+        || check_path_exists_strict(&run_dir.join("work"))?
+    {
+        return Ok((false, "staged"));
+    }
+    Ok((false, "claimed"))
+}
+
+struct ReconcileTerminationConfirmation {
+    confirm_terminated: bool,
+    termination_evidence: Option<String>,
+}
+
+fn parse_reconcile_termination_confirmation(
+    obj: &Map<String, Value>,
+) -> CoreResult<ReconcileTerminationConfirmation> {
+    let confirm_terminated = match obj.get("confirm_terminated").filter(|v| !v.is_null()) {
+        Some(v) => v.as_bool().ok_or_else(|| {
+            CoreError::Validation(
+                "reconcile_payload_invalid: 'confirm_terminated' must be a boolean".into(),
+            )
+        })?,
+        None => false,
+    };
+    let termination_evidence = match obj.get("termination_evidence").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "reconcile_payload_invalid: 'termination_evidence' must be a non-empty string".into(),
+                    )
+                })?;
+            Some(s.to_string())
+        }
+        None => None,
+    };
+    if confirm_terminated && termination_evidence.is_none() {
+        return Err(CoreError::Validation(
+            "reconcile_payload_invalid: 'confirm_terminated: true' requires non-empty 'termination_evidence'".into(),
+        ));
+    }
+    Ok(ReconcileTerminationConfirmation {
+        confirm_terminated,
+        termination_evidence,
+    })
 }
 
 pub fn preview_reconcile_experiment_run(
@@ -1827,9 +2414,19 @@ pub fn preview_reconcile_experiment_run(
         })?
         .to_string();
     validate_identifier_token("admission_id", &admission_id)?;
+    let confirm = parse_reconcile_termination_confirmation(obj)?;
 
+    // Inspect lock non-destructively BEFORE loading snapshot so preview never mutates the filesystem (P2-A)
+    // and evaluates consistent ownership state.
+    let initial_lock = try_inspect_admission_lock_readonly(workspace, &admission_id)?;
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
+    let _post_lock = if initial_lock.is_none() {
+        try_inspect_admission_lock_readonly(workspace, &admission_id)?
+    } else {
+        None
+    };
+
     if snap.revision != expected_revision {
         return Err(CoreError::Validation(format!(
             "stale_revision: expected revision {expected_revision}, current revision is {}",
@@ -1859,23 +2456,24 @@ pub fn preview_reconcile_experiment_run(
                 "prelaunch_missing: no execution_prelaunch claim exists for admission '{admission_id}'"
             ))
         })?;
-    let _owner_lock = try_acquire_admission_lock(workspace, &admission_id)?.ok_or_else(|| {
-        CoreError::Validation(format!(
-            "execution_in_progress: cannot reconcile admission '{admission_id}' while its worker lock is active"
-        ))
-    })?;
 
+    let existing_status = existing
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("claimed");
+    let has_pinned_receipt = existing
+        .get("terminal_receipt")
+        .is_some_and(|v| !v.is_null());
     let run_id = existing.get("run_id").and_then(Value::as_str).unwrap_or("");
     let run_dir = workspace.join("research").join("runs").join(run_id);
     let (has_terminal, stage) = if run_id.is_empty() {
         (false, "claimed")
     } else {
-        inspect_interrupted_run_dir(&run_dir)
+        inspect_interrupted_run_dir(&run_dir)?
     };
-    if has_terminal {
+    if has_terminal || has_pinned_receipt {
         let artifacts = store.build_artifact_store();
-        let verified =
-            verify_and_build_execution_finalization(&run_dir, existing, &artifacts, true)?;
+        let verified = verify_and_build_execution_finalization(&run_dir, existing, &artifacts)?;
         return Ok(json!({
             "valid": true,
             "check_only": true,
@@ -1885,9 +2483,41 @@ pub fn preview_reconcile_experiment_run(
                 "status": "recovered_terminal",
                 "execution_id": verified.exec_key,
                 "summary": verified.summary_doc,
+                "summary_reconstructed": verified.summary_missing_on_disk,
             }
         }));
     }
+
+    let was_spawned =
+        stage == "spawned" || matches!(existing_status, "spawned" | "recovery_required");
+    if was_spawned {
+        let spawn_pid = if run_id.is_empty() {
+            None
+        } else {
+            read_spawn_marker_pid(&run_dir, existing)?
+        };
+        if let Some(pid) = spawn_pid
+            && is_process_pid_alive(pid)?
+        {
+            return Err(CoreError::Validation(format!(
+                "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {pid} is still running"
+            )));
+        }
+        if !confirm.confirm_terminated {
+            return Ok(json!({
+                "valid": true,
+                "check_only": true,
+                "operation": "research reconcile-run",
+                "preview": {
+                    "admission_id": admission_id,
+                    "status": "recovery_required",
+                    "interrupted_stage": "spawned",
+                    "spawn_pid": spawn_pid,
+                }
+            }));
+        }
+    }
+
     Ok(json!({
         "valid": true,
         "check_only": true,
@@ -1919,6 +2549,7 @@ pub fn reconcile_experiment_run(
         })?
         .to_string();
     validate_identifier_token("admission_id", &admission_id)?;
+    let confirm = parse_reconcile_termination_confirmation(obj)?;
     let reason = obj
         .get("reason")
         .and_then(Value::as_str)
@@ -1959,6 +2590,13 @@ pub fn reconcile_experiment_run(
                 })?
                 .clone();
 
+            let existing_status = existing
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("claimed");
+            let has_pinned_receipt = existing
+                .get("terminal_receipt")
+                .is_some_and(|v| !v.is_null());
             let run_id = existing
                 .get("run_id")
                 .and_then(Value::as_str)
@@ -1976,20 +2614,34 @@ pub fn reconcile_experiment_run(
                 Some(workspace.join("research").join("runs").join(&run_id))
             };
             let (has_terminal_or_summary, interrupted_stage) = match run_dir {
-                Some(ref rdir) => inspect_interrupted_run_dir(rdir),
+                Some(ref rdir) => inspect_interrupted_run_dir(rdir)?,
                 None => (false, "claimed"),
             };
 
-            if has_terminal_or_summary {
+            if has_terminal_or_summary || has_pinned_receipt {
                 let rdir = run_dir.as_ref().ok_or_else(|| {
                     CoreError::Validation(
                         "execution_terminal_evidence_invalid: missing run directory for terminal recovery".into(),
                     )
                 })?;
-                // Validate full terminal evidence via the exact same validator used by normal finalization (P0-2).
+                // Validate full terminal evidence via the exact same validator used by normal finalization (P0-2, P1-A).
                 // On validation failure, refuse recovery and never mark the claim 'reconciled'.
                 let verified =
-                    verify_and_build_execution_finalization(rdir, &existing, &artifacts, true)?;
+                    verify_and_build_execution_finalization(rdir, &existing, &artifacts)?;
+                if verified.terminal_missing_on_disk {
+                    let _ = write_canonical_json_file(
+                        &rdir.join("terminal.json"),
+                        &verified.terminal_doc,
+                        false,
+                    )?;
+                }
+                if verified.summary_missing_on_disk {
+                    let _ = write_canonical_json_file(
+                        &rdir.join("summary.json"),
+                        &verified.summary_doc,
+                        false,
+                    )?;
+                }
                 let mut completed = existing.as_object().cloned().unwrap_or_default();
                 completed.insert("status".into(), Value::String("completed".into()));
                 completed.insert("execution_id".into(), Value::String(verified.exec_key.clone()));
@@ -2027,6 +2679,53 @@ pub fn reconcile_experiment_run(
                 }));
             }
 
+            let was_spawned = interrupted_stage == "spawned"
+                || matches!(existing_status, "spawned" | "recovery_required");
+            if was_spawned {
+                let spawn_pid = match run_dir {
+                    Some(ref rdir) => read_spawn_marker_pid(rdir, &existing)?,
+                    None => None,
+                };
+                if let Some(pid) = spawn_pid
+                    && is_process_pid_alive(pid)?
+                {
+                    return Err(CoreError::Validation(format!(
+                        "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {pid} is still running"
+                    )));
+                }
+                if !confirm.confirm_terminated {
+                    let mut blocked = existing.as_object().cloned().unwrap_or_default();
+                    blocked.insert("status".into(), Value::String("recovery_required".into()));
+                    blocked.insert("interrupted_stage".into(), Value::String("spawned".into()));
+                    blocked.insert("reconcile_reason".into(), Value::String(reason));
+                    if let Some(pid) = spawn_pid {
+                        blocked.insert("child_pid".into(), Value::from(pid));
+                    }
+                    let blocked_val = Value::Object(blocked);
+                    tx.put_record("execution_prelaunch", &admission_id, blocked_val.clone())?;
+                    if !owner_request_id.is_empty()
+                        && let Some(req_claim) = tx
+                            .get_record("execution_request_claim", &owner_request_id)
+                            .cloned()
+                        && let Some(mut req_map) = req_claim.as_object().cloned()
+                    {
+                        req_map.insert("status".into(), Value::String("recovery_required".into()));
+                        tx.put_record(
+                            "execution_request_claim",
+                            &owner_request_id,
+                            Value::Object(req_map),
+                        )?;
+                    }
+                    return Ok(json!({
+                        "admission_id": admission_id,
+                        "status": "recovery_required",
+                        "interrupted_stage": "spawned",
+                        "spawn_pid": spawn_pid,
+                        "prelaunch": blocked_val,
+                    }));
+                }
+            }
+
             let mut updated = existing.as_object().cloned().unwrap_or_default();
             updated.insert("status".into(), Value::String("reconciled".into()));
             updated.insert(
@@ -2034,6 +2733,10 @@ pub fn reconcile_experiment_run(
                 Value::String(interrupted_stage.into()),
             );
             updated.insert("reconcile_reason".into(), Value::String(reason));
+            if let Some(ref evidence) = confirm.termination_evidence {
+                updated.insert("confirmed_terminated".into(), Value::Bool(true));
+                updated.insert("termination_evidence".into(), Value::String(evidence.clone()));
+            }
             let updated_val = Value::Object(updated);
             tx.put_record("execution_prelaunch", &admission_id, updated_val.clone())?;
             if !owner_request_id.is_empty()
@@ -2137,7 +2840,7 @@ pub fn bind_experiment_run_request(
         ));
     }
 
-    let (script_abs, script_rel, _stem) = resolve_experiment_script(workspace, &binding.script)?;
+    let (script_abs, script_rel, stem) = resolve_experiment_script(workspace, &binding.script)?;
     let script_bytes = read_regular_file(&script_abs)?;
     let program_sha256 = compute_sha256_hex(&script_bytes);
 
@@ -2186,51 +2889,14 @@ pub fn bind_experiment_run_request(
         None => None,
     };
 
-    // Enforce combined namespace separation: no output or metric path may collide with staged script, inputs,
-    // or another output path (note metric_output may equal one of declared_outputs).
-    let mut output_collision_pool: Vec<String> = Vec::new();
-    for out_path in norm_outputs
-        .iter()
-        .filter(|p| *p != "stdout" && *p != "stderr")
-    {
-        if staged_paths
-            .iter()
-            .any(|staged| paths_collide_in_stage_tree(staged, out_path))
-        {
-            return Err(CoreError::Validation(format!(
-                "staging_collision: output path '{out_path}' collides with staged script or input"
-            )));
-        }
-        if output_collision_pool
-            .iter()
-            .any(|existing| paths_collide_in_stage_tree(existing, out_path))
-        {
-            return Err(CoreError::Validation(format!(
-                "output_collision: output path '{out_path}' collides with another declared output"
-            )));
-        }
-        output_collision_pool.push(out_path.clone());
-    }
-    if let Some(ref metric_rel) = norm_metric_output {
-        if staged_paths
-            .iter()
-            .any(|staged| paths_collide_in_stage_tree(staged, metric_rel))
-        {
-            return Err(CoreError::Validation(format!(
-                "staging_collision: metric_output '{metric_rel}' collides with staged script or input"
-            )));
-        }
-        let metric_exact_declared = norm_outputs.iter().any(|p| p == metric_rel);
-        if !metric_exact_declared
-            && output_collision_pool
-                .iter()
-                .any(|existing| paths_collide_in_stage_tree(existing, metric_rel))
-        {
-            return Err(CoreError::Validation(format!(
-                "output_collision: metric_output '{metric_rel}' collides with a different declared output path"
-            )));
-        }
-    }
+    // Enforce combined namespace separation: no declared output, metric_output, or implicit fallback metric path
+    // (`results/{stem}.json`) may collide with staged script, inputs, or conflicting output paths (P0-B).
+    validate_staging_and_output_namespaces(
+        &staged_paths,
+        &norm_outputs,
+        norm_metric_output.as_deref(),
+        &stem,
+    )?;
 
     let build_records = |existing_admission: Option<&Value>,
                          cycle_plans: &BTreeMap<String, Value>|
@@ -2276,8 +2942,14 @@ pub fn bind_experiment_run_request(
                 cycle_plans,
             )?
         } else {
+            let resolved_plan = resolve_committed_cycle_plan(
+                cycle_plans,
+                &json!({}),
+                &resolved_cycle,
+                &binding.admission_id,
+            )?;
             VerifiedAdmissionCommand {
-                resolved_plan_id: None,
+                resolved_plan_id: resolved_plan.map(|(pid, _)| pid),
                 resolved_interpreter: binding
                     .interpreter
                     .as_deref()
@@ -2581,10 +3253,16 @@ pub async fn run_admitted_experiment(
     let script_bytes = read_regular_file(&script_abs)?;
     let live_program_sha = compute_sha256_hex(&script_bytes);
 
-    let bound_script_rel = binding
-        .script
-        .strip_prefix("experiment/")
-        .unwrap_or(&binding.script);
+    // Restrict historical `experiment/` stripping to layout_version < 2 so nested `experiment/experiment/...`
+    // script paths are not normalized twice (P2-B).
+    let bound_script_rel = if is_layout_v2 {
+        binding.script.as_str()
+    } else {
+        binding
+            .script
+            .strip_prefix("experiment/")
+            .unwrap_or(&binding.script)
+    };
     if bound_script_rel != script_rel
         || binding.backend != backend
         || binding.timeout_seconds.to_bits() != options.timeout_seconds.to_bits()
@@ -2634,6 +3312,12 @@ pub async fn run_admitted_experiment(
         runtime_staged_paths.push(stage_rel.clone());
         verified_inputs.push((stage_rel, bytes));
     }
+    validate_staging_and_output_namespaces(
+        &runtime_staged_paths,
+        &binding.declared_outputs,
+        binding.metric_output.as_deref(),
+        &stem,
+    )?;
 
     let base_run_id = compute_canonical_digest(&json!({"admission_id": options.admission_id}))?;
     let generation_id = generate_launch_generation_id(&options.admission_id);
@@ -2918,20 +3602,54 @@ pub async fn run_admitted_experiment(
     }
     let _ = write_canonical_json_file(&run_dir.join("config.json"), &config_doc, false)?;
 
-    // Confirm this generation still owns the admission immediately before spawning the child (P0-1).
-    let pre_spawn_snap = store.load_snapshot()?;
-    let active_owner = pre_spawn_snap.get_record("execution_prelaunch", &options.admission_id);
-    let owner_ok = active_owner.is_some_and(|rec| {
-        rec.get("status").and_then(Value::as_str) == Some("claimed")
-            && rec.get("generation_id").and_then(Value::as_str)
-                == Some(active_generation_id.as_str())
+    // Persist durable spawn transition BEFORE spawning the child so launcher loss can never leave
+    // an unrecorded live child reclaimable as pre-spawn (P0-A).
+    let spawn_marker_path = run_dir.join("spawn.json");
+    let pre_spawn_marker = json!({
+        "run_id": active_run_id,
+        "generation_id": active_generation_id,
+        "status": "spawning",
     });
-    if !owner_ok {
-        return Err(CoreError::Validation(format!(
-            "execution_stale_generation: generation '{active_generation_id}' lost ownership of admission '{}' before spawn",
-            options.admission_id
-        )));
+    let _ = write_canonical_json_file(&spawn_marker_path, &pre_spawn_marker, true)?;
+    let spawn_req = format!("{}:spawn:{active_generation_id}", options.request_id);
+    let mut spawned_prelaunch = prelaunch_doc.clone();
+    if let Some(obj) = spawned_prelaunch.as_object_mut() {
+        obj.insert("status".into(), Value::String("spawned".into()));
     }
+    let _ = store.mutate_serialized(
+        "execution.spawn",
+        spawned_prelaunch.clone(),
+        &spawn_req,
+        |tx, _| {
+            let current_pre = tx.get_record("execution_prelaunch", &options.admission_id);
+            let owner_ok = current_pre.is_some_and(|rec| {
+                rec.get("status").and_then(Value::as_str) == Some("claimed")
+                    && rec.get("generation_id").and_then(Value::as_str)
+                        == Some(active_generation_id.as_str())
+            });
+            if !owner_ok {
+                return Err(CoreError::Validation(format!(
+                    "execution_stale_generation: generation '{active_generation_id}' lost ownership of admission '{}' before spawn",
+                    options.admission_id
+                )));
+            }
+            if tx
+                .get_record("execution_observation", &options.admission_id)
+                .is_some()
+            {
+                return Err(CoreError::Validation(format!(
+                    "execution_stale_generation: admission '{}' already has a committed observation before spawn",
+                    options.admission_id
+                )));
+            }
+            tx.put_record(
+                "execution_prelaunch",
+                &options.admission_id,
+                spawned_prelaunch.clone(),
+            )?;
+            Ok(spawned_prelaunch.clone())
+        },
+    )?;
 
     let stdout_path = run_dir.join("stdout");
     let stderr_path = run_dir.join("stderr");
@@ -2946,6 +3664,11 @@ pub async fn run_admitted_experiment(
         timeout_seconds: options.timeout_seconds,
         stream_limit_bytes: options.stream_limit_bytes,
         seed: options.seed,
+        spawn_marker: Some(SpawnMarkerSpec {
+            path: &spawn_marker_path,
+            run_id: &active_run_id,
+            generation_id: &active_generation_id,
+        }),
     })
     .await?;
 
@@ -3008,7 +3731,53 @@ pub async fn run_admitted_experiment(
         }
     }
 
-    let terminal_doc = json!({
+    // Deterministically compute summary + summary_sha256 and pin an immutable completion receipt in CAS
+    // and execution_prelaunch BEFORE writing terminal.json and summary.json (P1-A).
+    let pre_metric = if outcome.status == "completed" {
+        extract_run_metric_from_captured(
+            stdout_bytes,
+            &captured_seal.captured_bytes,
+            &stem,
+            binding.metric_output.as_deref(),
+        )
+    } else {
+        None
+    };
+    let pre_timed_out = outcome.status == "timed_out";
+    let pre_ok = outcome.status == "completed"
+        && pre_metric.is_some()
+        && captured_seal.missing_outputs.is_empty();
+    let pre_returncode = if pre_timed_out {
+        -1
+    } else {
+        outcome.exit_code.unwrap_or(-1)
+    };
+    let pre_summary_doc = json!({
+        "admission_id": options.admission_id,
+        "cycle_id": binding.cycle_id,
+        "node": stem,
+        "run_id": active_run_id,
+        "generation_id": active_generation_id,
+        "ok": pre_ok,
+        "is_buggy": !pre_ok,
+        "returncode": pre_returncode,
+        "timed_out": pre_timed_out,
+        "duration_s": outcome.duration_s,
+        "metric": pre_metric,
+        "missing_outputs": captured_seal.missing_outputs,
+        "seed": options.seed,
+        "log": log_ref.path,
+        "log_artifact": log_ref,
+        "stderr_tail": format_stderr_tail(stderr_bytes),
+        "backend": backend,
+        "program_sha256": live_program_sha,
+        "timeout_seconds": options.timeout_seconds,
+        "scientific_validation": false,
+        "status": outcome.status,
+    });
+    let summary_sha256 = compute_canonical_digest(&pre_summary_doc)?;
+
+    let terminal_core = json!({
         "schema_version": 2,
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
@@ -3024,7 +3793,7 @@ pub async fn run_admitted_experiment(
         "program_sha256": live_program_sha,
         "actual_argv": actual_argv,
         "runtime": build_runtime_json(),
-        "backend": options.backend,
+        "backend": backend,
         "missing_outputs": captured_seal.missing_outputs,
         "log_artifact": log_ref,
         "outputs": Value::Object(output_artifacts),
@@ -3033,15 +3802,74 @@ pub async fn run_admitted_experiment(
             "origin": "worker",
             "files": captured_seal.sealed_files,
         },
+        "summary_sha256": summary_sha256,
     });
+    let terminal_core_canonical = encode_canonical_json(&terminal_core)?;
+    let receipt_ref =
+        artifacts.put_bytes(terminal_core_canonical.as_bytes(), "application/json")?;
+    let mut terminal_doc = terminal_core.clone();
+    if let Some(obj) = terminal_doc.as_object_mut() {
+        obj.insert(
+            "receipt_artifact".into(),
+            serde_json::to_value(&receipt_ref).map_err(|e| CoreError::Json(e.to_string()))?,
+        );
+    }
+
+    let seal_req = format!(
+        "{}:seal_terminal:{active_generation_id}",
+        options.request_id
+    );
+    let mut sealed_prelaunch = spawned_prelaunch.clone();
+    if let Some(obj) = sealed_prelaunch.as_object_mut() {
+        obj.insert("status".into(), Value::String("terminal_sealed".into()));
+        obj.insert(
+            "terminal_receipt".into(),
+            serde_json::to_value(&receipt_ref).map_err(|e| CoreError::Json(e.to_string()))?,
+        );
+    }
+    let _ = store.mutate_serialized(
+        "execution.seal_terminal",
+        sealed_prelaunch.clone(),
+        &seal_req,
+        |tx, _| {
+            let current_pre = tx.get_record("execution_prelaunch", &options.admission_id);
+            let still_owner = current_pre.is_some_and(|rec| {
+                rec.get("status").and_then(Value::as_str) == Some("spawned")
+                    && rec.get("generation_id").and_then(Value::as_str)
+                        == Some(active_generation_id.as_str())
+            });
+            if !still_owner {
+                return Err(CoreError::Validation(format!(
+                    "execution_stale_generation: generation '{active_generation_id}' is no longer the active owner of admission '{}'",
+                    options.admission_id
+                )));
+            }
+            if tx
+                .get_record("execution_observation", &options.admission_id)
+                .is_some()
+            {
+                return Err(CoreError::Validation(format!(
+                    "execution_stale_generation: admission '{}' already has a committed observation",
+                    options.admission_id
+                )));
+            }
+            tx.put_record(
+                "execution_prelaunch",
+                &options.admission_id,
+                sealed_prelaunch.clone(),
+            )?;
+            Ok(sealed_prelaunch.clone())
+        },
+    )?;
+
     let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false)?;
 
     // Build and verify finalization records through the exact same shared validator used by reconciliation (P0-2).
     let verified =
-        verify_and_build_execution_finalization(&run_dir, &prelaunch_doc, &artifacts, false)?;
+        verify_and_build_execution_finalization(&run_dir, &sealed_prelaunch, &artifacts)?;
     let _ = write_canonical_json_file(&run_dir.join("summary.json"), &verified.summary_doc, false)?;
 
-    let mut completed_prelaunch = prelaunch_doc.clone();
+    let mut completed_prelaunch = sealed_prelaunch.clone();
     if let Some(obj) = completed_prelaunch.as_object_mut() {
         obj.insert("status".into(), Value::String("completed".into()));
         obj.insert(
@@ -3062,7 +3890,7 @@ pub async fn run_admitted_experiment(
             // Verify this generation STILL owns the active prelaunch claim inside the commit transaction (P0-1).
             let current_pre = tx.get_record("execution_prelaunch", &options.admission_id);
             let still_owner = current_pre.is_some_and(|rec| {
-                rec.get("status").and_then(Value::as_str) == Some("claimed")
+                rec.get("status").and_then(Value::as_str) == Some("terminal_sealed")
                     && rec.get("generation_id").and_then(Value::as_str)
                         == Some(active_generation_id.as_str())
             });
@@ -3359,6 +4187,7 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
         timeout_seconds: options.timeout_seconds,
         stream_limit_bytes: options.stream_limit_bytes,
         seed: None,
+        spawn_marker: None,
     })
     .await?;
 
@@ -3618,6 +4447,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         timeout_seconds,
         stream_limit_bytes: ctx.stream_limit_bytes,
         seed,
+        spawn_marker: None,
     })
     .await?;
 

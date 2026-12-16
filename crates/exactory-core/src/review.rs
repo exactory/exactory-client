@@ -3056,6 +3056,22 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                     if let Some(fe) = forming_evidence {
                         map.insert("forming_evidence".into(), fe);
                     }
+                    if let Some(subject_map) = extract_review_subject_fields(ctx_obj) {
+                        for top_key in [
+                            "target_id",
+                            "objective_id",
+                            "contract_digest",
+                            "checkpoint_sha256",
+                            "packet_sha256",
+                        ] {
+                            if !map.contains_key(top_key)
+                                && let Some(v) = subject_map.get(top_key)
+                            {
+                                map.insert(top_key.to_string(), v.clone());
+                            }
+                        }
+                        map.insert("review_subject".into(), Value::Object(subject_map));
+                    }
                 }
                 pkt
             }
@@ -3064,13 +3080,47 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
         return Ok(packet);
     }
 
-    Ok(json!({
+    let mut packet = json!({
         "protocol": REVIEW_PROTOCOL,
         "role": role,
         "dossier_id": dossier_id,
         "reviewer_id": reviewer_id,
         "context": context,
-    }))
+    });
+    if let Some(subject_map) = extract_review_subject_fields(ctx_obj)
+        && let Some(map) = packet.as_object_mut()
+    {
+        map.insert("review_subject".into(), Value::Object(subject_map));
+    }
+    Ok(packet)
+}
+
+const REVIEW_SUBJECT_CONTEXT_KEYS: &[&str] = &[
+    "target_id",
+    "objective_id",
+    "contract_digest",
+    "checkpoint_sha256",
+    "packet_sha256",
+    "blind_packet_sha256",
+    "native_packet",
+    "result_candidate",
+    "claim_id",
+    "claim_digest",
+    "claim_statement",
+    "support_ref",
+    "reading_id",
+    "version_id",
+    "locator",
+];
+
+fn extract_review_subject_fields(ctx_obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut subject = Map::new();
+    for key in REVIEW_SUBJECT_CONTEXT_KEYS {
+        if let Some(val) = ctx_obj.get(*key).filter(|v| !v.is_null()) {
+            subject.insert((*key).to_string(), val.clone());
+        }
+    }
+    (!subject.is_empty()).then_some(subject)
 }
 
 pub(crate) fn compute_carry_set_digest(

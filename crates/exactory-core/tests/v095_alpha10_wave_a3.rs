@@ -870,12 +870,70 @@ fn record_native_openness_run(
     )
 }
 
+fn put_typed_claim_approval_output(
+    workspace: &Path,
+    claims: &[(&str, &str, Value)],
+) -> Result<ArtifactRef, Box<dyn Error>> {
+    let entries: Vec<Value> = claims
+        .iter()
+        .map(|(cid, stmt, support_ref)| {
+            json!({
+                "claim_id": cid,
+                "decision": "approve",
+                "statement": stmt,
+                "support_ref": support_ref,
+                "blocking_objections": []
+            })
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "blocking_objections": [],
+        "claims": entries
+    }))?;
+    Ok(ResearchStore::open(workspace, false)?
+        .build_artifact_store()
+        .put_bytes(&bytes, "application/json")?)
+}
+
+fn default_google_authoring_provenance() -> Value {
+    json!([{
+        "model_family": "google",
+        "serving_provider": "google",
+        "model": "gemini-3.5-pro",
+        "adapter": "google_gemini_v1"
+    }])
+}
+
 #[test]
 fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audit() -> TestResult {
     let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
-    rev = record_statement(root, "stmt-1", None, None, rev)?;
+    rev = record_statement(
+        root,
+        "stmt-1",
+        None,
+        Some(default_google_authoring_provenance()),
+        rev,
+    )?;
+    let reading_support = json!({
+        "kind": "reading",
+        "reading_id": SAMPLE_READING_ID,
+        "version_id": SAMPLE_VERSION_ID,
+        "locator": "Proposition 1.2"
+    });
+    let strong_stmt = "For every integer n >= 2, the balanced sequence attains B(n) = n^2.";
+    let claim_review_ref = put_typed_claim_approval_output(
+        root,
+        &[
+            ("aux-mismatch", strong_stmt, reading_support.clone()),
+            ("aux-surplus", strong_stmt, reading_support.clone()),
+            ("pv-inconclusive", strong_stmt, reading_support.clone()),
+            ("pv-refuted", strong_stmt, reading_support.clone()),
+            ("aux-survived", strong_stmt, reading_support),
+        ],
+    )?;
     rev = record_completed_assignment(
         root,
         AssignmentSpec {
@@ -887,7 +945,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
             reviewer_id: "rev-aux-reading",
             context: json!({"reading_id": SAMPLE_READING_ID}),
         },
-        &out_ref,
+        &claim_review_ref,
         rev,
     )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
@@ -1178,10 +1236,31 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
 #[tokio::test]
 async fn v7_stage_claim_links_writes_default_sidecar_with_null_downgraded_and_sha256() -> TestResult
 {
-    let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, _out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
-    rev = record_statement(root, "stmt-1", None, None, rev)?;
+    rev = record_statement(
+        root,
+        "stmt-1",
+        None,
+        Some(default_google_authoring_provenance()),
+        rev,
+    )?;
+    let reading_support = json!({
+        "kind": "reading",
+        "reading_id": SAMPLE_READING_ID,
+        "version_id": SAMPLE_VERSION_ID,
+        "locator": "Proposition 1.2"
+    });
+    let strong_stmt = "For every integer n >= 2, the balanced sequence attains B(n) = n^2.";
+    let claim_review_ref = put_typed_claim_approval_output(
+        root,
+        &[
+            ("c-omit", strong_stmt, reading_support.clone()),
+            ("c-down", strong_stmt, reading_support.clone()),
+            ("c-gh", strong_stmt, reading_support),
+        ],
+    )?;
     rev = record_completed_assignment(
         root,
         AssignmentSpec {
@@ -1193,7 +1272,7 @@ async fn v7_stage_claim_links_writes_default_sidecar_with_null_downgraded_and_sh
             reviewer_id: "rev-links-reading",
             context: json!({"reading_id": SAMPLE_READING_ID}),
         },
-        &out_ref,
+        &claim_review_ref,
         rev,
     )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
@@ -2882,7 +2961,22 @@ fn v7_examples_parse_against_typed_contracts() -> TestResult {
     let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
-    rev = record_statement(root, "statement-1", None, None, rev)?;
+    rev = record_statement(
+        root,
+        "statement-1",
+        None,
+        Some(default_google_authoring_provenance()),
+        rev,
+    )?;
+    let ex_claim = &pv7["auxiliary_claims"][0];
+    let ex_claim_review_ref = put_typed_claim_approval_output(
+        root,
+        &[(
+            ex_claim["id"].as_str().ok_or("claim id")?,
+            ex_claim["statement"].as_str().ok_or("claim statement")?,
+            ex_claim["support_ref"].clone(),
+        )],
+    )?;
     rev = record_completed_assignment(
         root,
         AssignmentSpec {
@@ -2894,7 +2988,7 @@ fn v7_examples_parse_against_typed_contracts() -> TestResult {
             reviewer_id: "rev-pv7-example-reading",
             context: json!({"reading_id": SAMPLE_READING_ID}),
         },
-        &out_ref,
+        &ex_claim_review_ref,
         rev,
     )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;

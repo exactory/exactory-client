@@ -2005,6 +2005,93 @@ fn is_trusted_system_command_exec(
     true
 }
 
+fn is_trusted_installed_harness_script_dir(dir: &Path, roots: &[PathBuf]) -> bool {
+    if !dir.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    if roots.iter().any(|r| canon_dir.starts_with(r)) {
+        return false;
+    }
+    if is_safe_bin_dir(&canon_dir, roots) {
+        return true;
+    }
+    // Accept known installed plugin layout `<plugin_root>/skills/math-solver/scripts` where plugin_root
+    // contains a plugin manifest and no directory along the path is world-writable or inside managed roots.
+    if canon_dir.file_name().and_then(|n| n.to_str()) == Some("scripts")
+        && let Some(skill_dir) = canon_dir.parent()
+        && skill_dir.file_name().and_then(|n| n.to_str()) == Some("math-solver")
+        && let Some(skills_dir) = skill_dir.parent()
+        && skills_dir.file_name().and_then(|n| n.to_str()) == Some("skills")
+        && let Some(plugin_root) = skills_dir.parent()
+    {
+        for anc in [skill_dir, skills_dir, plugin_root] {
+            let Ok(anc_meta) = fs::symlink_metadata(anc) else {
+                return false;
+            };
+            if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
+                return false;
+            }
+            #[cfg(unix)]
+            if anc_meta.permissions().mode() & 0o002 != 0 {
+                return false;
+            }
+        }
+        let has_manifest = plugin_root.join(".claude-plugin/plugin.json").is_file()
+            || plugin_root.join(".codex-plugin/plugin.json").is_file()
+            || plugin_root
+                .join(".antigravity-plugin/plugin.json")
+                .is_file();
+        return has_manifest && !roots.iter().any(|r| plugin_root.starts_with(r));
+    }
+    false
+}
+
+fn is_allowed_harness_script(cwd: &Path, raw_script: &str, roots: &[PathBuf]) -> bool {
+    if extract_basename(raw_script) != "attack.py" {
+        return false;
+    }
+    // Python resolves script operands relative to cwd (never via PATH); canonicalize using Python semantics (P1-L).
+    let raw_path = Path::new(raw_script);
+    let resolved = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+    let Ok(link_meta) = fs::symlink_metadata(&resolved) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if link_meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    let Ok(canon_script) = fs::canonicalize(&resolved) else {
+        return false;
+    };
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon_script.starts_with(&norm_cwd) || roots.iter().any(|r| canon_script.starts_with(r)) {
+        return false;
+    }
+    canon_script
+        .parent()
+        .is_some_and(|parent| is_trusted_installed_harness_script_dir(parent, roots))
+}
+
 fn is_allowed_harness_exec(
     cwd: &Path,
     raw_exec: &str,
@@ -2014,6 +2101,9 @@ fn is_allowed_harness_exec(
     let base = extract_basename(raw_exec);
     if !HARNESS_EXECUTABLES.contains(&base) {
         return false;
+    }
+    if base == "attack.py" {
+        return is_allowed_harness_script(cwd, raw_exec, roots);
     }
     let check_abs = |exec_path: &Path| -> bool {
         if !exec_path.is_absolute() {
@@ -2438,6 +2528,7 @@ fn check_managed_shell_command(
         };
         let mut raw_exec = exec_tok.as_str();
         let mut args = &clean_args[cmd_idx + 1..];
+        let mut is_validated_harness_script = false;
         let exec_base = extract_basename(raw_exec);
         if (exec_base == "python" || exec_base == "python3")
             && let Some(first_arg) = args.first()
@@ -2456,28 +2547,41 @@ fn check_managed_shell_command(
                     ),
                 }));
             }
+            // Separate interpreter check from Python script operand check (resolved relative to cwd, never PATH; P1-L).
+            if !is_allowed_harness_script(cwd, first_arg, &state.roots) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "untrusted or unresolved harness script '{first_arg}' is blocked inside managed search tree"
+                    ),
+                }));
+            }
             raw_exec = first_arg.as_str();
             args = &args[1..];
+            is_validated_harness_script = true;
         }
         let base = extract_basename(raw_exec);
-        let is_version_probe = is_safe_version_probe_segment(
-            cwd,
-            raw_exec,
-            args,
-            &state.roots,
-            prepended_bin_dir.as_deref(),
-        );
+        let is_version_probe = !is_validated_harness_script
+            && is_safe_version_probe_segment(
+                cwd,
+                raw_exec,
+                args,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            );
         let is_read_only = is_version_probe
-            || (MANAGED_READ_ONLY_COMMANDS.contains(&base)
+            || (!is_validated_harness_script
+                && MANAGED_READ_ONLY_COMMANDS.contains(&base)
                 && is_trusted_system_command_exec(
                     cwd,
                     raw_exec,
                     &state.roots,
                     prepended_bin_dir.as_deref(),
                 ));
-        let is_harness =
-            is_allowed_harness_exec(cwd, raw_exec, &state.roots, prepended_bin_dir.as_deref());
-        let is_write = MANAGED_WRITE_COMMANDS.contains(&base)
+        let is_harness = is_validated_harness_script
+            || is_allowed_harness_exec(cwd, raw_exec, &state.roots, prepended_bin_dir.as_deref());
+        let is_write = !is_validated_harness_script
+            && MANAGED_WRITE_COMMANDS.contains(&base)
             && is_trusted_system_command_exec(
                 cwd,
                 raw_exec,

@@ -15,7 +15,7 @@ use crate::sources::{
 };
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, compute_canonical_digest,
-    encode_canonical_json,
+    encode_canonical_json, validate_sha256_hex,
 };
 
 pub const SEARCH_PURPOSES: &[&str] = &["direct", "originals", "theory", "adjacent", "recent"];
@@ -3004,62 +3004,213 @@ fn has_successful_observation(snap: &StoreSnapshot) -> bool {
         })
 }
 
-fn has_valid_checkpoint(snap: &StoreSnapshot) -> bool {
+const NEGATIVE_ASSESSMENT_DISPOSITIONS: &[&str] = &[
+    "failed",
+    "rejected",
+    "invalidated",
+    "abandoned",
+    "refuted",
+    "unsound",
+];
+
+fn is_valid_cycle_record(cyc: &Value) -> bool {
+    if let Some(status) = cyc
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !POSITIVE_CYCLE_STATUSES.contains(&status)
+    {
+        return false;
+    }
+    cyc.get("hypothesis")
+        .or_else(|| cyc.get("question"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || cyc.get("objective").is_some_and(Value::is_object)
+}
+
+fn is_valid_positive_assessment_with_obs_lookup<'a>(
+    assessment: &Value,
+    expected_cycle_id: &str,
+    mut lookup_obs: impl FnMut(&str) -> Option<&'a Value>,
+) -> bool {
+    if assessment
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(expected_cycle_id)
+    {
+        return false;
+    }
+    if let Some(disp) = assessment
+        .get("disposition")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && NEGATIVE_ASSESSMENT_DISPOSITIONS.contains(&disp.to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    if let Some(vc_val) = assessment.get("validity_checks").filter(|v| !v.is_null()) {
+        if let Some(checks) = vc_val.as_array() {
+            if !checks.is_empty() {
+                let mut has_passed = false;
+                for chk in checks {
+                    let st = chk
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if st == "failed" || st == "rejected" || st == "invalid" {
+                        return false;
+                    }
+                    if chk.get("passed").and_then(Value::as_bool) == Some(false) {
+                        return false;
+                    }
+                    if st == "passed"
+                        || st == "verified"
+                        || chk.get("passed").and_then(Value::as_bool) == Some(true)
+                    {
+                        has_passed = true;
+                    }
+                }
+                if !has_passed {
+                    return false;
+                }
+            }
+        } else if let Some(vc_obj) = vc_val.as_object() {
+            if vc_obj.get("passed").and_then(Value::as_bool) == Some(false) {
+                return false;
+            }
+            if let Some(st) = vc_obj.get("status").and_then(Value::as_str).map(str::trim)
+                && matches!(st, "failed" | "rejected" | "invalid")
+            {
+                return false;
+            }
+        } else if vc_val.as_bool() == Some(false) {
+            return false;
+        }
+    }
+    if let Some(exec_ids) = assessment.get("execution_ids").and_then(Value::as_array) {
+        for eid in exec_ids.iter().filter_map(Value::as_str).map(str::trim) {
+            if let Some(obs) = lookup_obs(eid) {
+                let ok_flag = match obs.pointer("/summary/ok").and_then(Value::as_bool) {
+                    Some(flag) => flag,
+                    None => obs.get("ok").and_then(Value::as_bool) == Some(true),
+                };
+                if !ok_flag {
+                    return false;
+                }
+            }
+        }
+    }
+    assessment
+        .get("disposition")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || assessment.get("result").is_some_and(Value::is_object)
+        || assessment
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+}
+
+fn is_valid_positive_assessment_record(
+    snap: &StoreSnapshot,
+    assessment: &Value,
+    expected_cycle_id: &str,
+) -> bool {
+    is_valid_positive_assessment_with_obs_lookup(assessment, expected_cycle_id, |eid| {
+        snap.get_record("execution_observation", eid)
+    })
+}
+
+fn verify_checkpoint_evidence_artifacts(
+    artifacts: &ArtifactStore,
+    cp_obj: &Map<String, Value>,
+) -> CoreResult<bool> {
+    let Some(ev_val) = cp_obj.get("evidence_artifacts").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let arr = ev_val.as_array().ok_or_else(|| {
+        CoreError::Validation(
+            "checkpoint_invalid: evidence_artifacts must be a non-empty array of ArtifactRef objects".into(),
+        )
+    })?;
+    if arr.is_empty() {
+        return Err(CoreError::Validation(
+            "checkpoint_invalid: evidence_artifacts must not be empty".into(),
+        ));
+    }
+    for (idx, item) in arr.iter().enumerate() {
+        let aref: ArtifactRef = serde_json::from_value(item.clone()).map_err(|e| {
+            CoreError::Validation(format!(
+                "checkpoint_invalid: evidence_artifacts[{idx}] is not a valid ArtifactRef: {e}"
+            ))
+        })?;
+        let _ = artifacts.read_verified(&aref).map_err(|e| {
+            CoreError::Validation(format!(
+                "checkpoint_evidence_missing: evidence_artifacts[{idx}] failed CAS verification: {e}"
+            ))
+        })?;
+    }
+    Ok(true)
+}
+
+fn has_valid_checkpoint(snap: &StoreSnapshot, artifacts: &ArtifactStore) -> bool {
     snap.records.get("checkpoint").is_some_and(|map| {
         map.values().any(|cp| {
-            let status_opt = cp
-                .value
+            let Some(cp_obj) = cp.value.as_object() else {
+                return false;
+            };
+            let status_opt = cp_obj
                 .get("status")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Some(status) = status_opt {
-                return POSITIVE_CHECKPOINT_STATUSES.contains(&status);
+            let positive_marker = match status_opt {
+                Some(status) => POSITIVE_CHECKPOINT_STATUSES.contains(&status),
+                None => cp_obj.get("select_for_readiness").and_then(Value::as_bool) == Some(true),
+            };
+            if !positive_marker {
+                return false;
             }
-            let selected = cp
-                .value
-                .get("select_for_readiness")
-                .and_then(Value::as_bool)
-                == Some(true);
-            let has_cycle = cp
-                .value
+            // Never accept self-declared status or unresolved string IDs without resolving real records/artifacts (P1-K).
+            let Some(cycle_id) = cp_obj
                 .get("cycle_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            let has_assessment = cp
-                .value
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            let Some(cycle) = snap.get_record("cycle", cycle_id) else {
+                return false;
+            };
+            if !is_valid_cycle_record(cycle) {
+                return false;
+            }
+            let has_resolved_assessment = cp_obj
                 .get("assessment_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            selected && has_cycle && has_assessment
+                .filter(|s| !s.is_empty())
+                .and_then(|aid| snap.get_record("cycle_assessment", aid))
+                .is_some_and(|ass| is_valid_positive_assessment_record(snap, ass, cycle_id));
+            let has_verified_artifacts =
+                verify_checkpoint_evidence_artifacts(artifacts, cp_obj).unwrap_or(false);
+            has_resolved_assessment || has_verified_artifacts
         })
     })
 }
 
 fn has_valid_direction_decision(snap: &StoreSnapshot) -> bool {
-    let has_valid_cycle = snap.records.get("cycle").is_some_and(|map| {
-        map.values().any(|cyc| {
-            if let Some(status) = cyc
-                .value
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && !POSITIVE_CYCLE_STATUSES.contains(&status)
-            {
-                return false;
-            }
-            cyc.value
-                .get("hypothesis")
-                .or_else(|| cyc.value.get("question"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-                || cyc.value.get("objective").is_some_and(Value::is_object)
-        })
-    });
+    let has_valid_cycle = snap
+        .records
+        .get("cycle")
+        .is_some_and(|map| map.values().any(|cyc| is_valid_cycle_record(&cyc.value)));
     if has_valid_cycle {
         return true;
     }
@@ -3075,24 +3226,143 @@ fn has_valid_direction_decision(snap: &StoreSnapshot) -> bool {
     })
 }
 
+fn validate_publication_bundle_record(bundle: &Value) -> CoreResult<()> {
+    let obj = require_object(bundle, "publication_bundle payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let mut has_valid_content = false;
+    if let Some(dig_val) = obj.get("digest").filter(|v| !v.is_null()) {
+        let dig = dig_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "publication_bundle_invalid: 'digest' must be a valid 64-hex SHA-256 string"
+                        .into(),
+                )
+            })?;
+        validate_sha256_hex(dig)?;
+        has_valid_content = true;
+    }
+    if let Some(files_val) = obj.get("files").filter(|v| !v.is_null()) {
+        let files_map = files_val.as_object().ok_or_else(|| {
+            CoreError::Validation(
+                "publication_bundle_invalid: 'files' must be a non-empty JSON object".into(),
+            )
+        })?;
+        if files_map.is_empty() {
+            return Err(CoreError::Validation(
+                "publication_bundle_invalid: 'files' must not be empty".into(),
+            ));
+        }
+        for (fname, fval) in files_map {
+            if fname.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "publication_bundle_invalid: 'files' keys must be non-empty".into(),
+                ));
+            }
+            if let Some(sha_str) = fval.as_str() {
+                validate_sha256_hex(sha_str.trim())?;
+            } else if let Some(fobj) = fval.as_object() {
+                let art_val = fobj.get("artifact").unwrap_or(fval);
+                let sha = art_val
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "publication_bundle_invalid: files['{fname}'] must be a 64-hex SHA-256 string or ArtifactRef object"
+                        ))
+                    })?;
+                validate_sha256_hex(sha)?;
+            } else {
+                return Err(CoreError::Validation(format!(
+                    "publication_bundle_invalid: files['{fname}'] has unsupported value"
+                )));
+            }
+        }
+        has_valid_content = true;
+    }
+    if let Some(units_val) = obj.get("units").filter(|v| !v.is_null()) {
+        let units_arr = units_val.as_array().ok_or_else(|| {
+            CoreError::Validation(
+                "publication_bundle_invalid: 'units' must be a non-empty array".into(),
+            )
+        })?;
+        if units_arr.is_empty() {
+            return Err(CoreError::Validation(
+                "publication_bundle_invalid: 'units' must not be empty".into(),
+            ));
+        }
+        for (idx, u) in units_arr.iter().enumerate() {
+            let uobj = u.as_object().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "publication_bundle_invalid: units[{idx}] must be a JSON object"
+                ))
+            })?;
+            let has_id_or_path = uobj
+                .get("id")
+                .or_else(|| uobj.get("path"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_id_or_path {
+                return Err(CoreError::Validation(format!(
+                    "publication_bundle_invalid: units[{idx}] requires non-empty 'id' or 'path'"
+                )));
+            }
+        }
+        has_valid_content = true;
+    }
+    if !has_valid_content {
+        return Err(CoreError::Validation(
+            "publication_bundle_invalid: payload requires non-empty validated 'files', non-empty 'units', or a 64-hex SHA-256 'digest'".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn has_matching_bundle_selection(snap: &StoreSnapshot) -> bool {
-    let Some(bundles) = snap.records.get("publication_bundle") else {
+    // Resolve the CURRENT active selection (matching `draft package`) rather than any historical selection (P1-K).
+    let Some(sel) = snap
+        .get_record("bundle_selection", "active")
+        .or_else(|| snap.find_latest_record("bundle_selection"))
+    else {
         return false;
     };
-    if bundles.is_empty() {
+    let Some(bundle_id) = sel
+        .get("bundle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(bundle) = snap.get_record("publication_bundle", bundle_id) else {
+        return false;
+    };
+    if validate_publication_bundle_record(bundle).is_err() {
         return false;
     }
-    let Some(selections) = snap.records.get("bundle_selection") else {
-        return false;
-    };
-    selections.values().any(|sel| {
-        sel.value
-            .get("bundle_id")
+    if let Some(sel_dig) = sel
+        .get("digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if validate_sha256_hex(sel_dig).is_err() {
+            return false;
+        }
+        if let Some(bundle_dig) = bundle
+            .get("digest")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .is_some_and(|bid| bundles.contains_key(bid))
-    })
+            && bundle_dig != sel_dig
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn record_cycle(
@@ -3128,7 +3398,8 @@ pub fn record_checkpoint(
     request_id: &str,
 ) -> CoreResult<Value> {
     let obj = require_object(&payload, "checkpoint payload")?;
-    let _id = require_non_empty_str(obj, "id")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let cycle_id = require_non_empty_str(obj, "cycle_id")?.to_string();
     if let Some(status) = parse_optional_non_empty_str(obj, "status")? {
         const ALL_CHECKPOINT_STATUSES: &[&str] = &[
             "valid",
@@ -3148,17 +3419,69 @@ pub fn record_checkpoint(
                 ALL_CHECKPOINT_STATUSES.join(", ")
             )));
         }
-    } else {
-        let _cycle_id = require_non_empty_str(obj, "cycle_id")?;
-        let _assessment_id = require_non_empty_str(obj, "assessment_id")?;
     }
-    put_named_record(
-        workspace,
+    let is_positive_checkpoint = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| POSITIVE_CHECKPOINT_STATUSES.contains(&s))
+        .unwrap_or_else(|| obj.get("select_for_readiness").and_then(Value::as_bool) == Some(true));
+    let assessment_id_opt = parse_optional_non_empty_str(obj, "assessment_id")?;
+    let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
+    let has_verified_artifacts = verify_checkpoint_evidence_artifacts(&artifacts, obj)?;
+    if assessment_id_opt.is_none() && !has_verified_artifacts {
+        return Err(CoreError::Validation(
+            "checkpoint_evidence_required: checkpoint requires resolved 'assessment_id' or verified 'evidence_artifacts'".into(),
+        ));
+    }
+    store.mutate(
         "checkpoint.record",
-        "checkpoint",
-        payload,
+        payload.clone(),
         expected_revision,
         request_id,
+        |tx| {
+            let cycle = tx.get_record("cycle", &cycle_id).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "checkpoint_cycle_missing: cycle '{cycle_id}' does not exist"
+                ))
+            })?;
+            if !is_valid_cycle_record(cycle) {
+                return Err(CoreError::Validation(format!(
+                    "checkpoint_cycle_invalid: cycle '{cycle_id}' is not in a valid active state"
+                )));
+            }
+            if let Some(ref aid) = assessment_id_opt {
+                let ass = tx
+                    .get_record("cycle_assessment", aid)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "checkpoint_assessment_missing: cycle_assessment '{aid}' does not exist"
+                        ))
+                    })?;
+                if ass.get("cycle_id").and_then(Value::as_str).map(str::trim)
+                    != Some(cycle_id.as_str())
+                {
+                    return Err(CoreError::Validation(format!(
+                        "checkpoint_assessment_mismatch: cycle_assessment '{aid}' does not belong to cycle '{cycle_id}'"
+                    )));
+                }
+                if is_positive_checkpoint
+                    && !has_verified_artifacts
+                    && !is_valid_positive_assessment_with_obs_lookup(&ass, &cycle_id, |eid| {
+                        tx.get_record("execution_observation", eid)
+                    })
+                {
+                    return Err(CoreError::Validation(format!(
+                        "checkpoint_assessment_not_positive: positive checkpoint '{id}' cannot cite non-positive or failed cycle_assessment '{aid}'"
+                    )));
+                }
+            }
+            tx.put_record("checkpoint", &id, payload.clone())?;
+            Ok(payload)
+        },
     )
 }
 
@@ -3168,19 +3491,7 @@ pub fn record_publication_bundle(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
-    let obj = require_object(&payload, "publication_bundle payload")?;
-    let _id = require_non_empty_str(obj, "id")?;
-    let has_content = obj.get("files").is_some_and(Value::is_object)
-        || obj
-            .get("units")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        || parse_optional_non_empty_str(obj, "digest")?.is_some();
-    if !has_content {
-        return Err(CoreError::Validation(
-            "publication_bundle payload requires 'files', non-empty 'units', or 'digest'".into(),
-        ));
-    }
+    validate_publication_bundle_record(&payload)?;
     put_named_record(
         workspace,
         "publication.bundle",
@@ -3200,6 +3511,10 @@ pub fn record_bundle_selection(
     let obj = require_object(&payload, "bundle_selection payload")?;
     let id = require_non_empty_str(obj, "id")?.to_string();
     let bundle_id = require_non_empty_str(obj, "bundle_id")?.to_string();
+    let sel_digest = parse_optional_non_empty_str(obj, "digest")?;
+    if let Some(ref dig) = sel_digest {
+        validate_sha256_hex(dig)?;
+    }
     let store = ResearchStore::open(workspace, false)?;
     store.mutate(
         "publication.select",
@@ -3207,9 +3522,23 @@ pub fn record_bundle_selection(
         expected_revision,
         request_id,
         |tx| {
-            if tx.get_record("publication_bundle", &bundle_id).is_none() {
-                return Err(CoreError::Validation(format!(
+            let bundle = tx.get_record("publication_bundle", &bundle_id).ok_or_else(|| {
+                CoreError::Validation(format!(
                     "unknown_publication_bundle: publication_bundle '{bundle_id}' does not exist"
+                ))
+            })?;
+            validate_publication_bundle_record(bundle)?;
+            if let (Some(sd), Some(bd)) = (
+                sel_digest.as_deref(),
+                bundle
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) && sd != bd
+            {
+                return Err(CoreError::Validation(format!(
+                    "bundle_digest_mismatch: selection digest '{sd}' differs from publication_bundle '{bundle_id}' digest '{bd}'"
                 )));
             }
             tx.put_record("bundle_selection", &id, payload.clone())?;
@@ -3276,6 +3605,7 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
     }
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
+    let artifacts = store.build_artifact_store();
     if action == "post" && crate::problem::has_problem_workspace(&snap) {
         return crate::problem::assess_problem_post_readiness(workspace);
     }
@@ -3310,7 +3640,7 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
             }
         }
         "verification" | "readiness" | "round" => {
-            if !has_successful_observation(&snap) && !has_valid_checkpoint(&snap) {
+            if !has_successful_observation(&snap) && !has_valid_checkpoint(&snap, &artifacts) {
                 reasons.push(
                     "missing successful execution_observation or valid checkpoint record".into(),
                 );

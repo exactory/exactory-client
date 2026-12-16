@@ -720,12 +720,13 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         "checkpoint with mismatched claim identity must be refused"
     );
 
-    // Record valid checkpoint for obligation-000002 and accept as COUNTEREXAMPLE first.
+    // Record valid checkpoint for obligation-000002 intended as COUNTEREXAMPLE first.
     let ck_ce = run(
         "checkpoint",
         Some(&node_id),
         json!({
             "kind": "proof",
+            "intended_outcome": "counterexample",
             "obligation_id": "obligation-000002",
             "claim": sub_claim,
             "origin": {"kind": "journal_move", "move": 1},

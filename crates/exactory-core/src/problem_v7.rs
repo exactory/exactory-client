@@ -18,8 +18,8 @@ use crate::http_guard::{build_no_redirect_client, send_same_origin_request, trun
 use crate::math_search::{ACCEPTANCE_OUTCOMES, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
 pub use crate::review::PerformerIndependence;
 use crate::review::{
-    IndependenceStanding, IsolationAssuranceTier, assess_route_state, is_context_evidence_verified,
-    resolve_model_lineage, validate_authoring_provenance,
+    IndependenceStanding, IsolationAssuranceTier, assess_assignment_state, assess_route_state,
+    is_context_evidence_verified, resolve_model_lineage, validate_authoring_provenance,
 };
 use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
 use crate::store::{
@@ -999,18 +999,20 @@ fn resolve_active_verified_route(snap: &StoreSnapshot, route_id: &str) -> Option
 
 fn collect_workspace_author_families(snap: &StoreSnapshot) -> BTreeSet<String> {
     let mut families = BTreeSet::new();
-    let Some(stmts) = snap.records.get("problem_statement") else {
-        return families;
-    };
-    for stored in stmts.values() {
-        let Some(raw) = stored.value.get("authoring_provenance") else {
+    for kind in ["problem_statement", "problem_meta"] {
+        let Some(records) = snap.records.get(kind) else {
             continue;
         };
-        if let Ok(lineages) = validate_authoring_provenance(raw) {
-            for entry in lineages {
-                let family = entry.model_family.trim().to_ascii_lowercase();
-                if !family.is_empty() && family != "unknown" {
-                    families.insert(family);
+        for stored in records.values() {
+            let Some(raw) = stored.value.get("authoring_provenance") else {
+                continue;
+            };
+            if let Ok(lineages) = validate_authoring_provenance(raw) {
+                for entry in lineages {
+                    let family = entry.model_family.trim().to_ascii_lowercase();
+                    if !family.is_empty() && family != "unknown" {
+                        families.insert(family);
+                    }
                 }
             }
         }
@@ -1018,108 +1020,326 @@ fn collect_workspace_author_families(snap: &StoreSnapshot) -> BTreeSet<String> {
     families
 }
 
-fn assignment_matches_claim_tokens(assignment: &Value, tokens: &[&str]) -> bool {
-    let matches_str = |val: &Value| {
-        val.as_str()
+const AFFIRMATIVE_CLAIM_DECISIONS: &[&str] = &[
+    "approve",
+    "approved",
+    "verified",
+    "supported",
+    "sufficient",
+    "pass",
+];
+
+fn is_affirmative_claim_decision(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_str).is_some_and(|raw| {
+        let norm = raw.trim().to_ascii_lowercase();
+        AFFIRMATIVE_CLAIM_DECISIONS.contains(&norm.as_str())
+    })
+}
+
+fn has_non_empty_blocking_objections(obj: &serde_json::Map<String, Value>) -> bool {
+    match obj.get("blocking_objections") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+pub fn compute_auxiliary_claim_digest(claim: &AuxiliaryClaim) -> CoreResult<String> {
+    compute_canonical_digest(&json!({
+        "id": claim.id.trim(),
+        "statement": collapse_whitespace(&claim.statement),
+        "support_ref": claim.support_ref,
+    }))
+}
+
+fn is_assignment_superseded(snap: &StoreSnapshot, asg_id: &str, assignment: &Value) -> bool {
+    let Some(assignments) = snap.records.get("review_assignment") else {
+        return false;
+    };
+    let slot_id = assignment
+        .get("slot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(asg_id);
+    let asg_rev = assignment
+        .get("recorded_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assignments.iter().any(|(other_id, stored)| {
+        if other_id == asg_id {
+            return false;
+        }
+        let other = &stored.value;
+        if other
+            .pointer("/context/parent_assignment_id")
+            .and_then(Value::as_str)
             .map(str::trim)
-            .is_some_and(|s| !s.is_empty() && tokens.contains(&s))
-    };
-    let matches_arr = |val: &Value| {
-        val.as_array()
-            .is_some_and(|items| items.iter().any(matches_str))
-    };
-    for ptr in [
-        "/context/claim_id",
-        "/context/auxiliary_claim_id",
-        "/context/artifact_sha256",
-        "/context/target_id",
-        "/context/support_id",
-        "/context/support_sha256",
-        "/context/reading_id",
-        "/context/computation_id",
-    ] {
-        if assignment.pointer(ptr).is_some_and(matches_str) {
+            == Some(asg_id)
+        {
             return true;
         }
-    }
-    for ptr in [
-        "/context/claim_ids",
-        "/context/auxiliary_claim_ids",
-        "/context/artifact_sha256s",
-        "/context/target_ids",
-    ] {
-        if assignment.pointer(ptr).is_some_and(matches_arr) {
-            return true;
+        let other_slot = other
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(other_id.as_str());
+        let other_rev = other
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        other_slot == slot_id && other_rev > asg_rev
+    })
+}
+
+fn review_entry_matches_claim_support(
+    entry: &serde_json::Map<String, Value>,
+    support_ref: &ClaimRef,
+) -> bool {
+    let support_obj = entry.get("support_ref").and_then(Value::as_object);
+    let read_str = |key: &str| -> Option<&str> {
+        support_obj
+            .and_then(|obj| obj.get(key))
+            .or_else(|| entry.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match support_ref {
+        ClaimRef::Reading {
+            reading_id,
+            version_id,
+            locator,
+        } => {
+            if read_str("reading_id") != Some(reading_id.trim())
+                || read_str("version_id") != Some(version_id.trim())
+            {
+                return false;
+            }
+            let expected_loc = locator.trim();
+            if expected_loc.is_empty() {
+                read_str("locator").is_none()
+            } else {
+                read_str("locator") == Some(expected_loc)
+            }
+        }
+        ClaimRef::CasArtifact { sha256, .. } => {
+            let expected = sha256.trim();
+            read_str("sha256") == Some(expected) || read_str("artifact_sha256") == Some(expected)
+        }
+        ClaimRef::Computation { id } => {
+            let expected = id.trim();
+            read_str("computation_id") == Some(expected)
+                || (support_obj
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("computation")
+                    && read_str("id") == Some(expected))
+        }
+        ClaimRef::Result { id } => {
+            let expected = id.trim();
+            read_str("result_id") == Some(expected)
+                || (support_obj
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("result")
+                    && read_str("id") == Some(expected))
         }
     }
-    false
+}
+
+fn review_entry_affirmatively_approves_claim(
+    entry: &serde_json::Map<String, Value>,
+    claim: &AuxiliaryClaim,
+    expected_claim_digest: &str,
+    expected_stmt_norm: &str,
+    expected_stmt_sha: &str,
+) -> bool {
+    if has_non_empty_blocking_objections(entry) {
+        return false;
+    }
+    if !is_affirmative_claim_decision(entry.get("decision").or_else(|| entry.get("verdict"))) {
+        return false;
+    }
+    let Some(entry_claim_id) = entry
+        .get("claim_id")
+        .or_else(|| entry.get("auxiliary_claim_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if entry_claim_id != claim.id.trim() {
+        return false;
+    }
+
+    let mut has_statement_binding = false;
+    if let Some(raw_stmt) = entry.get("statement").filter(|v| !v.is_null()) {
+        let Some(stmt_str) = raw_stmt.as_str() else {
+            return false;
+        };
+        if collapse_whitespace(stmt_str) != expected_stmt_norm {
+            return false;
+        }
+        has_statement_binding = true;
+    }
+    if let Some(raw_stmt_dig) = entry.get("statement_digest").filter(|v| !v.is_null()) {
+        let Some(dig_str) = raw_stmt_dig.as_str().map(str::trim) else {
+            return false;
+        };
+        if dig_str != expected_stmt_sha {
+            return false;
+        }
+        has_statement_binding = true;
+    }
+    if let Some(raw_claim_dig) = entry.get("claim_digest").filter(|v| !v.is_null()) {
+        let Some(dig_str) = raw_claim_dig.as_str().map(str::trim) else {
+            return false;
+        };
+        if dig_str != expected_claim_digest {
+            return false;
+        }
+        has_statement_binding = true;
+    }
+    if !has_statement_binding {
+        return false;
+    }
+    review_entry_matches_claim_support(entry, &claim.support_ref)
 }
 
 fn has_verified_claim_bound_review(
     snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
     claim: &AuxiliaryClaim,
-    support_tokens: &[&str],
 ) -> bool {
-    let mut tokens: Vec<&str> = Vec::with_capacity(support_tokens.len() + 1);
     let trimmed_id = claim.id.trim();
-    if !trimmed_id.is_empty() {
-        tokens.push(trimmed_id);
-    }
-    tokens.extend(support_tokens.iter().copied().filter(|s| !s.is_empty()));
-    if tokens.is_empty() {
+    if trimmed_id.is_empty() {
         return false;
     }
-    let Some(attempts) = snap.records.get("review_attempt") else {
+    // Fail closed when workspace author lineage is unknown (P0-F).
+    let author_families = collect_workspace_author_families(snap);
+    if author_families.is_empty() {
+        return false;
+    }
+    let Ok(expected_claim_digest) = compute_auxiliary_claim_digest(claim) else {
         return false;
     };
-    let author_families = collect_workspace_author_families(snap);
-    let context_events = snap.records.get("review_context_event");
-    attempts.values().any(|stored| {
-        let attempt = &stored.value;
-        if attempt.get("status").and_then(Value::as_str) != Some("completed") {
+    let expected_stmt_norm = collapse_whitespace(&claim.statement);
+    let expected_stmt_sha = compute_sha256_hex(expected_stmt_norm.as_bytes());
+
+    let Some(assignments) = snap.records.get("review_assignment") else {
+        return false;
+    };
+    assignments.iter().any(|(asg_id, stored_asg)| {
+        let assignment = &stored_asg.value;
+        if is_assignment_superseded(snap, asg_id, assignment) {
             return false;
         }
-        let Some(asg_id) = attempt
-            .get("assignment_id")
+        let Ok(asg_state) = assess_assignment_state(snap, asg_id) else {
+            return false;
+        };
+        if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let Some(selected_attempt_id) = asg_state
+            .get("attempt_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
             return false;
         };
-        if context_events.is_some_and(|evs| {
-            evs.values().any(|ev| {
-                ev.value.get("kind").and_then(Value::as_str) == Some("contamination")
-                    && ev.value.get("assignment_id").and_then(Value::as_str) == Some(asg_id)
-            })
-        }) {
-            return false;
-        }
-        let Some(assignment) = snap.get_record("review_assignment", asg_id) else {
+        let selected_record = snap
+            .get_record("review_attempt", selected_attempt_id)
+            .or_else(|| snap.get_record("review_output_correction", selected_attempt_id));
+        let Some(selected_rec) = selected_record else {
             return false;
         };
-        if !assignment_matches_claim_tokens(assignment, &tokens) {
-            return false;
-        }
-        let Some(route_id) = assignment
+        let route_id = selected_rec
             .get("route_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
+            .or_else(|| {
+                assignment
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(route_id) = route_id else {
             return false;
         };
         let Some((adapter, route_family)) = resolve_active_verified_route(snap, route_id) else {
             return false;
         };
-        if !author_families.is_empty()
-            && (route_family.is_empty()
-                || route_family == "unknown"
-                || author_families.contains(&route_family))
+        if route_family.is_empty()
+            || route_family == "unknown"
+            || author_families.contains(&route_family)
         {
             return false;
         }
-        is_context_evidence_verified(attempt, Some(&adapter), false)
+        if !is_context_evidence_verified(selected_rec, Some(&adapter), false) {
+            return false;
+        }
+        let Some(output_val) = asg_state.get("output").filter(|v| !v.is_null()) else {
+            return false;
+        };
+        let Ok(output_ref) = serde_json::from_value::<ArtifactRef>(output_val.clone()) else {
+            return false;
+        };
+        let Ok(output_bytes) = artifacts.read_verified(&output_ref) else {
+            return false;
+        };
+        let Ok(output_str) = std::str::from_utf8(&output_bytes) else {
+            return false;
+        };
+        let Ok(parsed) = parse_strict_json(output_str.trim(), DEFAULT_JSON_MAX_DEPTH) else {
+            return false;
+        };
+        let Some(output_obj) = parsed.as_object() else {
+            return false;
+        };
+        if has_non_empty_blocking_objections(output_obj) {
+            return false;
+        }
+        if let Some(top_decision) = output_obj
+            .get("decision")
+            .or_else(|| output_obj.get("verdict"))
+            .filter(|v| !v.is_null())
+            && !is_affirmative_claim_decision(Some(top_decision))
+        {
+            return false;
+        }
+        if review_entry_affirmatively_approves_claim(
+            output_obj,
+            claim,
+            &expected_claim_digest,
+            &expected_stmt_norm,
+            &expected_stmt_sha,
+        ) {
+            return true;
+        }
+        for list_key in ["claims", "claim_reviews"] {
+            if let Some(items) = output_obj.get(list_key).and_then(Value::as_array)
+                && items.iter().any(|item| {
+                    item.as_object().is_some_and(|entry| {
+                        review_entry_affirmatively_approves_claim(
+                            entry,
+                            claim,
+                            &expected_claim_digest,
+                            &expected_stmt_norm,
+                            &expected_stmt_sha,
+                        )
+                    })
+                })
+            {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -1169,6 +1389,7 @@ fn validate_cross_family_attested_claim(
     field_prefix: &str,
     claim: &AuxiliaryClaim,
     snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
     match &claim.support_ref {
         ClaimRef::Result { id } => {
@@ -1226,35 +1447,35 @@ fn validate_cross_family_attested_claim(
                 let (_, native, acc) = current_matches[0];
                 return validate_cross_family_native_acceptance(field_prefix, native, acc);
             }
-            if !has_verified_claim_bound_review(snap, claim, &[target_id]) {
+            if !has_verified_claim_bound_review(snap, artifacts, claim) {
                 return Err(CoreError::Validation(format!(
-                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing for result '{target_id}' without a verified claim-bound review attempt"
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing for result '{target_id}' without an affirmative cross-family claim review"
                 )));
             }
             Ok(())
         }
         ClaimRef::CasArtifact { sha256, .. } => {
-            if !has_verified_claim_bound_review(snap, claim, &[sha256.as_str()]) {
+            if !has_verified_claim_bound_review(snap, artifacts, claim) {
                 return Err(CoreError::Validation(format!(
-                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without a completed harness-verified review bound to claim '{}' or artifact '{sha256}'",
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without an affirmative cross-family claim review bound to claim '{}' and artifact '{sha256}'",
                     claim.id
                 )));
             }
             Ok(())
         }
         ClaimRef::Computation { id } => {
-            if !has_verified_claim_bound_review(snap, claim, &[id.as_str()]) {
+            if !has_verified_claim_bound_review(snap, artifacts, claim) {
                 return Err(CoreError::Validation(format!(
-                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without a completed harness-verified review bound to claim '{}' or computation '{id}'",
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without an affirmative cross-family claim review bound to claim '{}' and computation '{id}'",
                     claim.id
                 )));
             }
             Ok(())
         }
         ClaimRef::Reading { reading_id, .. } => {
-            if !has_verified_claim_bound_review(snap, claim, &[reading_id.as_str()]) {
+            if !has_verified_claim_bound_review(snap, artifacts, claim) {
                 return Err(CoreError::Validation(format!(
-                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without a completed harness-verified review bound to claim '{}' or reading '{reading_id}'",
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without an affirmative cross-family claim review bound to claim '{}' and reading '{reading_id}'",
                     claim.id
                 )));
             }
@@ -1394,7 +1615,7 @@ pub fn validate_auxiliary_claims(
         }
 
         if claim.verification_standing == VerificationStanding::CrossFamilyAttested {
-            validate_cross_family_attested_claim(&field_prefix, &claim, snap)?;
+            validate_cross_family_attested_claim(&field_prefix, &claim, snap, artifacts)?;
         }
 
         claims.push(claim);

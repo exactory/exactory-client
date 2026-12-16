@@ -22,7 +22,8 @@ use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
 use exactory_core::research::{
     evaluate_research_gate, record_bundle_selection, record_checkpoint, record_cycle,
-    record_manuscript_review, record_publication_bundle, record_scoped_review,
+    record_cycle_assessment, record_manuscript_review, record_publication_bundle,
+    record_scoped_review,
 };
 use exactory_core::review::{
     EXCLUDED_SOURCES, create_review_assignment, record_review_run, record_route_probe,
@@ -827,7 +828,7 @@ async fn round3_req2_normal_vs_recovered_finalization_parity_and_tamper_rejectio
             .load_snapshot()?
             .get_record("execution_prelaunch", "adm-parity-1")
             .and_then(|r| r.get("status")),
-        Some(&json!("claimed")),
+        Some(&json!("spawned")),
         "failed terminal verification must never mark execution_prelaunch as reconciled"
     );
     Ok(())
@@ -1317,7 +1318,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
     let ck_a_ce = run(
         "checkpoint",
         Some(&n_a),
-        json!({"kind": "proof", "obligation_id": "obligation-000002", "claim": claim_a, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_a]}),
+        json!({"kind": "proof", "intended_outcome": "counterexample", "obligation_id": "obligation-000002", "claim": claim_a, "origin": {"kind": "journal_move", "move": 1}, "evidence_digests": [ev_a]}),
         rev,
         "ck-a-ce",
     )?;
@@ -1415,10 +1416,23 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
         rev,
         "rv-cls",
     )?;
-    let done = run(
+    let mismatch_done = run(
         "complete",
         None,
         json!({"acceptance_ids": [acc_d_id], "deliverables": ["proof.tex"]}),
+        rev,
+        "comp-diamond-mismatch",
+    );
+    assert!(
+        mismatch_done
+            .err()
+            .is_some_and(|e| e.to_string().contains("closure_witness_mismatch")),
+        "complete with mismatched acceptance_ids subset must be rejected (P1-C)"
+    );
+    let done = run(
+        "complete",
+        None,
+        json!({"acceptance_ids": sg_accs, "deliverables": ["proof.tex"]}),
         rev,
         "comp-diamond",
     )?;
@@ -2831,7 +2845,17 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
         "clean audit after reconcile: {audit_ok}"
     );
 
-    // Tamper FINISHED.json with different valid shape -> drift!
+    // Tamper FINISHED.json with a semantically valid but DIFFERENT receipt (valid unit 1) -> finish_receipt_drift!
+    let lvl1_u1 = attack_root.join("lvl1/units/1");
+    fs::create_dir_all(&lvl1_u1)?;
+    let unit1_bytes = br#"{"kind":"lemma","statement":"u1"}"#;
+    fs::write(lvl1_u1.join("unit.json"), unit1_bytes)?;
+    fs::write(
+        lvl1_u1.join("check-unit.json"),
+        serde_json::to_vec(&json!({"unit_sha256": compute_sha256_hex(unit1_bytes)}))?,
+    )?;
+    fs::write(lvl1_u1.join("draft.md"), b"Draft unit 1\n")?;
+    fs::write(lvl1_u1.join("evaluation.md"), b"Evaluation unit 1\n")?;
     write_atomic_bytes(
         &lvl1_fin,
         &serde_json::to_vec(&json!({"outcome": "cashed-out", "units": [1]}))?,
@@ -3074,7 +3098,7 @@ fn round3_req8_positive_evidence_validation_problem_v7_research_gates_and_reserv
         json!(false)
     );
 
-    // Typed domain writers reject empty/malformed payloads and accept valid ones.
+    // Typed domain writers reject empty/malformed/ungrounded payloads and accept grounded ones (P1-K).
     assert!(record_cycle(sws.path(), json!({"id": "c-bad"}), srev, "rc-bad").is_err());
     assert!(
         record_checkpoint(
@@ -3085,7 +3109,37 @@ fn round3_req8_positive_evidence_validation_problem_v7_research_gates_and_reserv
         )
         .is_err()
     );
+    assert!(
+        record_checkpoint(
+            sws.path(),
+            json!({"id": "ck-id-only", "status": "verified"}),
+            srev,
+            "rk-id-only"
+        )
+        .is_err(),
+        "ID-only positive status checkpoint without resolved cycle/evidence must be rejected"
+    );
     assert!(record_publication_bundle(sws.path(), json!({"id": "b-bad"}), srev, "rb-bad").is_err());
+    assert!(
+        record_publication_bundle(
+            sws.path(),
+            json!({"id": "b-empty-files", "files": {}}),
+            srev,
+            "rb-empty"
+        )
+        .is_err(),
+        "empty files object publication_bundle must be rejected"
+    );
+    assert!(
+        record_publication_bundle(
+            sws.path(),
+            json!({"id": "b-bad-dig", "digest": "not-a-sha256"}),
+            srev,
+            "rb-dig"
+        )
+        .is_err(),
+        "non-hex digest publication_bundle must be rejected"
+    );
     assert!(
         record_bundle_selection(
             sws.path(),
@@ -3104,9 +3158,27 @@ fn round3_req8_positive_evidence_validation_problem_v7_research_gates_and_reserv
     )?["revision"]
         .as_u64()
         .ok_or("r")?;
+    srev2 = record_cycle_assessment(
+        sws.path(),
+        json!({
+            "id": "ass-ok",
+            "cycle_id": "c-ok",
+            "disposition": "supported",
+            "validity_checks": [{"id": "vc1", "status": "passed"}]
+        }),
+        srev2,
+        "ra-ok",
+    )?["revision"]
+        .as_u64()
+        .ok_or("r")?;
     srev2 = record_checkpoint(
         sws.path(),
-        json!({"id": "ck-ok", "status": "verified"}),
+        json!({
+            "id": "ck-ok",
+            "cycle_id": "c-ok",
+            "assessment_id": "ass-ok",
+            "select_for_readiness": true
+        }),
         srev2,
         "rk-ok",
     )?["revision"]
@@ -3257,7 +3329,7 @@ async fn round3_req9_hooks_env_poisoning_cycle_plan_extra_args_and_startup_sync_
             "cycle_id": "cycle-1",
             "summary": "Plan with spoofed embedded digest",
             "plan_digest": "f".repeat(64),
-            "admissions": ["run-args"]
+            "admissions": ["run-args", "run-spoof-plan"]
         }),
         0,
         "req-plan-alpha",

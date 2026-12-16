@@ -1087,7 +1087,7 @@ pub async fn acquire_update_lock_with_wait(
 #[must_use]
 pub fn is_version_strictly_newer(candidate: &str, current: &str) -> bool {
     match (Version::parse(candidate), Version::parse(current)) {
-        (Ok(cand), Ok(curr)) => cand > curr,
+        (Ok(cand), Ok(curr)) => cand.cmp_precedence(&curr) == std::cmp::Ordering::Greater,
         _ => false,
     }
 }
@@ -1186,12 +1186,39 @@ fn format_plugin_sync_mismatch_notice(manifest_version: &str, current_version: &
     )
 }
 
-fn check_installed_target_not_downgraded(
-    state: &UpdateState,
+async fn probe_installed_exactory_version(native_path: &Path) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(native_path);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .next()?
+        .trim();
+    let raw_ver = line.strip_prefix("exactory ")?.trim();
+    let ver = raw_ver.strip_prefix('v').unwrap_or(raw_ver).trim();
+    let parsed = Version::parse(ver).ok()?;
+    Some(parsed.to_string())
+}
+
+async fn check_installed_target_not_downgraded(
+    state: &mut UpdateState,
+    state_dir: &Path,
     native_path: &Path,
     current_exe: &Path,
     manifest_version: &str,
     current_version: &str,
+    now_unix: i64,
 ) -> Option<PluginStartupSyncOutcome> {
     // Missing or non-executable targets never suppress installation regardless of cached state (P2-4).
     if !is_regular_executable_file(native_path) {
@@ -1200,17 +1227,36 @@ fn check_installed_target_not_downgraded(
     let actual_sha = crate::fs_atomic::compute_file_hashes(native_path)
         .ok()?
         .sha256_hex;
-    let record = state.find_target_record(native_path)?;
-    // Trust cached installed_version only when bound to the verified on-disk executable SHA-256.
-    if record.last_installed_sha256.as_deref() != Some(actual_sha.as_str()) {
-        return None;
-    }
-    let installed = record.last_installed_version.as_deref()?;
-    if !should_sync_plugin_version(manifest_version, installed) {
-        let should_reexec =
-            native_path != current_exe && is_version_strictly_newer(installed, current_version);
+    let verified_installed: String = match state.find_target_record(native_path) {
+        Some(record) => match record.last_installed_sha256.as_deref() {
+            Some(recorded_sha) => {
+                // Recorded SHA-256 must match on-disk executable exactly; mismatch triggers reinstall.
+                if recorded_sha != actual_sha.as_str() {
+                    return None;
+                }
+                record.last_installed_version.clone()?
+            }
+            None => {
+                // Historical hashless version record migration (P2-C): recover live SemVer from healthy executable.
+                let live_ver = probe_installed_exactory_version(native_path).await?;
+                state.record_target_installed(native_path, &live_ver, now_unix);
+                let _ = save_update_state(state_dir, state, now_unix);
+                live_ver
+            }
+        },
+        None => {
+            // Unrecorded healthy executable already on disk: probe version before replacing so we never downgrade (P2-C).
+            let live_ver = probe_installed_exactory_version(native_path).await?;
+            state.record_target_installed(native_path, &live_ver, now_unix);
+            let _ = save_update_state(state_dir, state, now_unix);
+            live_ver
+        }
+    };
+    if !should_sync_plugin_version(manifest_version, &verified_installed) {
+        let should_reexec = native_path != current_exe
+            && is_version_strictly_newer(&verified_installed, current_version);
         return Some(PluginStartupSyncOutcome::TargetAlreadyCurrentOrNewer {
-            installed_version: installed.to_string(),
+            installed_version: verified_installed,
             native_path: native_path.to_path_buf(),
             should_reexec,
         });
@@ -1299,14 +1345,18 @@ pub async fn run_plugin_startup_sync(
                     ),
                 };
             };
-            let locked_state = load_update_state(options.state_dir);
+            let mut locked_state = load_update_state(options.state_dir);
             if let Some(outcome) = check_installed_target_not_downgraded(
-                &locked_state,
+                &mut locked_state,
+                options.state_dir,
                 &native_path,
                 options.current_exe,
                 &manifest_version,
                 options.current_version,
-            ) {
+                options.now_unix,
+            )
+            .await
+            {
                 return outcome;
             }
             match install_release_version(
@@ -1362,7 +1412,7 @@ pub async fn run_plugin_startup_sync(
                     };
                 }
             };
-            let locked_state = load_update_state(options.state_dir);
+            let mut locked_state = load_update_state(options.state_dir);
             if locked_state.is_plugin_target_in_cooldown(
                 options.plugin_root,
                 &manifest_version,
@@ -1371,12 +1421,16 @@ pub async fn run_plugin_startup_sync(
                 return PluginStartupSyncOutcome::CooldownActive;
             }
             if let Some(outcome) = check_installed_target_not_downgraded(
-                &locked_state,
+                &mut locked_state,
+                options.state_dir,
                 &native_path,
                 options.current_exe,
                 &manifest_version,
                 options.current_version,
-            ) {
+                options.now_unix,
+            )
+            .await
+            {
                 return outcome;
             }
             match install_release_version(
