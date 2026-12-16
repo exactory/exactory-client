@@ -45,8 +45,8 @@ use exactory_core::draft::{
 use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
 use exactory_core::execution::{
     DEFAULT_COLAB_POLL_SECS, DEFAULT_STREAM_LIMIT_BYTES, ProbeOptions, RunExperimentOptions,
-    bind_experiment_run_request, parse_run_binding_request, run_admitted_experiment,
-    run_exploratory_probe, serve_colab_loop,
+    bind_experiment_run_request, parse_run_binding_request, reconcile_experiment_run,
+    record_execution_admission, run_admitted_experiment, run_exploratory_probe, serve_colab_loop,
 };
 use exactory_core::fs_atomic::{ensure_private_dir, read_regular_file};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
@@ -94,10 +94,10 @@ use exactory_core::research::{
 };
 use exactory_core::review::{
     assess_assignment_state, assess_route_state, build_strategy_packet, compute_budget_usage,
-    create_review_assignment, evaluate_review_series, record_imported_review_attempt,
-    record_output_correction, record_output_refusal, record_review_adjudication,
-    record_review_context_event, record_review_run, record_route_probe, record_value_review,
-    register_review_route, request_or_release_review_stop, set_review_budget,
+    create_review_assignment, evaluate_review_series, record_imported_output_correction,
+    record_imported_review_attempt, record_imported_review_run, record_imported_route_probe,
+    record_output_refusal, record_review_adjudication, record_review_context_event,
+    record_value_review, register_review_route, request_or_release_review_stop, set_review_budget,
 };
 use exactory_core::secret::SecretString;
 use exactory_core::settings::{
@@ -1081,6 +1081,12 @@ fn run_with_dry_run_workspace(
     operation: &str,
     action_fn: impl FnOnce(&Path) -> CoreResult<Value>,
 ) -> CoreResult<Value> {
+    if is_legacy_sqlite_workspace(workspace) {
+        return Err(CoreError::Validation(format!(
+            "legacy_v1_sqlite: '{}' contains a legacy SQLite research store",
+            workspace.display()
+        )));
+    }
     let tmp = DryRunTempDir::create(workspace)?;
     let src_store = workspace.join(".exactory/store-v2.json");
     if src_store.is_file() {
@@ -1091,6 +1097,7 @@ fn run_with_dry_run_workspace(
     }
     for rel_dir in [
         ".exactory/artifacts",
+        "context",
         "research/sources/objects",
         "research/sources/sealed",
     ] {
@@ -1964,9 +1971,7 @@ async fn dispatch_research(
             })
         }
         ResearchCommand::Admit(args) => {
-            execute_json_mutation(&ws, "research admit", args, |w, p, r, id| {
-                put_named_record(w, "execution.admit", "execution_admission", p, r, id)
-            })
+            execute_json_mutation(&ws, "research admit", args, record_execution_admission)
         }
         ResearchCommand::BindRun(args) => {
             let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
@@ -1977,6 +1982,12 @@ async fn dispatch_research(
             print_json(&out)?;
             Ok(EXIT_CODE_OK)
         }
+        ResearchCommand::ReconcileRun(args) => execute_json_mutation(
+            &ws,
+            "research reconcile-run",
+            args,
+            reconcile_experiment_run,
+        ),
         ResearchCommand::Checkpoint(args) => {
             execute_json_mutation(&ws, "research checkpoint", args, |w, p, r, id| {
                 put_named_record(w, "checkpoint.record", "checkpoint", p, r, id)
@@ -2226,10 +2237,10 @@ async fn dispatch_review(
                 let payload = read_json_payload_file(&file)?;
                 if args.check {
                     run_with_dry_run_workspace(&ws, "review probe", |dry_ws| {
-                        record_route_probe(dry_ws, payload, rev, req_id)
+                        record_imported_route_probe(dry_ws, payload, rev, req_id)
                     })?
                 } else {
-                    record_route_probe(&ws, payload, rev, req_id)?
+                    record_imported_route_probe(&ws, payload, rev, req_id)?
                 }
             };
             print_json(&out)?;
@@ -2318,10 +2329,10 @@ async fn dispatch_review(
                 let payload = read_json_payload_file(&file)?;
                 if args.check {
                     run_with_dry_run_workspace(&ws, "review run", |dry_ws| {
-                        record_review_run(dry_ws, payload, rev, req_id)
+                        record_imported_review_run(dry_ws, payload, rev, req_id)
                     })?
                 } else {
-                    record_review_run(&ws, payload, rev, req_id)?
+                    record_imported_review_run(&ws, payload, rev, req_id)?
                 }
             };
             print_json(&out)?;
@@ -2337,7 +2348,7 @@ async fn dispatch_review(
             &ws,
             "review output-correction",
             args,
-            record_output_correction,
+            record_imported_output_correction,
         ),
         ReviewCommand::Context(args) => {
             execute_json_mutation(&ws, "review context", args, record_review_context_event)
@@ -2406,13 +2417,28 @@ async fn dispatch_problem(
         let req_id = resolve_mutation_request_id(request_id.as_deref(), check)?;
         if check {
             let out = run_with_dry_run_workspace(&root, "problem init", |dry_ws| {
-                let rev = resolve_expected_revision(dry_ws, expected_revision, true)?;
+                let rev = if let Some(explicit) = expected_revision {
+                    explicit
+                } else if dry_ws.join(".exactory/store-v2.json").is_file() {
+                    ResearchStore::open(dry_ws, false)?
+                        .load_snapshot()?
+                        .revision
+                } else {
+                    0
+                };
                 init_problem_workspace(dry_ws, payload, rev, req_id)
             })?;
             print_json(&out)?;
             return Ok(EXIT_CODE_OK);
         }
-        let rev = resolve_expected_revision(&root, expected_revision, true)?;
+        // Do not eagerly create .exactory/store-v2.json before init_problem_workspace validates payload (P2-5).
+        let rev = if let Some(explicit) = expected_revision {
+            explicit
+        } else if root.join(".exactory/store-v2.json").is_file() {
+            ResearchStore::open(&root, false)?.load_snapshot()?.revision
+        } else {
+            0
+        };
         print_json(&init_problem_workspace(&root, payload, rev, req_id)?)?;
         return Ok(EXIT_CODE_OK);
     }

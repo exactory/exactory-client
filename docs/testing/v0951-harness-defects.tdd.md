@@ -7,9 +7,10 @@ This report records the RED and GREEN test evidence for the six abstracted defec
 ## Test suites added
 
 - `crates/exactory-core/tests/v0951_harness_defects.rs` (10 integration tests)
+- `crates/exactory-core/tests/v0951_astra_review_regressions.rs` (10 integration tests covering all 9 Astra 6.3 code-review merge criteria plus PreToolUse/gate/scoped-review security boundaries)
 - `crates/exactory-cli/tests/v0951_harness_cli.rs` (3 CLI integration tests)
 - `crates/exactory-cli/src/main.rs` unit tests (multicall routing and quiet background diagnostic policy)
-- Updated `crates/exactory-core/tests/stage4_math_search.rs` for multi-level native nesting and `crates/exactory-cli/tests/v095_alpha7_cli.rs` for newly exposed `budget` and `gate-override` examples.
+- Updated `crates/exactory-core/tests/stage4_math_search.rs`, `crates/exactory-core/tests/v095_alpha10_wave_a3.rs`, `crates/exactory-cli/tests/cli_integration.rs`, and `crates/exactory-cli/tests/v095_alpha7_cli.rs` to reflect multi-level nesting, strict imported-vs-instrumented review boundaries, active route requirements for `cross_family_attested`, and newly exposed `budget`/`gate-override` examples.
 
 ## RED phase (commit `eb6a97d9`)
 
@@ -25,10 +26,10 @@ Before modifying production code, the failing reproducers confirmed every target
 8. `math_search_and_check_lookup_resolve_relative_paths_against_workspace`: failed because `math search --workspace-root W --attack-root attack` wrote `tree.json` into `cwd/attack` instead of `W/attack`.
 9. `ai_science_lifecycle_subcommands_check_flags_and_multicall_routing_work`: failed on `lab init` followed by `research status` (`store_missing`) and unrecognized lifecycle subcommands.
 
-## GREEN phase
+## GREEN phase and Astra 6.3 review hardening
 
-After implementing the six defect-class fixes and sibling sweeps:
+After implementing the six defect-class fixes, sibling sweeps, and all 29 findings (5 P0, 15 P1, 9 P2) from the Astra 6.3 (`gpt-6.3-astra`, `xhigh`) code review:
 
-- `cargo test --workspace --locked` passed across `exactory-core`, `exactory-agent`, and `exactory-cli` (including all 13 new tests in `v0951_harness_defects.rs` and `v0951_harness_cli.rs`, all 24 `docs/research-cli-examples.json` domain validator round-trips, and all existing regression suites).
+- `cargo test --workspace --locked` passed across `exactory-core`, `exactory-agent`, and `exactory-cli` (including all 10 tests in `v0951_harness_defects.rs`, all 10 tests in `v0951_astra_review_regressions.rs`, all 3 tests in `v0951_harness_cli.rs`, all 24 `docs/research-cli-examples.json` domain validator round-trips, and all existing regression suites).
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --all -- --check`, `! grep -rn '#\[allow(' crates/`, `sh -n` on shell wrappers, `exactory plugin generate --root . --check`, and `git diff --check` all passed.
 - Live read-only verification confirmed `./target/release/exactory research --workspace /Users/ryshiro/exactory/exactory-research/studies/haar-purity-subsystem-geometry record-check` passes cleanly on the real event 73 store without modifying any stored bytes.

@@ -1130,6 +1130,282 @@ pub fn resolve_plugin_sync_failure_cooldown_secs(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PluginStartupSyncOptions<'a> {
+    pub state_dir: &'a Path,
+    pub current_version: &'a str,
+    pub current_exe: &'a Path,
+    pub plugin_root: &'a Path,
+    pub path_env: Option<&'a OsStr>,
+    pub effective_mode: UpdateMode,
+    pub endpoints: &'a UpdateEndpoints,
+    pub now_unix: i64,
+    pub quiet_diagnostics: bool,
+    pub is_machine_readable: bool,
+    pub is_stdin_tty: bool,
+    pub is_stderr_tty: bool,
+    pub checksum_timeout: Duration,
+    pub archive_timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginStartupSyncOutcome {
+    SkippedDisabled,
+    UpToDate,
+    CooldownActive,
+    SkippedPrompt {
+        notice: String,
+    },
+    LockContended {
+        notice: String,
+    },
+    TargetAlreadyCurrentOrNewer {
+        installed_version: String,
+        native_path: PathBuf,
+        should_reexec: bool,
+    },
+    Installed {
+        version: String,
+        native_path: PathBuf,
+    },
+    Failed {
+        notice: String,
+        cooldown_secs: Option<i64>,
+    },
+}
+
+fn format_plugin_sync_mismatch_notice(manifest_version: &str, current_version: &str) -> String {
+    format!(
+        "exactory plugin expects v{manifest_version}, running v{current_version} (run \"exactory update --plugin-bin --version {manifest_version}\")"
+    )
+}
+
+fn check_installed_target_not_downgraded(
+    state: &UpdateState,
+    native_path: &Path,
+    current_exe: &Path,
+    manifest_version: &str,
+    current_version: &str,
+) -> Option<PluginStartupSyncOutcome> {
+    let installed = state
+        .find_target_record(native_path)
+        .and_then(|r| r.last_installed_version.as_deref())?;
+    if !should_sync_plugin_version(manifest_version, installed) {
+        let should_reexec = native_path != current_exe
+            && is_regular_executable_file(native_path)
+            && is_version_strictly_newer(installed, current_version);
+        return Some(PluginStartupSyncOutcome::TargetAlreadyCurrentOrNewer {
+            installed_version: installed.to_string(),
+            native_path: native_path.to_path_buf(),
+            should_reexec,
+        });
+    }
+    None
+}
+
+pub async fn run_plugin_startup_sync(
+    options: &PluginStartupSyncOptions<'_>,
+    confirm_ask: impl FnOnce(&str) -> bool,
+) -> PluginStartupSyncOutcome {
+    if options.effective_mode == UpdateMode::Off {
+        return PluginStartupSyncOutcome::SkippedDisabled;
+    }
+    let manifest_version = match read_plugin_manifest_version(options.plugin_root) {
+        Ok(version) => version,
+        Err(err) => {
+            debug!(error = %err, "skipping plugin version sync after manifest read error");
+            return PluginStartupSyncOutcome::UpToDate;
+        }
+    };
+    if !should_sync_plugin_version(&manifest_version, options.current_version) {
+        debug!(
+            manifest_version = %manifest_version,
+            current_version = options.current_version,
+            "skipping plugin version sync because current binary is equal or newer"
+        );
+        return PluginStartupSyncOutcome::UpToDate;
+    }
+    let native_path = match resolve_plugin_native_path(options.plugin_root) {
+        Ok(path) => path,
+        Err(err) => {
+            debug!(error = %err, "skipping plugin version sync after plugin root resolution error");
+            return PluginStartupSyncOutcome::UpToDate;
+        }
+    };
+    let runtime_opts = UpdateRuntimeOptions {
+        state_dir: options.state_dir,
+        current_version: options.current_version,
+        current_exe: options.current_exe,
+        plugin_root: Some(options.plugin_root),
+        path_env: options.path_env,
+        effective_mode: options.effective_mode,
+        endpoints: options.endpoints,
+        now_unix: options.now_unix,
+    };
+
+    match options.effective_mode {
+        UpdateMode::Off => PluginStartupSyncOutcome::SkippedDisabled,
+        UpdateMode::Ask => {
+            let can_prompt = !options.is_machine_readable
+                && !options.quiet_diagnostics
+                && options.is_stdin_tty
+                && options.is_stderr_tty;
+            if !can_prompt {
+                return PluginStartupSyncOutcome::SkippedPrompt {
+                    notice: format_plugin_sync_mismatch_notice(
+                        &manifest_version,
+                        options.current_version,
+                    ),
+                };
+            }
+            let prompt = format!(
+                "Plugin expects exactory v{manifest_version} (running v{}). Install to plugin bin?",
+                options.current_version
+            );
+            if !confirm_ask(&prompt) {
+                return PluginStartupSyncOutcome::SkippedPrompt {
+                    notice: format_plugin_sync_mismatch_notice(
+                        &manifest_version,
+                        options.current_version,
+                    ),
+                };
+            }
+            let lock = acquire_update_lock_with_wait(
+                options.state_dir,
+                Duration::from_millis(FOREGROUND_LOCK_WAIT_MS),
+                Duration::from_millis(FOREGROUND_LOCK_POLL_MS),
+            )
+            .await;
+            let Ok(_guard) = lock else {
+                return PluginStartupSyncOutcome::LockContended {
+                    notice: format_plugin_sync_mismatch_notice(
+                        &manifest_version,
+                        options.current_version,
+                    ),
+                };
+            };
+            let locked_state = load_update_state(options.state_dir);
+            if let Some(outcome) = check_installed_target_not_downgraded(
+                &locked_state,
+                &native_path,
+                options.current_exe,
+                &manifest_version,
+                options.current_version,
+            ) {
+                return outcome;
+            }
+            match install_release_version(
+                &runtime_opts,
+                &native_path,
+                &manifest_version,
+                options.checksum_timeout,
+                options.archive_timeout,
+            )
+            .await
+            {
+                Ok(_) => PluginStartupSyncOutcome::Installed {
+                    version: manifest_version,
+                    native_path,
+                },
+                Err(err) => PluginStartupSyncOutcome::Failed {
+                    notice: format!(
+                        "exactory plugin expects v{manifest_version}, running v{} (sync failed: {})",
+                        options.current_version,
+                        sanitize_error_for_state(&err)
+                    ),
+                    cooldown_secs: None,
+                },
+            }
+        }
+        UpdateMode::Auto => {
+            if load_update_state(options.state_dir).is_plugin_target_in_cooldown(
+                options.plugin_root,
+                &manifest_version,
+                options.now_unix,
+            ) {
+                return PluginStartupSyncOutcome::CooldownActive;
+            }
+            let _guard = match try_acquire_update_lock(options.state_dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    return PluginStartupSyncOutcome::LockContended {
+                        notice: format!(
+                            "exactory plugin expects v{manifest_version}, running v{} (another update is in progress)",
+                            options.current_version
+                        ),
+                    };
+                }
+                Err(err) => {
+                    let sanitized = sanitize_error_for_state(&err);
+                    debug!(error = %err, "failed acquiring update lock for plugin sync");
+                    return PluginStartupSyncOutcome::Failed {
+                        notice: format!(
+                            "exactory plugin expects v{manifest_version}, running v{} (auto-sync skipped: {sanitized})",
+                            options.current_version
+                        ),
+                        cooldown_secs: None,
+                    };
+                }
+            };
+            let locked_state = load_update_state(options.state_dir);
+            if locked_state.is_plugin_target_in_cooldown(
+                options.plugin_root,
+                &manifest_version,
+                options.now_unix,
+            ) {
+                return PluginStartupSyncOutcome::CooldownActive;
+            }
+            if let Some(outcome) = check_installed_target_not_downgraded(
+                &locked_state,
+                &native_path,
+                options.current_exe,
+                &manifest_version,
+                options.current_version,
+            ) {
+                return outcome;
+            }
+            match install_release_version(
+                &runtime_opts,
+                &native_path,
+                &manifest_version,
+                options.checksum_timeout,
+                options.archive_timeout,
+            )
+            .await
+            {
+                Ok(_) => PluginStartupSyncOutcome::Installed {
+                    version: manifest_version,
+                    native_path,
+                },
+                Err(err) => {
+                    let sanitized = sanitize_error_for_state(&err);
+                    let cooldown_secs = resolve_plugin_sync_failure_cooldown_secs(
+                        &err,
+                        options.current_version,
+                        &manifest_version,
+                    );
+                    let mut failed_state = load_update_state(options.state_dir);
+                    failed_state.last_error = Some(sanitized.clone());
+                    failed_state.record_plugin_target_failure(
+                        options.plugin_root,
+                        &manifest_version,
+                        options.now_unix.saturating_add(cooldown_secs),
+                        options.now_unix,
+                    );
+                    let _ = save_update_state(options.state_dir, &failed_state, options.now_unix);
+                    PluginStartupSyncOutcome::Failed {
+                        notice: format!(
+                            "exactory plugin expects v{manifest_version}, running v{} (auto-sync skipped: {sanitized})",
+                            options.current_version
+                        ),
+                        cooldown_secs: Some(cooldown_secs),
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[must_use]
 pub fn acknowledge_running_version(
     state_dir: &Path,

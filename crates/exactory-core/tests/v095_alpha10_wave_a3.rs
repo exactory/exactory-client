@@ -1164,7 +1164,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
 #[tokio::test]
 async fn v7_stage_claim_links_writes_default_sidecar_with_null_downgraded_and_sha256() -> TestResult
 {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;

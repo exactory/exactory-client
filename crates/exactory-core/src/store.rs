@@ -26,8 +26,26 @@ pub const DEFAULT_CONTENTION_MAX_RETRIES: usize = 5;
 const VERIFY_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const STORE_FILE_REL: &str = ".exactory/store-v2.json";
 const STORE_LOCK_REL: &str = ".exactory/store-v2.lock";
+const WORKSPACE_INIT_LOCK_REL: &str = ".exactory/workspace-init.lock";
 pub(crate) const OBJECTS_DIR_REL: &str = "research/sources/objects";
 const SEALED_DIR_REL: &str = "research/sources/sealed";
+
+pub fn acquire_workspace_init_lock(workspace_root: &Path) -> CoreResult<File> {
+    let lock_path = workspace_root.join(WORKSPACE_INIT_LOCK_REL);
+    if let Some(parent) = lock_path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| CoreError::format_io(&lock_path, e))?;
+    file.lock()
+        .map_err(|e| CoreError::format_io(&lock_path, e))?;
+    Ok(file)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactRef {

@@ -1408,8 +1408,186 @@ const GATE_OVERRIDE_RESERVED_FIELDS: &[&str] = &[
     "instruction_artifact",
     "instruction_sha256",
 ];
-const MANUSCRIPT_REVIEW_RESERVED_FIELDS: &[&str] =
-    &["independence_standing", "provenance", "artifact_size"];
+const CALLER_REVIEW_RESERVED_FIELDS: &[&str] = &[
+    "independence_standing",
+    "independent_route",
+    "isolation_assurance_tier",
+    "standing",
+    "provenance",
+    "artifact_size",
+    "isolated_subagent_verified",
+    "verified_by_harness",
+    "attestation_invocation_id",
+];
+
+fn validate_gate_override_transition(obj: &Map<String, Value>) -> CoreResult<Option<Value>> {
+    match obj.get("transition") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(
+                    "gate_override_transition: 'transition' must not be empty".into(),
+                ));
+            }
+            Ok(Some(Value::String(trimmed.to_string())))
+        }
+        Some(Value::Object(map)) => {
+            let from = require_non_empty_str(map, "from").map_err(|_| {
+                CoreError::Validation(
+                    "gate_override_transition: 'transition.from' must be a non-empty string".into(),
+                )
+            })?;
+            let to = require_non_empty_str(map, "to").map_err(|_| {
+                CoreError::Validation(
+                    "gate_override_transition: 'transition.to' must be a non-empty string".into(),
+                )
+            })?;
+            for key in map.keys() {
+                if key != "from" && key != "to" {
+                    return Err(CoreError::Validation(format!(
+                        "gate_override_transition: unsupported field 'transition.{key}'"
+                    )));
+                }
+            }
+            Ok(Some(json!({ "from": from, "to": to })))
+        }
+        Some(_) => Err(CoreError::Validation(
+            "gate_override_transition: 'transition' must be a '{from, to}' object or non-empty string"
+                .into(),
+        )),
+    }
+}
+
+fn validate_gate_override_public_action(obj: &Map<String, Value>) -> CoreResult<Option<String>> {
+    let Some(raw) = parse_optional_non_empty_str(obj, "public_action")? else {
+        return Ok(None);
+    };
+    if raw.contains('\n') || raw.contains('\r') {
+        return Err(CoreError::Validation(
+            "gate_override_invalid: 'public_action' must be on a single line".into(),
+        ));
+    }
+    let Some((method, path)) = raw.split_once(' ') else {
+        return Err(CoreError::Validation(
+            "gate_override_invalid: 'public_action' must use '<METHOD> /<path>' syntax".into(),
+        ));
+    };
+    if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+        || !path.starts_with('/')
+        || path.contains(' ')
+    {
+        return Err(CoreError::Validation(format!(
+            "gate_override_invalid: invalid public_action '{raw}' (expected 'POST|PUT|PATCH|DELETE /path')"
+        )));
+    }
+    Ok(Some(raw))
+}
+
+fn derive_caller_review_standing(
+    workspace: &Path,
+    obj: &Map<String, Value>,
+    rec: &mut Map<String, Value>,
+    record_label: &str,
+) -> CoreResult<()> {
+    for reserved in CALLER_REVIEW_RESERVED_FIELDS {
+        if obj.get(*reserved).is_some_and(|v| !v.is_null()) {
+            return Err(CoreError::Validation(format!(
+                "{record_label}_reserved_field: field '{reserved}' is derived by the harness and must not be supplied"
+            )));
+        }
+    }
+    if let Some(assessor) = obj.get("assessor").and_then(Value::as_object) {
+        for forbidden in [
+            "independence_standing",
+            "independent_route",
+            "isolation_assurance_tier",
+            "verified_by_harness",
+        ] {
+            if assessor.get(forbidden).is_some_and(|v| !v.is_null()) {
+                return Err(CoreError::Validation(format!(
+                    "{record_label}_reserved_field: assessor field '{forbidden}' is derived by the harness and must not be supplied"
+                )));
+            }
+        }
+    }
+    let independence = match parse_optional_non_empty_str(obj, "performer_independence")? {
+        Some(raw) => {
+            let parsed: PerformerIndependence = serde_json::from_value(Value::String(raw.clone()))
+                .map_err(|_| {
+                    CoreError::Validation(format!(
+                        "invalid performer_independence '{raw}' (expected one of: independent_route, isolated_same_family, session_only)"
+                    ))
+                })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    match independence {
+        Some(PerformerIndependence::IndependentRoute) => {
+            return Err(CoreError::Validation(format!(
+                "{record_label}_independence_unverified: independent_route cannot be claimed in caller input; run an instrumented blind review assignment"
+            )));
+        }
+        Some(PerformerIndependence::IsolatedSameFamily) => {
+            let raw_path = require_non_empty_str(obj, "artifact_path")?;
+            let expected_sha = require_non_empty_str(obj, "artifact_sha256")?.to_ascii_lowercase();
+            if !is_valid_sha256_hex(&expected_sha) {
+                return Err(CoreError::Validation(format!(
+                    "invalid artifact_sha256 '{expected_sha}' (expected 64 lowercase hex characters)"
+                )));
+            }
+            let (norm_path, bytes) = read_confined_workspace_file(
+                workspace,
+                raw_path,
+                None,
+                MAX_MANUSCRIPT_REVIEW_ARTIFACT_BYTES,
+                "artifact_path",
+            )?;
+            let actual_sha = compute_sha256_hex(&bytes);
+            if actual_sha != expected_sha {
+                return Err(CoreError::Validation(format!(
+                    "{record_label}_artifact_mismatch: '{norm_path}' SHA-256 is '{actual_sha}', expected '{expected_sha}'"
+                )));
+            }
+            rec.insert("artifact_path".into(), Value::String(norm_path));
+            rec.insert("artifact_sha256".into(), Value::String(actual_sha));
+            rec.insert("artifact_size".into(), json!(bytes.len() as u64));
+            rec.insert(
+                "performer_independence".into(),
+                Value::String(PerformerIndependence::IsolatedSameFamily.as_str().into()),
+            );
+            rec.insert(
+                "independence_standing".into(),
+                Value::String(IndependenceStanding::SingleFamilyDegraded.as_str().into()),
+            );
+            rec.insert(
+                "provenance".into(),
+                Value::String("operator_reported_isolated_subagent".into()),
+            );
+        }
+        Some(PerformerIndependence::SessionOnly) => {
+            rec.insert(
+                "performer_independence".into(),
+                Value::String(PerformerIndependence::SessionOnly.as_str().into()),
+            );
+            rec.insert(
+                "independence_standing".into(),
+                Value::String(IndependenceStanding::Bypassed.as_str().into()),
+            );
+            rec.insert("provenance".into(), Value::String("caller_supplied".into()));
+        }
+        None => {
+            rec.insert(
+                "independence_standing".into(),
+                Value::String(IndependenceStanding::UnknownIsolation.as_str().into()),
+            );
+            rec.insert("provenance".into(), Value::String("caller_supplied".into()));
+        }
+    }
+    Ok(())
+}
 
 fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1655,6 +1833,14 @@ pub fn record_gate_override(
     request_id: &str,
     is_check_only: bool,
 ) -> CoreResult<Value> {
+    let store = ResearchStore::open(workspace, false)?;
+    // Check committed request receipt BEFORE reopening context/ files on retry (P2-1).
+    if !is_check_only
+        && let Some(receipt) =
+            store.read_committed_request_checked(request_id, "research.gate_override", &payload)?
+    {
+        return Ok(receipt);
+    }
     let obj = require_object(&payload, "gate_override payload")?;
     for reserved in GATE_OVERRIDE_RESERVED_FIELDS {
         if obj.get(*reserved).is_some_and(|v| !v.is_null()) {
@@ -1663,13 +1849,23 @@ pub fn record_gate_override(
             )));
         }
     }
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "id" | "gate" | "instruction" | "reason" | "stop_code" | "transition" | "public_action"
+        ) {
+            return Err(CoreError::Validation(format!(
+                "gate_override_invalid: unsupported field '{key}'"
+            )));
+        }
+    }
     let id = require_non_empty_str(obj, "id")?.to_string();
     let gate = require_enum_str(obj, "gate", RESEARCH_GATES)?.to_string();
     let raw_instruction = require_non_empty_str(obj, "instruction")?;
     let reason = require_non_empty_str(obj, "reason")?.to_string();
     let stop_code = parse_optional_non_empty_str(obj, "stop_code")?;
-    let transition = parse_optional_non_empty_str(obj, "transition")?;
-    let public_action = parse_optional_non_empty_str(obj, "public_action")?;
+    let transition = validate_gate_override_transition(obj)?;
+    let public_action = validate_gate_override_public_action(obj)?;
 
     let (instruction_rel, instruction_bytes) = read_confined_workspace_file(
         workspace,
@@ -1689,14 +1885,6 @@ pub fn record_gate_override(
         )));
     }
     let instruction_sha256 = compute_sha256_hex(&instruction_bytes);
-
-    let store = ResearchStore::open(workspace, false)?;
-    if !is_check_only
-        && let Some(receipt) =
-            store.read_committed_request_checked(request_id, "research.gate_override", &payload)?
-    {
-        return Ok(receipt);
-    }
 
     let build_record = |aref: ArtifactRef, recorded_revision: u64| {
         let mut rec = Map::new();
@@ -1721,7 +1909,7 @@ pub fn record_gate_override(
             rec.insert("stop_code".into(), Value::String(val.clone()));
         }
         if let Some(ref val) = transition {
-            rec.insert("transition".into(), Value::String(val.clone()));
+            rec.insert("transition".into(), val.clone());
         }
         if let Some(ref val) = public_action {
             rec.insert("public_action".into(), Value::String(val.clone()));
@@ -1752,6 +1940,13 @@ pub fn record_gate_override(
     }
 
     if is_check_only {
+        if !request_id.starts_with("__check") {
+            let _ = store.read_committed_request_checked(
+                request_id,
+                "research.gate_override",
+                &payload,
+            )?;
+        }
         if snap.revision != expected_revision {
             return Err(CoreError::Validation(format!(
                 "revision_mismatch: expected {expected_revision}, actual {}",
@@ -1778,12 +1973,14 @@ pub fn record_gate_override(
         expected_revision,
         request_id,
         |tx| {
-            if let Some(existing) = tx.get_record("gate_override", &id)
-                && extract_gate_override_core(existing) != expected_core
-            {
-                return Err(CoreError::Validation(format!(
-                    "gate_override_conflict: gate_override '{id}' already exists with different fields"
-                )));
+            if let Some(existing) = tx.get_record("gate_override", &id) {
+                if extract_gate_override_core(existing) != expected_core {
+                    return Err(CoreError::Validation(format!(
+                        "gate_override_conflict: gate_override '{id}' already exists with different fields"
+                    )));
+                }
+                // Preserve original immutable record and recorded_revision on identical resubmission (P2-1).
+                return Ok(existing.clone());
             }
             tx.put_record("gate_override", &id, stored.clone())?;
             Ok(stored)
@@ -2246,13 +2443,6 @@ pub fn record_manuscript_review(
     is_check_only: bool,
 ) -> CoreResult<Value> {
     let obj = require_object(&payload, "manuscript_review payload")?;
-    for reserved in MANUSCRIPT_REVIEW_RESERVED_FIELDS {
-        if obj.get(*reserved).is_some_and(|v| !v.is_null()) {
-            return Err(CoreError::Validation(format!(
-                "manuscript_review_reserved_field: field '{reserved}' is derived by the harness and must not be supplied"
-            )));
-        }
-    }
     let id = require_non_empty_str(obj, "id")?.to_string();
     let has_target = parse_optional_non_empty_str(obj, "manuscript_id")?.is_some()
         || parse_optional_non_empty_str(obj, "bundle_digest")?.is_some();
@@ -2281,87 +2471,19 @@ pub fn record_manuscript_review(
         ));
     }
 
-    let independence = match parse_optional_non_empty_str(obj, "performer_independence")? {
-        Some(raw) => {
-            let parsed: PerformerIndependence = serde_json::from_value(Value::String(raw.clone()))
-                .map_err(|_| {
-                    CoreError::Validation(format!(
-                        "invalid performer_independence '{raw}' (expected one of: independent_route, isolated_same_family, session_only)"
-                    ))
-                })?;
-            Some(parsed)
-        }
-        None => None,
-    };
-
     let mut rec = obj.clone();
-    match independence {
-        Some(PerformerIndependence::IndependentRoute) => {
-            return Err(CoreError::Validation(
-                "manuscript_review_independence_unverified: independent_route cannot be claimed in caller input; run an instrumented blind review assignment"
-                    .into(),
-            ));
-        }
-        Some(PerformerIndependence::IsolatedSameFamily) => {
-            let raw_path = require_non_empty_str(obj, "artifact_path")?;
-            let expected_sha = require_non_empty_str(obj, "artifact_sha256")?.to_ascii_lowercase();
-            if !is_valid_sha256_hex(&expected_sha) {
-                return Err(CoreError::Validation(format!(
-                    "invalid artifact_sha256 '{expected_sha}' (expected 64 lowercase hex characters)"
-                )));
-            }
-            let (norm_path, bytes) = read_confined_workspace_file(
-                workspace,
-                raw_path,
-                None,
-                MAX_MANUSCRIPT_REVIEW_ARTIFACT_BYTES,
-                "artifact_path",
-            )?;
-            let actual_sha = compute_sha256_hex(&bytes);
-            if actual_sha != expected_sha {
-                return Err(CoreError::Validation(format!(
-                    "manuscript_review_artifact_mismatch: '{norm_path}' SHA-256 is '{actual_sha}', expected '{expected_sha}'"
-                )));
-            }
-            rec.insert("artifact_path".into(), Value::String(norm_path));
-            rec.insert("artifact_sha256".into(), Value::String(actual_sha));
-            rec.insert("artifact_size".into(), json!(bytes.len() as u64));
-            rec.insert(
-                "performer_independence".into(),
-                Value::String(PerformerIndependence::IsolatedSameFamily.as_str().into()),
-            );
-            rec.insert(
-                "independence_standing".into(),
-                Value::String(IndependenceStanding::SingleFamilyDegraded.as_str().into()),
-            );
-            rec.insert(
-                "provenance".into(),
-                Value::String("operator_reported_isolated_subagent".into()),
-            );
-        }
-        Some(PerformerIndependence::SessionOnly) => {
-            rec.insert(
-                "performer_independence".into(),
-                Value::String(PerformerIndependence::SessionOnly.as_str().into()),
-            );
-            rec.insert(
-                "independence_standing".into(),
-                Value::String(IndependenceStanding::Bypassed.as_str().into()),
-            );
-            rec.insert("provenance".into(), Value::String("caller_supplied".into()));
-        }
-        None => {
-            rec.insert(
-                "independence_standing".into(),
-                Value::String(IndependenceStanding::UnknownIsolation.as_str().into()),
-            );
-            rec.insert("provenance".into(), Value::String("caller_supplied".into()));
-        }
-    }
+    derive_caller_review_standing(workspace, obj, &mut rec, "manuscript_review")?;
 
     let stored = Value::Object(rec);
     let store = ResearchStore::open(workspace, false)?;
     if is_check_only {
+        if !request_id.starts_with("__check") {
+            let _ = store.read_committed_request_checked(
+                request_id,
+                "research.manuscript_review",
+                &payload,
+            )?;
+        }
         let snap = store.load_snapshot()?;
         if snap.revision != expected_revision {
             return Err(CoreError::Validation(format!(
@@ -2513,16 +2635,7 @@ pub fn record_scoped_review(
     request_id: &str,
 ) -> CoreResult<Value> {
     let obj = require_object(&payload, "scoped_review payload")?;
-    if obj
-        .get("independence_standing")
-        .is_some_and(|v| !v.is_null())
-    {
-        return Err(CoreError::Validation(
-            "scoped_review_reserved_field: field 'independence_standing' is derived by the harness and must not be supplied"
-                .into(),
-        ));
-    }
-    let _id = require_non_empty_str(obj, "id")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
     let _candidate_digest = require_non_empty_str(obj, "candidate_digest")?;
     let _verdict = require_non_empty_str(obj, "verdict")?;
     let assessor_val = obj
@@ -2530,13 +2643,19 @@ pub fn record_scoped_review(
         .ok_or_else(|| CoreError::Validation("missing required object 'assessor'".into()))?;
     let assessor = require_object(assessor_val, "assessor")?;
     let _assessor_id = require_non_empty_str(assessor, "id")?;
-    put_named_record(
-        workspace,
+    let mut rec = obj.clone();
+    derive_caller_review_standing(workspace, obj, &mut rec, "scoped_review")?;
+    let stored = Value::Object(rec);
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
         "research.scoped_review",
-        "scoped_review",
         payload,
         expected_revision,
         request_id,
+        |tx| {
+            tx.put_record("scoped_review", &id, stored.clone())?;
+            Ok(stored)
+        },
     )
 }
 
@@ -2818,6 +2937,71 @@ fn compute_problem_next_action(snap: &StoreSnapshot, has_problem_meta: bool) -> 
     }
 }
 
+fn has_successful_observation(snap: &StoreSnapshot) -> bool {
+    snap.records
+        .get("execution_observation")
+        .is_some_and(|obs_map| {
+            obs_map.values().any(|obs| {
+                let summary_ok = obs.value.pointer("/summary/ok").and_then(Value::as_bool);
+                match summary_ok {
+                    Some(flag) => flag,
+                    None => obs.value.get("ok").and_then(Value::as_bool) != Some(false),
+                }
+            })
+        })
+}
+
+fn has_valid_checkpoint(snap: &StoreSnapshot) -> bool {
+    snap.records.get("checkpoint").is_some_and(|map| {
+        map.values().any(|cp| {
+            !matches!(
+                cp.value.get("status").and_then(Value::as_str),
+                Some("failed" | "invalidated" | "rejected")
+            )
+        })
+    })
+}
+
+fn has_valid_direction_decision(snap: &StoreSnapshot) -> bool {
+    if snap.records.get("cycle").is_some_and(|m| !m.is_empty()) {
+        return true;
+    }
+    snap.records.get("workspace_decision").is_some_and(|map| {
+        map.values().any(|dec| {
+            let outcome = dec
+                .value
+                .get("decision")
+                .or_else(|| dec.value.get("action"))
+                .and_then(Value::as_str);
+            !matches!(outcome, Some("reject" | "withdraw" | "abort" | "stop"))
+        })
+    })
+}
+
+fn has_matching_bundle_selection(snap: &StoreSnapshot) -> bool {
+    let Some(bundles) = snap.records.get("publication_bundle") else {
+        return false;
+    };
+    if bundles.is_empty() {
+        return false;
+    }
+    let Some(selections) = snap.records.get("bundle_selection") else {
+        return false;
+    };
+    selections.values().any(|sel| {
+        match sel
+            .value
+            .get("bundle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(bid) => bundles.contains_key(bid),
+            None => true,
+        }
+    })
+}
+
 pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
@@ -2846,13 +3030,16 @@ pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
             "bind_run",
             "bind an experiment script and outputs with `research bind-run`",
         )
-    } else if !has("execution_observation") {
+    } else if !has_successful_observation(&snap) {
         (
             "run_experiment",
             "execute a bound experiment with `lab run`",
         )
-    } else if !has("publication_bundle") || !has("bundle_selection") {
-        ("select_bundle", "record and select a publication bundle")
+    } else if !has_matching_bundle_selection(&snap) {
+        (
+            "select_bundle",
+            "record and select a valid publication bundle",
+        )
     } else {
         ("package_draft", "workspace is ready to run `draft package`")
     };
@@ -2897,8 +3084,8 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
             if !has("literature_search") || !has("reading") {
                 reasons.push("foundation literature search and readings incomplete".into());
             }
-            if !has("cycle") && !has("workspace_decision") {
-                reasons.push("missing cycle or workspace_decision record".into());
+            if !has_valid_direction_decision(&snap) {
+                reasons.push("missing cycle or active workspace_decision record".into());
             }
         }
         "execution" => {
@@ -2907,8 +3094,10 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
             }
         }
         "verification" | "readiness" | "round" => {
-            if !has("execution_observation") && !has("checkpoint") {
-                reasons.push("missing execution_observation or checkpoint record".into());
+            if !has_successful_observation(&snap) && !has_valid_checkpoint(&snap) {
+                reasons.push(
+                    "missing successful execution_observation or valid checkpoint record".into(),
+                );
             }
         }
         "manuscript-readiness"
@@ -2920,8 +3109,10 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
             if !has("publication_bundle") {
                 reasons.push("missing publication_bundle record".into());
             }
-            if !has("bundle_selection") {
-                reasons.push("missing bundle_selection record".into());
+            if !has_matching_bundle_selection(&snap) {
+                reasons.push(
+                    "missing bundle_selection referencing an existing publication_bundle".into(),
+                );
             }
         }
         _ => {}
@@ -2930,8 +3121,9 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
     let mut matching_overrides: Vec<(u64, String, Value)> = snap
         .list_kind("gate_override")
         .into_iter()
-        .filter(|(key, rec)| {
-            rec.get("gate").and_then(Value::as_str) == Some(action) || key == action
+        .filter(|(key, rec)| match rec.get("gate").and_then(Value::as_str) {
+            Some(explicit_gate) => explicit_gate == action,
+            None => key == action,
         })
         .map(|(key, rec)| {
             let rev = rec

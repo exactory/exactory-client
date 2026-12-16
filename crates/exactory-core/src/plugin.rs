@@ -892,6 +892,25 @@ fn find_harness_invocation(segment: &[String]) -> Option<(usize, String)> {
     None
 }
 
+fn extract_workspace_root_arg(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = args[i]
+            .strip_prefix("--workspace-root=")
+            .or_else(|| args[i].strip_prefix("--workspace="))
+        {
+            return Some(PathBuf::from(val));
+        }
+        if matches!(args[i].as_str(), "--workspace-root" | "--workspace")
+            && let Some(val) = args.get(i + 1)
+        {
+            return Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    None
+}
+
 fn extract_attack_root_arg(args: &[String]) -> PathBuf {
     let mut i = 0;
     while i < args.len() {
@@ -935,21 +954,33 @@ fn describe_activity(ev: &NormalizedEvent) -> Option<(PathBuf, String, String, b
             if seg_args.iter().any(|tok| tok == "--check") {
                 continue;
             }
-            let attack_root = extract_attack_root_arg(seg_args);
+            let raw_attack_root = extract_attack_root_arg(seg_args);
+            let effective_base = match extract_workspace_root_arg(seg_args) {
+                Some(ws_arg) => resolve_effective_path(&ev.cwd, &ws_arg),
+                None => ev.cwd.clone(),
+            };
+            let attack_root = if raw_attack_root.is_absolute() {
+                raw_attack_root
+            } else {
+                effective_base.join(raw_attack_root)
+            };
             let mut skip_next = false;
             for tok in seg_args {
                 if skip_next {
                     skip_next = false;
                     continue;
                 }
-                if tok == "--attack-root" {
+                if matches!(
+                    tok.as_str(),
+                    "--attack-root" | "--workspace-root" | "--workspace"
+                ) {
                     skip_next = true;
                     continue;
                 }
                 if tok.starts_with('-') {
                     continue;
                 }
-                let by_path = resolve_effective_path(&ev.cwd, Path::new(tok));
+                let by_path = resolve_effective_path(&effective_base, Path::new(tok));
                 if let Some(ws) = find_attack_workspace(&by_path) {
                     let slug = ws.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let target = if find_search_tree_root(&ws).is_some() {
@@ -959,7 +990,7 @@ fn describe_activity(ev: &NormalizedEvent) -> Option<(PathBuf, String, String, b
                     };
                     return Some((ws, tool.to_string(), target, true));
                 }
-                let by_slug = resolve_effective_path(&ev.cwd, &attack_root.join(tok));
+                let by_slug = resolve_effective_path(&effective_base, &attack_root.join(tok));
                 if let Some(ws) = find_attack_workspace(&by_slug) {
                     let slug = ws.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let target = if find_search_tree_root(&ws).is_some() {

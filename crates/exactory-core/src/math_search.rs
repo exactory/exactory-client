@@ -61,6 +61,7 @@ pub const HANDOFF_PROOF_STATUSES: &[&str] = &[
     "conditional",
     "conjecture",
 ];
+const SEARCH_EVENT_POLICY_VERSION_V2: u64 = 2;
 const RESERVED_EXTERNAL_SPEC_KEYS: &[&str] = &[
     "_verified_step_evidence",
     "_isolation_assurance_tier",
@@ -68,11 +69,15 @@ const RESERVED_EXTERNAL_SPEC_KEYS: &[&str] = &[
     "_attestation_invocation_id",
     "_axiom_check_status",
     "_standing",
+    "_provenance",
+    "_isolated_subagent_verified",
     "standing",
     "independence_standing",
     "performer_independence",
     "isolation_assurance_tier",
     "attestation_invocation_id",
+    "provenance",
+    "isolated_subagent_verified",
 ];
 const DELIVERY_ATTEMPT_INTEGRITY_ID: &str = "filesystem-audit:deliver-attempt";
 const DELIVERY_CLOSURE_INTEGRITY_ID: &str = "filesystem-audit:deliver-closure";
@@ -120,8 +125,11 @@ const COMPLETE_ADMISSION_FIELD_KEYS: &[&str] = &[
 ];
 const REVIEW_ADMISSION_FIELD_KEYS: &[&str] = &[
     "standing",
+    "isolation_assurance_tier",
     "independence_standing",
     "performer_independence",
+    "attestation_invocation_id",
+    "attestation_output_digest",
     "provenance",
     "isolated_subagent_verified",
 ];
@@ -259,6 +267,12 @@ pub struct VerifiedReviewAttestation {
     pub invocation_id: String,
     pub isolation_assurance_tier: IsolationAssuranceTier,
     pub independence_standing: IndependenceStanding,
+    #[serde(default)]
+    pub output_digest: Option<String>,
+    #[serde(default)]
+    pub output_decision: Option<String>,
+    #[serde(default)]
+    pub output_has_blocking_objections: bool,
 }
 
 pub trait AttestationResolver: Send + Sync {
@@ -1201,6 +1215,9 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
                 })?,
         };
 
+        let (output_digest, output_decision, output_has_blocking_objections) =
+            read_and_parse_attempt_output(self.store, completed_attempt, &invocation_id)?;
+
         let lineage = resolve_model_lineage(adapter, model, endpoint);
         let panel = classify_panel_independence(
             &[PanelReviewerLineage {
@@ -1218,8 +1235,107 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
             invocation_id,
             isolation_assurance_tier,
             independence_standing: panel.standing,
+            output_digest,
+            output_decision,
+            output_has_blocking_objections,
         })
     }
+}
+
+fn read_and_parse_attempt_output(
+    store: &ResearchStore,
+    completed_attempt: &Value,
+    invocation_id: &str,
+) -> CoreResult<(Option<String>, Option<String>, bool)> {
+    let Some(output_val) = completed_attempt.get("output").filter(|v| !v.is_null()) else {
+        return Ok((None, None, false));
+    };
+    let output_ref = serde_json::from_value::<ArtifactRef>(output_val.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "attestation_output_invalid: review_attempt '{invocation_id}' has invalid output ArtifactRef: {err}"
+        ))
+    })?;
+    let bytes = store
+        .build_artifact_store()
+        .read_verified(&output_ref)
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "attestation_output_invalid: review_attempt '{invocation_id}' output verification failed: {err}"
+            ))
+        })?;
+    let is_json_media = output_ref
+        .media_type
+        .split(';')
+        .next()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"));
+    let trimmed_text = std::str::from_utf8(&bytes).ok().map(str::trim);
+    let looks_json = trimmed_text.is_some_and(|t| t.starts_with('{') && t.ends_with('}'));
+    if !is_json_media && !looks_json {
+        return Ok((Some(output_ref.sha256), None, false));
+    }
+    let text = trimmed_text.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "attestation_output_invalid: review_attempt '{invocation_id}' JSON output is not valid UTF-8"
+        ))
+    })?;
+    let parsed = parse_strict_json(text, DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
+        CoreError::Validation(format!(
+            "attestation_output_invalid: review_attempt '{invocation_id}' JSON output failed strict parsing: {err}"
+        ))
+    })?;
+    let parsed_obj = parsed.as_object().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "attestation_output_invalid: review_attempt '{invocation_id}' JSON output must be a JSON object"
+        ))
+    })?;
+    let decision = parsed_obj
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if is_json_media && decision.is_none() {
+        return Err(CoreError::Validation(format!(
+            "attestation_output_invalid: review_attempt '{invocation_id}' JSON referee output is missing string field 'decision'"
+        )));
+    }
+    let has_blocking = parsed_obj
+        .get("blocking_objections")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    Ok((Some(output_ref.sha256), decision, has_blocking))
+}
+
+fn verify_review_against_attestation_output(
+    review: &Value,
+    verified: &VerifiedReviewAttestation,
+    label: &str,
+) -> CoreResult<()> {
+    let submitted_decision = review
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if let (Some(expected_dec), Some(actual_dec)) =
+        (verified.output_decision.as_deref(), submitted_decision)
+        && expected_dec != actual_dec
+    {
+        return Err(CoreError::Validation(format!(
+            "attestation_decision_mismatch: {label} submitted decision '{actual_dec}' disagrees with verified referee output decision '{expected_dec}'"
+        )));
+    }
+    let review_has_blocking = review
+        .get("blocking_objections")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if verified.output_has_blocking_objections
+        && submitted_decision == Some("approve")
+        && !review_has_blocking
+    {
+        return Err(CoreError::Validation(format!(
+            "attestation_objections_mismatch: {label} approves without blocking_objections despite verified referee output recording blocking objections"
+        )));
+    }
+    Ok(())
 }
 
 fn is_valid_step_dir_name(step_dir: &str) -> bool {
@@ -1548,7 +1664,6 @@ fn resolve_candidate_evidence_attack_dirs(
     state: &ControllerState,
     ckpt: &Value,
 ) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
     let recorded_slug = ckpt
         .get("node_id")
         .and_then(Value::as_str)
@@ -1557,49 +1672,12 @@ fn resolve_candidate_evidence_attack_dirs(
         .and_then(Value::as_str)
         .filter(|slug| is_valid_step_dir_name(slug));
     if let Some(slug) = recorded_slug {
-        let candidate = attack_root.join(slug);
-        let is_symlink =
-            fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink());
-        if is_symlink {
-            return vec![candidate];
-        }
-        if is_regular_dir(&candidate) {
-            if is_regular_dir(&candidate.join("deterministic")) {
-                return vec![candidate];
-            }
-            dirs.push(candidate);
-        }
+        // Managed node checkpoints resolve evidence exclusively inside the owning node directory (P0-2).
+        return vec![attack_root.join(slug)];
     }
+    let mut dirs = Vec::new();
     if is_regular_dir(&attack_root.join("deterministic")) {
-        let root_buf = attack_root.to_path_buf();
-        if !dirs.contains(&root_buf) {
-            dirs.push(root_buf);
-        }
-    }
-    if recorded_slug.is_none()
-        && let Ok(entries) = fs::read_dir(attack_root)
-    {
-        let mut child_dirs = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() || !file_type.is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if name.starts_with('.') || !is_valid_step_dir_name(&name) {
-                continue;
-            }
-            let candidate = entry.path();
-            if is_regular_dir(&candidate.join("deterministic")) && !dirs.contains(&candidate) {
-                child_dirs.push(candidate);
-            }
-        }
-        child_dirs.sort();
-        dirs.extend(child_dirs);
+        dirs.push(attack_root.to_path_buf());
     }
     dirs
 }
@@ -2018,10 +2096,23 @@ fn copy_admission_fields(
     }
 }
 
-fn find_approving_result_review<'a>(
+fn find_approving_result_review_with_policy<'a>(
     state: &'a ControllerState,
     target_id: &str,
+    policy_version: u64,
 ) -> Option<&'a Value> {
+    if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+        return state.reviews.values().find(|review| {
+            let is_unblocked = review
+                .get("blocking_objections")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            review.get("target_id").and_then(Value::as_str) == Some(target_id)
+                && review.get("kind").and_then(Value::as_str) == Some("result")
+                && review.get("decision").and_then(Value::as_str) == Some("approve")
+                && is_unblocked
+        });
+    }
     let latest = state.reviews.values().rev().find(|review| {
         review.get("target_id").and_then(Value::as_str) == Some(target_id)
             && review.get("kind").and_then(Value::as_str) == Some("result")
@@ -2032,6 +2123,13 @@ fn find_approving_result_review<'a>(
         .is_none_or(Vec::is_empty);
     (latest.get("decision").and_then(Value::as_str) == Some("approve") && is_unblocked)
         .then_some(latest)
+}
+
+fn find_approving_result_review<'a>(
+    state: &'a ControllerState,
+    target_id: &str,
+) -> Option<&'a Value> {
+    find_approving_result_review_with_policy(state, target_id, SEARCH_EVENT_POLICY_VERSION_V2)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2184,13 +2282,93 @@ fn verify_confined_workspace_file(
     Ok((norm_rel, bytes, sha, size))
 }
 
-fn compute_target_review_packet_digest(
+fn validate_review_target_exists(
+    state: &ControllerState,
+    kind: &str,
+    target_id: &str,
+) -> CoreResult<()> {
+    let exists = match kind {
+        "proposal" => state.proposals.contains_key(target_id),
+        "result" => {
+            state.checkpoints.contains_key(target_id)
+                || state.routes.contains_key(target_id)
+                || target_id == state.objective_id
+        }
+        "recovery" => state.nodes.contains_key(target_id) || target_id == state.objective_id,
+        _ => false,
+    };
+    if !exists {
+        return Err(CoreError::Validation(format!(
+            "unknown_review_target: target '{target_id}' is not a valid '{kind}' review target"
+        )));
+    }
+    Ok(())
+}
+
+fn compute_closure_candidate_packet(state: &ControllerState) -> CoreResult<Value> {
+    let root_claim_identity = state
+        .obligations
+        .get("obligation-000001")
+        .and_then(|o| o.get("claim"))
+        .map(compute_claim_identity)
+        .transpose()?;
+    let required_deliverables = state
+        .contract
+        .as_object()
+        .and_then(|obj| normalize_string_set(obj, "required_deliverables").ok())
+        .unwrap_or_default();
+    let support_graph =
+        match compute_root_support_with_policy(state, SEARCH_EVENT_POLICY_VERSION_V2)
+            .ok()
+            .flatten()
+        {
+            Some(outcome) => {
+                let graph = select_root_support_graph(state, outcome);
+                let mut evidence_digests = BTreeSet::new();
+                for acc_id in &graph.acceptance_ids {
+                    if let Some(acc) = state.acceptances.get(acc_id)
+                        && let Some(digs) = acc.get("evidence_digests").and_then(Value::as_array)
+                    {
+                        for d in digs.iter().filter_map(Value::as_str) {
+                            evidence_digests.insert(d.to_string());
+                        }
+                    }
+                }
+                json!({
+                    "outcome": outcome,
+                    "acceptance_ids": graph.acceptance_ids,
+                    "route_ids": graph.route_ids,
+                    "evidence_digests": evidence_digests.into_iter().collect::<Vec<_>>(),
+                })
+            }
+            None => Value::Null,
+        };
+    Ok(json!({
+        "schema_version": 2,
+        "kind": "objective_closure_candidate",
+        "objective_id": state.objective_id,
+        "contract_digest": state.contract_digest,
+        "root_claim_identity": root_claim_identity,
+        "required_deliverables": required_deliverables,
+        "support_graph": support_graph,
+    }))
+}
+
+fn compute_target_review_packet_and_digest(
     state: &ControllerState,
     target_id: Option<&str>,
-) -> CoreResult<String> {
+) -> CoreResult<(String, Value)> {
     match target_id {
         Some(tid) if state.checkpoints.contains_key(tid) => {
-            compute_checkpoint_canonical_digest(&state.checkpoints[tid])
+            let ckpt = &state.checkpoints[tid];
+            let mut normalized = ckpt.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                for key in CHECKPOINT_DIGEST_EXCLUDED_KEYS {
+                    obj.remove(*key);
+                }
+            }
+            let digest = compute_canonical_digest(&normalized)?;
+            Ok((digest, normalized))
         }
         Some(tid) if state.proposals.contains_key(tid) => {
             let mut immutable_proposal = state.proposals[tid].clone();
@@ -2198,19 +2376,67 @@ fn compute_target_review_packet_digest(
                 // Exclude post-review lifecycle status so admitting a proposal does not alter its reviewed digest.
                 obj.remove("status");
             }
-            compute_canonical_digest(&json!({
+            let packet = json!({
                 "objective_id": state.objective_id,
                 "contract_digest": state.contract_digest,
                 "target_id": tid,
                 "proposal": immutable_proposal,
-            }))
+            });
+            let digest = compute_canonical_digest(&packet)?;
+            Ok((digest, packet))
         }
-        other => compute_canonical_digest(&json!({
-            "objective_id": state.objective_id,
-            "contract_digest": state.contract_digest,
-            "target_id": other,
-        })),
+        Some(tid) if state.routes.contains_key(tid) => {
+            let mut immutable_route = state.routes[tid].clone();
+            if let Some(obj) = immutable_route.as_object_mut() {
+                obj.remove("status");
+            }
+            let packet = json!({
+                "objective_id": state.objective_id,
+                "contract_digest": state.contract_digest,
+                "target_id": tid,
+                "route": immutable_route,
+            });
+            let digest = compute_canonical_digest(&packet)?;
+            Ok((digest, packet))
+        }
+        Some(tid) if state.nodes.contains_key(tid) => {
+            let node = &state.nodes[tid];
+            let packet = json!({
+                "objective_id": state.objective_id,
+                "contract_digest": state.contract_digest,
+                "target_id": tid,
+                "node": {
+                    "id": node.get("id").cloned().unwrap_or(Value::Null),
+                    "proposal_id": node.get("proposal_id").cloned().unwrap_or(Value::Null),
+                    "obligation_id": node.get("obligation_id").cloned().unwrap_or(Value::Null),
+                    "slug": node.get("slug").cloned().unwrap_or(Value::Null),
+                    "claim": node.get("claim").cloned().unwrap_or(Value::Null),
+                },
+            });
+            let digest = compute_canonical_digest(&packet)?;
+            Ok((digest, packet))
+        }
+        None => {
+            let packet = compute_closure_candidate_packet(state)?;
+            let digest = compute_canonical_digest(&packet)?;
+            Ok((digest, packet))
+        }
+        Some(tid) if tid == state.objective_id => {
+            let packet = compute_closure_candidate_packet(state)?;
+            let digest = compute_canonical_digest(&packet)?;
+            Ok((digest, packet))
+        }
+        Some(unknown) => Err(CoreError::Validation(format!(
+            "unknown_review_target: target '{unknown}' does not exist in search tree"
+        ))),
     }
+}
+
+fn compute_target_review_packet_digest(
+    state: &ControllerState,
+    target_id: Option<&str>,
+) -> CoreResult<String> {
+    Ok(compute_target_review_packet_and_digest(state, target_id)?.0)
 }
 
 fn verify_isolated_same_family_review_evidence(
@@ -2280,14 +2506,76 @@ fn verify_isolated_same_family_review_evidence(
             "isolated_review_artifact_drift: artifact '{norm_path}' digest '{actual_sha}' does not match recorded '{expected_artifact_sha}'"
         )));
     }
-    if let Ok(text) = std::str::from_utf8(&bytes)
-        && let Ok(parsed) = parse_strict_json(text.trim(), DEFAULT_JSON_MAX_DEPTH)
-        && let Some(art_decision) = parsed.get("decision").and_then(Value::as_str)
-        && let Some(claimed_decision) = review.get("decision").and_then(Value::as_str)
+    let text = std::str::from_utf8(&bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "isolated_review_artifact_invalid_json: review artifact '{norm_path}' must be UTF-8 JSON envelope ({err})"
+        ))
+    })?;
+    let parsed = parse_strict_json(text.trim(), DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
+        CoreError::Validation(format!(
+            "isolated_review_artifact_invalid_json: review artifact '{norm_path}' must be a valid JSON referee envelope ({err})"
+        ))
+    })?;
+    let parsed_obj = parsed.as_object().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "isolated_review_artifact_invalid_json: review artifact '{norm_path}' must be a JSON object"
+        ))
+    })?;
+    let art_decision = parsed_obj
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "isolated_review_artifact_missing_decision: review artifact '{norm_path}' must include string field 'decision'"
+            ))
+        })?;
+    if let Some(claimed_decision) = review.get("decision").and_then(Value::as_str)
         && art_decision != claimed_decision
     {
         return Err(CoreError::Validation(format!(
             "isolated_review_decision_mismatch: artifact decision '{art_decision}' disagrees with submitted decision '{claimed_decision}'"
+        )));
+    }
+    if let Some(art_packet_sha) = parsed_obj
+        .get("blind_packet_sha256")
+        .or_else(|| parsed_obj.get("packet_sha256"))
+        .and_then(Value::as_str)
+        && art_packet_sha != expected_packet_sha
+    {
+        return Err(CoreError::Validation(format!(
+            "isolated_review_packet_mismatch: artifact packet digest '{art_packet_sha}' disagrees with target digest '{expected_packet_sha}'"
+        )));
+    }
+    if let Some(art_target) = parsed_obj.get("target_id").and_then(Value::as_str)
+        && art_target != expected_target_id
+    {
+        return Err(CoreError::Validation(format!(
+            "isolated_review_target_mismatch: artifact target_id '{art_target}' disagrees with '{expected_target_id}'"
+        )));
+    }
+    if let Some(art_reviewer) = parsed_obj.get("reviewer_id").and_then(Value::as_str)
+        && normalize_actor_id(art_reviewer) != normalize_actor_id(reviewer_id)
+    {
+        return Err(CoreError::Validation(format!(
+            "isolated_review_reviewer_mismatch: artifact reviewer_id '{art_reviewer}' disagrees with '{reviewer_id}'"
+        )));
+    }
+    let art_has_blocking = parsed_obj
+        .get("blocking_objections")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    let review_has_blocking = review
+        .get("blocking_objections")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if art_has_blocking
+        && review.get("decision").and_then(Value::as_str) == Some("approve")
+        && !review_has_blocking
+    {
+        return Err(CoreError::Validation(format!(
+            "isolated_review_objections_mismatch: artifact '{norm_path}' contains blocking_objections but submitted review approves without objections"
         )));
     }
 
@@ -2301,6 +2589,7 @@ fn verify_isolated_same_family_review_evidence(
         "artifact_path": norm_path,
         "artifact_sha256": actual_sha,
         "artifact_size": size,
+        "artifact_decision": art_decision,
         "author_context_excluded": true,
     }))
 }
@@ -2596,6 +2885,21 @@ fn load_native_parent_map(attack_root: &Path) -> CoreResult<BTreeMap<String, Str
         if name.starts_with('.') {
             continue;
         }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| CoreError::format_io(&entry.path(), e))?;
+        if file_type.is_symlink() {
+            if fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir()) {
+                return Err(CoreError::Validation(format!(
+                    "invalid_parent_metadata: symlinked attack directory '{name}' is forbidden"
+                )));
+            }
+            continue;
+        }
+        if !file_type.is_dir() {
+            // Skip regular files such as SEARCH_TREE.md (P1-10).
+            continue;
+        }
         let parent_file = entry.path().join("parent.json");
         match fs::symlink_metadata(&parent_file) {
             Ok(meta) => {
@@ -2604,6 +2908,7 @@ fn load_native_parent_map(attack_root: &Path) -> CoreResult<BTreeMap<String, Str
                         "invalid_parent_metadata: {name}/parent.json must be a regular file"
                     )));
                 }
+                validate_slug(&name)?;
                 let val = read_strict_json_file(&parent_file)?;
                 let obj = require_obj(&val, &format!("{name}/parent.json"))?;
                 let pslug = require_str(obj, "parent")?;
@@ -3852,24 +4157,50 @@ fn alloc_id(state: &mut ControllerState, kind: &str) -> String {
     format!("{kind}-{current:06}")
 }
 
-fn refresh_obligation_statuses(state: &mut ControllerState) {
-    let mut accepted_obs = BTreeSet::new();
+fn is_route_established(route: &Value) -> bool {
+    matches!(
+        route.get("status").and_then(Value::as_str),
+        Some("established" | "accepted")
+    )
+}
+
+fn compute_proved_and_disproved_obligations(
+    state: &ControllerState,
+    policy_version: u64,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut proved_obs = BTreeSet::new();
+    let mut disproved_obs = BTreeSet::new();
     for acc in state.acceptances.values() {
-        if acc.get("status").and_then(Value::as_str) == Some("accepted")
-            && matches!(
-                acc.get("outcome").and_then(Value::as_str),
-                Some("proof" | "counterexample")
-            )
-            && let Some(oid) = acc.get("obligation_id").and_then(Value::as_str)
-        {
-            accepted_obs.insert(oid.to_string());
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        let Some(oid) = acc.get("obligation_id").and_then(Value::as_str) else {
+            continue;
+        };
+        match acc.get("outcome").and_then(Value::as_str) {
+            Some("proof") => {
+                proved_obs.insert(oid.to_string());
+            }
+            Some("counterexample") => {
+                if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+                    proved_obs.insert(oid.to_string());
+                } else {
+                    disproved_obs.insert(oid.to_string());
+                }
+            }
+            _ => {}
         }
     }
     let mut changed = true;
     while changed {
         changed = false;
         for route in state.routes.values() {
-            if route.get("status").and_then(Value::as_str) == Some("abandoned") {
+            let route_allowed = if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+                route.get("status").and_then(Value::as_str) != Some("abandoned")
+            } else {
+                is_route_established(route)
+            };
+            if !route_allowed {
                 continue;
             }
             let Some(concl) = route.get("conclusion").and_then(Value::as_str) else {
@@ -3883,47 +4214,78 @@ fn refresh_obligation_statuses(state: &mut ControllerState) {
                         && ps
                             .iter()
                             .filter_map(Value::as_str)
-                            .all(|p| accepted_obs.contains(p))
+                            .all(|p| proved_obs.contains(p))
                 });
-            if premises_ok && accepted_obs.insert(concl.to_string()) {
+            if premises_ok && proved_obs.insert(concl.to_string()) {
                 changed = true;
             }
         }
     }
+    (proved_obs, disproved_obs)
+}
+
+fn refresh_obligation_statuses_with_policy(state: &mut ControllerState, policy_version: u64) {
+    let (proved_obs, disproved_obs) =
+        compute_proved_and_disproved_obligations(state, policy_version);
     for (oid, ob) in &mut state.obligations {
-        let status = if accepted_obs.contains(oid) {
-            "accepted"
+        let (status, outcome_opt) = if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+            (
+                if proved_obs.contains(oid) {
+                    "accepted"
+                } else {
+                    "open"
+                },
+                None,
+            )
         } else {
-            "open"
+            match (proved_obs.contains(oid), disproved_obs.contains(oid)) {
+                (true, true) => ("conflicted", Some("conflict")),
+                (true, false) => ("accepted", Some("proof")),
+                (false, true) => ("disproved", Some("counterexample")),
+                (false, false) => ("open", None),
+            }
         };
         if let Some(m) = ob.as_object_mut() {
             m.insert("status".into(), Value::String(status.into()));
+            if let Some(out) = outcome_opt {
+                m.insert("outcome".into(), Value::String(out.into()));
+            } else {
+                m.remove("outcome");
+            }
         }
     }
 }
 
-fn compute_root_support(state: &ControllerState) -> CoreResult<Option<&'static str>> {
-    let has_proof = state.acceptances.values().any(|a| {
+fn compute_root_support_with_policy(
+    state: &ControllerState,
+    policy_version: u64,
+) -> CoreResult<Option<&'static str>> {
+    let (proved_obs, _disproved_obs) =
+        compute_proved_and_disproved_obligations(state, policy_version);
+    let has_direct_proof = state.acceptances.values().any(|a| {
         a.get("status").and_then(Value::as_str) == Some("accepted")
             && a.get("obligation_id").and_then(Value::as_str) == Some("obligation-000001")
             && a.get("outcome").and_then(Value::as_str) == Some("proof")
-    }) || state.routes.values().any(|r| {
-        r.get("status").and_then(Value::as_str) != Some("abandoned")
+    });
+    let has_route_proof = state.routes.values().any(|r| {
+        let route_allowed = if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+            r.get("status").and_then(Value::as_str) != Some("abandoned")
+        } else {
+            is_route_established(r)
+        };
+        route_allowed
             && r.get("conclusion").and_then(Value::as_str) == Some("obligation-000001")
             && r.get("premises")
                 .and_then(Value::as_array)
                 .is_some_and(|ps| {
                     !ps.is_empty()
-                        && ps.iter().filter_map(Value::as_str).all(|pid| {
-                            state
-                                .obligations
-                                .get(pid)
-                                .and_then(|o| o.get("status"))
-                                .and_then(Value::as_str)
-                                == Some("accepted")
-                        })
+                        && ps
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .all(|pid| proved_obs.contains(pid))
                 })
     });
+    let has_proof = has_direct_proof || has_route_proof;
     let has_counter = state.acceptances.values().any(|a| {
         a.get("status").and_then(Value::as_str) == Some("accepted")
             && a.get("obligation_id").and_then(Value::as_str) == Some("obligation-000001")
@@ -3937,6 +4299,212 @@ fn compute_root_support(state: &ControllerState) -> CoreResult<Option<&'static s
         (false, true) => Ok(Some("counterexample")),
         (false, false) => Ok(None),
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SelectedSupportGraph {
+    acceptance_ids: Vec<String>,
+    route_ids: Vec<String>,
+}
+
+fn collect_proof_support_for_obligation(
+    state: &ControllerState,
+    obligation_id: &str,
+    proved_obs: &BTreeSet<String>,
+    visited_obs: &mut BTreeSet<String>,
+    acc_ids: &mut BTreeSet<String>,
+    route_ids: &mut BTreeSet<String>,
+) -> bool {
+    if !visited_obs.insert(obligation_id.to_string()) {
+        return false;
+    }
+    let direct: Vec<String> = state
+        .acceptances
+        .iter()
+        .filter(|(_, acc)| {
+            acc.get("status").and_then(Value::as_str) == Some("accepted")
+                && acc.get("obligation_id").and_then(Value::as_str) == Some(obligation_id)
+                && acc.get("outcome").and_then(Value::as_str) == Some("proof")
+        })
+        .map(|(aid, _)| aid.clone())
+        .collect();
+    if !direct.is_empty() {
+        acc_ids.extend(direct);
+        return true;
+    }
+    for (rid, route) in &state.routes {
+        if !is_route_established(route)
+            || route.get("conclusion").and_then(Value::as_str) != Some(obligation_id)
+        {
+            continue;
+        }
+        let Some(premises) = route.get("premises").and_then(Value::as_array) else {
+            continue;
+        };
+        let premise_ids: Vec<&str> = premises.iter().filter_map(Value::as_str).collect();
+        if premise_ids.is_empty() || !premise_ids.iter().all(|p| proved_obs.contains(*p)) {
+            continue;
+        }
+        let mut sub_acc = BTreeSet::new();
+        let mut sub_routes = BTreeSet::new();
+        let mut sub_visited = visited_obs.clone();
+        if premise_ids.iter().all(|p| {
+            collect_proof_support_for_obligation(
+                state,
+                p,
+                proved_obs,
+                &mut sub_visited,
+                &mut sub_acc,
+                &mut sub_routes,
+            )
+        }) {
+            route_ids.insert(rid.clone());
+            route_ids.extend(sub_routes);
+            acc_ids.extend(sub_acc);
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_acceptance_dependencies(state: &ControllerState, acc_ids: &mut BTreeSet<String>) {
+    let mut queue: VecDeque<String> = acc_ids.iter().cloned().collect();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(acc) = state.acceptances.get(&cur)
+            && let Some(deps) = acc.get("dependency_ids").and_then(Value::as_array)
+        {
+            for dep in deps.iter().filter_map(Value::as_str) {
+                if acc_ids.insert(dep.to_string()) {
+                    queue.push_back(dep.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn select_root_support_graph(state: &ControllerState, support: &str) -> SelectedSupportGraph {
+    let mut acc_ids = BTreeSet::new();
+    let mut route_ids = BTreeSet::new();
+    if support == "counterexample" {
+        for (aid, acc) in &state.acceptances {
+            if acc.get("status").and_then(Value::as_str) == Some("accepted")
+                && acc.get("obligation_id").and_then(Value::as_str) == Some("obligation-000001")
+                && acc.get("outcome").and_then(Value::as_str) == Some("counterexample")
+            {
+                acc_ids.insert(aid.clone());
+            }
+        }
+    } else {
+        let (proved_obs, _) =
+            compute_proved_and_disproved_obligations(state, SEARCH_EVENT_POLICY_VERSION_V2);
+        let mut visited = BTreeSet::new();
+        let _ = collect_proof_support_for_obligation(
+            state,
+            "obligation-000001",
+            &proved_obs,
+            &mut visited,
+            &mut acc_ids,
+            &mut route_ids,
+        );
+    }
+    expand_acceptance_dependencies(state, &mut acc_ids);
+    SelectedSupportGraph {
+        acceptance_ids: acc_ids.into_iter().collect(),
+        route_ids: route_ids.into_iter().collect(),
+    }
+}
+
+fn has_established_route_between(
+    state: &ControllerState,
+    from_obligation: &str,
+    to_obligation: &str,
+) -> bool {
+    if from_obligation == to_obligation {
+        return true;
+    }
+    let mut visited = BTreeSet::from([to_obligation.to_string()]);
+    let mut queue = VecDeque::from([to_obligation.to_string()]);
+    while let Some(cur) = queue.pop_front() {
+        for route in state.routes.values() {
+            if !is_route_established(route)
+                || route.get("conclusion").and_then(Value::as_str) != Some(cur.as_str())
+            {
+                continue;
+            }
+            if let Some(premises) = route.get("premises").and_then(Value::as_array) {
+                for p in premises.iter().filter_map(Value::as_str) {
+                    if p == from_obligation {
+                        return true;
+                    }
+                    if visited.insert(p.to_string()) {
+                        queue.push_back(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn invalidate_acceptances_and_closure(
+    state: &mut ControllerState,
+    seed_acceptance_ids: Vec<String>,
+    invalidated_status: &str,
+    policy_version: u64,
+) -> Vec<String> {
+    let mut to_invalidate = BTreeSet::new();
+    let mut queue: VecDeque<String> = seed_acceptance_ids.into_iter().collect();
+    while let Some(cur) = queue.pop_front() {
+        if !to_invalidate.insert(cur.clone()) {
+            continue;
+        }
+        for (aid, acc) in &state.acceptances {
+            if acc
+                .get("dependency_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|ds| ds.iter().any(|d| d.as_str() == Some(cur.as_str())))
+            {
+                queue.push_back(aid.clone());
+            }
+        }
+    }
+    for aid in &to_invalidate {
+        if let Some(am) = state
+            .acceptances
+            .get_mut(aid)
+            .and_then(Value::as_object_mut)
+        {
+            am.insert("status".into(), Value::String(invalidated_status.into()));
+        }
+    }
+    refresh_obligation_statuses_with_policy(state, policy_version);
+    if matches!(state.proof_status.as_str(), "proved" | "disproved")
+        && let Some(ref cls) = state.closure
+    {
+        let cls_uses_acc = cls
+            .get("acceptance_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .any(|id| to_invalidate.contains(id))
+            })
+            || cls
+                .pointer("/support_graph/acceptance_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .any(|id| to_invalidate.contains(id))
+                });
+        if cls_uses_acc {
+            state.proof_status = "invalidated".into();
+            if !matches!(state.execution_status.as_str(), "paused" | "ended") {
+                state.execution_status = "needs_replan".into();
+            }
+        }
+    }
+    to_invalidate.into_iter().collect()
 }
 
 fn check_route_dag_acyclic(
@@ -3987,6 +4555,7 @@ fn apply_operation(
     target: Option<&str>,
     spec: &Value,
     admission: Option<&Value>,
+    policy_version: u64,
 ) -> CoreResult<Value> {
     if compute_canonical_digest(&state.contract)? != state.contract_digest {
         return Err(CoreError::Validation(
@@ -4275,6 +4844,9 @@ fn apply_operation(
                         .into(),
                 ));
             }
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+                validate_review_target_exists(state, kind, target_id)?;
+            }
             if let Some(out) = obj
                 .get("findings")
                 .and_then(|f| f.get("openness"))
@@ -4306,7 +4878,82 @@ fn apply_operation(
                     }
                 }
             }
+            let is_approving_unblocked = decision == "approve"
+                && obj
+                    .get("blocking_objections")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty);
             state.reviews.insert(rev_id.clone(), Value::Object(rec));
+
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 && kind == "result" {
+                if state.routes.contains_key(target_id) {
+                    if let Some(route_obj) = state
+                        .routes
+                        .get_mut(target_id)
+                        .and_then(Value::as_object_mut)
+                    {
+                        route_obj.insert(
+                            "status".into(),
+                            Value::String(
+                                if is_approving_unblocked {
+                                    "established"
+                                } else {
+                                    "superseded"
+                                }
+                                .into(),
+                            ),
+                        );
+                        route_obj.insert("review_id".into(), Value::String(rev_id.clone()));
+                    }
+                    refresh_obligation_statuses_with_policy(state, policy_version);
+                    if !is_approving_unblocked
+                        && matches!(state.proof_status.as_str(), "proved" | "disproved")
+                        && state.closure.as_ref().is_some_and(|cls| {
+                            cls.pointer("/support_graph/route_ids")
+                                .and_then(Value::as_array)
+                                .is_some_and(|rids| {
+                                    rids.iter().any(|r| r.as_str() == Some(target_id))
+                                })
+                        })
+                    {
+                        state.proof_status = "invalidated".into();
+                        if !matches!(state.execution_status.as_str(), "paused" | "ended") {
+                            state.execution_status = "needs_replan".into();
+                        }
+                    }
+                } else if !is_approving_unblocked && state.checkpoints.contains_key(target_id) {
+                    // Adverse result review supersedes any active acceptances of this checkpoint (P1-7).
+                    let affected: Vec<String> = state
+                        .acceptances
+                        .iter()
+                        .filter(|(_, acc)| {
+                            acc.get("status").and_then(Value::as_str) == Some("accepted")
+                                && acc.get("checkpoint_id").and_then(Value::as_str)
+                                    == Some(target_id)
+                        })
+                        .map(|(aid, _)| aid.clone())
+                        .collect();
+                    if !affected.is_empty() {
+                        let superseded = invalidate_acceptances_and_closure(
+                            state,
+                            affected,
+                            "superseded",
+                            policy_version,
+                        );
+                        if let Some(resp_obj) = resp.as_object_mut() {
+                            resp_obj.insert("superseded_acceptances".into(), json!(superseded));
+                        }
+                    }
+                } else if !is_approving_unblocked
+                    && target_id == state.objective_id
+                    && matches!(state.proof_status.as_str(), "proved" | "disproved")
+                {
+                    state.proof_status = "invalidated".into();
+                    if !matches!(state.execution_status.as_str(), "paused" | "ended") {
+                        state.execution_status = "needs_replan".into();
+                    }
+                }
+            }
             Ok(resp)
         }
         "admit" => {
@@ -4328,6 +4975,23 @@ fn apply_operation(
                     "proposal '{prop_id}' is already admitted"
                 )));
             }
+            let prop_slug = prop
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
+                && state.nodes.values().any(|existing| {
+                    existing
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prop_slug))
+                })
+            {
+                return Err(CoreError::Validation(format!(
+                    "duplicate_node_slug: slug '{prop_slug}' is already bound to an admitted node"
+                )));
+            }
             let category = prop
                 .get("category")
                 .and_then(Value::as_str)
@@ -4337,35 +5001,54 @@ fn apply_operation(
             } else {
                 1usize
             };
-            // Track each reviewer's latest review for this proposal so a later reject/revise supersedes earlier approval.
-            let mut latest_by_reviewer: BTreeMap<String, &Value> = BTreeMap::new();
-            for rv in state.reviews.values() {
-                if rv.get("target_id").and_then(Value::as_str) == Some(prop_id)
-                    && rv.get("kind").and_then(Value::as_str) == Some("proposal")
-                    && let Some(rid) = rv["reviewer"].get("id").and_then(Value::as_str)
-                {
-                    latest_by_reviewer.insert(normalize_actor_id(rid), rv);
-                }
-            }
             let mut approvers = BTreeSet::new();
+            let mut approval_review_ids = Vec::new();
             let mut isolated_subagents = BTreeSet::new();
             let mut isolated_approver_count = 0usize;
-            for (norm_rid, rv) in latest_by_reviewer {
-                let ok = rv.get("decision").and_then(Value::as_str) == Some("approve")
-                    && rv
-                        .get("blocking_objections")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty);
-                if ok {
-                    approvers.insert(norm_rid);
-                    if let Some(sub_id) = rv
-                        .pointer("/reviewer/isolated_subagent/subagent_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+            if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+                for (rev_id, rv) in &state.reviews {
+                    if rv.get("target_id").and_then(Value::as_str) == Some(prop_id)
+                        && rv.get("kind").and_then(Value::as_str) == Some("proposal")
+                        && rv.get("decision").and_then(Value::as_str) == Some("approve")
+                        && rv
+                            .get("blocking_objections")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                        && let Some(rid) = rv["reviewer"].get("id").and_then(Value::as_str)
+                        && approvers.insert(normalize_actor_id(rid))
                     {
-                        isolated_approver_count += 1;
-                        isolated_subagents.insert(sub_id.to_string());
+                        approval_review_ids.push(rev_id.clone());
+                    }
+                }
+            } else {
+                // Track each reviewer's latest review for this proposal so a later reject/revise supersedes earlier approval.
+                let mut latest_by_reviewer: BTreeMap<String, (&str, &Value)> = BTreeMap::new();
+                for (rev_id, rv) in &state.reviews {
+                    if rv.get("target_id").and_then(Value::as_str) == Some(prop_id)
+                        && rv.get("kind").and_then(Value::as_str) == Some("proposal")
+                        && let Some(rid) = rv["reviewer"].get("id").and_then(Value::as_str)
+                    {
+                        latest_by_reviewer.insert(normalize_actor_id(rid), (rev_id.as_str(), rv));
+                    }
+                }
+                for (norm_rid, (rev_id, rv)) in latest_by_reviewer {
+                    let ok = rv.get("decision").and_then(Value::as_str) == Some("approve")
+                        && rv
+                            .get("blocking_objections")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty);
+                    if ok {
+                        approvers.insert(norm_rid);
+                        approval_review_ids.push(rev_id.to_string());
+                        if let Some(sub_id) = rv
+                            .pointer("/reviewer/isolated_subagent/subagent_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            isolated_approver_count += 1;
+                            isolated_subagents.insert(sub_id.to_string());
+                        }
                     }
                 }
             }
@@ -4438,7 +5121,7 @@ fn apply_operation(
             state.max_admitted_timeout = state.max_admitted_timeout.max(timeout);
 
             let node_id = alloc_id(state, "node");
-            let node = json!({
+            let mut node = json!({
                 "id": node_id,
                 "proposal_id": prop_id,
                 "obligation_id": prop["obligation_id"],
@@ -4454,6 +5137,14 @@ fn apply_operation(
                 "cashout_action": null,
                 "finish_receipt": null,
             });
+            if let Some(node_obj) = node.as_object_mut() {
+                if let Some(lp_arr) = prop.get("logical_predecessors") {
+                    node_obj.insert("logical_predecessors".into(), lp_arr.clone());
+                }
+                if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+                    node_obj.insert("approval_review_ids".into(), json!(approval_review_ids));
+                }
+            }
             state.nodes.insert(node_id.clone(), node);
             if let Some(pm) = state
                 .proposals
@@ -4480,6 +5171,8 @@ fn apply_operation(
             let author = spec
                 .get("author_id")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let move_num = spec
                 .get("move")
@@ -4512,9 +5205,15 @@ fn apply_operation(
             node.insert("status".into(), Value::String("active".into()));
             if let Some(a) = author
                 && let Some(arr) = node.get_mut("authors").and_then(Value::as_array_mut)
-                && !arr.iter().any(|v| v.as_str() == Some(a.as_str()))
             {
-                arr.push(Value::String(a));
+                let norm_a = normalize_actor_id(&a);
+                if !arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|x| normalize_actor_id(x) == norm_a)
+                {
+                    arr.push(Value::String(a));
+                }
             }
             state.used_moves += 1;
             state.used_runs += runs_used;
@@ -4561,23 +5260,73 @@ fn apply_operation(
                 ));
             }
             let ob_id = require_str(obj, "obligation_id")?;
-            if !state.obligations.contains_key(ob_id) {
-                return Err(CoreError::Validation(format!(
-                    "unknown obligation '{ob_id}'"
-                )));
+            let obligation = state
+                .obligations
+                .get(ob_id)
+                .ok_or_else(|| CoreError::Validation(format!("unknown obligation '{ob_id}'")))?;
+            let ckpt_claim = obj
+                .get("claim")
+                .cloned()
+                .unwrap_or_else(|| obligation["claim"].clone());
+
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+                if let Some(nid) = target {
+                    let node = state.nodes.get(nid).ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "unknown_node: unknown checkpoint node '{nid}'"
+                        ))
+                    })?;
+                    let node_ob_id = node
+                        .get("obligation_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if node_ob_id != ob_id
+                        && kind != "reduction"
+                        && !has_established_route_between(state, node_ob_id, ob_id)
+                    {
+                        return Err(CoreError::Validation(format!(
+                            "obligation_ownership_mismatch: node '{nid}' owns obligation '{node_ob_id}', not '{ob_id}', and no established reduction route authorizes transfer"
+                        )));
+                    }
+                    if kind == "proof" && node_ob_id == ob_id {
+                        let node_cid = compute_claim_identity(&node["claim"])?;
+                        let ckpt_cid = compute_claim_identity(&ckpt_claim)?;
+                        if node_cid != ckpt_cid {
+                            return Err(CoreError::Validation(format!(
+                                "checkpoint_claim_mismatch: proof checkpoint claim identity '{ckpt_cid}' differs from owning node '{nid}' claim identity '{node_cid}'"
+                            )));
+                        }
+                    }
+                }
+                if kind == "proof" {
+                    let ob_cid = compute_claim_identity(&obligation["claim"])?;
+                    let ckpt_cid = compute_claim_identity(&ckpt_claim)?;
+                    if ob_cid != ckpt_cid {
+                        return Err(CoreError::Validation(format!(
+                            "checkpoint_claim_mismatch: proof checkpoint claim identity '{ckpt_cid}' differs from obligation '{ob_id}' claim identity '{ob_cid}'"
+                        )));
+                    }
+                }
             }
+
             let ckpt_id = alloc_id(state, "checkpoint");
             let mut rec = json!({
                 "id": ckpt_id,
                 "node_id": target,
                 "obligation_id": ob_id,
                 "kind": kind,
-                "claim": obj.get("claim").cloned().unwrap_or_else(|| state.obligations[ob_id]["claim"].clone()),
+                "claim": ckpt_claim,
                 "verification_status": "pending",
                 "origin": origin,
                 "origin_kind": origin_kind,
                 "evidence_digests": ev_digests,
             });
+            if let (Some(route_id), Some(rec_obj)) = (
+                obj.get("route_id").and_then(Value::as_str),
+                rec.as_object_mut(),
+            ) {
+                rec_obj.insert("route_id".into(), Value::String(route_id.to_string()));
+            }
             if let (Some(artifacts), Some(rec_obj)) = (ev_artifacts, rec.as_object_mut()) {
                 let artifacts_val =
                     serde_json::to_value(artifacts).map_err(|e| CoreError::Json(e.to_string()))?;
@@ -4663,7 +5412,7 @@ fn apply_operation(
                 }
             }
 
-            let review = find_approving_result_review(state, ckpt_id)
+            let review = find_approving_result_review_with_policy(state, ckpt_id, policy_version)
                 .cloned()
                 .ok_or_else(|| {
                     CoreError::Validation(format!(
@@ -4711,6 +5460,11 @@ fn apply_operation(
                 "evidence_digests": ckpt["evidence_digests"],
             });
             if let Some(rec_obj) = rec.as_object_mut() {
+                if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
+                    && let Some(rid) = review.get("id").and_then(Value::as_str)
+                {
+                    rec_obj.insert("review_id".into(), Value::String(rid.to_string()));
+                }
                 copy_admission_fields(rec_obj, admission, ACCEPT_ADMISSION_FIELD_KEYS);
             }
             state.acceptances.insert(acc_id.clone(), rec);
@@ -4724,7 +5478,21 @@ fn apply_operation(
                     Value::String("verified".into()),
                 );
             }
-            refresh_obligation_statuses(state);
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
+                && (outcome == "reduction" || ckind == "reduction")
+                && let Some(route_id) = obj
+                    .get("route_id")
+                    .or_else(|| ckpt.get("route_id"))
+                    .and_then(Value::as_str)
+                && let Some(route_obj) = state
+                    .routes
+                    .get_mut(route_id)
+                    .and_then(Value::as_object_mut)
+            {
+                route_obj.insert("status".into(), Value::String("established".into()));
+                route_obj.insert("acceptance_id".into(), Value::String(acc_id.clone()));
+            }
+            refresh_obligation_statuses_with_policy(state, policy_version);
             Ok(json!({"acceptance_id": acc_id, "claims_openness": claims_openness}))
         }
         "invalidate" | "refresh" => {
@@ -4737,49 +5505,12 @@ fn apply_operation(
                     "unknown acceptance '{root_acc_id}'"
                 )));
             }
-            let mut to_invalidate = BTreeSet::new();
-            let mut queue = VecDeque::from([root_acc_id.to_string()]);
-            while let Some(cur) = queue.pop_front() {
-                if !to_invalidate.insert(cur.clone()) {
-                    continue;
-                }
-                for (aid, acc) in &state.acceptances {
-                    if acc
-                        .get("dependency_ids")
-                        .and_then(Value::as_array)
-                        .is_some_and(|ds| ds.iter().any(|d| d.as_str() == Some(cur.as_str())))
-                    {
-                        queue.push_back(aid.clone());
-                    }
-                }
-            }
-            for aid in &to_invalidate {
-                if let Some(am) = state
-                    .acceptances
-                    .get_mut(aid)
-                    .and_then(Value::as_object_mut)
-                {
-                    am.insert("status".into(), Value::String("invalidated".into()));
-                }
-            }
-            refresh_obligation_statuses(state);
-            if matches!(state.proof_status.as_str(), "proved" | "disproved")
-                && let Some(ref cls) = state.closure
-                && cls
-                    .get("acceptance_ids")
-                    .and_then(Value::as_array)
-                    .is_some_and(|ids| {
-                        ids.iter()
-                            .filter_map(Value::as_str)
-                            .any(|id| to_invalidate.contains(id))
-                    })
-            {
-                state.proof_status = "invalidated".into();
-                if !matches!(state.execution_status.as_str(), "paused" | "ended") {
-                    state.execution_status = "needs_replan".into();
-                }
-            }
-            let invalidated: Vec<String> = to_invalidate.into_iter().collect();
+            let invalidated = invalidate_acceptances_and_closure(
+                state,
+                vec![root_acc_id.to_string()],
+                "invalidated",
+                policy_version,
+            );
             Ok(json!({
                 "invalidated": invalidated,
                 "proof_status": state.proof_status,
@@ -4809,11 +5540,12 @@ fn apply_operation(
                     "standalone_closure_pending: finish or retreat all standalone nodes before completion".into(),
                 ));
             }
-            let support = compute_root_support(state)?.ok_or_else(|| {
-                CoreError::Validation(
-                    "root obligation lacks accepted proof or counterexample".into(),
-                )
-            })?;
+            let support =
+                compute_root_support_with_policy(state, policy_version)?.ok_or_else(|| {
+                    CoreError::Validation(
+                        "root obligation lacks accepted proof or counterexample".into(),
+                    )
+                })?;
             let obj = require_obj(spec, "complete spec")?;
             let req_deliv = normalize_string_set(
                 require_obj(&state.contract, "contract")?,
@@ -4825,13 +5557,17 @@ fn apply_operation(
                     "deliverables must exactly match contract.required_deliverables".into(),
                 ));
             }
-            let review = find_approving_result_review(state, state.objective_id.as_str())
-                .cloned()
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "objective completion requires an approving closure result review".into(),
-                    )
-                })?;
+            let review = find_approving_result_review_with_policy(
+                state,
+                state.objective_id.as_str(),
+                policy_version,
+            )
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "objective completion requires an approving closure result review".into(),
+                )
+            })?;
             let openness_obj = review["findings"]
                 .get("openness")
                 .cloned()
@@ -4845,16 +5581,17 @@ fn apply_operation(
                     "openness_unresolved: closure requires openness outcome 'supported_open' or 'already_solved'".into(),
                 ));
             }
-            let rev_actor = review["reviewer"]
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let rev_actor = normalize_actor_id(
+                review["reviewer"]
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             let is_author = state.nodes.values().any(|n| {
                 n.get("authors").and_then(Value::as_array).is_some_and(|a| {
                     a.iter()
                         .filter_map(Value::as_str)
-                        .any(|x| x.to_ascii_lowercase() == rev_actor)
+                        .any(|x| normalize_actor_id(x) == rev_actor)
                 })
             });
             if is_author {
@@ -4862,84 +5599,71 @@ fn apply_operation(
                     "review_not_independent: closure reviewer matches a producer author".into(),
                 ));
             }
-            let mut effective_acc_ids = BTreeSet::new();
-            if let Some(raw_ids) = obj.get("acceptance_ids").and_then(Value::as_array) {
-                for raw in raw_ids {
-                    let aid = raw
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(
-                                "complete.acceptance_ids entries must be non-empty strings".into(),
-                            )
+
+            // Preserve exact 0.95.0 closure payload and digest for policy_version < 2 replay (P1-13).
+            let cls = if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+                let acc_ids = obj
+                    .get("acceptance_ids")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                json!({
+                    "schema_version": 2,
+                    "acceptance_ids": acc_ids,
+                    "deliverables": got_deliv,
+                    "openness": openness_obj,
+                    "review": review,
+                })
+            } else {
+                let graph = select_root_support_graph(state, support);
+                let mut effective_acc_ids: BTreeSet<String> =
+                    graph.acceptance_ids.iter().cloned().collect();
+                if let Some(raw_ids) = obj.get("acceptance_ids").and_then(Value::as_array) {
+                    for raw in raw_ids {
+                        let aid = raw
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                CoreError::Validation(
+                                    "complete.acceptance_ids entries must be non-empty strings"
+                                        .into(),
+                                )
+                            })?;
+                        let acc = state.acceptances.get(aid).ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "unknown acceptance '{aid}' in complete.acceptance_ids"
+                            ))
                         })?;
-                    let acc = state.acceptances.get(aid).ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "unknown acceptance '{aid}' in complete.acceptance_ids"
-                        ))
-                    })?;
-                    if acc.get("status").and_then(Value::as_str) != Some("accepted") {
-                        return Err(CoreError::Validation(format!(
-                            "acceptance '{aid}' is not in accepted status"
-                        )));
-                    }
-                    effective_acc_ids.insert(aid.to_string());
-                }
-            }
-            // Collect full transitive support acceptances for root obligation-000001 so invalidation always propagates.
-            let mut support_obs = BTreeSet::from(["obligation-000001".to_string()]);
-            let mut ob_queue = VecDeque::from(["obligation-000001".to_string()]);
-            while let Some(cur_ob) = ob_queue.pop_front() {
-                for route in state.routes.values() {
-                    if route.get("status").and_then(Value::as_str) == Some("abandoned") {
-                        continue;
-                    }
-                    if route.get("conclusion").and_then(Value::as_str) == Some(cur_ob.as_str())
-                        && let Some(premises) = route.get("premises").and_then(Value::as_array)
-                    {
-                        for p in premises.iter().filter_map(Value::as_str) {
-                            if support_obs.insert(p.to_string()) {
-                                ob_queue.push_back(p.to_string());
-                            }
+                        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+                            return Err(CoreError::Validation(format!(
+                                "acceptance '{aid}' is not in accepted status"
+                            )));
                         }
+                        effective_acc_ids.insert(aid.to_string());
                     }
                 }
-            }
-            let mut acc_queue: VecDeque<String> = VecDeque::new();
-            for (aid, acc) in &state.acceptances {
-                if acc.get("status").and_then(Value::as_str) == Some("accepted")
-                    && acc
-                        .get("obligation_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|oid| support_obs.contains(oid))
-                    && effective_acc_ids.insert(aid.clone())
-                {
-                    acc_queue.push_back(aid.clone());
+                expand_acceptance_dependencies(state, &mut effective_acc_ids);
+                let acc_ids_vec: Vec<String> = effective_acc_ids.into_iter().collect();
+                let mut cls_val = json!({
+                    "schema_version": 2,
+                    "acceptance_ids": acc_ids_vec,
+                    "support_graph": {
+                        "outcome": support,
+                        "acceptance_ids": graph.acceptance_ids,
+                        "route_ids": graph.route_ids,
+                    },
+                    "deliverables": got_deliv,
+                    "openness": openness_obj,
+                    "review": review,
+                });
+                if let (Some(rid), Some(cls_obj)) = (
+                    review.get("id").and_then(Value::as_str),
+                    cls_val.as_object_mut(),
+                ) {
+                    cls_obj.insert("closure_review_id".into(), Value::String(rid.to_string()));
                 }
-            }
-            for aid in effective_acc_ids.iter().cloned().collect::<Vec<_>>() {
-                acc_queue.push_back(aid);
-            }
-            while let Some(cur_acc) = acc_queue.pop_front() {
-                if let Some(acc) = state.acceptances.get(&cur_acc)
-                    && let Some(deps) = acc.get("dependency_ids").and_then(Value::as_array)
-                {
-                    for d in deps.iter().filter_map(Value::as_str) {
-                        if effective_acc_ids.insert(d.to_string()) {
-                            acc_queue.push_back(d.to_string());
-                        }
-                    }
-                }
-            }
-            let acc_ids = json!(effective_acc_ids.into_iter().collect::<Vec<_>>());
-            let cls = json!({
-                "schema_version": 2,
-                "acceptance_ids": acc_ids,
-                "deliverables": got_deliv,
-                "openness": openness_obj,
-                "review": review,
-            });
+                cls_val
+            };
             let cls_digest = compute_canonical_digest(&cls)?;
             let mut cls_stored = cls;
             if let Some(m) = cls_stored.as_object_mut() {
@@ -5124,7 +5848,36 @@ fn apply_operation(
                 "execution_status": state.execution_status,
             }))
         }
-        "reconcile" | "audit" | "render" | "interpret" | "deliver-attempt" | "deliver-closure" => {
+        "reconcile" => {
+            let mut reconciled_nodes = Vec::new();
+            if let Some(entries) = admission
+                .and_then(|adm| adm.get("finished_nodes"))
+                .and_then(Value::as_array)
+            {
+                for entry in entries {
+                    let Some(nid) = entry.get("node_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(node_obj) = state.nodes.get_mut(nid).and_then(Value::as_object_mut)
+                    {
+                        node_obj.insert("status".into(), Value::String("finished".into()));
+                        if let Some(rcpt) = entry.get("finish_receipt") {
+                            node_obj.insert("finish_receipt".into(), rcpt.clone());
+                        }
+                        if let Some(sha) = entry.get("finish_receipt_sha256") {
+                            node_obj.insert("finish_receipt_sha256".into(), sha.clone());
+                        }
+                        reconciled_nodes.push(nid.to_string());
+                    }
+                }
+            }
+            Ok(json!({
+                "command": "reconcile",
+                "ok": true,
+                "reconciled_nodes": reconciled_nodes,
+            }))
+        }
+        "audit" | "render" | "interpret" | "deliver-attempt" | "deliver-closure" => {
             Ok(json!({"command": command, "ok": true}))
         }
         other => Err(CoreError::Usage(format!(
@@ -5149,6 +5902,11 @@ fn replay_tree(doc: &TreeDocument) -> CoreResult<ControllerState> {
                 ev.sequence
             )));
         }
+        let policy_version = ev
+            .payload
+            .get("policy_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
         let cmd = ev
             .payload
             .get("command")
@@ -5156,13 +5914,24 @@ fn replay_tree(doc: &TreeDocument) -> CoreResult<ControllerState> {
             .unwrap_or("");
         let target = ev.payload.get("target").and_then(Value::as_str);
         let spec = ev.payload.get("spec").unwrap_or(&Value::Null);
-        let legacy_admission = if ev.payload.get("admission").is_none() {
+        if let Some(recorded_digest) = ev.payload.get("spec_digest").and_then(Value::as_str) {
+            let computed_digest = compute_canonical_digest(spec)?;
+            if computed_digest != recorded_digest {
+                return Err(CoreError::Validation(format!(
+                    "tree_event_digest_mismatch: event {} spec_digest '{recorded_digest}' disagrees with computed '{computed_digest}'",
+                    ev.sequence
+                )));
+            }
+        }
+        let legacy_admission = if policy_version < SEARCH_EVENT_POLICY_VERSION_V2
+            && ev.payload.get("admission").is_none()
+        {
             extract_legacy_spec_admission(spec)
         } else {
             None
         };
         let admission = ev.payload.get("admission").or(legacy_admission.as_ref());
-        let _ = apply_operation(&mut state, cmd, target, spec, admission)?;
+        let _ = apply_operation(&mut state, cmd, target, spec, admission, policy_version)?;
         state.revision = ev.sequence;
     }
     Ok(state)
@@ -5335,7 +6104,11 @@ fn compute_next_action(state: &ControllerState) -> Value {
             && c.get("verification_status").and_then(Value::as_str) == Some("pending")
     }) {
         "prepare_result"
-    } else if compute_root_support(state).ok().flatten().is_some() {
+    } else if compute_root_support_with_policy(state, SEARCH_EVENT_POLICY_VERSION_V2)
+        .ok()
+        .flatten()
+        .is_some()
+    {
         let standalone_open = state.nodes.values().any(|n| {
             n.get("category").and_then(Value::as_str) == Some("standalone")
                 && !matches!(
@@ -5383,6 +6156,45 @@ fn update_discovery_registry(
         }
         Err(err) => return Err(err),
     };
+    let doc_obj = doc.as_object().ok_or_else(|| {
+        CoreError::Validation(
+            "invalid_discovery_registry: math-search.json must be a JSON object".into(),
+        )
+    })?;
+    let mut roots: BTreeMap<String, Value> = BTreeMap::new();
+    match doc_obj.get("roots") {
+        None => {}
+        Some(Value::Array(items)) => {
+            for (idx, item) in items.iter().enumerate() {
+                let path = item
+                    .as_object()
+                    .and_then(|obj| obj.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "invalid_discovery_registry: roots[{idx}] must be an object with a non-empty string 'path'"
+                        ))
+                    })?;
+                roots.insert(path.to_string(), item.clone());
+            }
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "invalid_discovery_registry: math-search.json field 'roots' must be an array"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(sessions_val) = doc_obj.get("sessions")
+        && !sessions_val.is_object()
+    {
+        return Err(CoreError::Validation(
+            "invalid_discovery_registry: math-search.json field 'sessions' must be an object"
+                .into(),
+        ));
+    }
     let canon_root = fs::canonicalize(attack_root)
         .unwrap_or_else(|_| attack_root.to_path_buf())
         .display()
@@ -5392,15 +6204,6 @@ fn update_discovery_registry(
         "objective_id": state.objective_id,
         "contract_digest": state.contract_digest,
     });
-    let mut roots: BTreeMap<String, Value> = doc
-        .get("roots")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|r| Some((r.get("path")?.as_str()?.to_string(), r.clone())))
-                .collect()
-        })
-        .unwrap_or_default();
     roots.insert(canon_root, identity.clone());
     if let Some(m) = doc.as_object_mut() {
         m.insert("schema_version".into(), json!(1));
@@ -5429,7 +6232,11 @@ fn update_discovery_registry(
     Ok(())
 }
 
-fn render_search_views(attack_root: &Path, state: &ControllerState) -> CoreResult<Value> {
+fn render_search_views(
+    attack_root: &Path,
+    workspace_root: &Path,
+    state: &ControllerState,
+) -> CoreResult<Value> {
     let mut md = format!(
         "# Search Tree (`{}`)\n\n- Proof status: `{}`\n- Execution status: `{}`\n- Revision: `{}`\n- Moves used: `{}`\n- Runs used: `{}`\n\n## Nodes\n\n",
         state.objective_id,
@@ -5512,7 +6319,33 @@ fn render_search_views(attack_root: &Path, state: &ControllerState) -> CoreResul
         }
         let lp_obj = node.get("logical_parent").and_then(Value::as_object);
         let lp_str = node.get("logical_parent").and_then(Value::as_str);
-        if !native_ancestors.is_empty() || lp_obj.is_some() || lp_str.is_some() {
+        let lp_arr = node
+            .get("logical_predecessors")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty());
+        let mut logical_chain = Vec::new();
+        if let Some(lp_id) = lp_str {
+            let mut seen_lp = BTreeSet::from([nid.clone()]);
+            let mut cur_lp = Some(lp_id);
+            while let Some(lid) = cur_lp {
+                if !seen_lp.insert(lid.to_string()) {
+                    break;
+                }
+                if let Some(lnode) = state.nodes.get(lid) {
+                    let lslug = lnode.get("slug").and_then(Value::as_str).unwrap_or("");
+                    logical_chain.push(format!("`{lid}` (`{lslug}`)"));
+                    cur_lp = lnode.get("logical_parent").and_then(Value::as_str);
+                } else {
+                    logical_chain.push(format!("`{lid}`"));
+                    break;
+                }
+            }
+        }
+        if !native_ancestors.is_empty()
+            || lp_obj.is_some()
+            || !logical_chain.is_empty()
+            || lp_arr.is_some()
+        {
             let node_dir = attack_root.join(slug);
             fs::create_dir_all(&node_dir).map_err(|e| CoreError::format_io(&node_dir, e))?;
             let mut lineage = format!("# Lineage for `{slug}`\n\n");
@@ -5532,8 +6365,33 @@ fn render_search_views(attack_root: &Path, state: &ControllerState) -> CoreResul
                         .unwrap_or(""),
                     lp.get("relationship").and_then(Value::as_str).unwrap_or(""),
                 ));
-            } else if let Some(lp) = lp_str {
-                lineage.push_str(&format!("- Logical parent: `{lp}`\n"));
+            } else if !logical_chain.is_empty() {
+                lineage.push_str(&format!(
+                    "- Logical ancestors: {}\n",
+                    logical_chain.join(" -> ")
+                ));
+            }
+            if let Some(preds) = lp_arr {
+                lineage.push_str("\n## Logical Predecessors\n\n");
+                for pred in preds {
+                    if let Some(pobj) = pred.as_object() {
+                        lineage.push_str(&format!(
+                            "- `{}` (checkpoint: `{}`, relationship: `{}`)\n",
+                            pobj.get("slug")
+                                .or_else(|| pobj.get("node_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            pobj.get("checkpoint_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            pobj.get("relationship")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                        ));
+                    } else if let Some(ps) = pred.as_str() {
+                        lineage.push_str(&format!("- `{ps}`\n"));
+                    }
+                }
             }
             let lpath = node_dir.join("LINEAGE.md");
             write_atomic_bytes(&lpath, lineage.as_bytes(), false)?;
@@ -5558,10 +6416,8 @@ fn render_search_views(attack_root: &Path, state: &ControllerState) -> CoreResul
     write_atomic_bytes(&tree_md_path, md.as_bytes(), false)?;
     files.push("SEARCH_TREE.md".to_string());
 
-    if attack_root.file_name().and_then(|n| n.to_str()) != Some("deliveries")
-        && let Some(parent) = attack_root.parent()
-    {
-        let out_dir = parent.join("final").join("math");
+    if attack_root.file_name().and_then(|n| n.to_str()) != Some("deliveries") {
+        let out_dir = workspace_root.join("final").join("math");
         fs::create_dir_all(&out_dir).map_err(|e| CoreError::format_io(&out_dir, e))?;
         write_atomic_bytes(&out_dir.join("SUMMARY.md"), md.as_bytes(), false)?;
         files.push("final/math/SUMMARY.md".to_string());
@@ -5602,28 +6458,116 @@ fn resolve_acceptance_checkpoint_digest(
     compute_checkpoint_canonical_digest(ckpt)
 }
 
-fn verify_delivery_lineage_provenance(state: &ControllerState) -> CoreResult<()> {
-    for (prop_id, prop) in &state.proposals {
-        if prop.get("status").and_then(Value::as_str) != Some("admitted") {
+fn collect_contributing_proposal_reviews(state: &ControllerState) -> Vec<(String, String, &Value)> {
+    // Collect exact proposal approval reviews that authorized admitted nodes (avoiding superseded historical reviews).
+    let mut contributing_node_ids = BTreeSet::new();
+    for acc in state.acceptances.values() {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
             continue;
         }
-        for (rev_id, rv) in &state.reviews {
-            if rv.get("target_id").and_then(Value::as_str) == Some(prop_id.as_str())
-                && rv.get("kind").and_then(Value::as_str) == Some("proposal")
-                && rv.get("decision").and_then(Value::as_str) == Some("approve")
-            {
-                let prov = classify_review_provenance(rv, true)?;
-                if prov == MathReviewProvenance::IsolatedSameFamily {
-                    return Err(CoreError::Validation(format!(
-                        "isolated_same_family_delivery_unsupported: admitted proposal '{prop_id}' relies on isolated same-family review '{rev_id}'"
-                    )));
+        if let Some(ckpt_id) = acc.get("checkpoint_id").and_then(Value::as_str)
+            && let Some(ckpt) = state.checkpoints.get(ckpt_id)
+            && let Some(nid) = ckpt.get("node_id").and_then(Value::as_str)
+        {
+            contributing_node_ids.insert(nid.to_string());
+        }
+    }
+    if contributing_node_ids.is_empty() {
+        for (nid, node) in &state.nodes {
+            if node.get("status").and_then(Value::as_str) != Some("retreated") {
+                contributing_node_ids.insert(nid.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_rev_ids = BTreeSet::new();
+    for nid in contributing_node_ids {
+        let Some(node) = state.nodes.get(&nid) else {
+            continue;
+        };
+        let prop_id = node
+            .get("proposal_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(ids) = node.get("approval_review_ids").and_then(Value::as_array) {
+            for rid in ids.iter().filter_map(Value::as_str) {
+                if seen_rev_ids.insert(rid.to_string())
+                    && let Some(rv) = state.reviews.get(rid)
+                {
+                    out.push((prop_id.clone(), rid.to_string(), rv));
+                }
+            }
+        } else {
+            // Legacy v1 node fallback: use each reviewer's latest approving proposal review.
+            let mut latest_by_reviewer: BTreeMap<String, (&str, &Value)> = BTreeMap::new();
+            for (rid, rv) in &state.reviews {
+                if rv.get("target_id").and_then(Value::as_str) == Some(prop_id.as_str())
+                    && rv.get("kind").and_then(Value::as_str) == Some("proposal")
+                    && let Some(rev_actor) = rv["reviewer"].get("id").and_then(Value::as_str)
+                {
+                    latest_by_reviewer.insert(normalize_actor_id(rev_actor), (rid.as_str(), rv));
+                }
+            }
+            for (_, (rid, rv)) in latest_by_reviewer {
+                if rv.get("decision").and_then(Value::as_str) == Some("approve")
+                    && seen_rev_ids.insert(rid.to_string())
+                {
+                    out.push((prop_id.clone(), rid.to_string(), rv));
                 }
             }
         }
     }
+    out
+}
+
+fn verify_delivery_lineage_provenance(
+    state: &ControllerState,
+    resolver: &dyn AttestationResolver,
+) -> CoreResult<()> {
+    let contributing_proposals = collect_contributing_proposal_reviews(state);
+    // First pass: check declared/isolated standing across proposals, acceptances, and closure so exact codes fire.
+    for (prop_id, rev_id, rv) in &contributing_proposals {
+        let standing = rv.get("standing").and_then(Value::as_str);
+        if standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW)
+            || classify_review_provenance(rv, true)? == MathReviewProvenance::IsolatedSameFamily
+        {
+            return Err(CoreError::Validation(format!(
+                "isolated_same_family_delivery_unsupported: admitted proposal '{prop_id}' relies on isolated same-family review '{rev_id}'"
+            )));
+        }
+        if standing == Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
+            return Err(CoreError::Validation(format!(
+                "local_unattested_review_refused: admitted proposal '{prop_id}' review '{rev_id}' is locally unattested and cannot be delivered"
+            )));
+        }
+    }
+    for (acc_id, acc) in &state.acceptances {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        let standing = acc.get("standing").and_then(Value::as_str);
+        if standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW)
+            || classify_review_provenance(acc.get("review").unwrap_or(&Value::Null), true)?
+                == MathReviewProvenance::IsolatedSameFamily
+        {
+            return Err(CoreError::Validation(format!(
+                "isolated_same_family_delivery_unsupported: acceptance '{acc_id}' relies on isolated same-family subagent review and cannot be delivered to a parent research store"
+            )));
+        }
+        if standing == Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
+            return Err(CoreError::Validation(format!(
+                "local_unattested_review_refused: acceptance '{acc_id}' cannot be delivered"
+            )));
+        }
+    }
     if let Some(closure) = state.closure.as_ref() {
         let standing = closure.get("standing").and_then(Value::as_str);
-        if standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW) {
+        if standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW)
+            || classify_review_provenance(closure.get("review").unwrap_or(&Value::Null), true)?
+                == MathReviewProvenance::IsolatedSameFamily
+        {
             return Err(CoreError::Validation(
                 "isolated_same_family_delivery_unsupported: closure relies on isolated same-family review".into(),
             ));
@@ -5634,6 +6578,35 @@ fn verify_delivery_lineage_provenance(state: &ControllerState) -> CoreResult<()>
             ));
         }
     }
+
+    // Second pass: positively resolve every contributing proposal approval against destination store (P1-8).
+    for (prop_id, rev_id, rv) in contributing_proposals {
+        let (reviewer_id, att_id) =
+            extract_reviewer_credentials(rv, &format!("proposal '{prop_id}' review '{rev_id}'"))?;
+        if !att_id.starts_with(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR) {
+            return Err(CoreError::Validation(format!(
+                "local_unattested_review_refused: proposal '{prop_id}' review '{rev_id}' lacks a review-assignment attestation"
+            )));
+        }
+        let verified = resolver.resolve_review_attestation(&AttestationLookup {
+            attestation_id: att_id,
+            reviewer_id,
+            role: "proposal",
+            target_id: &prop_id,
+            objective_id: state.objective_id.as_str(),
+            checkpoint_sha256: "",
+        })?;
+        verify_review_against_attestation_output(
+            rv,
+            &verified,
+            &format!("proposal '{prop_id}' review '{rev_id}'"),
+        )?;
+        if let Some(detail) = check_persisted_attestation_metadata(rv, &verified, false) {
+            return Err(CoreError::Validation(format!(
+                "attestation_drift: proposal '{prop_id}' review '{rev_id}': {detail}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -5641,22 +6614,11 @@ fn verify_accepted_attestations(
     state: &ControllerState,
     resolver: &dyn AttestationResolver,
 ) -> CoreResult<BTreeMap<String, VerifiedReviewAttestation>> {
-    verify_delivery_lineage_provenance(state)?;
+    verify_delivery_lineage_provenance(state, resolver)?;
     let mut verified_assignments = BTreeMap::new();
     for (acc_id, acc) in &state.acceptances {
         if acc.get("status").and_then(Value::as_str) != Some("accepted") {
             continue;
-        }
-        let standing = acc.get("standing").and_then(Value::as_str);
-        if standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW) {
-            return Err(CoreError::Validation(format!(
-                "isolated_same_family_delivery_unsupported: acceptance '{acc_id}' relies on isolated same-family subagent review and cannot be delivered to a parent research store"
-            )));
-        }
-        if standing == Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
-            return Err(CoreError::Validation(format!(
-                "local_unattested_review_refused: acceptance '{acc_id}' cannot be delivered"
-            )));
         }
         let review = acc.get("review").unwrap_or(&Value::Null);
         let (reviewer_id, attestation_id) =
@@ -5674,7 +6636,35 @@ fn verify_accepted_attestations(
             objective_id: state.objective_id.as_str(),
             checkpoint_sha256: &checkpoint_sha256,
         })?;
+        verify_review_against_attestation_output(
+            review,
+            &verified,
+            &format!("acceptance '{acc_id}'"),
+        )?;
+        if let Some(detail) = check_persisted_attestation_metadata(acc, &verified, false) {
+            return Err(CoreError::Validation(format!(
+                "attestation_drift: acceptance '{acc_id}': {detail}"
+            )));
+        }
         verified_assignments.insert(acc_id.clone(), verified);
+    }
+    if let Some(closure) = state.closure.as_ref() {
+        let review = closure.get("review").unwrap_or(&Value::Null);
+        let (reviewer_id, att_id) = extract_reviewer_credentials(review, "closure")?;
+        let verified_cls = resolver.resolve_review_attestation(&AttestationLookup {
+            attestation_id: att_id,
+            reviewer_id,
+            role: "result",
+            target_id: state.objective_id.as_str(),
+            objective_id: state.objective_id.as_str(),
+            checkpoint_sha256: "",
+        })?;
+        verify_review_against_attestation_output(review, &verified_cls, "closure")?;
+        if let Some(detail) = check_persisted_attestation_metadata(closure, &verified_cls, false) {
+            return Err(CoreError::Validation(format!(
+                "attestation_drift: closure: {detail}"
+            )));
+        }
     }
     Ok(verified_assignments)
 }
@@ -6000,6 +6990,24 @@ fn append_attestation_audit_findings(
         return;
     }
     let Some(active_resolver) = resolver else {
+        let has_assignment_ref = target
+            .review
+            .pointer("/reviewer/attestation_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| {
+                s.trim()
+                    .starts_with(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR)
+            });
+        if has_assignment_ref && target.standing != Some(STANDING_LOCAL_UNATTESTED_REVIEW) {
+            findings.push(json!({
+                "code": "attestation_store_missing",
+                "record_id": target.record_id,
+                "detail": format!(
+                    "review '{}' references a review-assignment attestation but no parent research store was resolved",
+                    target.context_label
+                ),
+            }));
+        }
         return;
     };
     let checkpoint_sha256 = match target.checkpoint_sha256 {
@@ -6041,6 +7049,17 @@ fn append_attestation_audit_findings(
     );
     match check_result {
         Ok(verified) => {
+            if let Err(err) = verify_review_against_attestation_output(
+                target.review,
+                &verified,
+                &target.context_label,
+            ) {
+                findings.push(json!({
+                    "code": "attestation_drift",
+                    "record_id": target.record_id,
+                    "detail": err.to_string(),
+                }));
+            }
             let is_metadata_required = target.standing != Some(STANDING_LOCAL_UNATTESTED_REVIEW);
             if let Some(persisted) = target.persisted_record
                 && let Some(detail) =
@@ -6226,53 +7245,32 @@ fn build_audit_report(
     }
 
     for (handoff_id, ho) in &state.handoffs {
-        if let (Some(hpath), Some(expected_sha)) = (
-            ho.get("handoff_path").and_then(Value::as_str),
-            ho.get("handoff_sha256").and_then(Value::as_str),
-        ) {
-            match verify_confined_workspace_file(
-                workspace_root,
-                hpath,
-                MAX_HANDOFF_ARTIFACT_BYTES,
-                "handoff_path",
-            ) {
-                Ok((_, _, live_sha, _)) if live_sha == expected_sha => {}
-                Ok((_, _, live_sha, _)) => {
-                    findings.push(json!({
-                        "code": "handoff_artifact_drift",
-                        "record_id": handoff_id,
-                        "detail": format!("handoff_path '{hpath}' digest '{live_sha}' differs from recorded '{expected_sha}'"),
-                    }));
-                }
-                Err(err) => {
-                    findings.push(json!({
-                        "code": "handoff_artifact_drift",
-                        "record_id": handoff_id,
-                        "detail": err.to_string(),
-                    }));
-                }
-            }
-        }
-        if let Some(scripts) = ho.get("verified_scripts").and_then(Value::as_array) {
-            for script in scripts {
-                let Some(spath) = script.get("path").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(expected_sha) = script.get("sha256").and_then(Value::as_str) else {
-                    continue;
-                };
+        let hpath_opt = ho
+            .get("handoff_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_sha_opt = ho
+            .get("handoff_sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_size_opt = ho.get("handoff_size").and_then(Value::as_u64);
+        match (hpath_opt, expected_sha_opt, expected_size_opt) {
+            (Some(hpath), Some(expected_sha), Some(expected_size)) => {
                 match verify_confined_workspace_file(
                     workspace_root,
-                    spath,
+                    hpath,
                     MAX_HANDOFF_ARTIFACT_BYTES,
-                    "verification_scripts[]",
+                    "handoff_path",
                 ) {
-                    Ok((_, _, live_sha, _)) if live_sha == expected_sha => {}
-                    Ok((_, _, live_sha, _)) => {
+                    Ok((_, _, live_sha, live_size))
+                        if live_sha == expected_sha && live_size == expected_size => {}
+                    Ok((_, _, live_sha, live_size)) => {
                         findings.push(json!({
                             "code": "handoff_artifact_drift",
                             "record_id": handoff_id,
-                            "detail": format!("verification script '{spath}' digest '{live_sha}' differs from recorded '{expected_sha}'"),
+                            "detail": format!("handoff_path '{hpath}' (sha256='{live_sha}', size={live_size}) differs from recorded (sha256='{expected_sha}', size={expected_size})"),
                         }));
                     }
                     Err(err) => {
@@ -6282,6 +7280,92 @@ fn build_audit_report(
                             "detail": err.to_string(),
                         }));
                     }
+                }
+            }
+            _ => {
+                findings.push(json!({
+                    "code": "handoff_metadata_missing",
+                    "record_id": handoff_id,
+                    "detail": "handoff record is missing required handoff_path, handoff_sha256, or handoff_size integrity metadata",
+                }));
+            }
+        }
+
+        let declared_scripts: BTreeSet<String> = ho
+            .get("verification_scripts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        match ho.get("verified_scripts").and_then(Value::as_array) {
+            Some(scripts) => {
+                let mut audited_paths = BTreeSet::new();
+                for (idx, script) in scripts.iter().enumerate() {
+                    let spath_opt = script
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let expected_sha_opt = script
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let expected_size_opt = script.get("size").and_then(Value::as_u64);
+                    let (Some(spath), Some(expected_sha), Some(expected_size)) =
+                        (spath_opt, expected_sha_opt, expected_size_opt)
+                    else {
+                        findings.push(json!({
+                            "code": "handoff_metadata_missing",
+                            "record_id": handoff_id,
+                            "detail": format!("handoff verified_scripts[{idx}] is missing path, sha256, or size"),
+                        }));
+                        continue;
+                    };
+                    audited_paths.insert(spath.to_string());
+                    match verify_confined_workspace_file(
+                        workspace_root,
+                        spath,
+                        MAX_HANDOFF_ARTIFACT_BYTES,
+                        "verification_scripts[]",
+                    ) {
+                        Ok((_, _, live_sha, live_size))
+                            if live_sha == expected_sha && live_size == expected_size => {}
+                        Ok((_, _, live_sha, live_size)) => {
+                            findings.push(json!({
+                                "code": "handoff_artifact_drift",
+                                "record_id": handoff_id,
+                                "detail": format!("verification script '{spath}' (sha256='{live_sha}', size={live_size}) differs from recorded (sha256='{expected_sha}', size={expected_size})"),
+                            }));
+                        }
+                        Err(err) => {
+                            findings.push(json!({
+                                "code": "handoff_artifact_drift",
+                                "record_id": handoff_id,
+                                "detail": err.to_string(),
+                            }));
+                        }
+                    }
+                }
+                if audited_paths != declared_scripts {
+                    findings.push(json!({
+                        "code": "handoff_metadata_missing",
+                        "record_id": handoff_id,
+                        "detail": "handoff verified_scripts set does not match declared verification_scripts",
+                    }));
+                }
+            }
+            None => {
+                if !declared_scripts.is_empty() {
+                    findings.push(json!({
+                        "code": "handoff_metadata_missing",
+                        "record_id": handoff_id,
+                        "detail": "handoff record is missing verified_scripts metadata for declared verification_scripts",
+                    }));
                 }
             }
         }
@@ -6360,6 +7444,7 @@ fn prepare_review_admission(
     else {
         return Ok(None);
     };
+    validate_review_target_exists(state, kind, target_id)?;
     let Some(reviewer) = obj.get("reviewer").and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -6374,6 +7459,27 @@ fn prepare_review_admission(
                 raw_spec,
                 target_id,
             )?;
+            let art_sha = verified_iso
+                .get("artifact_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !art_sha.is_empty() {
+                let reused_elsewhere = state.reviews.values().any(|existing| {
+                    let same_target = existing.get("target_id").and_then(Value::as_str)
+                        == Some(target_id)
+                        && existing.get("kind").and_then(Value::as_str) == Some(kind);
+                    let existing_sha = existing
+                        .pointer("/isolated_subagent_verified/artifact_sha256")
+                        .or_else(|| existing.pointer("/reviewer/isolated_subagent/artifact_sha256"))
+                        .and_then(Value::as_str);
+                    !same_target && existing_sha == Some(art_sha)
+                });
+                if reused_elsewhere {
+                    return Err(CoreError::Validation(format!(
+                        "isolated_review_artifact_reused: artifact_sha256 '{art_sha}' was already used for a different review target"
+                    )));
+                }
+            }
             let mut admission = Map::new();
             insert_isolated_same_family_admission_fields(&mut admission, verified_iso);
             Ok(Some(Value::Object(admission)))
@@ -6381,18 +7487,37 @@ fn prepare_review_admission(
         MathReviewProvenance::VerifiedAssignment => {
             if let Some(active_resolver) = resolver {
                 let checkpoint_sha256 = resolve_target_checkpoint_digest(state, target_id)?;
-                let _ = active_resolver.resolve_review_attestation(&AttestationLookup {
-                    attestation_id,
-                    reviewer_id,
-                    role: kind,
-                    target_id,
-                    objective_id: state.objective_id.as_str(),
-                    checkpoint_sha256: &checkpoint_sha256,
-                })?;
+                let verified_att =
+                    active_resolver.resolve_review_attestation(&AttestationLookup {
+                        attestation_id,
+                        reviewer_id,
+                        role: kind,
+                        target_id,
+                        objective_id: state.objective_id.as_str(),
+                        checkpoint_sha256: &checkpoint_sha256,
+                    })?;
+                verify_review_against_attestation_output(
+                    raw_spec,
+                    &verified_att,
+                    &format!("review target '{target_id}'"),
+                )?;
+                let mut admission = Map::new();
+                insert_verified_attestation_fields(&mut admission, &verified_att);
+                if let Some(out_dig) = verified_att.output_digest {
+                    admission.insert("attestation_output_digest".into(), Value::String(out_dig));
+                }
+                return Ok(Some(Value::Object(admission)));
             }
             Ok(None)
         }
-        MathReviewProvenance::LocalUnattested => Ok(None),
+        MathReviewProvenance::LocalUnattested => {
+            let mut admission = Map::new();
+            admission.insert(
+                "standing".into(),
+                Value::String(STANDING_LOCAL_UNATTESTED_REVIEW.to_string()),
+            );
+            Ok(Some(Value::Object(admission)))
+        }
     }
 }
 
@@ -6537,6 +7662,11 @@ fn prepare_accept_admission(
                         objective_id: state.objective_id.as_str(),
                         checkpoint_sha256: &checkpoint_sha256,
                     })?;
+                verify_review_against_attestation_output(
+                    review,
+                    &verified_att,
+                    &format!("checkpoint '{ckpt_id}'"),
+                )?;
                 insert_verified_attestation_fields(&mut admission, &verified_att);
             }
         }
@@ -6550,7 +7680,53 @@ fn prepare_accept_admission(
     Ok(Some(Value::Object(admission)))
 }
 
+struct ReviewDependencyRef<'a> {
+    review: &'a Value,
+    target_id: &'a str,
+    role: &'a str,
+    checkpoint_sha256: &'a str,
+    label: &'a str,
+}
+
+fn revalidate_review_dependency(
+    workspace_root: &Path,
+    state: &ControllerState,
+    dep: &ReviewDependencyRef<'_>,
+    resolver: Option<&dyn AttestationResolver>,
+) -> CoreResult<()> {
+    let provenance = classify_review_provenance(dep.review, resolver.is_some())?;
+    match provenance {
+        MathReviewProvenance::IsolatedSameFamily => {
+            let _ = verify_isolated_same_family_review_evidence(
+                workspace_root,
+                state,
+                dep.review,
+                dep.target_id,
+            )?;
+            Ok(())
+        }
+        MathReviewProvenance::VerifiedAssignment => {
+            if let Some(active_resolver) = resolver {
+                let (reviewer_id, attestation_id) =
+                    extract_reviewer_credentials(dep.review, dep.label)?;
+                let verified = active_resolver.resolve_review_attestation(&AttestationLookup {
+                    attestation_id,
+                    reviewer_id,
+                    role: dep.role,
+                    target_id: dep.target_id,
+                    objective_id: state.objective_id.as_str(),
+                    checkpoint_sha256: dep.checkpoint_sha256,
+                })?;
+                verify_review_against_attestation_output(dep.review, &verified, dep.label)?;
+            }
+            Ok(())
+        }
+        MathReviewProvenance::LocalUnattested => Ok(()),
+    }
+}
+
 fn prepare_complete_admission(
+    attack_root: &Path,
     workspace_root: &Path,
     state: &ControllerState,
     resolver: Option<&dyn AttestationResolver>,
@@ -6558,9 +7734,101 @@ fn prepare_complete_admission(
     if state.focus != "focused" || state.execution_status == "paused" {
         return Ok(None);
     }
+    let Some(support) = compute_root_support_with_policy(state, SEARCH_EVENT_POLICY_VERSION_V2)?
+    else {
+        return Ok(None);
+    };
     let Some(review) = find_approving_result_review(state, state.objective_id.as_str()) else {
         return Ok(None);
     };
+
+    // Revalidate every contributing acceptance, step evidence, and proposal approval before closure (P1-7).
+    let graph = select_root_support_graph(state, support);
+    let mut contributing_nodes = BTreeSet::new();
+    for acc_id in &graph.acceptance_ids {
+        let acc = state.acceptances.get(acc_id).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "completion_dependency_missing: supporting acceptance '{acc_id}' does not exist"
+            ))
+        })?;
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            return Err(CoreError::Validation(format!(
+                "completion_dependency_invalid: supporting acceptance '{acc_id}' is not accepted"
+            )));
+        }
+        let ckpt_id = acc
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ckpt = state.checkpoints.get(ckpt_id).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "completion_dependency_missing: checkpoint '{ckpt_id}' for acceptance '{acc_id}' is missing"
+            ))
+        })?;
+        if find_approving_result_review(state, ckpt_id).is_none() {
+            return Err(CoreError::Validation(format!(
+                "completion_review_superseded: checkpoint '{ckpt_id}' for acceptance '{acc_id}' no longer has an approving latest result review"
+            )));
+        }
+        let expected_evidence = acc
+            .get("verified_step_evidence")
+            .and_then(|v| serde_json::from_value::<VerifiedStepEvidence>(v.clone()).ok());
+        let (live_evidence, _) =
+            verify_checkpoint_step_evidence(attack_root, state, ckpt, None, None)?;
+        if let Some(expected) = expected_evidence
+            && live_evidence != expected
+        {
+            return Err(CoreError::Validation(format!(
+                "completion_evidence_drift: checkpoint '{ckpt_id}' proof artifacts drifted since acceptance '{acc_id}'"
+            )));
+        }
+        let ckpt_sha = compute_checkpoint_canonical_digest(ckpt)?;
+        let acc_review = acc.get("review").unwrap_or(&Value::Null);
+        let acc_label = format!("acceptance '{acc_id}'");
+        revalidate_review_dependency(
+            workspace_root,
+            state,
+            &ReviewDependencyRef {
+                review: acc_review,
+                target_id: ckpt_id,
+                role: "result",
+                checkpoint_sha256: &ckpt_sha,
+                label: &acc_label,
+            },
+            resolver,
+        )?;
+        if let Some(nid) = ckpt.get("node_id").and_then(Value::as_str) {
+            contributing_nodes.insert(nid.to_string());
+        }
+    }
+    for nid in contributing_nodes {
+        if let Some(node) = state.nodes.get(&nid) {
+            let prop_id = node
+                .get("proposal_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(rev_ids) = node.get("approval_review_ids").and_then(Value::as_array) {
+                for rid in rev_ids.iter().filter_map(Value::as_str) {
+                    if let Some(prop_rv) = state.reviews.get(rid) {
+                        let prop_label = format!("proposal '{prop_id}' review '{rid}'");
+                        revalidate_review_dependency(
+                            workspace_root,
+                            state,
+                            &ReviewDependencyRef {
+                                review: prop_rv,
+                                target_id: prop_id,
+                                role: "proposal",
+                                checkpoint_sha256: "",
+                                label: &prop_label,
+                            },
+                            resolver,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
     let mut admission = Map::new();
     let provenance = classify_review_provenance(review, resolver.is_some())?;
     match provenance {
@@ -6586,6 +7854,7 @@ fn prepare_complete_admission(
                         objective_id: state.objective_id.as_str(),
                         checkpoint_sha256: "",
                     })?;
+                verify_review_against_attestation_output(review, &verified_att, "closure")?;
                 insert_verified_attestation_fields(&mut admission, &verified_att);
             }
         }
@@ -6597,6 +7866,91 @@ fn prepare_complete_admission(
         }
     }
     Ok(Some(Value::Object(admission)))
+}
+
+fn prepare_reconcile_admission(
+    attack_root: &Path,
+    state: &ControllerState,
+) -> CoreResult<Option<Value>> {
+    let mut finished_nodes = Vec::new();
+    for (nid, node) in &state.nodes {
+        let status = node.get("status").and_then(Value::as_str).unwrap_or("");
+        if matches!(status, "finished" | "retreated") {
+            continue;
+        }
+        let Some(slug) = node.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        let finished_path = attack_root.join(slug).join("units").join("FINISHED.json");
+        match fs::symlink_metadata(&finished_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Validation(format!(
+                        "invalid_finish_receipt: {slug}/units/FINISHED.json must be a regular file"
+                    )));
+                }
+                let bytes = read_regular_file(&finished_path)?;
+                let sha = compute_sha256_hex(&bytes);
+                let text = String::from_utf8(bytes).map_err(|e| {
+                    CoreError::Validation(format!(
+                        "invalid_finish_receipt: {slug}/units/FINISHED.json invalid UTF-8: {e}"
+                    ))
+                })?;
+                let parsed = parse_strict_json(&text, DEFAULT_JSON_MAX_DEPTH)?;
+                finished_nodes.push(json!({
+                    "node_id": nid,
+                    "slug": slug,
+                    "finish_receipt": parsed,
+                    "finish_receipt_sha256": sha,
+                }));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::format_io(&finished_path, err)),
+        }
+    }
+    Ok(Some(json!({ "finished_nodes": finished_nodes })))
+}
+
+fn project_managed_node_files(
+    attack_root: &Path,
+    state: &ControllerState,
+    nid: &str,
+) -> CoreResult<()> {
+    let Some(node) = state.nodes.get(nid) else {
+        return Ok(());
+    };
+    let Some(slug) = node.get("slug").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let stmt = node["claim"]
+        .get("statement")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ndir = attack_root.join(slug);
+    if !ndir.join("problem.json").exists() {
+        write_skeleton_attack_dir(&ndir, stmt)?;
+    }
+    if let Some(parent_nid) = node.get("native_parent").and_then(Value::as_str)
+        && let Some(parent_slug) = state
+            .nodes
+            .get(parent_nid)
+            .and_then(|p| p.get("slug"))
+            .and_then(Value::as_str)
+    {
+        let parent_dir = attack_root.join(parent_slug);
+        let opened_after = if parent_dir.join("journal.jsonl").exists() {
+            read_journal_lines(&parent_dir)?.len()
+        } else {
+            0
+        };
+        let parent_meta = json!({
+            "parent": parent_slug,
+            "parent_node_id": parent_nid,
+            "opened_after_move": opened_after,
+        });
+        let _ = write_canonical_file(&ndir.join("parent.json"), &parent_meta, false)?;
+    }
+    Ok(())
 }
 
 fn resolve_explicit_workspace_path<'a>(
@@ -6659,7 +8013,8 @@ pub fn execute_search_command(
                     && request.command != "review"
                     && is_descendant_or_same_path(ws, attack_root)
                 {
-                    None
+                    // Preserve any legitimate ancestor research store rather than silently dropping it (P1-14).
+                    resolve_parent_research_store_root(attack_root, None)
                 } else {
                     return Err(CoreError::Validation(format!(
                         "workspace_store_missing: explicit workspace '{}' does not contain {STORE_FILE_REL_PATH}",
@@ -7123,7 +8478,8 @@ pub fn execute_search_command_with_resolver(
             })),
             "next" => Ok(compute_next_action(&state)),
             "review-packet" => {
-                let packet_sha256 = compute_target_review_packet_digest(&state, request.target)?;
+                let (packet_sha256, immutable_packet) =
+                    compute_target_review_packet_and_digest(&state, request.target)?;
                 let mut packet = json!({
                     "protocol": "native-math-review-v1",
                     "objective_id": state.objective_id,
@@ -7131,6 +8487,7 @@ pub fn execute_search_command_with_resolver(
                     "target": request.target,
                     "target_id": request.target,
                     "packet_sha256": packet_sha256,
+                    "packet": immutable_packet,
                     "summary": build_attempt_summary(attack_root, &state)?,
                 });
                 if let Some(target_id) = request.target
@@ -7172,8 +8529,31 @@ pub fn execute_search_command_with_resolver(
             )));
         }
         let mut state = replay_tree(&doc)?;
+        if let Some(req_id) = request
+            .request_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("__check"))
+        {
+            let spec_digest = compute_canonical_digest(&request.spec)?;
+            if let Some(existing_ev) = doc.events.iter().find(|e| e.request_id == req_id) {
+                let same = existing_ev.payload.get("command").and_then(Value::as_str)
+                    == Some(request.command)
+                    && existing_ev.payload.get("target").and_then(Value::as_str) == request.target
+                    && existing_ev
+                        .payload
+                        .get("spec_digest")
+                        .and_then(Value::as_str)
+                        == Some(spec_digest.as_str());
+                if !same {
+                    return Err(CoreError::Validation(format!(
+                        "request_id_conflict: request_id '{req_id}' already committed with different identity"
+                    )));
+                }
+            }
+        }
         let admission = match request.command {
             "handoff" => prepare_handoff_admission(&effective_ws_root, &request.spec)?,
+            "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
             _ => None,
         };
         let _ = apply_operation(
@@ -7182,6 +8562,7 @@ pub fn execute_search_command_with_resolver(
             request.target,
             &request.spec,
             admission.as_ref(),
+            SEARCH_EVENT_POLICY_VERSION_V2,
         )?;
         return Ok(json!({
             "check": "accepted",
@@ -7197,6 +8578,15 @@ pub fn execute_search_command_with_resolver(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CoreError::Usage("--request-id is required".into()))?;
     let spec_digest = compute_canonical_digest(&request.spec)?;
+    let delivery_target_ws = if matches!(request.command, "deliver-attempt" | "deliver-closure") {
+        let spec_obj = require_obj(&request.spec, "delivery spec")?;
+        let raw_ws = resolve_delivery_target_workspace(request.workspace_root, spec_obj)?;
+        let canon = fs::canonicalize(&raw_ws).unwrap_or(raw_ws);
+        Some(canon)
+    } else {
+        None
+    };
+    let delivery_ws_str = delivery_target_ws.as_ref().map(|p| p.display().to_string());
 
     ensure_private_dir(&search_dir)?;
     let _lock = acquire_lock_file(&search_dir.join("tree.lock"))?;
@@ -7215,6 +8605,17 @@ pub fn execute_search_command_with_resolver(
     };
 
     if let Some(existing_ev) = doc.events.iter().find(|e| e.request_id == req_id) {
+        let delivery_ws_matches = match (
+            delivery_ws_str.as_deref(),
+            existing_ev
+                .payload
+                .get("delivery_workspace")
+                .and_then(Value::as_str),
+        ) {
+            (Some(cur), Some(prev)) => cur == prev,
+            (None, None) => true,
+            _ => false,
+        };
         let same = existing_ev.payload.get("command").and_then(Value::as_str)
             == Some(request.command)
             && existing_ev.payload.get("target").and_then(Value::as_str) == request.target
@@ -7222,7 +8623,8 @@ pub fn execute_search_command_with_resolver(
                 .payload
                 .get("spec_digest")
                 .and_then(Value::as_str)
-                == Some(spec_digest.as_str());
+                == Some(spec_digest.as_str())
+            && delivery_ws_matches;
         if same {
             return Ok(json!({
                 "revision": existing_ev.sequence,
@@ -7245,11 +8647,37 @@ pub fn execute_search_command_with_resolver(
     }
 
     let mut state = replay_tree(&doc)?;
+    if request.command == "admit"
+        && let Some(prop_id) = request.target
+        && let Some(prop) = state.proposals.get(prop_id)
+        && let Some(parent_nid) = prop.get("native_parent").and_then(Value::as_str)
+        && let Some(pnode) = state.nodes.get(parent_nid)
+        && let Some(pslug) = pnode.get("slug").and_then(Value::as_str)
+        && attack_root
+            .join(pslug)
+            .join("units")
+            .join("FINISHED.json")
+            .exists()
+    {
+        return Err(CoreError::Validation(format!(
+            "parent_already_finished: native_parent node '{parent_nid}' ('{pslug}') has units/FINISHED.json on disk; run reconcile"
+        )));
+    }
     if request.command == "begin"
         && let Some(node_id) = request.target
         && let Some(node) = state.nodes.get(node_id)
         && let Some(slug) = node.get("slug").and_then(Value::as_str)
     {
+        if attack_root
+            .join(slug)
+            .join("units")
+            .join("FINISHED.json")
+            .exists()
+        {
+            return Err(CoreError::Validation(format!(
+                "node_finished: node '{node_id}' ('{slug}') has units/FINISHED.json on disk; run reconcile"
+            )));
+        }
         let ppath = attack_root.join(slug).join("problem.json");
         if ppath.is_file() {
             let pdoc = read_strict_json_file(&ppath)?;
@@ -7273,8 +8701,11 @@ pub fn execute_search_command_with_resolver(
             &request.spec,
             resolver,
         )?,
-        "complete" => prepare_complete_admission(&effective_ws_root, &state, resolver)?,
+        "complete" => {
+            prepare_complete_admission(attack_root, &effective_ws_root, &state, resolver)?
+        }
         "handoff" => prepare_handoff_admission(&effective_ws_root, &request.spec)?,
+        "reconcile" => prepare_reconcile_admission(attack_root, &state)?,
         _ => None,
     };
 
@@ -7284,11 +8715,66 @@ pub fn execute_search_command_with_resolver(
         request.target,
         &request.spec,
         admission.as_ref(),
+        SEARCH_EVENT_POLICY_VERSION_V2,
     )?;
 
     let next_seq = current_rev + 1;
     state.revision = next_seq;
     let ws_root = effective_ws_root;
+
+    // External side effects whose return payload belongs in the committed event run first;
+    // local filesystem projections (admit/init/reconcile) run AFTER tree.json commits (P1-12).
+    match request.command {
+        "render" => {
+            result = render_search_views(attack_root, &ws_root, &state)?;
+        }
+        "deliver-attempt" => {
+            let spec_obj = require_obj(&request.spec, "deliver-attempt spec")?;
+            let target_ws = delivery_target_ws
+                .as_deref()
+                .ok_or_else(|| CoreError::Validation("missing target workspace".into()))?;
+            result = deliver_attempt_records(attack_root, &state, target_ws, spec_obj)?;
+        }
+        "deliver-closure" => {
+            let target_ws = delivery_target_ws
+                .as_deref()
+                .ok_or_else(|| CoreError::Validation("missing target workspace".into()))?;
+            result = deliver_closure_record(attack_root, &state, target_ws)?;
+        }
+        _ => {}
+    }
+
+    let mut payload = json!({
+        "policy_version": SEARCH_EVENT_POLICY_VERSION_V2,
+        "command": request.command,
+        "target": request.target,
+        "spec_digest": spec_digest,
+        "spec": request.spec,
+        "result": result,
+    });
+    if let (Some(adm), Some(payload_obj)) = (admission, payload.as_object_mut()) {
+        payload_obj.insert("admission".into(), adm);
+    }
+    if let (Some(dws), Some(payload_obj)) = (delivery_ws_str, payload.as_object_mut()) {
+        payload_obj.insert("delivery_workspace".into(), Value::String(dws));
+    }
+    doc.events.push(TreeEvent {
+        sequence: next_seq,
+        request_id: req_id.to_string(),
+        kind: "service_operation".into(),
+        payload,
+    });
+    let tree_val = serde_json::to_value(&doc).map_err(|e| CoreError::Json(e.to_string()))?;
+    let _ = write_canonical_file(&tree_path, &tree_val, false)?;
+    let _ = write_canonical_file(
+        &search_dir.join("writer-runtime.json"),
+        &json!({
+            "plugin_version": CLI_VERSION_STR,
+            "runtime": "exactory-rust",
+            "launcher": "exactory math search",
+        }),
+        false,
+    )?;
 
     match request.command {
         "init" => {
@@ -7310,80 +8796,17 @@ pub fn execute_search_command_with_resolver(
             update_discovery_registry(&ws_root, attack_root, &state, Some((sid, fid)))?;
         }
         "admit" => {
-            if let Some(slug) = result.get("slug").and_then(Value::as_str)
-                && let Some(nid) = result.get("node_id").and_then(Value::as_str)
-            {
-                let node = &state.nodes[nid];
-                let stmt = node["claim"]
-                    .get("statement")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let ndir = attack_root.join(slug);
-                if !ndir.join("problem.json").exists() {
-                    write_skeleton_attack_dir(&ndir, stmt)?;
-                }
-                // Synchronize native parent.json with managed native_parent so finish_attack enforces descendant completion.
-                if let Some(parent_nid) = node.get("native_parent").and_then(Value::as_str)
-                    && let Some(parent_slug) = state
-                        .nodes
-                        .get(parent_nid)
-                        .and_then(|p| p.get("slug"))
-                        .and_then(Value::as_str)
-                {
-                    let parent_dir = attack_root.join(parent_slug);
-                    let opened_after = read_journal_lines(&parent_dir).map_or(0, |m| m.len());
-                    let parent_meta = json!({
-                        "parent": parent_slug,
-                        "parent_node_id": parent_nid,
-                        "opened_after_move": opened_after,
-                    });
-                    let _ = write_canonical_file(&ndir.join("parent.json"), &parent_meta, false)?;
-                }
+            if let Some(nid) = result.get("node_id").and_then(Value::as_str) {
+                project_managed_node_files(attack_root, &state, nid)?;
             }
         }
-        "render" => {
-            result = render_search_views(attack_root, &state)?;
-        }
-        "deliver-attempt" => {
-            let spec_obj = require_obj(&request.spec, "deliver-attempt spec")?;
-            let target_ws = resolve_delivery_target_workspace(request.workspace_root, spec_obj)?;
-            result = deliver_attempt_records(attack_root, &state, &target_ws, spec_obj)?;
-        }
-        "deliver-closure" => {
-            let spec_obj = require_obj(&request.spec, "deliver-closure spec")?;
-            let target_ws = resolve_delivery_target_workspace(request.workspace_root, spec_obj)?;
-            result = deliver_closure_record(attack_root, &state, &target_ws)?;
+        "reconcile" => {
+            for nid in state.nodes.keys() {
+                project_managed_node_files(attack_root, &state, nid)?;
+            }
         }
         _ => {}
     }
-
-    let mut payload = json!({
-        "command": request.command,
-        "target": request.target,
-        "spec_digest": spec_digest,
-        "spec": request.spec,
-        "result": result,
-    });
-    if let (Some(adm), Some(payload_obj)) = (admission, payload.as_object_mut()) {
-        payload_obj.insert("admission".into(), adm);
-    }
-    doc.events.push(TreeEvent {
-        sequence: next_seq,
-        request_id: req_id.to_string(),
-        kind: "service_operation".into(),
-        payload,
-    });
-    let tree_val = serde_json::to_value(&doc).map_err(|e| CoreError::Json(e.to_string()))?;
-    let _ = write_canonical_file(&tree_path, &tree_val, false)?;
-    let _ = write_canonical_file(
-        &search_dir.join("writer-runtime.json"),
-        &json!({
-            "plugin_version": CLI_VERSION_STR,
-            "runtime": "exactory-rust",
-            "launcher": "exactory math search",
-        }),
-        false,
-    )?;
 
     Ok(json!({
         "revision": next_seq,

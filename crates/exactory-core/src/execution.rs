@@ -1,5 +1,7 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
+use std::hash::BuildHasher;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -10,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Notify;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
@@ -21,15 +24,44 @@ use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, compute_canonical_digest, encode_canonical_json,
 };
-use crate::validation::parse_strict_json;
+use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 pub const DEFAULT_STREAM_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_RUN_TIMEOUT_SECS: f64 = 1800.0;
 pub const DEFAULT_COLAB_POLL_SECS: f64 = 10.0;
 const STDERR_TAIL_MAX_CHARS: usize = 800;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const STREAM_DRAIN_GRACE_SECS: u64 = 5;
 const METRIC_JSON_MAX_DEPTH: usize = 32;
+const BINDING_LAYOUT_VERSION_V2: u64 = 2;
 pub const SUPPORTED_EXECUTION_BACKENDS: &[&str] = &["local", "colab"];
+
+#[derive(Debug, Clone)]
+enum LaunchClaim {
+    Acquired {
+        generation_id: String,
+        run_id: String,
+    },
+    InProgress {
+        owner_request_id: String,
+        generation_id: String,
+    },
+    Completed {
+        summary: Value,
+    },
+    RecoveryRequired {
+        reason: String,
+    },
+}
+
+fn generate_launch_generation_id(admission_id: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let salt = RandomState::new().hash_one((pid, nanos, admission_id));
+    format!("g-{pid:x}-{nanos:x}-{salt:016x}")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBindingInput {
@@ -57,6 +89,8 @@ pub struct DeclaredOutputSpec {
     pub path: String,
     #[serde(default)]
     pub media_type: Option<String>,
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,13 +226,19 @@ fn validate_execution_backend(backend: &str) -> CoreResult<&'static str> {
         })
 }
 
+fn normalize_stage_collision_key(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
+}
+
 fn paths_collide_in_stage_tree(a: &str, b: &str) -> bool {
-    if a == b {
+    let norm_a = normalize_stage_collision_key(a);
+    let norm_b = normalize_stage_collision_key(b);
+    if norm_a == norm_b {
         return true;
     }
-    let prefix_a = format!("{a}/");
-    let prefix_b = format!("{b}/");
-    b.starts_with(&prefix_a) || a.starts_with(&prefix_b)
+    let prefix_a = format!("{norm_a}/");
+    let prefix_b = format!("{norm_b}/");
+    norm_b.starts_with(&prefix_a) || norm_a.starts_with(&prefix_b)
 }
 
 fn resolve_input_file_for_staging(workspace: &Path, raw_in: &str) -> CoreResult<(String, PathBuf)> {
@@ -262,6 +302,7 @@ fn normalize_run_outputs(
                     requirement_id: None,
                     path: p.clone(),
                     media_type: None,
+                    optional: false,
                 },
                 RunOutputEntry::Spec(s) => s.clone(),
             };
@@ -467,6 +508,33 @@ fn stage_readonly_file(dest: &Path, bytes: &[u8]) -> CoreResult<()> {
     Ok(())
 }
 
+fn stage_readonly_file_exclusive(dest: &Path, bytes: &[u8]) -> CoreResult<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o444);
+    let mut file = opts.open(dest).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Validation(format!(
+                "staging_collision: destination '{}' already exists in staging tree",
+                dest.display()
+            ))
+        } else {
+            CoreError::format_io(dest, err)
+        }
+    })?;
+    file.write_all(bytes)
+        .map_err(|e| CoreError::format_io(dest, e))?;
+    file.sync_all().map_err(|e| CoreError::format_io(dest, e))?;
+    #[cfg(unix)]
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o444))
+        .map_err(|e| CoreError::format_io(dest, e))?;
+    Ok(())
+}
+
 fn detect_probe_interpreter(script_path: &Path, script_bytes: &[u8]) -> String {
     if let Some(first_line) = script_bytes.split(|b| *b == b'\n').next()
         && let Some(rest) = first_line.strip_prefix(b"#!")
@@ -617,12 +685,25 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         }
     }
 
-    let out_res = out_handle
-        .await
-        .map_err(|e| CoreError::Validation(format!("stdout task failed: {e}")))?;
-    let err_res = err_handle
-        .await
-        .map_err(|e| CoreError::Validation(format!("stderr task failed: {e}")))?;
+    let drain_stream = |handle: tokio::task::JoinHandle<StreamPumpOutcome>, label: &'static str| async move {
+        let mut handle = handle;
+        match tokio::time::timeout(Duration::from_secs(STREAM_DRAIN_GRACE_SECS), &mut handle).await
+        {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(e)) => Err(CoreError::Validation(format!("{label} task failed: {e}"))),
+            Err(_) => {
+                handle.abort();
+                Ok(StreamPumpOutcome {
+                    overflow: false,
+                    io_error: Some(format!(
+                        "{label} stream remained open past {STREAM_DRAIN_GRACE_SECS}s drain grace after process exit"
+                    )),
+                })
+            }
+        }
+    };
+    let out_res = drain_stream(out_handle, "stdout").await?;
+    let err_res = drain_stream(err_handle, "stderr").await?;
 
     if out_res.overflow || err_res.overflow {
         stream_exceeded = true;
@@ -662,12 +743,25 @@ fn extract_metric_from_json_text(raw: &str) -> Option<Value> {
     }
 }
 
-fn extract_run_metric(
+struct CapturedOutputSeal {
+    sealed_files: Vec<Value>,
+    captured_bytes: BTreeMap<String, Vec<u8>>,
+    missing_outputs: Vec<String>,
+}
+
+fn extract_run_metric_from_captured(
     stdout_bytes: &[u8],
-    work_dir: &Path,
+    captured_bytes: &BTreeMap<String, Vec<u8>>,
     stem: &str,
     metric_output: Option<&str>,
 ) -> Option<Value> {
+    if let Some(rel) = metric_output {
+        let key = format!("work/{rel}");
+        let bytes = captured_bytes.get(&key)?;
+        let text = std::str::from_utf8(bytes).ok()?;
+        return extract_metric_from_json_text(text);
+    }
+
     let stdout_text = String::from_utf8_lossy(stdout_bytes);
     for line in stdout_text.lines().rev() {
         let trimmed = line.trim();
@@ -679,51 +773,67 @@ fn extract_run_metric(
         }
     }
 
-    let default_json = work_dir.join("results").join(format!("{stem}.json"));
-    if let Ok(bytes) = read_regular_file(&default_json)
-        && let Ok(text) = String::from_utf8(bytes)
-        && let Some(metric) = extract_metric_from_json_text(&text)
+    let default_key = format!("work/results/{stem}.json");
+    if let Some(bytes) = captured_bytes.get(&default_key)
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && let Some(metric) = extract_metric_from_json_text(text)
     {
         return Some(metric);
-    }
-
-    if let Some(rel) = metric_output {
-        let candidate = work_dir.join(rel);
-        if let Ok(bytes) = read_regular_file(&candidate)
-            && let Ok(text) = String::from_utf8(bytes)
-            && let Some(metric) = extract_metric_from_json_text(&text)
-        {
-            return Some(metric);
-        }
     }
 
     None
 }
 
-fn build_output_seal(
+fn capture_and_seal_outputs(
     run_root: &Path,
     stem: &str,
     declared_outputs: &[String],
+    output_specs: &[DeclaredOutputSpec],
     metric_output: Option<&str>,
-) -> CoreResult<Vec<Value>> {
+) -> CoreResult<CapturedOutputSeal> {
+    let optional_paths: BTreeSet<String> = output_specs
+        .iter()
+        .filter(|spec| spec.optional)
+        .filter_map(|spec| {
+            if spec.path == "stdout" || spec.path == "stderr" {
+                Some(spec.path.clone())
+            } else {
+                normalize_safe_rel_path("declared_output", &spec.path, false)
+                    .ok()
+                    .map(|norm| format!("work/{norm}"))
+            }
+        })
+        .collect();
     let mut rel_paths = BTreeSet::new();
+    let mut required_paths = BTreeSet::new();
     rel_paths.insert("stdout".to_string());
     rel_paths.insert("stderr".to_string());
     rel_paths.insert(format!("work/results/{stem}.json"));
     for item in declared_outputs {
         if item == "stdout" || item == "stderr" {
             rel_paths.insert(item.clone());
+            if !optional_paths.contains(item) {
+                required_paths.insert(item.clone());
+            }
         } else {
             let norm = normalize_safe_rel_path("declared_output", item, false)?;
-            rel_paths.insert(format!("work/{norm}"));
+            let rel = format!("work/{norm}");
+            rel_paths.insert(rel.clone());
+            if !optional_paths.contains(&rel) {
+                required_paths.insert(rel);
+            }
         }
     }
     if let Some(metric_rel) = metric_output {
         let norm = normalize_safe_rel_path("metric_output", metric_rel, false)?;
-        rel_paths.insert(format!("work/{norm}"));
+        let rel = format!("work/{norm}");
+        rel_paths.insert(rel.clone());
+        required_paths.insert(rel);
     }
 
-    let mut sealed = Vec::new();
+    let mut sealed_files = Vec::new();
+    let mut captured_bytes = BTreeMap::new();
+    let mut missing_outputs = Vec::new();
     for rel in rel_paths {
         let full = run_root.join(&rel);
         match fs::symlink_metadata(&full) {
@@ -735,18 +845,395 @@ fn build_output_seal(
                 }
                 if meta.is_file() {
                     let bytes = read_regular_file(&full)?;
-                    sealed.push(json!({
+                    sealed_files.push(json!({
                         "path": rel,
                         "sha256": compute_sha256_hex(&bytes),
                         "size": bytes.len() as u64,
                     }));
+                    captured_bytes.insert(rel, bytes);
+                } else if required_paths.contains(&rel) {
+                    missing_outputs.push(rel);
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if required_paths.contains(&rel) {
+                    missing_outputs.push(rel);
+                }
+            }
             Err(err) => return Err(CoreError::format_io(&full, err)),
         }
     }
-    Ok(sealed)
+    Ok(CapturedOutputSeal {
+        sealed_files,
+        captured_bytes,
+        missing_outputs,
+    })
+}
+
+fn build_output_seal(
+    run_root: &Path,
+    stem: &str,
+    declared_outputs: &[String],
+    metric_output: Option<&str>,
+) -> CoreResult<Vec<Value>> {
+    Ok(
+        capture_and_seal_outputs(run_root, stem, declared_outputs, &[], metric_output)?
+            .sealed_files,
+    )
+}
+
+fn normalize_interpreter_basename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn interpreters_match(admitted_prog: &str, bound_interpreter: &str) -> bool {
+    let a = normalize_interpreter_basename(admitted_prog);
+    let b = normalize_interpreter_basename(bound_interpreter);
+    if a == b {
+        return true;
+    }
+    // Allow minor version refinement such as "python3" vs "python3.13".
+    let is_minor_variant = |short: &str, long: &str| {
+        long.strip_prefix(short).is_some_and(|rest| {
+            rest.starts_with('.') && rest[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    };
+    is_minor_variant(&a, &b) || is_minor_variant(&b, &a)
+}
+
+fn verify_binding_against_admission(
+    existing_admission: &Value,
+    existing_cycle_plan: Option<&Value>,
+    script_rel: &str,
+    program_sha256: &str,
+    seed: Option<i64>,
+    interpreter: Option<&str>,
+) -> CoreResult<()> {
+    if let Some(plan_val) = existing_cycle_plan
+        && let Some(adm_plan_digest) = existing_admission
+            .get("plan_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let explicit_plan_digest = plan_val
+            .get("plan_digest")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let canonical_plan_digest = compute_canonical_digest(plan_val)?;
+        if explicit_plan_digest != Some(adm_plan_digest) && canonical_plan_digest != adm_plan_digest
+        {
+            return Err(CoreError::Validation(format!(
+                "plan_digest_mismatch: execution_admission plan_digest '{adm_plan_digest}' does not match committed cycle_plan digest '{canonical_plan_digest}'"
+            )));
+        }
+    }
+    let Some(cmd) = existing_admission.get("command") else {
+        return Ok(());
+    };
+    if let Some(cmd_obj) = cmd.as_object() {
+        if let Some(expected_prog_sha) = cmd_obj
+            .get("program")
+            .and_then(|p| p.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && expected_prog_sha != program_sha256
+        {
+            return Err(CoreError::Validation(format!(
+                "program_digest_mismatch: experiment script '{script_rel}' SHA-256 '{program_sha256}' does not match execution_admission command.program.sha256 '{expected_prog_sha}'"
+            )));
+        }
+        if let Some(expected_seed) = cmd_obj.get("seed").and_then(Value::as_i64)
+            && seed != Some(expected_seed)
+        {
+            return Err(CoreError::Validation(format!(
+                "seed_mismatch: bind-run seed {seed:?} does not match execution_admission command.seed {expected_seed}"
+            )));
+        }
+        if let Some(argv) = cmd_obj.get("argv").and_then(Value::as_array) {
+            if let Some(admitted_prog) = argv.first().and_then(Value::as_str) {
+                let bound_interp = interpreter
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("python3");
+                if !interpreters_match(admitted_prog, bound_interp) {
+                    return Err(CoreError::Validation(format!(
+                        "interpreter_mismatch: bind-run interpreter '{bound_interp}' does not match execution_admission command.argv[0] '{admitted_prog}'"
+                    )));
+                }
+            }
+            let script_suffix = format!("/{script_rel}");
+            let has_script_arg = argv.iter().filter_map(Value::as_str).any(|arg| {
+                let norm = arg.replace('\\', "/");
+                norm == script_rel
+                    || norm == format!("experiment/{script_rel}")
+                    || norm.ends_with(&script_suffix)
+            });
+            if argv.len() >= 2 && !has_script_arg {
+                return Err(CoreError::Validation(format!(
+                    "script_mismatch: bind-run script '{script_rel}' is not referenced in execution_admission command.argv"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn record_execution_admission(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = payload.as_object().ok_or_else(|| {
+        CoreError::Validation("execution_admission payload must be a JSON object".into())
+    })?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::Validation("missing or empty string field 'id'".into()))?
+        .to_string();
+    validate_identifier_token("id", &id)?;
+    let cycle_id = obj
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CoreError::Validation("missing or empty string field 'cycle_id'".into()))?
+        .to_string();
+    validate_identifier_token("cycle_id", &cycle_id)?;
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "execution.admit",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            if tx.get_record("execution_prelaunch", &id).is_some()
+                || tx.get_record("execution_observation", &id).is_some()
+            {
+                return Err(CoreError::Validation(format!(
+                    "admission_already_claimed: execution_admission '{id}' cannot be modified after launch"
+                )));
+            }
+            if let Some(existing) = tx.get_record("execution_admission", &id)
+                && existing != &payload
+            {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_conflict: execution_admission '{id}' already exists and is immutable"
+                )));
+            }
+            tx.put_record("execution_admission", &id, payload.clone())?;
+            Ok(payload)
+        },
+    )
+}
+
+pub fn reconcile_experiment_run(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = payload.as_object().ok_or_else(|| {
+        CoreError::Validation("reconcile-run payload must be a JSON object".into())
+    })?;
+    let admission_id = obj
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("missing or empty string field 'admission_id'".into())
+        })?
+        .to_string();
+    validate_identifier_token("admission_id", &admission_id)?;
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("reconciled interrupted execution claim")
+        .to_string();
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "execution.reconcile",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            if let Some(obs) = tx.get_record("execution_observation", &admission_id) {
+                return Ok(json!({
+                    "admission_id": admission_id,
+                    "status": "already_observed",
+                    "observation": obs.clone(),
+                }));
+            }
+            let existing = tx
+                .get_record("execution_prelaunch", &admission_id)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "prelaunch_missing: no execution_prelaunch claim exists for admission '{admission_id}'"
+                    ))
+                })?
+                .clone();
+
+            let run_id = existing
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let generation_id = existing
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let binding_digest = existing
+                .get("binding_digest")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let config_sha256 = existing
+                .get("config_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let owner_request_id = existing
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let invocation_digest = existing
+                .get("invocation_digest")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let run_dir = if run_id.is_empty() {
+                None
+            } else {
+                Some(workspace.join("research").join("runs").join(&run_id))
+            };
+
+            let mut recovered_terminal: Option<(Value, Value)> = None;
+            let mut interrupted_stage = "claimed";
+            if let Some(ref rdir) = run_dir
+                && rdir.is_dir()
+            {
+                let terminal_path = rdir.join("terminal.json");
+                let summary_path = rdir.join("summary.json");
+                if terminal_path.is_file() && summary_path.is_file() {
+                    let term_bytes = read_regular_file(&terminal_path)?;
+                    let sum_bytes = read_regular_file(&summary_path)?;
+                    let term_val = parse_strict_json(
+                        std::str::from_utf8(&term_bytes).map_err(|e| {
+                            CoreError::Validation(format!("terminal.json invalid UTF-8: {e}"))
+                        })?,
+                        DEFAULT_JSON_MAX_DEPTH,
+                    )?;
+                    let sum_val = parse_strict_json(
+                        std::str::from_utf8(&sum_bytes).map_err(|e| {
+                            CoreError::Validation(format!("summary.json invalid UTF-8: {e}"))
+                        })?,
+                        DEFAULT_JSON_MAX_DEPTH,
+                    )?;
+                    let term_matches = term_val.get("binding_digest").and_then(Value::as_str)
+                        == Some(binding_digest.as_str())
+                        && term_val.get("config_sha256").and_then(Value::as_str)
+                            == Some(config_sha256.as_str())
+                        && (generation_id.is_empty()
+                            || term_val.get("generation_id").and_then(Value::as_str)
+                                == Some(generation_id.as_str()));
+                    if term_matches {
+                        recovered_terminal = Some((term_val, sum_val));
+                    } else {
+                        interrupted_stage = "terminal_mismatch";
+                    }
+                } else if rdir.join("stdout").is_file() || rdir.join("stderr").is_file() {
+                    interrupted_stage = "spawned";
+                } else if rdir.join("config.json").is_file() || rdir.join("work").is_dir() {
+                    interrupted_stage = "staged";
+                }
+            }
+
+            if let Some((terminal_doc, summary_doc)) = recovered_terminal {
+                let exec_key = format!("launched-{run_id}");
+                let cycle_id = summary_doc
+                    .get("cycle_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let exec_status = terminal_doc
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed")
+                    .to_string();
+                let log_artifact = summary_doc.get("log_artifact").cloned().unwrap_or(Value::Null);
+                let exec_doc = json!({
+                    "id": exec_key,
+                    "admission_id": admission_id,
+                    "cycle_id": cycle_id,
+                    "run_id": run_id,
+                    "generation_id": generation_id,
+                    "status": exec_status,
+                    "terminal": terminal_doc,
+                    "log_artifact": log_artifact,
+                    "recovered_by_reconcile": true,
+                });
+                let obs_doc = json!({
+                    "id": admission_id,
+                    "admission_id": admission_id,
+                    "execution_id": exec_key,
+                    "generation_id": generation_id,
+                    "request_id": owner_request_id,
+                    "invocation_digest": invocation_digest,
+                    "summary": summary_doc,
+                    "recovered_by_reconcile": true,
+                });
+                let mut completed = existing.as_object().cloned().unwrap_or_default();
+                completed.insert("status".into(), Value::String("completed".into()));
+                completed.insert("execution_id".into(), Value::String(exec_key.clone()));
+                completed.insert("reconcile_reason".into(), Value::String(reason));
+                let completed_val = Value::Object(completed);
+                tx.put_record("execution", &exec_key, exec_doc)?;
+                tx.put_record("execution_observation", &admission_id, obs_doc)?;
+                tx.put_record("execution_prelaunch", &admission_id, completed_val)?;
+                return Ok(json!({
+                    "admission_id": admission_id,
+                    "status": "recovered_terminal",
+                    "execution_id": exec_key,
+                    "summary": summary_doc,
+                }));
+            }
+
+            let mut updated = existing.as_object().cloned().unwrap_or_default();
+            updated.insert("status".into(), Value::String("reconciled".into()));
+            updated.insert(
+                "interrupted_stage".into(),
+                Value::String(interrupted_stage.into()),
+            );
+            updated.insert("reconcile_reason".into(), Value::String(reason.clone()));
+            let updated_val = Value::Object(updated);
+            tx.put_record("execution_prelaunch", &admission_id, updated_val.clone())?;
+            Ok(json!({
+                "admission_id": admission_id,
+                "status": "reconciled",
+                "interrupted_stage": interrupted_stage,
+                "prelaunch": updated_val,
+            }))
+        },
+    )
 }
 
 fn format_stderr_tail(stderr_bytes: &[u8]) -> String {
@@ -832,6 +1319,7 @@ pub fn bind_experiment_run_request(
     let program_sha256 = compute_sha256_hex(&script_bytes);
 
     let mut norm_inputs = Vec::with_capacity(binding.inputs.len());
+    let mut staged_inputs_manifest = Vec::with_capacity(binding.inputs.len());
     let mut input_digests = BTreeMap::new();
     let mut staged_paths: Vec<String> = vec![script_rel.clone()];
     for raw_in in &binding.inputs {
@@ -854,7 +1342,13 @@ pub fn bind_experiment_run_request(
             )));
         }
         let bytes = read_regular_file(&abs)?;
-        input_digests.insert(rel.clone(), compute_sha256_hex(&bytes));
+        let sha = compute_sha256_hex(&bytes);
+        input_digests.insert(rel.clone(), sha.clone());
+        staged_inputs_manifest.push(json!({
+            "source": rel,
+            "stage_rel": staged_rel,
+            "sha256": sha,
+        }));
         staged_paths.push(staged_rel);
         norm_inputs.push(rel);
     }
@@ -869,7 +1363,35 @@ pub fn bind_experiment_run_request(
         None => None,
     };
 
-    let build_records = |existing_admission: Option<&Value>| -> CoreResult<(Value, Value, Value)> {
+    // Enforce combined namespace separation: no output or metric path may collide with staged script or inputs.
+    for out_path in norm_outputs
+        .iter()
+        .filter(|p| *p != "stdout" && *p != "stderr")
+        .chain(norm_metric_output.iter())
+    {
+        if staged_paths
+            .iter()
+            .any(|staged| paths_collide_in_stage_tree(staged, out_path))
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: output path '{out_path}' collides with staged script or input"
+            )));
+        }
+    }
+
+    let build_records = |existing_admission: Option<&Value>,
+                         existing_cycle_plan: Option<&Value>|
+     -> CoreResult<(Value, Value, Value)> {
+        if let Some(adm) = existing_admission {
+            verify_binding_against_admission(
+                adm,
+                existing_cycle_plan,
+                &script_rel,
+                &program_sha256,
+                binding.seed,
+                binding.interpreter.as_deref(),
+            )?;
+        }
         let existing_cycle = existing_admission
             .and_then(|rec| rec.get("cycle_id"))
             .and_then(Value::as_str)
@@ -896,6 +1418,7 @@ pub fn bind_experiment_run_request(
         validate_identifier_token("cycle_id", &resolved_cycle)?;
 
         let mut binding_core = json!({
+            "layout_version": BINDING_LAYOUT_VERSION_V2,
             "admission_id": binding.admission_id,
             "cycle_id": resolved_cycle,
             "script": script_rel,
@@ -911,6 +1434,10 @@ pub fn bind_experiment_run_request(
         if let Some(obj) = binding_core.as_object_mut() {
             if !input_digests.is_empty() {
                 obj.insert("input_digests".into(), json!(input_digests));
+                obj.insert(
+                    "staged_inputs".into(),
+                    Value::Array(staged_inputs_manifest.clone()),
+                );
             }
             if !norm_output_specs.is_empty() {
                 obj.insert("outputs".into(), json!(norm_output_specs));
@@ -956,8 +1483,28 @@ pub fn bind_experiment_run_request(
                 snap.revision
             )));
         }
+        if snap
+            .get_record("execution_prelaunch", &binding.admission_id)
+            .is_some()
+            || snap
+                .get_record("execution_observation", &binding.admission_id)
+                .is_some()
+        {
+            return Err(CoreError::Validation(format!(
+                "admission_already_claimed: admission '{}' cannot be rebound after launch",
+                binding.admission_id
+            )));
+        }
         let existing_adm = snap.get_record("execution_admission", &binding.admission_id);
-        let (_core, binding_record, _adm) = build_records(existing_adm)?;
+        let plan_cycle = existing_adm
+            .and_then(|rec| rec.get("cycle_id"))
+            .and_then(Value::as_str)
+            .or(binding.cycle_id.as_deref());
+        let existing_plan = plan_cycle.and_then(|cid| snap.get_record("cycle_plan", cid));
+        let (core, binding_record, _adm) = build_records(existing_adm, existing_plan)?;
+        if !request_id.starts_with("__check") {
+            let _ = store.read_committed_request_checked(request_id, "execution.bind", &core)?;
+        }
         return Ok(json!({
             "valid": true,
             "check_only": true,
@@ -967,16 +1514,39 @@ pub fn bind_experiment_run_request(
     }
 
     let snap = store.load_snapshot()?;
-    let (pre_core, _, _) =
-        build_records(snap.get_record("execution_admission", &binding.admission_id))?;
+    let snap_adm = snap.get_record("execution_admission", &binding.admission_id);
+    let snap_cycle = snap_adm
+        .and_then(|rec| rec.get("cycle_id"))
+        .and_then(Value::as_str)
+        .or(binding.cycle_id.as_deref());
+    let snap_plan = snap_cycle.and_then(|cid| snap.get_record("cycle_plan", cid));
+    let (pre_core, _, _) = build_records(snap_adm, snap_plan)?;
     store.mutate(
         "execution.bind",
         pre_core,
         expected_revision,
         request_id,
         |tx| {
+            if tx
+                .get_record("execution_prelaunch", &binding.admission_id)
+                .is_some()
+                || tx
+                    .get_record("execution_observation", &binding.admission_id)
+                    .is_some()
+            {
+                return Err(CoreError::Validation(format!(
+                    "admission_already_claimed: admission '{}' cannot be rebound after launch",
+                    binding.admission_id
+                )));
+            }
             let existing_adm = tx.get_record("execution_admission", &binding.admission_id);
-            let (_core, binding_record, admission_record) = build_records(existing_adm)?;
+            let tx_cycle = existing_adm
+                .and_then(|rec| rec.get("cycle_id"))
+                .and_then(Value::as_str)
+                .or(binding.cycle_id.as_deref());
+            let existing_plan = tx_cycle.and_then(|cid| tx.get_record("cycle_plan", cid));
+            let (_core, binding_record, admission_record) =
+                build_records(existing_adm, existing_plan)?;
             tx.put_record(
                 "execution_admission",
                 &binding.admission_id,
@@ -1013,13 +1583,58 @@ pub async fn run_admitted_experiment(
         return Err(CoreError::Usage("request_id must not be empty".into()));
     }
 
-    let (script_abs, script_rel, stem) = resolve_experiment_script(workspace, &options.script)?;
     let store = ResearchStore::open(workspace, false)?;
     let snapshot = store.load_snapshot()?;
+    let binding_val = snapshot
+        .get_record("execution_binding", &options.admission_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "execution_binding_missing: no binding for admission '{}'",
+                options.admission_id
+            ))
+        })?
+        .clone();
+    let binding: RunBindingInput = serde_json::from_value(binding_val.clone()).map_err(|e| {
+        CoreError::Validation(format!("invalid stored execution_binding record: {e}"))
+    })?;
+    let binding_digest = binding_val
+        .get("binding_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let normalized_opt_script = normalize_safe_rel_path(
+        "script",
+        options
+            .script
+            .strip_prefix("experiment/")
+            .unwrap_or(&options.script),
+        false,
+    )?;
 
+    let invocation_identity = json!({
+        "admission_id": options.admission_id,
+        "binding_digest": binding_digest,
+        "script": normalized_opt_script,
+        "backend": backend,
+        "timeout_seconds": options.timeout_seconds,
+        "seed": options.seed,
+    });
+    let invocation_digest = compute_canonical_digest(&invocation_identity)?;
     let observe_req = format!("{}:observe", options.request_id);
-    if let Some(existing_receipt) = snapshot.receipts.get(&observe_req)
-        && let Some(summary) = existing_receipt.response.get("result")
+
+    // Inspect committed observation receipt BEFORE resolving live files on disk (P1-1), verifying canonical identity.
+    if let Some(committed) = store.read_committed_request_checked(
+        &observe_req,
+        "execution.observe",
+        &invocation_identity,
+    )? && let Some(summary) = committed.get("result")
+    {
+        return Ok(summary.clone());
+    }
+    if let Some(obs) = snapshot.get_record("execution_observation", &options.admission_id)
+        && obs.get("request_id").and_then(Value::as_str) == Some(options.request_id.as_str())
+        && obs.get("invocation_digest").and_then(Value::as_str) == Some(invocation_digest.as_str())
+        && let Some(summary) = obs.get("summary")
     {
         return Ok(summary.clone());
     }
@@ -1033,17 +1648,7 @@ pub async fn run_admitted_experiment(
         )));
     }
 
-    let binding_val = snapshot
-        .get_record("execution_binding", &options.admission_id)
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "execution_binding_missing: no binding for admission '{}'",
-                options.admission_id
-            ))
-        })?;
-    let binding: RunBindingInput = serde_json::from_value(binding_val.clone()).map_err(|e| {
-        CoreError::Validation(format!("invalid stored execution_binding record: {e}"))
-    })?;
+    let (script_abs, script_rel, stem) = resolve_experiment_script(workspace, &options.script)?;
     let pinned_input_digests: BTreeMap<String, String> = binding_val
         .get("input_digests")
         .and_then(Value::as_object)
@@ -1053,15 +1658,19 @@ pub async fn run_admitted_experiment(
                 .collect()
         })
         .unwrap_or_default();
+    let output_specs: Vec<DeclaredOutputSpec> = binding_val
+        .get("outputs")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let is_layout_v2 = binding_val
+        .get("layout_version")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v >= BINDING_LAYOUT_VERSION_V2);
     let bound_program_sha = binding_val
         .get("program_sha256")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let binding_digest = binding_val
-        .get("binding_digest")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
 
     let script_bytes = read_regular_file(&script_abs)?;
     let live_program_sha = compute_sha256_hex(&script_bytes);
@@ -1083,14 +1692,28 @@ pub async fn run_admitted_experiment(
     }
 
     let mut verified_inputs: Vec<(String, Vec<u8>)> = Vec::with_capacity(binding.inputs.len());
+    let mut runtime_staged_paths: Vec<String> = vec![script_rel.clone()];
     for input_rel in &binding.inputs {
         let (norm_rel, abs_in) = resolve_input_file_for_staging(workspace, input_rel)?;
-        let stage_rel = resolve_staged_input_rel(&norm_rel).to_string();
+        let stage_rel = if is_layout_v2 {
+            resolve_staged_input_rel(&norm_rel).to_string()
+        } else {
+            norm_rel.clone()
+        };
         if paths_collide_in_stage_tree(&script_rel, &stage_rel)
             || paths_collide_in_stage_tree(&script_rel, &norm_rel)
         {
             return Err(CoreError::Validation(format!(
                 "staging_collision: input '{norm_rel}' collides with experiment script '{script_rel}'"
+            )));
+        }
+        if runtime_staged_paths
+            .iter()
+            .skip(1)
+            .any(|existing| paths_collide_in_stage_tree(existing, &stage_rel))
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: duplicate or overlapping input path '{norm_rel}'"
             )));
         }
         let bytes = read_regular_file(&abs_in)?;
@@ -1102,10 +1725,13 @@ pub async fn run_admitted_experiment(
                 )));
             }
         }
+        runtime_staged_paths.push(stage_rel.clone());
         verified_inputs.push((stage_rel, bytes));
     }
 
-    let run_id = compute_canonical_digest(&json!({"admission_id": options.admission_id}))?;
+    let base_run_id = compute_canonical_digest(&json!({"admission_id": options.admission_id}))?;
+    let generation_id = generate_launch_generation_id(&options.admission_id);
+    let run_id = format!("{}-{generation_id}", &base_run_id[..24]);
     let interpreter = binding
         .interpreter
         .clone()
@@ -1125,6 +1751,7 @@ pub async fn run_admitted_experiment(
         "interpreter": interpreter,
         "program_sha256": live_program_sha,
         "binding_digest": binding_digest,
+        "generation_id": generation_id,
     });
     let config_sha256 = compute_canonical_digest(&config_doc)?;
 
@@ -1132,22 +1759,86 @@ pub async fn run_admitted_experiment(
         "id": options.admission_id,
         "admission_id": options.admission_id,
         "run_id": run_id,
+        "generation_id": generation_id,
         "request_id": options.request_id,
+        "invocation_digest": invocation_digest,
         "config_sha256": config_sha256,
         "binding_digest": binding_digest,
         "program_sha256": live_program_sha,
         "backend": backend,
+        "status": "claimed",
     });
-    let prelaunch_req = format!("{}:prelaunch", options.request_id);
-    let check_and_claim = |tx: &mut crate::store::StoreTx| -> CoreResult<Value> {
-        if let Some(existing) = tx.get_record("execution_prelaunch", &options.admission_id)
-            && existing.get("request_id").and_then(Value::as_str)
-                != Some(options.request_id.as_str())
-        {
+
+    // Exclusive per-generation claim request ID prevents two concurrent callers with the SAME request_id
+    // from both succeeding via store receipt replay (P0-1).
+    let claim_req = format!("{}:claim:{generation_id}", options.request_id);
+    let mut claim_outcome: Option<LaunchClaim> = None;
+    let mut check_and_claim = |tx: &mut crate::store::StoreTx| -> CoreResult<Value> {
+        let current_binding_digest = tx
+            .get_record("execution_binding", &options.admission_id)
+            .and_then(|rec| rec.get("binding_digest"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if current_binding_digest != binding_digest {
             return Err(CoreError::Validation(format!(
-                "execution_already_claimed: admission '{}' was already launched under another request",
+                "binding_changed: execution_binding for '{}' changed before launch claim",
                 options.admission_id
             )));
+        }
+        if let Some(adm_digest) = tx
+            .get_record("execution_admission", &options.admission_id)
+            .and_then(|rec| rec.get("binding_digest"))
+            .and_then(Value::as_str)
+            && adm_digest != binding_digest
+        {
+            return Err(CoreError::Validation(format!(
+                "admission_binding_mismatch: execution_admission binding_digest for '{}' changed before launch claim",
+                options.admission_id
+            )));
+        }
+        if tx
+            .get_record("execution_observation", &options.admission_id)
+            .is_some()
+        {
+            return Err(CoreError::Validation(format!(
+                "execution_already_completed: admission '{}' already has a committed observation",
+                options.admission_id
+            )));
+        }
+        if let Some(existing) = tx.get_record("execution_prelaunch", &options.admission_id) {
+            let existing_status = existing
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("claimed");
+            let existing_req = existing
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let existing_gen = existing
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("legacy")
+                .to_string();
+            if existing_status != "reconciled" {
+                claim_outcome = Some(if existing_req == options.request_id {
+                    LaunchClaim::InProgress {
+                        owner_request_id: existing_req,
+                        generation_id: existing_gen.clone(),
+                    }
+                } else {
+                    LaunchClaim::RecoveryRequired {
+                        reason: format!(
+                            "admission '{}' has active or interrupted prelaunch claim '{}' (generation '{existing_gen}'); reconcile before relaunch",
+                            options.admission_id, existing_req
+                        ),
+                    }
+                });
+                return Err(CoreError::Validation(format!(
+                    "execution_already_claimed: admission '{}' is already claimed (status '{existing_status}', generation '{existing_gen}')",
+                    options.admission_id
+                )));
+            }
         }
         tx.put_record(
             "execution_prelaunch",
@@ -1156,33 +1847,93 @@ pub async fn run_admitted_experiment(
         )?;
         Ok(prelaunch_doc.clone())
     };
-    if let Some(expected) = options.expected_revision {
-        let _ = store.mutate(
+
+    let claim_result = if let Some(expected) = options.expected_revision {
+        store.mutate(
             "execution.prelaunch",
             prelaunch_doc.clone(),
             expected,
-            &prelaunch_req,
+            &claim_req,
             check_and_claim,
-        )?;
+        )
     } else {
-        let _ = store.mutate_serialized(
+        store.mutate_serialized(
             "execution.prelaunch",
             prelaunch_doc.clone(),
-            &prelaunch_req,
+            &claim_req,
             |tx, _| check_and_claim(tx),
-        )?;
-    }
+        )
+    };
 
-    let run_dir = workspace.join("research").join("runs").join(&run_id);
+    let claim = match claim_result {
+        Ok(_) => LaunchClaim::Acquired {
+            generation_id: generation_id.clone(),
+            run_id: run_id.clone(),
+        },
+        Err(err) => {
+            // If a racing caller with the exact same request_id + invocation_identity completed while we waited,
+            // return its committed observation summary.
+            if let Some(committed) = store.read_committed_request_checked(
+                &observe_req,
+                "execution.observe",
+                &invocation_identity,
+            )? && let Some(summary) = committed.get("result")
+            {
+                LaunchClaim::Completed {
+                    summary: summary.clone(),
+                }
+            } else if let Some(recorded_claim) = claim_outcome {
+                recorded_claim
+            } else {
+                return Err(err);
+            }
+        }
+    };
+
+    let (active_generation_id, active_run_id) = match claim {
+        LaunchClaim::Acquired {
+            generation_id,
+            run_id,
+        } => (generation_id, run_id),
+        LaunchClaim::Completed { summary } => return Ok(summary),
+        LaunchClaim::InProgress {
+            owner_request_id,
+            generation_id,
+        } => {
+            return Err(CoreError::Validation(format!(
+                "execution_in_progress: admission '{}' is already claimed under request '{}' (generation '{}'); wait for completion or run `research reconcile-run` if interrupted",
+                options.admission_id, owner_request_id, generation_id
+            )));
+        }
+        LaunchClaim::RecoveryRequired { reason } => {
+            return Err(CoreError::Validation(format!(
+                "execution_recovery_required: {reason}"
+            )));
+        }
+    };
+
+    let runs_parent = workspace.join("research").join("runs");
+    fs::create_dir_all(&runs_parent).map_err(|e| CoreError::format_io(&runs_parent, e))?;
+    let run_dir = runs_parent.join(&active_run_id);
+    fs::create_dir(&run_dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Validation(format!(
+                "run_directory_exists: exclusive run directory '{}' already exists",
+                run_dir.display()
+            ))
+        } else {
+            CoreError::format_io(&run_dir, e)
+        }
+    })?;
     let work_dir = run_dir.join("work");
     for sub in ["logs", "results", "plots"] {
         fs::create_dir_all(work_dir.join(sub))
             .map_err(|e| CoreError::format_io(&work_dir.join(sub), e))?;
     }
 
-    stage_readonly_file(&work_dir.join(&script_rel), &script_bytes)?;
+    stage_readonly_file_exclusive(&work_dir.join(&script_rel), &script_bytes)?;
     for (stage_rel, bytes) in &verified_inputs {
-        stage_readonly_file(&work_dir.join(stage_rel), bytes)?;
+        stage_readonly_file_exclusive(&work_dir.join(stage_rel), bytes)?;
     }
     let _ = write_canonical_json_file(&run_dir.join("config.json"), &config_doc, false)?;
 
@@ -1203,10 +1954,11 @@ pub async fn run_admitted_experiment(
 
     let stdout_bytes = read_regular_file(&stdout_path)?;
     let stderr_bytes = read_regular_file(&stderr_path)?;
-    let sealed_files = build_output_seal(
+    let captured_seal = capture_and_seal_outputs(
         &run_dir,
         &stem,
         &binding.declared_outputs,
+        &output_specs,
         binding.metric_output.as_deref(),
     )?;
     let terminal_doc = json!({
@@ -1215,13 +1967,15 @@ pub async fn run_admitted_experiment(
         "duration_s": outcome.duration_s,
         "binding_digest": binding_digest,
         "config_sha256": config_sha256,
+        "generation_id": active_generation_id,
         "actual_argv": actual_argv,
         "runtime": build_runtime_json(),
         "backend": options.backend,
+        "missing_outputs": captured_seal.missing_outputs,
         "output_seal": {
             "schema_version": 1,
             "origin": "worker",
-            "files": sealed_files,
+            "files": captured_seal.sealed_files,
         },
     });
     let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false)?;
@@ -1235,10 +1989,41 @@ pub async fn run_admitted_experiment(
     let artifacts = store.build_artifact_store();
     let log_ref = artifacts.put_bytes(&combined_log, "text/plain")?;
 
+    let mut output_artifacts: Map<String, Value> = Map::new();
+    for spec in &output_specs {
+        let key = if spec.path == "stdout" || spec.path == "stderr" {
+            spec.path.clone()
+        } else {
+            format!("work/{}", spec.path)
+        };
+        if let Some(bytes) = captured_seal.captured_bytes.get(&key) {
+            let media = spec
+                .media_type
+                .as_deref()
+                .unwrap_or("application/octet-stream");
+            let aref = artifacts.put_bytes(bytes, media)?;
+            let mut desc =
+                serde_json::to_value(&aref).map_err(|e| CoreError::Json(e.to_string()))?;
+            if let Some(obj) = desc.as_object_mut() {
+                if let Some(ref req_id) = spec.requirement_id {
+                    obj.insert("requirement_id".into(), Value::String(req_id.clone()));
+                }
+                obj.insert("declared_path".into(), Value::String(spec.path.clone()));
+            }
+            let output_key = spec
+                .id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(spec.path.as_str())
+                .to_string();
+            output_artifacts.insert(output_key, desc);
+        }
+    }
+
     let metric = if outcome.status == "completed" {
-        extract_run_metric(
+        extract_run_metric_from_captured(
             &stdout_bytes,
-            &work_dir,
+            &captured_seal.captured_bytes,
             &stem,
             binding.metric_output.as_deref(),
         )
@@ -1246,7 +2031,9 @@ pub async fn run_admitted_experiment(
         None
     };
     let timed_out = outcome.status == "timed_out";
-    let ok = outcome.status == "completed" && metric.is_some();
+    let ok = outcome.status == "completed"
+        && metric.is_some()
+        && captured_seal.missing_outputs.is_empty();
     let returncode = if timed_out {
         -1
     } else {
@@ -1258,12 +2045,15 @@ pub async fn run_admitted_experiment(
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
         "node": stem,
+        "run_id": active_run_id,
+        "generation_id": active_generation_id,
         "ok": ok,
         "is_buggy": !ok,
         "returncode": returncode,
         "timed_out": timed_out,
         "duration_s": outcome.duration_s,
         "metric": metric,
+        "missing_outputs": captured_seal.missing_outputs,
         "seed": options.seed,
         "log": log_ref.path,
         "log_artifact": log_ref,
@@ -1276,27 +2066,41 @@ pub async fn run_admitted_experiment(
     });
     let _ = write_canonical_json_file(&run_dir.join("summary.json"), &summary_doc, false)?;
 
-    let exec_key = format!("launched-{run_id}");
-    let exec_doc = json!({
+    let exec_key = format!("launched-{active_run_id}");
+    let mut exec_doc = json!({
         "id": exec_key,
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
-        "run_id": run_id,
+        "run_id": active_run_id,
+        "generation_id": active_generation_id,
         "status": outcome.status,
         "terminal": terminal_doc,
         "log_artifact": log_ref,
     });
+    if !output_artifacts.is_empty()
+        && let Some(obj) = exec_doc.as_object_mut()
+    {
+        obj.insert("outputs".into(), Value::Object(output_artifacts));
+    }
     let obs_doc = json!({
         "id": options.admission_id,
         "admission_id": options.admission_id,
         "execution_id": exec_key,
+        "generation_id": active_generation_id,
+        "request_id": options.request_id,
+        "invocation_digest": invocation_digest,
         "summary": summary_doc,
     });
 
-    let observe_req = format!("{}:observe", options.request_id);
-    let _ = store.mutate_serialized(
+    let mut completed_prelaunch = prelaunch_doc.clone();
+    if let Some(obj) = completed_prelaunch.as_object_mut() {
+        obj.insert("status".into(), Value::String("completed".into()));
+        obj.insert("execution_id".into(), Value::String(exec_key.clone()));
+    }
+
+    let committed = store.mutate_serialized(
         "execution.observe",
-        json!({"admission_id": options.admission_id, "run_id": run_id}),
+        invocation_identity,
         &observe_req,
         |tx, _| {
             tx.put_record("execution", &exec_key, exec_doc.clone())?;
@@ -1305,11 +2109,16 @@ pub async fn run_admitted_experiment(
                 &options.admission_id,
                 obs_doc.clone(),
             )?;
+            tx.put_record(
+                "execution_prelaunch",
+                &options.admission_id,
+                completed_prelaunch.clone(),
+            )?;
             Ok(summary_doc.clone())
         },
     )?;
 
-    Ok(summary_doc)
+    Ok(committed.get("result").cloned().unwrap_or(summary_doc))
 }
 
 fn compute_mtime_ns(meta: &fs::Metadata) -> u128 {

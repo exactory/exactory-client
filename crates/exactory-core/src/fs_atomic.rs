@@ -106,7 +106,20 @@ pub fn ensure_private_dir(path: &Path) -> CoreResult<()> {
             {
                 refuse_symlink_dir(parent)?;
             }
-            fs::create_dir(path).map_err(|e| CoreError::format_io(path, e))?;
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta =
+                        fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(CoreError::Validation(format!(
+                            "refusing non-directory or symlink path: {}",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(err) => return Err(CoreError::format_io(path, err)),
+            }
         }
         Err(err) => return Err(CoreError::format_io(path, err)),
     }

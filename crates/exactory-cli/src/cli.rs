@@ -1113,7 +1113,7 @@ pub enum ResearchCommand {
     Budget(ResearchJsonMutationArgs),
     /// Record an owner-authorized gate override backed by a workspace context/ instruction file
     GateOverride(ResearchJsonMutationArgs),
-    /// Refuse caller-supplied gate auto-pass unless backed by a harness-committed review_series_stop
+    /// Refuse caller-supplied gate auto-pass (fail-closed until trusted stop ingestion exists)
     GateAutoPass(ResearchJsonMutationArgs),
     /// Record a research cycle JSON object
     Cycle(ResearchJsonMutationArgs),
@@ -1123,6 +1123,8 @@ pub enum ResearchCommand {
     Admit(ResearchJsonMutationArgs),
     /// Bind an experiment script, backend, timeout, and seed to an admission
     BindRun(ResearchJsonMutationArgs),
+    /// Reconcile an interrupted execution prelaunch claim or recover terminal artifacts
+    ReconcileRun(ResearchJsonMutationArgs),
     /// Record a checkpoint JSON object
     Checkpoint(ResearchJsonMutationArgs),
     /// Record a publication_bundle JSON object

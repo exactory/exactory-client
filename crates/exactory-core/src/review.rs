@@ -1185,6 +1185,9 @@ pub(crate) fn is_context_evidence_verified(
     route_adapter: Option<&str>,
     is_legacy_replay: bool,
 ) -> bool {
+    if record.get("origin").and_then(Value::as_str) == Some("imported") {
+        return false;
+    }
     if has_contamination_signal(record) {
         return false;
     }
@@ -1942,11 +1945,53 @@ pub(crate) fn collect_refusal_trace_for_assignments(
         .collect()
 }
 
+fn reject_imported_instrumented_origin(obj: &Map<String, Value>, label: &str) -> CoreResult<()> {
+    if obj.get("origin").and_then(Value::as_str) == Some("instrumented") {
+        return Err(CoreError::Validation(format!(
+            "imported_origin_forbidden: file-mode {label} cannot assert origin 'instrumented'; use `--execute` for harness-observed provenance"
+        )));
+    }
+    Ok(())
+}
+
 pub fn record_route_probe(
     workspace: &Path,
     payload: Value,
     expected_revision: u64,
     request_id: &str,
+) -> CoreResult<Value> {
+    record_route_probe_with_origin(
+        workspace,
+        payload,
+        expected_revision,
+        request_id,
+        "instrumented",
+    )
+}
+
+pub fn record_imported_route_probe(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "route probe payload")?;
+    reject_imported_instrumented_origin(obj, "route probe")?;
+    record_route_probe_with_origin(
+        workspace,
+        payload,
+        expected_revision,
+        request_id,
+        "imported",
+    )
+}
+
+fn record_route_probe_with_origin(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    origin: &str,
 ) -> CoreResult<Value> {
     let obj = require_obj(&payload, "route probe payload")?;
     let id = require_str(obj, "id")?.to_string();
@@ -2018,7 +2063,7 @@ pub fn record_route_probe(
                 "request_digest".into(),
                 Value::String(request_digest.clone()),
             );
-            probe_rec.insert("origin".into(), Value::String("instrumented".into()));
+            probe_rec.insert("origin".into(), Value::String(origin.into()));
             probe_rec.insert(
                 "runtime_version".into(),
                 Value::String(CLI_VERSION_STR.into()),
@@ -2056,7 +2101,7 @@ pub fn record_route_probe(
                 "provider": inv_provider,
                 "model": inv_model,
                 "request_digest": request_digest,
-                "origin": "instrumented",
+                "origin": origin,
                 "recorded_revision": rev,
             });
             let probe_val = Value::Object(probe_rec);
@@ -3698,6 +3743,39 @@ pub fn record_review_run(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
+    record_review_run_with_origin(
+        workspace,
+        payload,
+        expected_revision,
+        request_id,
+        "instrumented",
+    )
+}
+
+pub fn record_imported_review_run(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review run payload")?;
+    reject_imported_instrumented_origin(obj, "review run")?;
+    record_review_run_with_origin(
+        workspace,
+        payload,
+        expected_revision,
+        request_id,
+        "imported",
+    )
+}
+
+fn record_review_run_with_origin(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    origin: &str,
+) -> CoreResult<Value> {
     let obj = require_obj(&payload, "review run payload")?;
     let id = require_str(obj, "id")?.to_string();
     let assignment_id = require_str(obj, "assignment_id")?.to_string();
@@ -3849,7 +3927,7 @@ pub fn record_review_run(
                 "assignment_id": assignment_id,
                 "route_id": route_id,
                 "isolation_assurance_tier": tier_str,
-                "origin": "instrumented",
+                "origin": origin,
                 "recorded_revision": rev,
             });
             if let Some(inv_obj) = inv_rec.as_object_mut() {
@@ -3869,7 +3947,7 @@ pub fn record_review_run(
                 "status": status,
                 "output": output_val,
                 "usage": usage,
-                "origin": "instrumented",
+                "origin": origin,
                 "recorded_revision": rev,
             });
             if let Some(att_obj) = att_rec.as_object_mut() {
@@ -4023,6 +4101,39 @@ pub fn record_output_correction(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
+    record_output_correction_with_origin(
+        workspace,
+        payload,
+        expected_revision,
+        request_id,
+        "instrumented",
+    )
+}
+
+pub fn record_imported_output_correction(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_obj(&payload, "review output correction payload")?;
+    reject_imported_instrumented_origin(obj, "output correction")?;
+    record_output_correction_with_origin(
+        workspace,
+        payload,
+        expected_revision,
+        request_id,
+        "imported",
+    )
+}
+
+fn record_output_correction_with_origin(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    origin: &str,
+) -> CoreResult<Value> {
     let obj = require_obj(&payload, "review output correction payload")?;
     let id = require_str(obj, "id")?.to_string();
     let assignment_id = require_str(obj, "assignment_id")?.to_string();
@@ -4135,7 +4246,7 @@ pub fn record_output_correction(
                 "route_id": route_id,
                 "isolation_assurance_tier": tier_str,
                 "protocol": OUTPUT_CORRECTION_PROTOCOL,
-                "origin": "instrumented",
+                "origin": origin,
                 "recorded_revision": rev,
             });
             let mut cor = json!({
@@ -4147,7 +4258,7 @@ pub fn record_output_correction(
                 "status": "completed",
                 "output": output_val,
                 "refused_attempt_digests": refused_attempt_digests,
-                "origin": "instrumented",
+                "origin": origin,
                 "recorded_revision": rev,
             });
             if let (Some(ev), Some(cor_obj)) = (context_evidence, cor.as_object_mut()) {

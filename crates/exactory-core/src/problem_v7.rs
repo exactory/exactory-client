@@ -17,7 +17,7 @@ use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomi
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{ACCEPTANCE_OUTCOMES, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
 pub use crate::review::PerformerIndependence;
-use crate::review::{IndependenceStanding, IsolationAssuranceTier};
+use crate::review::{IndependenceStanding, IsolationAssuranceTier, assess_route_state};
 use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
 use crate::store::{
     ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
@@ -970,6 +970,53 @@ pub fn compute_audit_outcome(checks: &[FalsificationProbe]) -> AuditOutcome {
     }
 }
 
+fn has_verified_independent_route(snap: &StoreSnapshot) -> bool {
+    snap.list_kind("review_route").keys().any(|route_id| {
+        assess_route_state(snap, route_id)
+            .ok()
+            .is_some_and(|state| {
+                state.get("context_status").and_then(Value::as_str) == Some("verified_for_route")
+                    && state.get("retired").and_then(Value::as_bool) != Some(true)
+            })
+    })
+}
+
+fn validate_cross_family_attested_claim(
+    field_prefix: &str,
+    claim: &AuxiliaryClaim,
+    snap: &StoreSnapshot,
+) -> CoreResult<()> {
+    if !has_verified_independent_route(snap) {
+        return Err(CoreError::Validation(format!(
+            "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without an active harness-verified review_route"
+        )));
+    }
+    if let ClaimRef::Result { id } = &claim.support_ref
+        && let Some(native_attempt) = snap.get_record("native_attempt", id)
+    {
+        if native_attempt.get("standing").and_then(Value::as_str)
+            == Some(STANDING_LOCAL_UNATTESTED_REVIEW)
+        {
+            return Err(CoreError::Validation(format!(
+                "cross_family_standing_conflict: {field_prefix} references local unattested native_attempt '{id}'"
+            )));
+        }
+        if let Some(acceptances) = native_attempt.get("acceptances").and_then(Value::as_array) {
+            let has_non_cross_family = acceptances.iter().any(|acc| {
+                acc.get("independence_standing")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != "cross_family_attested")
+            });
+            if has_non_cross_family {
+                return Err(CoreError::Validation(format!(
+                    "cross_family_standing_conflict: {field_prefix} references native_attempt '{id}' with non-cross-family acceptance standing"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_auxiliary_claims(
     raw: &Value,
     snap: &StoreSnapshot,
@@ -1023,6 +1070,9 @@ pub fn validate_auxiliary_claims(
 
         if claim.verification_standing == VerificationStanding::FormallyChecked {
             validate_formally_checked_result(&support_field, &claim.support_ref, snap)?;
+        }
+        if claim.verification_standing == VerificationStanding::CrossFamilyAttested {
+            validate_cross_family_attested_claim(&field_prefix, &claim, snap)?;
         }
 
         if claim.strength_class == ClaimStrengthClass::StrongLocal

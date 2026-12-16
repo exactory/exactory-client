@@ -10,7 +10,8 @@ use exactory_core::draft::init_draft_workspace;
 use exactory_core::error::CoreError;
 use exactory_core::execution::{
     DEFAULT_STREAM_LIMIT_BYTES, RunBindingInput, RunExperimentOptions, bind_experiment_run,
-    bind_experiment_run_request, parse_run_binding_request, run_admitted_experiment,
+    bind_experiment_run_request, parse_run_binding_request, record_execution_admission,
+    run_admitted_experiment,
 };
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
@@ -522,14 +523,11 @@ fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult 
     )?;
     let mut rev = init["revision"].as_u64().ok_or("rev")?;
 
-    // Create verified isolated same-family artifact for proposal reviews.
+    // Create verified isolated same-family artifacts (distinct per proposal target).
     fs::create_dir_all(mws.path().join("work/reviews"))?;
-    let rev_art_path = mws.path().join("work/reviews/prop-review.json");
-    let rev_art_bytes = br#"{"decision":"approve","summary":"Valid branch proposal."}"#;
-    fs::write(&rev_art_path, rev_art_bytes)?;
-    let rev_art_sha = compute_sha256_hex(rev_art_bytes);
 
     let mut parent_node: Option<String> = None;
+    let mut first_art_sha = String::new();
     for (idx, slug) in ["lvl0", "lvl1", "lvl2"].iter().enumerate() {
         let prop = execute_search_command(
             &mroot,
@@ -564,6 +562,57 @@ fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult 
             .as_str()
             .ok_or("missing packet_sha256")?
             .to_string();
+        let rev_art_rel = format!("work/reviews/prop-review-{idx}.json");
+        let rev_art_bytes = serde_json::to_vec(&json!({
+            "decision": "approve",
+            "target_id": pid,
+            "packet_sha256": pkt_sha,
+            "summary": format!("Valid branch proposal {idx}.")
+        }))?;
+        fs::write(mws.path().join(&rev_art_rel), &rev_art_bytes)?;
+        let rev_art_sha = compute_sha256_hex(&rev_art_bytes);
+        if idx == 0 {
+            first_art_sha = rev_art_sha.clone();
+        } else {
+            // Reusing an isolated review artifact from another target must be rejected (P1-6).
+            let reuse_err = execute_search_command(
+                &mroot,
+                &SearchCommandRequest {
+                    command: "review",
+                    target: None,
+                    spec: json!({
+                        "target_id": pid,
+                        "kind": "proposal",
+                        "decision": "approve",
+                        "blocking_objections": [],
+                        "reviewer": {
+                            "id": format!("subagent-rev-reuse-{idx}"),
+                            "attestation_id": format!("isolated-same-family:sub-reuse-{idx}"),
+                            "isolated_subagent": {
+                                "host": "antigravity",
+                                "model_family": "google",
+                                "subagent_id": format!("conv-reuse-{idx}"),
+                                "blind_packet_sha256": pkt_sha,
+                                "artifact_path": "work/reviews/prop-review-0.json",
+                                "artifact_sha256": first_art_sha,
+                                "author_context_excluded": true
+                            }
+                        },
+                        "findings": {"statement": "ok"}
+                    }),
+                    workspace_root: Some(mws.path()),
+                    expected_revision: Some(rev),
+                    request_id: Some(&format!("req-rev-reuse-{idx}")),
+                    is_check: false,
+                },
+            );
+            assert!(
+                reuse_err
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("isolated_review_")),
+                "reused isolated review artifact across targets must be refused"
+            );
+        }
         let rv = execute_search_command(
             &mroot,
             &SearchCommandRequest {
@@ -582,7 +631,7 @@ fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult 
                             "model_family": "google",
                             "subagent_id": format!("conv-prop-{idx}"),
                             "blind_packet_sha256": pkt_sha,
-                            "artifact_path": "work/reviews/prop-review.json",
+                            "artifact_path": rev_art_rel,
                             "artifact_sha256": rev_art_sha,
                             "author_context_excluded": true
                         }
@@ -762,12 +811,14 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
     )?;
     rev = foc["revision"].as_u64().ok_or("rev")?;
 
+    let mut prop_spec = build_test_proposal("analytic", "main", "node-a", None);
+    prop_spec["claim"] = build_test_contract("main-a")["original_claim"].clone();
     let prop = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
             command: "propose",
             target: None,
-            spec: build_test_proposal("analytic", "main", "node-a", None),
+            spec: prop_spec,
             workspace_root: Some(ws.path()),
             expected_revision: Some(rev),
             request_id: Some("req-prop"),
@@ -964,6 +1015,18 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         .ok_or("ckpt_sha")?
         .to_string();
 
+    let ckpt_art_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": ckpt_id,
+        "packet_sha256": ckpt_sha,
+        "notes": "Independent same-family checkpoint check."
+    }))?;
+    fs::write(
+        ws.path().join("work/reviews/r-ckpt-1.json"),
+        &ckpt_art_bytes,
+    )?;
+    let ckpt_art_sha = compute_sha256_hex(&ckpt_art_bytes);
+
     // Approve then reject: supersession must block accept until a fresh approval is recorded.
     let rv_ok = execute_search_command(
         &attack_root,
@@ -982,8 +1045,8 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
                         "model_family": "google",
                         "subagent_id": "conv-sub-2",
                         "blind_packet_sha256": ckpt_sha,
-                        "artifact_path": "work/reviews/r1.json",
-                        "artifact_sha256": art_sha,
+                        "artifact_path": "work/reviews/r-ckpt-1.json",
+                        "artifact_sha256": ckpt_art_sha,
                         "author_context_excluded": true
                     }
                 },
@@ -1054,6 +1117,18 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         "subsequent reject must supersede earlier approve"
     );
 
+    let ckpt_art2_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": ckpt_id,
+        "packet_sha256": ckpt_sha,
+        "notes": "Fresh approval after gap resolved."
+    }))?;
+    fs::write(
+        ws.path().join("work/reviews/r-ckpt-2.json"),
+        &ckpt_art2_bytes,
+    )?;
+    let ckpt_art2_sha = compute_sha256_hex(&ckpt_art2_bytes);
+
     // Record fresh approving result review -> accept succeeds with single_family_degraded standing.
     let rv_ok2 = execute_search_command(
         &attack_root,
@@ -1072,8 +1147,8 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
                         "model_family": "google",
                         "subagent_id": "conv-sub-4",
                         "blind_packet_sha256": ckpt_sha,
-                        "artifact_path": "work/reviews/r1.json",
-                        "artifact_sha256": art_sha,
+                        "artifact_path": "work/reviews/r-ckpt-2.json",
+                        "artifact_sha256": ckpt_art2_sha,
                         "author_context_excluded": true
                     }
                 },
@@ -1139,8 +1214,10 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         },
     );
     assert!(
-        deliver_err.is_err(),
-        "deliver-attempt must refuse isolated same-family lineage under Option B"
+        deliver_err.err().is_some_and(|e| e
+            .to_string()
+            .contains("isolated_same_family_delivery_unsupported")),
+        "deliver-attempt must refuse isolated same-family lineage with exact code under Option B"
     );
     Ok(())
 }
@@ -1350,15 +1427,12 @@ fn research_cli_examples_parse_and_pass_domain_validators_without_escalation() -
                 .ok_or_else(|| format!("missing example '{name}'"))?)
         };
 
-    // Admit run-1 first so bind-run example inherits cycle_id seamlessly.
-    let adm = put_named_record(
-        ws.path(),
-        "execution.admit",
-        "execution_admission",
-        ex("admit")?,
-        rev,
-        "req-ex-admit",
-    )?;
+    // Admit run-1 with the actual script SHA-256 (placeholder hash must be refused by bind-run).
+    let prog_bytes = fs::read(ws.path().join("experiment/code/program.py"))?;
+    let prog_sha = compute_sha256_hex(&prog_bytes);
+    let mut admit_payload = ex("admit")?;
+    admit_payload["command"]["program"]["sha256"] = json!(prog_sha);
+    let adm = record_execution_admission(ws.path(), admit_payload, rev, "req-ex-admit")?;
     rev = adm["revision"].as_u64().ok_or("rev")?;
     let bind_req = parse_run_binding_request(ex("bind-run")?)?;
     let bind_chk = bind_experiment_run_request(ws.path(), &bind_req, rev, "__check__", true)?;

@@ -156,6 +156,7 @@ pub fn init_draft_workspace(
     if title.trim().is_empty() {
         return Err(CoreError::Validation("title must not be empty".into()));
     }
+    let _init_lock = crate::store::acquire_workspace_init_lock(dir)?;
     let draft_json_path = dir.join(".exactory").join("draft.json");
     if draft_json_path.exists() {
         return Err(CoreError::Validation(format!(

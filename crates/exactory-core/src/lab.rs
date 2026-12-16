@@ -105,6 +105,7 @@ pub fn init_study_workspace(
         )));
     }
 
+    let _init_lock = crate::store::acquire_workspace_init_lock(dir)?;
     let study_path = dir.join(".exactory").join("study.json");
     if study_path.exists() {
         return Err(CoreError::Validation(format!(
