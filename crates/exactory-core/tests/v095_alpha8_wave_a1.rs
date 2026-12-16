@@ -345,26 +345,6 @@ fn setup_search_checkpoint(
         obj.insert("authoring_provenance".into(), provenance);
     }
 
-    if let Some(ws_root) = workspace_root {
-        let ws_store = ResearchStore::open(ws_root, false)?;
-        let ws_rev = ws_store.load_snapshot()?.revision;
-        let prop_out_ref = ws_store
-            .build_artifact_store()
-            .put_bytes(b"proposal review output fixture", "text/plain")?;
-        let _ = record_completed_assignment(
-            ws_root,
-            AssignmentSpec {
-                assignment_id: "asg-prop-1",
-                run_id: "run-prop-1",
-                role: "native_math",
-                reviewer_id: "prop-rev-1",
-                context: json!({"target_id": "proposal-000001"}),
-            },
-            &prop_out_ref,
-            ws_rev,
-        )?;
-    }
-
     let run = |command: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
         execute_search_command(
             attack_root,
@@ -417,6 +397,47 @@ fn setup_search_checkpoint(
         .ok_or("missing proposal_id")?
         .to_string();
     rev = extract_rev(&prop_rcpt)?;
+    if let Some(ws_root) = workspace_root {
+        let prop_pkt = execute_search_command(
+            attack_root,
+            &SearchCommandRequest {
+                command: "review-packet",
+                target: Some(&prop_id),
+                spec: json!({}),
+                workspace_root,
+                expected_revision: None,
+                request_id: None,
+                is_check: false,
+            },
+        )?;
+        let prop_sha = prop_pkt["packet_sha256"]
+            .as_str()
+            .ok_or("missing proposal packet_sha256")?
+            .to_string();
+        let ws_store = ResearchStore::open(ws_root, false)?;
+        let ws_rev = ws_store.load_snapshot()?.revision;
+        let prop_out_bytes = serde_json::to_vec(&json!({
+            "decision": "approve",
+            "target_id": prop_id,
+            "packet_sha256": prop_sha,
+            "blocking_objections": []
+        }))?;
+        let prop_out_ref = ws_store
+            .build_artifact_store()
+            .put_bytes(&prop_out_bytes, "application/json")?;
+        let _ = record_completed_assignment(
+            ws_root,
+            AssignmentSpec {
+                assignment_id: "asg-prop-1",
+                run_id: "run-prop-1",
+                role: "native_math",
+                reviewer_id: "prop-rev-1",
+                context: json!({"target_id": prop_id, "packet_sha256": prop_sha}),
+            },
+            &prop_out_ref,
+            ws_rev,
+        )?;
+    }
     rev = extract_rev(&run(
         "review",
         None,
@@ -430,6 +451,43 @@ fn setup_search_checkpoint(
         rev,
         "req-prop-review",
     )?)?;
+    if checkpoint_kind == "reduction" {
+        let sub_prop = run(
+            "propose",
+            None,
+            json!({
+                "schema_version": 3,
+                "method": "spectral",
+                "category": "main",
+                "relationship": "main",
+                "role": "research",
+                "slug": "node-sub",
+                "native_parent": null,
+                "claim": {
+                    "statement": "Balanced case sub-obligation.",
+                    "quantifiers": ["forall n >= 1"],
+                    "assumption_ids": ["A1"],
+                    "proof_policy": "reviewed",
+                    "scope": {"kind": "named", "name": "wave-a1-sub"}
+                },
+                "route": {
+                    "conclusion": "obligation-000001",
+                    "premises": ["obligation-000002"]
+                },
+                "task": {"kind": "proof"},
+                "studies": {
+                    "problem": "a".repeat(64),
+                    "novelty": "b".repeat(64),
+                    "strategies": [{"method": "spectral", "digest": "c".repeat(64)}]
+                },
+                "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
+                "account": {"mode": "new", "historical_usage": "known"}
+            }),
+            rev,
+            "req-propose-sub",
+        )?;
+        rev = extract_rev(&sub_prop)?;
+    }
     let admit_rcpt = run("admit", Some(&prop_id), json!({}), rev, "req-admit")?;
     let node_id = admit_rcpt["result"]["node_id"]
         .as_str()
@@ -460,16 +518,22 @@ fn setup_search_checkpoint(
     fs::write(step_dir.join("result.json"), encoded_result.as_bytes())?;
 
     let evidence_digests: Vec<String> = vec![result_sha256.clone()];
+    let mut ckpt_spec = json!({
+        "kind": checkpoint_kind,
+        "obligation_id": "obligation-000001",
+        "claim": claim,
+        "origin": {"kind": "journal_move", "move": 1},
+        "evidence_digests": evidence_digests
+    });
+    if checkpoint_kind == "reduction"
+        && let Some(obj) = ckpt_spec.as_object_mut()
+    {
+        obj.insert("route_id".into(), json!("route-000001"));
+    }
     let ckpt_rcpt = run(
         "checkpoint",
         Some(&node_id),
-        json!({
-            "kind": checkpoint_kind,
-            "obligation_id": "obligation-000001",
-            "claim": claim,
-            "origin": {"kind": "journal_move", "move": 1},
-            "evidence_digests": evidence_digests
-        }),
+        ckpt_spec,
         rev,
         "req-checkpoint",
     )?;
@@ -532,17 +596,23 @@ fn accept_attested_checkpoint(
         },
     )?;
     let rev_after_review = extract_rev(&reviewed)?;
+    let mut accept_spec = json!({
+        "outcome": outcome,
+        "classification": "analytical",
+        "standard": "reviewed",
+        "dependency_ids": []
+    });
+    if outcome == "reduction"
+        && let Some(obj) = accept_spec.as_object_mut()
+    {
+        obj.insert("route_id".into(), json!("route-000001"));
+    }
     let accepted = execute_search_command(
         attack_root,
         &SearchCommandRequest {
             command: "accept",
             target: Some(checkpoint_id),
-            spec: json!({
-                "outcome": outcome,
-                "classification": "analytical",
-                "standard": "reviewed",
-                "dependency_ids": []
-            }),
+            spec: accept_spec,
             workspace_root: Some(workspace_root),
             expected_revision: Some(rev_after_review),
             request_id: Some("req-accept"),
@@ -961,6 +1031,16 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
         &out_ref,
         ws_rev,
     )?;
+    let res_out_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": fixture.checkpoint_id,
+        "packet_sha256": fixture.checkpoint_sha256,
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    }))?;
+    let res_out_ref = store
+        .build_artifact_store()
+        .put_bytes(&res_out_bytes, "application/json")?;
     let _ = record_completed_assignment(
         root,
         AssignmentSpec {
@@ -968,9 +1048,9 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256}),
+            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256}),
         },
-        &out_ref,
+        &res_out_ref,
         ws_rev,
     )?;
     let resolver = WorkspaceAttestationResolver::new(&store);
@@ -1211,11 +1291,21 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
 
 #[test]
 fn math_search_audit_reports_post_accept_disk_drift() -> TestResult {
-    let (ws, out_ref, _) = init_problem_workspace_with_verified_route(PROBLEM_REVIEW_PROTOCOL_V6)?;
+    let (ws, _, _) = init_problem_workspace_with_verified_route(PROBLEM_REVIEW_PROTOCOL_V6)?;
     let root = ws.path();
     let attack_root = root.join("attack");
     let fixture = setup_search_checkpoint(&attack_root, Some(root), "proof", None)?;
     let ws_rev = ResearchStore::open(root, false)?.load_snapshot()?.revision;
+    let res_out_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": fixture.checkpoint_id,
+        "packet_sha256": fixture.checkpoint_sha256,
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    }))?;
+    let res_out_ref = ResearchStore::open(root, false)?
+        .build_artifact_store()
+        .put_bytes(&res_out_bytes, "application/json")?;
     let _ = record_completed_assignment(
         root,
         AssignmentSpec {
@@ -1223,9 +1313,9 @@ fn math_search_audit_reports_post_accept_disk_drift() -> TestResult {
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256}),
+            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256}),
         },
-        &out_ref,
+        &res_out_ref,
         ws_rev,
     )?;
     let (acceptance_id, _) = accept_attested_checkpoint(
@@ -1519,8 +1609,7 @@ fn standalone_math_search_refused_by_deliver_attempt_deliver_closure_and_record_
 
 #[test]
 fn deliver_attempt_forwards_authoring_provenance_and_standing() -> TestResult {
-    let (ws, out_ref, rev) =
-        init_problem_workspace_with_verified_route(PROBLEM_REVIEW_PROTOCOL_V6)?;
+    let (ws, _, rev) = init_problem_workspace_with_verified_route(PROBLEM_REVIEW_PROTOCOL_V6)?;
     let root = ws.path();
     let expected_provenance = json!([
         {"model_family": "google", "serving_provider": "google"}
@@ -1548,6 +1637,16 @@ fn deliver_attempt_forwards_authoring_provenance_and_standing() -> TestResult {
         Some(expected_provenance.clone()),
     )?;
     let ws_rev = ResearchStore::open(root, false)?.load_snapshot()?.revision;
+    let res_out_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": fixture.checkpoint_id,
+        "packet_sha256": fixture.checkpoint_sha256,
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    }))?;
+    let res_out_ref = ResearchStore::open(root, false)?
+        .build_artifact_store()
+        .put_bytes(&res_out_bytes, "application/json")?;
     let _ = record_completed_assignment(
         root,
         AssignmentSpec {
@@ -1555,9 +1654,9 @@ fn deliver_attempt_forwards_authoring_provenance_and_standing() -> TestResult {
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256}),
+            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256}),
         },
-        &out_ref,
+        &res_out_ref,
         ws_rev,
     )?;
     let (acceptance_id, search_rev) = accept_attested_checkpoint(

@@ -1870,20 +1870,23 @@ fn is_safe_bin_dir(dir: &Path, roots: &[PathBuf]) -> bool {
     !roots.iter().any(|root| canon.starts_with(root))
 }
 
-fn strip_leading_path_export<'a>(command: &'a str, roots: &[PathBuf]) -> &'a str {
+fn strip_leading_path_export_with_dir<'a>(
+    command: &'a str,
+    roots: &[PathBuf],
+) -> (&'a str, Option<PathBuf>) {
     let trimmed = command.trim_start();
     let Some(rest) = trimmed.strip_prefix("export PATH=") else {
-        return trimmed;
+        return (trimmed, None);
     };
     let Some(semi_idx) = rest.find(';') else {
-        return trimmed;
+        return (trimmed, None);
     };
     let raw_value = rest[..semi_idx].trim();
     let Some(dir_part) = raw_value
         .strip_suffix(":\"$PATH\"")
         .or_else(|| raw_value.strip_suffix(":$PATH"))
     else {
-        return trimmed;
+        return (trimmed, None);
     };
     if dir_part.chars().any(|c| {
         matches!(
@@ -1907,48 +1910,157 @@ fn strip_leading_path_export<'a>(command: &'a str, roots: &[PathBuf]) -> &'a str
                 | ':'
         )
     }) {
-        return trimmed;
+        return (trimmed, None);
     }
     let Ok(tokens) = split_shell_words(dir_part) else {
-        return trimmed;
+        return (trimmed, None);
     };
     if tokens.len() != 1 {
-        return trimmed;
+        return (trimmed, None);
     }
-    if is_safe_bin_dir(Path::new(&tokens[0]), roots) {
-        rest[semi_idx + 1..].trim_start()
+    let candidate_dir = PathBuf::from(&tokens[0]);
+    if is_safe_bin_dir(&candidate_dir, roots) {
+        (rest[semi_idx + 1..].trim_start(), Some(candidate_dir))
     } else {
-        trimmed
+        (trimmed, None)
     }
 }
 
-fn is_allowed_harness_exec(cwd: &Path, raw_exec: &str, roots: &[PathBuf]) -> bool {
+fn strip_leading_path_export<'a>(command: &'a str, roots: &[PathBuf]) -> &'a str {
+    strip_leading_path_export_with_dir(command, roots).0
+}
+
+fn is_exec_resolution_env_assignment(raw_assignment: &str) -> bool {
+    let Some((key, _)) = raw_assignment.split_once('=') else {
+        return false;
+    };
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+        || upper.starts_with("GIT_")
+        || upper.starts_with("EXACTORY_")
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "CDPATH"
+            | "FPATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "ZDOTDIR"
+            | "SHELL"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "RUSTC"
+            | "RUSTC_WRAPPER"
+            | "CARGO"
+            | "LAKE"
+            | "LEAN_PATH"
+    )
+}
+
+fn is_trusted_system_command_exec(
+    cwd: &Path,
+    raw_exec: &str,
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+) -> bool {
+    if raw_exec.contains('/') {
+        return is_trusted_system_exec_path(cwd, Path::new(raw_exec), roots);
+    }
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if let Some(dir) = prepended_bin_dir {
+        let candidate = dir.join(raw_exec);
+        if candidate.exists() {
+            return is_trusted_system_exec_path(cwd, &candidate, roots);
+        }
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            let candidate = cwd.join(&dir).join(raw_exec);
+            if candidate.exists() {
+                return false;
+            }
+            continue;
+        }
+        let candidate = dir.join(raw_exec);
+        if candidate.exists() {
+            if dir.starts_with(&norm_cwd) || roots.iter().any(|r| dir.starts_with(r)) {
+                return false;
+            }
+            return is_trusted_system_exec_path(cwd, &candidate, roots);
+        }
+    }
+    // Not installed anywhere on PATH (and not shadowed locally); invoking it only yields command-not-found.
+    true
+}
+
+fn is_allowed_harness_exec(
+    cwd: &Path,
+    raw_exec: &str,
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+) -> bool {
     let base = extract_basename(raw_exec);
     if !HARNESS_EXECUTABLES.contains(&base) {
         return false;
     }
-    if !raw_exec.contains('/') {
-        return true;
+    let check_abs = |exec_path: &Path| -> bool {
+        if !exec_path.is_absolute() {
+            return false;
+        }
+        let Ok(canon_exec) = fs::canonicalize(exec_path) else {
+            return false;
+        };
+        if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
+            && canon_exec == self_exe
+        {
+            return true;
+        }
+        let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+        if canon_exec.starts_with(&norm_cwd) || roots.iter().any(|r| canon_exec.starts_with(r)) {
+            return false;
+        }
+        canon_exec
+            .parent()
+            .is_some_and(|parent| is_safe_bin_dir(parent, roots))
+    };
+    if raw_exec.contains('/') {
+        return check_abs(Path::new(raw_exec));
     }
-    let exec_path = Path::new(raw_exec);
-    if !exec_path.is_absolute() {
-        return false;
+    if let Some(dir) = prepended_bin_dir {
+        let candidate = dir.join(raw_exec);
+        if candidate.exists() {
+            return check_abs(&candidate);
+        }
     }
-    let Ok(canon_exec) = fs::canonicalize(exec_path) else {
+    let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
-        && canon_exec == self_exe
-    {
-        return true;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            let candidate = cwd.join(&dir).join(raw_exec);
+            if candidate.exists() {
+                return false;
+            }
+            continue;
+        }
+        let candidate = dir.join(raw_exec);
+        if candidate.exists() {
+            return check_abs(&candidate);
+        }
     }
-    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
-    if canon_exec.starts_with(&norm_cwd) {
-        return false;
-    }
-    canon_exec
-        .parent()
-        .is_some_and(|parent| is_safe_bin_dir(parent, roots))
+    true
 }
 
 fn is_safe_managed_sed(args: &[String]) -> bool {
@@ -2123,36 +2235,17 @@ fn is_trusted_system_exec_path(cwd: &Path, exec_path: &Path, roots: &[PathBuf]) 
     true
 }
 
-fn is_trusted_probe_executable(cwd: &Path, raw_exec: &str, roots: &[PathBuf]) -> bool {
+fn is_trusted_probe_executable(
+    cwd: &Path,
+    raw_exec: &str,
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+) -> bool {
     let base = extract_basename(raw_exec);
     if !is_version_probe_executable_name(base) && base != "which" {
         return false;
     }
-    if raw_exec.contains('/') {
-        return is_trusted_system_exec_path(cwd, Path::new(raw_exec), roots);
-    }
-    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            let candidate = cwd.join(&dir).join(raw_exec);
-            if candidate.exists() {
-                return false;
-            }
-            continue;
-        }
-        let candidate = dir.join(raw_exec);
-        if candidate.exists() {
-            if dir.starts_with(&norm_cwd) || roots.iter().any(|r| dir.starts_with(r)) {
-                return false;
-            }
-            return is_trusted_system_exec_path(cwd, &candidate, roots);
-        }
-    }
-    // Not installed anywhere on PATH (and not shadowed locally); probing it will only yield command-not-found.
-    true
+    is_trusted_system_command_exec(cwd, raw_exec, roots, prepended_bin_dir)
 }
 
 fn is_safe_version_probe_segment(
@@ -2160,9 +2253,10 @@ fn is_safe_version_probe_segment(
     raw_exec: &str,
     args: &[String],
     roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
 ) -> bool {
     let base = extract_basename(raw_exec);
-    if !is_trusted_probe_executable(cwd, raw_exec, roots) {
+    if !is_trusted_probe_executable(cwd, raw_exec, roots, prepended_bin_dir) {
         return false;
     }
     if base == "which" {
@@ -2204,7 +2298,7 @@ fn check_managed_shell_command(
     command: &str,
     state: &RegistrySnapshot,
 ) -> Result<Option<GateDecision>, String> {
-    let stripped = strip_leading_path_export(command, &state.roots);
+    let (stripped, prepended_bin_dir) = strip_leading_path_export_with_dir(command, &state.roots);
     if stripped
         .chars()
         .any(|c| matches!(c, '\n' | '\r' | '$' | '`' | '{' | '}' | '~' | '(' | ')'))
@@ -2292,11 +2386,50 @@ fn check_managed_shell_command(
         }
         let mut cmd_idx = 0;
         while cmd_idx < clean_args.len() && is_env_assignment(&clean_args[cmd_idx]) {
+            if is_exec_resolution_env_assignment(&clean_args[cmd_idx]) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "environment override '{}' affecting executable resolution is blocked inside managed search tree",
+                        clean_args[cmd_idx]
+                    ),
+                }));
+            }
             cmd_idx += 1;
         }
         if clean_args.get(cmd_idx).map(String::as_str) == Some("env") {
+            if !is_trusted_system_command_exec(
+                cwd,
+                "env",
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            ) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: "untrusted 'env' executable is blocked inside managed search tree"
+                        .into(),
+                }));
+            }
             cmd_idx += 1;
+            if clean_args
+                .get(cmd_idx)
+                .is_some_and(|tok| tok.starts_with('-'))
+            {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: "env option flags are blocked inside managed search tree".into(),
+                }));
+            }
             while cmd_idx < clean_args.len() && is_env_assignment(&clean_args[cmd_idx]) {
+                if is_exec_resolution_env_assignment(&clean_args[cmd_idx]) {
+                    return Ok(Some(GateDecision::Deny {
+                        rule: "guard-attack-files".into(),
+                        reason: format!(
+                            "environment override '{}' affecting executable resolution is blocked inside managed search tree",
+                            clean_args[cmd_idx]
+                        ),
+                    }));
+                }
                 cmd_idx += 1;
             }
         }
@@ -2310,14 +2443,47 @@ fn check_managed_shell_command(
             && let Some(first_arg) = args.first()
             && extract_basename(first_arg) == "attack.py"
         {
+            if !is_trusted_system_command_exec(
+                cwd,
+                raw_exec,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            ) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "untrusted python interpreter '{raw_exec}' is blocked inside managed search tree"
+                    ),
+                }));
+            }
             raw_exec = first_arg.as_str();
             args = &args[1..];
         }
         let base = extract_basename(raw_exec);
-        let is_version_probe = is_safe_version_probe_segment(cwd, raw_exec, args, &state.roots);
-        let is_read_only = MANAGED_READ_ONLY_COMMANDS.contains(&base) || is_version_probe;
-        let is_harness = is_allowed_harness_exec(cwd, raw_exec, &state.roots);
-        let is_write = MANAGED_WRITE_COMMANDS.contains(&base);
+        let is_version_probe = is_safe_version_probe_segment(
+            cwd,
+            raw_exec,
+            args,
+            &state.roots,
+            prepended_bin_dir.as_deref(),
+        );
+        let is_read_only = is_version_probe
+            || (MANAGED_READ_ONLY_COMMANDS.contains(&base)
+                && is_trusted_system_command_exec(
+                    cwd,
+                    raw_exec,
+                    &state.roots,
+                    prepended_bin_dir.as_deref(),
+                ));
+        let is_harness =
+            is_allowed_harness_exec(cwd, raw_exec, &state.roots, prepended_bin_dir.as_deref());
+        let is_write = MANAGED_WRITE_COMMANDS.contains(&base)
+            && is_trusted_system_command_exec(
+                cwd,
+                raw_exec,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            );
         if !is_read_only && !is_harness && !is_write {
             return Ok(Some(GateDecision::Deny {
                 rule: "guard-attack-files".into(),

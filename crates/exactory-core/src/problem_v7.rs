@@ -17,7 +17,10 @@ use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomi
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{ACCEPTANCE_OUTCOMES, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
 pub use crate::review::PerformerIndependence;
-use crate::review::{IndependenceStanding, IsolationAssuranceTier, assess_route_state};
+use crate::review::{
+    IndependenceStanding, IsolationAssuranceTier, assess_route_state, is_context_evidence_verified,
+    resolve_model_lineage, validate_authoring_provenance,
+};
 use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
 use crate::store::{
     ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
@@ -970,15 +973,196 @@ pub fn compute_audit_outcome(checks: &[FalsificationProbe]) -> AuditOutcome {
     }
 }
 
-fn has_verified_independent_route(snap: &StoreSnapshot) -> bool {
-    snap.list_kind("review_route").keys().any(|route_id| {
-        assess_route_state(snap, route_id)
-            .ok()
-            .is_some_and(|state| {
-                state.get("context_status").and_then(Value::as_str) == Some("verified_for_route")
-                    && state.get("retired").and_then(Value::as_bool) != Some(true)
+fn resolve_active_verified_route(snap: &StoreSnapshot, route_id: &str) -> Option<(String, String)> {
+    let route = snap.get_record("review_route", route_id)?;
+    let state = assess_route_state(snap, route_id).ok()?;
+    if state.get("context_status").and_then(Value::as_str) != Some("verified_for_route")
+        || state.get("retired").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let adapter = route
+        .get("adapter")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let model = route
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let endpoint = route.get("endpoint").and_then(Value::as_str);
+    let lineage = resolve_model_lineage(&adapter, model, endpoint);
+    Some((adapter, lineage.model_family))
+}
+
+fn collect_workspace_author_families(snap: &StoreSnapshot) -> BTreeSet<String> {
+    let mut families = BTreeSet::new();
+    let Some(stmts) = snap.records.get("problem_statement") else {
+        return families;
+    };
+    for stored in stmts.values() {
+        let Some(raw) = stored.value.get("authoring_provenance") else {
+            continue;
+        };
+        if let Ok(lineages) = validate_authoring_provenance(raw) {
+            for entry in lineages {
+                let family = entry.model_family.trim().to_ascii_lowercase();
+                if !family.is_empty() && family != "unknown" {
+                    families.insert(family);
+                }
+            }
+        }
+    }
+    families
+}
+
+fn assignment_matches_claim_tokens(assignment: &Value, tokens: &[&str]) -> bool {
+    let matches_str = |val: &Value| {
+        val.as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && tokens.contains(&s))
+    };
+    let matches_arr = |val: &Value| {
+        val.as_array()
+            .is_some_and(|items| items.iter().any(matches_str))
+    };
+    for ptr in [
+        "/context/claim_id",
+        "/context/auxiliary_claim_id",
+        "/context/artifact_sha256",
+        "/context/target_id",
+        "/context/support_id",
+        "/context/support_sha256",
+        "/context/reading_id",
+        "/context/computation_id",
+    ] {
+        if assignment.pointer(ptr).is_some_and(matches_str) {
+            return true;
+        }
+    }
+    for ptr in [
+        "/context/claim_ids",
+        "/context/auxiliary_claim_ids",
+        "/context/artifact_sha256s",
+        "/context/target_ids",
+    ] {
+        if assignment.pointer(ptr).is_some_and(matches_arr) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_verified_claim_bound_review(
+    snap: &StoreSnapshot,
+    claim: &AuxiliaryClaim,
+    support_tokens: &[&str],
+) -> bool {
+    let mut tokens: Vec<&str> = Vec::with_capacity(support_tokens.len() + 1);
+    let trimmed_id = claim.id.trim();
+    if !trimmed_id.is_empty() {
+        tokens.push(trimmed_id);
+    }
+    tokens.extend(support_tokens.iter().copied().filter(|s| !s.is_empty()));
+    if tokens.is_empty() {
+        return false;
+    }
+    let Some(attempts) = snap.records.get("review_attempt") else {
+        return false;
+    };
+    let author_families = collect_workspace_author_families(snap);
+    let context_events = snap.records.get("review_context_event");
+    attempts.values().any(|stored| {
+        let attempt = &stored.value;
+        if attempt.get("status").and_then(Value::as_str) != Some("completed") {
+            return false;
+        }
+        let Some(asg_id) = attempt
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if context_events.is_some_and(|evs| {
+            evs.values().any(|ev| {
+                ev.value.get("kind").and_then(Value::as_str) == Some("contamination")
+                    && ev.value.get("assignment_id").and_then(Value::as_str) == Some(asg_id)
             })
+        }) {
+            return false;
+        }
+        let Some(assignment) = snap.get_record("review_assignment", asg_id) else {
+            return false;
+        };
+        if !assignment_matches_claim_tokens(assignment, &tokens) {
+            return false;
+        }
+        let Some(route_id) = assignment
+            .get("route_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Some((adapter, route_family)) = resolve_active_verified_route(snap, route_id) else {
+            return false;
+        };
+        if !author_families.is_empty()
+            && (route_family.is_empty()
+                || route_family == "unknown"
+                || author_families.contains(&route_family))
+        {
+            return false;
+        }
+        is_context_evidence_verified(attempt, Some(&adapter), false)
     })
+}
+
+fn validate_cross_family_native_acceptance(
+    field_prefix: &str,
+    native: &Value,
+    acc: &Value,
+) -> CoreResult<()> {
+    if has_disallowed_standing(native) || has_disallowed_standing(acc) {
+        return Err(CoreError::Validation(format!(
+            "cross_family_standing_conflict: {field_prefix} references local unattested or disallowed native proof standing"
+        )));
+    }
+    if acc.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
+        return Err(CoreError::Validation(format!(
+            "cross_family_standing_conflict: {field_prefix} references a non-accepted solver proof entry"
+        )));
+    }
+    let raw_standing = acc
+        .get("independence_standing")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "cross_family_standing_conflict: {field_prefix} solver proof entry is missing explicit independence_standing"
+            ))
+        })?;
+    let standing = parse_independence_standing_value(field_prefix, raw_standing)?;
+    if standing != IndependenceStanding::CrossFamilyAttested {
+        return Err(CoreError::Validation(format!(
+            "cross_family_standing_conflict: {field_prefix} solver proof entry has standing '{}', not 'cross_family_attested'",
+            standing.as_str()
+        )));
+    }
+    let raw_tier = acc
+        .get("isolation_assurance_tier")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "cross_family_standing_conflict: {field_prefix} solver proof entry is missing isolation_assurance_tier"
+            ))
+        })?;
+    let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
+    Ok(())
 }
 
 fn validate_cross_family_attested_claim(
@@ -986,35 +1170,97 @@ fn validate_cross_family_attested_claim(
     claim: &AuxiliaryClaim,
     snap: &StoreSnapshot,
 ) -> CoreResult<()> {
-    if !has_verified_independent_route(snap) {
-        return Err(CoreError::Validation(format!(
-            "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without an active harness-verified review_route"
-        )));
-    }
-    if let ClaimRef::Result { id } = &claim.support_ref
-        && let Some(native_attempt) = snap.get_record("native_attempt", id)
-    {
-        if native_attempt.get("standing").and_then(Value::as_str)
-            == Some(STANDING_LOCAL_UNATTESTED_REVIEW)
-        {
-            return Err(CoreError::Validation(format!(
-                "cross_family_standing_conflict: {field_prefix} references local unattested native_attempt '{id}'"
-            )));
-        }
-        if let Some(acceptances) = native_attempt.get("acceptances").and_then(Value::as_array) {
-            let has_non_cross_family = acceptances.iter().any(|acc| {
-                acc.get("independence_standing")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s != "cross_family_attested")
-            });
-            if has_non_cross_family {
+    match &claim.support_ref {
+        ClaimRef::Result { id } => {
+            let target_id =
+                require_non_empty_trimmed(&format!("{field_prefix}.support_ref.id"), id)?;
+            if let Some(native_attempt) = snap.get_record("native_attempt", target_id) {
+                if is_native_attempt_superseded(snap, target_id, native_attempt)? {
+                    return Err(CoreError::Validation(format!(
+                        "problem_attempt_superseded: {field_prefix} references superseded native_attempt '{target_id}'"
+                    )));
+                }
+                let acceptances = native_attempt
+                    .get("acceptances")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                let accepted: Vec<&Value> = acceptances
+                    .iter()
+                    .filter(|acc| {
+                        acc.get("status").and_then(Value::as_str).map(str::trim)
+                            == Some(ACCEPTED_STATUS_VALUE)
+                    })
+                    .collect();
+                if accepted.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "cross_family_standing_conflict: {field_prefix} native_attempt '{target_id}' has no accepted solver proof entries"
+                    )));
+                }
+                for acc in accepted {
+                    validate_cross_family_native_acceptance(field_prefix, native_attempt, acc)?;
+                }
+                return Ok(());
+            }
+            let matches = collect_native_attempt_acceptances(snap, target_id);
+            if !matches.is_empty() {
+                let mut current_matches = Vec::new();
+                for (attempt_id, native, acc) in matches {
+                    if !is_native_attempt_superseded(snap, attempt_id, native)? {
+                        current_matches.push((attempt_id, native, acc));
+                    }
+                }
+                if current_matches.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "problem_attempt_superseded: {field_prefix} acceptance '{target_id}' belongs only to a superseded native_attempt"
+                    )));
+                }
+                let distinct_attempts: BTreeSet<&str> = current_matches
+                    .iter()
+                    .map(|(attempt_id, _, _)| *attempt_id)
+                    .collect();
+                if distinct_attempts.len() > 1 || current_matches.len() != 1 {
+                    return Err(CoreError::Validation(format!(
+                        "cross_family_standing_conflict: {field_prefix} acceptance '{target_id}' is ambiguous across current native_attempt records"
+                    )));
+                }
+                let (_, native, acc) = current_matches[0];
+                return validate_cross_family_native_acceptance(field_prefix, native, acc);
+            }
+            if !has_verified_claim_bound_review(snap, claim, &[target_id]) {
                 return Err(CoreError::Validation(format!(
-                    "cross_family_standing_conflict: {field_prefix} references native_attempt '{id}' with non-cross-family acceptance standing"
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing for result '{target_id}' without a verified claim-bound review attempt"
                 )));
             }
+            Ok(())
+        }
+        ClaimRef::CasArtifact { sha256, .. } => {
+            if !has_verified_claim_bound_review(snap, claim, &[sha256.as_str()]) {
+                return Err(CoreError::Validation(format!(
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without a completed harness-verified review bound to claim '{}' or artifact '{sha256}'",
+                    claim.id
+                )));
+            }
+            Ok(())
+        }
+        ClaimRef::Computation { id } => {
+            if !has_verified_claim_bound_review(snap, claim, &[id.as_str()]) {
+                return Err(CoreError::Validation(format!(
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without a completed harness-verified review bound to claim '{}' or computation '{id}'",
+                    claim.id
+                )));
+            }
+            Ok(())
+        }
+        ClaimRef::Reading { reading_id, .. } => {
+            if !has_verified_claim_bound_review(snap, claim, &[reading_id.as_str()]) {
+                return Err(CoreError::Validation(format!(
+                    "cross_family_route_unverified: {field_prefix} declares 'cross_family_attested' standing without a completed harness-verified review bound to claim '{}' or reading '{reading_id}'",
+                    claim.id
+                )));
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 pub fn validate_auxiliary_claims(
@@ -1070,9 +1316,6 @@ pub fn validate_auxiliary_claims(
 
         if claim.verification_standing == VerificationStanding::FormallyChecked {
             validate_formally_checked_result(&support_field, &claim.support_ref, snap)?;
-        }
-        if claim.verification_standing == VerificationStanding::CrossFamilyAttested {
-            validate_cross_family_attested_claim(&field_prefix, &claim, snap)?;
         }
 
         if claim.strength_class == ClaimStrengthClass::StrongLocal
@@ -1148,6 +1391,10 @@ pub fn validate_auxiliary_claims(
                     audit.outcome
                 )));
             }
+        }
+
+        if claim.verification_standing == VerificationStanding::CrossFamilyAttested {
+            validate_cross_family_attested_claim(&field_prefix, &claim, snap)?;
         }
 
         claims.push(claim);

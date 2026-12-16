@@ -320,14 +320,16 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         "pr-probe-1",
     )?;
     prev = p_probe["revision"].as_u64().ok_or("no prev")?;
-    let review_out_ref = ResearchStore::open(prob_ws.path(), false)?
-        .build_artifact_store()
-        .put_bytes(b"{\"decision\":\"approve\"}", "application/json")?;
     let seed_attested_assignment = |reviewer: &str,
                                     role: &str,
                                     context: Value,
+                                    output_json: Value,
                                     prev_rev: u64|
      -> Result<u64, Box<dyn std::error::Error>> {
+        let out_bytes = serde_json::to_vec(&output_json)?;
+        let review_out_ref = ResearchStore::open(prob_ws.path(), false)?
+            .build_artifact_store()
+            .put_bytes(&out_bytes, "application/json")?;
         let asg_id = format!("asg-{reviewer}");
         let inv_id = format!("inv-{reviewer}");
         let asg_rcpt = create_review_assignment(
@@ -361,18 +363,6 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         assert_eq!(run_rcpt["result"]["route_id"], "r-main");
         Ok(run_rcpt["revision"].as_u64().ok_or("no prev")?)
     };
-    prev = seed_attested_assignment(
-        "rev-1",
-        "native_math",
-        json!({"target_id": "proposal-000001"}),
-        prev,
-    )?;
-    prev = seed_attested_assignment(
-        "rev-3",
-        "result",
-        json!({"objective_id": "objective-000001"}),
-        prev,
-    )?;
 
     let run_cmd = |cmd: &str,
                    target: Option<&str>,
@@ -485,6 +475,30 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         .is_err()
     );
 
+    let prop_packet = run_cmd(
+        "review-packet",
+        Some(&prop_id),
+        json!({}),
+        None,
+        None,
+        false,
+    )?;
+    let prop_sha = prop_packet["packet_sha256"]
+        .as_str()
+        .ok_or("no prop packet_sha256")?
+        .to_string();
+    prev = seed_attested_assignment(
+        "rev-1",
+        "native_math",
+        json!({"target_id": prop_id, "packet_sha256": prop_sha}),
+        json!({
+            "decision": "approve",
+            "target_id": prop_id,
+            "packet_sha256": prop_sha,
+            "blocking_objections": []
+        }),
+        prev,
+    )?;
     let r1 = run_cmd(
         "review",
         None,
@@ -564,7 +578,14 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     prev = seed_attested_assignment(
         "rev-2",
         "result",
-        json!({"checkpoint_sha256": ckpt_sha}),
+        json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha}),
+        json!({
+            "decision": "approve",
+            "target_id": ckpt_id,
+            "packet_sha256": ckpt_sha,
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
         prev,
     )?;
     let rr = run_cmd(
@@ -597,6 +618,31 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     rev = acc["revision"].as_u64().ok_or("no rev")?;
 
     // Complete objective -> proved / resolved.
+    let obj_packet = run_cmd(
+        "review-packet",
+        Some("objective-000001"),
+        json!({}),
+        None,
+        None,
+        false,
+    )?;
+    let obj_sha = obj_packet["packet_sha256"]
+        .as_str()
+        .ok_or("no obj packet_sha256")?
+        .to_string();
+    prev = seed_attested_assignment(
+        "rev-3",
+        "result",
+        json!({"objective_id": "objective-000001", "packet_sha256": obj_sha}),
+        json!({
+            "decision": "approve",
+            "target_id": "objective-000001",
+            "packet_sha256": obj_sha,
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        prev,
+    )?;
     let cr = run_cmd(
         "review",
         None,

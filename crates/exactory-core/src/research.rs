@@ -1412,8 +1412,14 @@ const CALLER_REVIEW_RESERVED_FIELDS: &[&str] = &[
     "independence_standing",
     "independent_route",
     "isolation_assurance_tier",
+    "isolation_tier",
     "standing",
     "provenance",
+    "origin",
+    "verified",
+    "attested",
+    "attestation_mode",
+    "cross_family_attested",
     "artifact_size",
     "isolated_subagent_verified",
     "verified_by_harness",
@@ -1497,17 +1503,27 @@ fn derive_caller_review_standing(
             )));
         }
     }
-    if let Some(assessor) = obj.get("assessor").and_then(Value::as_object) {
-        for forbidden in [
-            "independence_standing",
-            "independent_route",
-            "isolation_assurance_tier",
-            "verified_by_harness",
-        ] {
-            if assessor.get(forbidden).is_some_and(|v| !v.is_null()) {
-                return Err(CoreError::Validation(format!(
-                    "{record_label}_reserved_field: assessor field '{forbidden}' is derived by the harness and must not be supplied"
-                )));
+    for nested_key in ["assessor", "reviewer", "review", "provenance"] {
+        if let Some(nested) = obj.get(nested_key).and_then(Value::as_object) {
+            for reserved in CALLER_REVIEW_RESERVED_FIELDS {
+                // `assessor.provenance` is a documented CAS ArtifactRef in `scoped-review`; inspect its fields instead.
+                if nested_key == "assessor" && *reserved == "provenance" {
+                    if let Some(prov_obj) = nested.get("provenance").and_then(Value::as_object) {
+                        for inner in CALLER_REVIEW_RESERVED_FIELDS {
+                            if prov_obj.get(*inner).is_some_and(|v| !v.is_null()) {
+                                return Err(CoreError::Validation(format!(
+                                    "{record_label}_reserved_field: nested field 'assessor.provenance.{inner}' is derived by the harness and must not be supplied"
+                                )));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if nested.get(*reserved).is_some_and(|v| !v.is_null()) {
+                    return Err(CoreError::Validation(format!(
+                        "{record_label}_reserved_field: nested field '{nested_key}.{reserved}' is derived by the harness and must not be supplied"
+                    )));
+                }
             }
         }
     }
@@ -2937,15 +2953,52 @@ fn compute_problem_next_action(snap: &StoreSnapshot, has_problem_meta: bool) -> 
     }
 }
 
+const POSITIVE_CHECKPOINT_STATUSES: &[&str] = &[
+    "valid",
+    "accepted",
+    "passed",
+    "approved",
+    "verified",
+    "completed",
+];
+const POSITIVE_DIRECTION_OUTCOMES: &[&str] = &[
+    "investigate",
+    "proceed",
+    "continue",
+    "approve",
+    "approved",
+    "select",
+    "selected",
+    "accept",
+    "accepted",
+    "commit",
+    "committed",
+    "write",
+    "publish",
+    "active",
+];
+const POSITIVE_CYCLE_STATUSES: &[&str] = &[
+    "active",
+    "approved",
+    "planned",
+    "committed",
+    "open",
+    "running",
+    "completed",
+];
+
 fn has_successful_observation(snap: &StoreSnapshot) -> bool {
     snap.records
         .get("execution_observation")
         .is_some_and(|obs_map| {
             obs_map.values().any(|obs| {
-                let summary_ok = obs.value.pointer("/summary/ok").and_then(Value::as_bool);
-                match summary_ok {
+                // Positive evidence only: require explicit boolean true on summary.ok (or top-level ok when summary absent).
+                match obs.value.pointer("/summary/ok").and_then(Value::as_bool) {
                     Some(flag) => flag,
-                    None => obs.value.get("ok").and_then(Value::as_bool) != Some(false),
+                    None => {
+                        obs.value.get("summary").is_none()
+                            && obs.value.get("ok").and_then(Value::as_bool) == Some(true)
+                    }
                 }
             })
         })
@@ -2954,26 +3007,70 @@ fn has_successful_observation(snap: &StoreSnapshot) -> bool {
 fn has_valid_checkpoint(snap: &StoreSnapshot) -> bool {
     snap.records.get("checkpoint").is_some_and(|map| {
         map.values().any(|cp| {
-            !matches!(
-                cp.value.get("status").and_then(Value::as_str),
-                Some("failed" | "invalidated" | "rejected")
-            )
+            let status_opt = cp
+                .value
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(status) = status_opt {
+                return POSITIVE_CHECKPOINT_STATUSES.contains(&status);
+            }
+            let selected = cp
+                .value
+                .get("select_for_readiness")
+                .and_then(Value::as_bool)
+                == Some(true);
+            let has_cycle = cp
+                .value
+                .get("cycle_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_assessment = cp
+                .value
+                .get("assessment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            selected && has_cycle && has_assessment
         })
     })
 }
 
 fn has_valid_direction_decision(snap: &StoreSnapshot) -> bool {
-    if snap.records.get("cycle").is_some_and(|m| !m.is_empty()) {
+    let has_valid_cycle = snap.records.get("cycle").is_some_and(|map| {
+        map.values().any(|cyc| {
+            if let Some(status) = cyc
+                .value
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !POSITIVE_CYCLE_STATUSES.contains(&status)
+            {
+                return false;
+            }
+            cyc.value
+                .get("hypothesis")
+                .or_else(|| cyc.value.get("question"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || cyc.value.get("objective").is_some_and(Value::is_object)
+        })
+    });
+    if has_valid_cycle {
         return true;
     }
     snap.records.get("workspace_decision").is_some_and(|map| {
         map.values().any(|dec| {
-            let outcome = dec
-                .value
+            dec.value
                 .get("decision")
                 .or_else(|| dec.value.get("action"))
-                .and_then(Value::as_str);
-            !matches!(outcome, Some("reject" | "withdraw" | "abort" | "stop"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|outcome| POSITIVE_DIRECTION_OUTCOMES.contains(&outcome))
         })
     })
 }
@@ -2989,17 +3086,136 @@ fn has_matching_bundle_selection(snap: &StoreSnapshot) -> bool {
         return false;
     };
     selections.values().any(|sel| {
-        match sel
-            .value
+        sel.value
             .get("bundle_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            Some(bid) => bundles.contains_key(bid),
-            None => true,
-        }
+            .is_some_and(|bid| bundles.contains_key(bid))
     })
+}
+
+pub fn record_cycle(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "cycle payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let has_substance = parse_optional_non_empty_str(obj, "hypothesis")?.is_some()
+        || parse_optional_non_empty_str(obj, "question")?.is_some()
+        || obj.get("objective").is_some_and(Value::is_object);
+    if !has_substance {
+        return Err(CoreError::Validation(
+            "cycle payload requires 'hypothesis', 'question', or an 'objective' object".into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "cycle.record",
+        "cycle",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_checkpoint(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "checkpoint payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    if let Some(status) = parse_optional_non_empty_str(obj, "status")? {
+        const ALL_CHECKPOINT_STATUSES: &[&str] = &[
+            "valid",
+            "accepted",
+            "passed",
+            "approved",
+            "verified",
+            "completed",
+            "pending",
+            "failed",
+            "invalidated",
+            "rejected",
+        ];
+        if !ALL_CHECKPOINT_STATUSES.contains(&status.as_str()) {
+            return Err(CoreError::Validation(format!(
+                "invalid checkpoint status '{status}' (expected one of: {})",
+                ALL_CHECKPOINT_STATUSES.join(", ")
+            )));
+        }
+    } else {
+        let _cycle_id = require_non_empty_str(obj, "cycle_id")?;
+        let _assessment_id = require_non_empty_str(obj, "assessment_id")?;
+    }
+    put_named_record(
+        workspace,
+        "checkpoint.record",
+        "checkpoint",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_publication_bundle(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "publication_bundle payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let has_content = obj.get("files").is_some_and(Value::is_object)
+        || obj
+            .get("units")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        || parse_optional_non_empty_str(obj, "digest")?.is_some();
+    if !has_content {
+        return Err(CoreError::Validation(
+            "publication_bundle payload requires 'files', non-empty 'units', or 'digest'".into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "publication.bundle",
+        "publication_bundle",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_bundle_selection(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "bundle_selection payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let bundle_id = require_non_empty_str(obj, "bundle_id")?.to_string();
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "publication.select",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            if tx.get_record("publication_bundle", &bundle_id).is_none() {
+                return Err(CoreError::Validation(format!(
+                    "unknown_publication_bundle: publication_bundle '{bundle_id}' does not exist"
+                )));
+            }
+            tx.put_record("bundle_selection", &id, payload.clone())?;
+            Ok(payload)
+        },
+    )
 }
 
 pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {

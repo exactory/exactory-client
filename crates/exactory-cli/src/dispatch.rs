@@ -45,8 +45,9 @@ use exactory_core::draft::{
 use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK};
 use exactory_core::execution::{
     DEFAULT_COLAB_POLL_SECS, DEFAULT_STREAM_LIMIT_BYTES, ProbeOptions, RunExperimentOptions,
-    bind_experiment_run_request, parse_run_binding_request, reconcile_experiment_run,
-    record_execution_admission, run_admitted_experiment, run_exploratory_probe, serve_colab_loop,
+    bind_experiment_run_request, parse_run_binding_request, preview_reconcile_experiment_run,
+    reconcile_experiment_run, record_cycle_plan, record_execution_admission,
+    run_admitted_experiment, run_exploratory_probe, serve_colab_loop,
 };
 use exactory_core::fs_atomic::{ensure_private_dir, read_regular_file};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
@@ -81,12 +82,13 @@ use exactory_core::problem::{
 };
 use exactory_core::research::{
     check_claims_currency, check_store_records, compute_foundation_report, compute_next_action,
-    compute_workspace_status, defer_source, evaluate_research_gate, put_named_record,
-    query_population, record_availability, record_context, record_contribution_analysis,
-    record_cycle_assessment, record_depth_plan, record_execution_result, record_gate_auto_pass,
-    record_gate_override, record_grand_challenge, record_innovation, record_literature_search,
-    record_local_artifact_with_options, record_manuscript, record_manuscript_prediction,
-    record_manuscript_review, record_publication_scope, record_rationale, record_reading,
+    compute_workspace_status, defer_source, evaluate_research_gate, query_population,
+    record_availability, record_bundle_selection, record_checkpoint, record_context,
+    record_contribution_analysis, record_cycle, record_cycle_assessment, record_depth_plan,
+    record_execution_result, record_gate_auto_pass, record_gate_override, record_grand_challenge,
+    record_innovation, record_literature_search, record_local_artifact_with_options,
+    record_manuscript, record_manuscript_prediction, record_manuscript_review,
+    record_publication_bundle, record_publication_scope, record_rationale, record_reading,
     record_reading_batch, record_research_decision, record_research_lead, record_resource_budget,
     record_scoped_review, record_source_impact, record_standards, record_strategy_dossier,
     record_study_intent, record_study_target, record_work_item, render_output_views,
@@ -1961,14 +1963,10 @@ async fn dispatch_research(
             execute_json_mutation(&ws, "research gate-auto-pass", args, record_gate_auto_pass)
         }
         ResearchCommand::Cycle(args) => {
-            execute_json_mutation(&ws, "research cycle", args, |w, p, r, id| {
-                put_named_record(w, "cycle.record", "cycle", p, r, id)
-            })
+            execute_json_mutation(&ws, "research cycle", args, record_cycle)
         }
         ResearchCommand::CyclePlan(args) => {
-            execute_json_mutation(&ws, "research cycle-plan", args, |w, p, r, id| {
-                put_named_record(w, "cycle_plan.record", "cycle_plan", p, r, id)
-            })
+            execute_json_mutation(&ws, "research cycle-plan", args, record_cycle_plan)
         }
         ResearchCommand::Admit(args) => {
             execute_json_mutation(&ws, "research admit", args, record_execution_admission)
@@ -1982,26 +1980,31 @@ async fn dispatch_research(
             print_json(&out)?;
             Ok(EXIT_CODE_OK)
         }
-        ResearchCommand::ReconcileRun(args) => execute_json_mutation(
-            &ws,
-            "research reconcile-run",
-            args,
-            reconcile_experiment_run,
-        ),
+        ResearchCommand::ReconcileRun(args) => {
+            if args.check {
+                let rev = resolve_expected_revision(&ws, args.expected_revision, false)?;
+                let payload = read_json_payload_file(&args.file)?;
+                let req_id = resolve_mutation_request_id(args.request_id.as_deref(), true)?;
+                let out = preview_reconcile_experiment_run(&ws, payload, rev, req_id)?;
+                print_json(&out)?;
+                Ok(EXIT_CODE_OK)
+            } else {
+                execute_json_mutation(
+                    &ws,
+                    "research reconcile-run",
+                    args,
+                    reconcile_experiment_run,
+                )
+            }
+        }
         ResearchCommand::Checkpoint(args) => {
-            execute_json_mutation(&ws, "research checkpoint", args, |w, p, r, id| {
-                put_named_record(w, "checkpoint.record", "checkpoint", p, r, id)
-            })
+            execute_json_mutation(&ws, "research checkpoint", args, record_checkpoint)
         }
         ResearchCommand::Bundle(args) => {
-            execute_json_mutation(&ws, "research bundle", args, |w, p, r, id| {
-                put_named_record(w, "publication.bundle", "publication_bundle", p, r, id)
-            })
+            execute_json_mutation(&ws, "research bundle", args, record_publication_bundle)
         }
         ResearchCommand::SelectBundle(args) => {
-            execute_json_mutation(&ws, "research select-bundle", args, |w, p, r, id| {
-                put_named_record(w, "publication.select", "bundle_selection", p, r, id)
-            })
+            execute_json_mutation(&ws, "research select-bundle", args, record_bundle_selection)
         }
         ResearchCommand::CheckClaims { file } => {
             let payload = read_json_payload_file(&file)?;

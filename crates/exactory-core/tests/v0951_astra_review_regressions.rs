@@ -235,23 +235,37 @@ fn write_pass_step_evidence(
     Ok(compute_sha256_hex(&result_bytes))
 }
 
+struct IsolatedReviewArtifactSpec<'a> {
+    rel_path: &'a str,
+    decision: &'a str,
+    target_id: &'a str,
+    packet_sha256: &'a str,
+    reviewer_id: &'a str,
+    subagent_id: &'a str,
+    openness_outcome: Option<&'a str>,
+}
+
 fn write_isolated_review_artifact(
     ws_root: &Path,
-    rel_path: &str,
-    decision: &str,
-    target_id: &str,
-    packet_sha256: &str,
+    spec: &IsolatedReviewArtifactSpec<'_>,
 ) -> Result<String, Box<dyn Error>> {
-    let full = ws_root.join(rel_path);
+    let full = ws_root.join(spec.rel_path);
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec(&json!({
-        "decision": decision,
-        "target_id": target_id,
-        "packet_sha256": packet_sha256,
-        "notes": format!("Isolated review for {target_id}")
-    }))?;
+    let mut doc = json!({
+        "decision": spec.decision,
+        "target_id": spec.target_id,
+        "packet_sha256": spec.packet_sha256,
+        "reviewer_id": spec.reviewer_id,
+        "subagent_id": spec.subagent_id,
+        "blocking_objections": [],
+        "notes": format!("Isolated review for {}", spec.target_id)
+    });
+    if let (Some(outcome), Some(obj)) = (spec.openness_outcome, doc.as_object_mut()) {
+        obj.insert("findings".into(), json!({"openness": {"outcome": outcome}}));
+    }
+    let bytes = serde_json::to_vec(&doc)?;
     fs::write(&full, &bytes)?;
     Ok(compute_sha256_hex(&bytes))
 }
@@ -284,6 +298,7 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
         outputs: None,
         metric_output: None,
         interpreter: None,
+        args: None,
         usage_unit: None,
     };
     let bound = bind_experiment_run_request(ws.path(), &req, 0, "req-bind-race", false)?;
@@ -362,6 +377,7 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
         outputs: None,
         metric_output: None,
         interpreter: None,
+        args: None,
         usage_unit: None,
     };
     let bound2 = bind_experiment_run_request(ws.path(), &req2, rev2, "req-bind-rec", false)?;
@@ -445,7 +461,8 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
     assert_eq!(relaunched["ok"], json!(true));
     assert_eq!(relaunched["metric"], json!(11.0));
 
-    // Crash after terminal output written on disk -> reconcile recovers terminal observation without relaunch.
+    // Fabricated terminal evidence lacking verified config/log/output seal must FAIL CLOSED (P0-2)
+    // and must NOT release execution_prelaunch to reconciled.
     let rev5 = store.load_snapshot()?.revision;
     let fake_cfg_sha = "b".repeat(64);
     let term_run_dir = ws.path().join("research/runs/term-run-002");
@@ -481,6 +498,7 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
                 json!({
                     "id": "adm-term-2",
                     "admission_id": "adm-term-2",
+                    "cycle_id": "cycle-1",
                     "run_id": "term-run-002",
                     "generation_id": "gen-term-2",
                     "request_id": "req-orig-term",
@@ -494,14 +512,26 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
     )?["revision"]
         .as_u64()
         .ok_or("rev6")?;
-    let recovered = reconcile_experiment_run(
+    let forged_term_err = reconcile_experiment_run(
         ws.path(),
         json!({"admission_id": "adm-term-2"}),
         rev6,
         "req-reconcile-term",
-    )?;
-    assert_eq!(recovered["result"]["status"], json!("recovered_terminal"));
-    assert_eq!(recovered["result"]["summary"]["metric"], json!(99.0));
+    );
+    assert!(
+        forged_term_err.err().is_some_and(|e| e
+            .to_string()
+            .contains("execution_terminal_evidence_invalid")),
+        "fabricated terminal evidence must fail closed with execution_terminal_evidence_invalid"
+    );
+    let snap_after_forged = store.load_snapshot()?;
+    assert_eq!(
+        snap_after_forged
+            .get_record("execution_prelaunch", "adm-term-2")
+            .and_then(|r| r.get("status")),
+        Some(&json!("claimed")),
+        "failed terminal recovery must NOT release execution_prelaunch to reconciled"
+    );
     Ok(())
 }
 
@@ -590,10 +620,15 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     let prop_sha = prop_pkt["packet_sha256"].as_str().ok_or("pkt")?.to_string();
     let prop_art_sha = write_isolated_review_artifact(
         ws.path(),
-        "reviews/prop-sub.json",
-        "approve",
-        &prop_id,
-        &prop_sha,
+        &IsolatedReviewArtifactSpec {
+            rel_path: "reviews/prop-sub.json",
+            decision: "approve",
+            target_id: &prop_id,
+            packet_sha256: &prop_sha,
+            reviewer_id: "sub-rev-1",
+            subagent_id: "conv-1",
+            openness_outcome: None,
+        },
     )?;
     rev = run(
         "review",
@@ -722,10 +757,15 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         .to_string();
     let ck_ce_art = write_isolated_review_artifact(
         ws.path(),
-        "reviews/ck-ce.json",
-        "approve",
-        &ck_ce_id,
-        &ck_ce_sha,
+        &IsolatedReviewArtifactSpec {
+            rel_path: "reviews/ck-ce.json",
+            decision: "approve",
+            target_id: &ck_ce_id,
+            packet_sha256: &ck_ce_sha,
+            reviewer_id: "sub-rev-2",
+            subagent_id: "conv-2",
+            openness_outcome: Some("supported_open"),
+        },
     )?;
     rev = run(
         "review",
@@ -785,10 +825,15 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     let rt_sha = rt_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
     let rt_art = write_isolated_review_artifact(
         ws.path(),
-        "reviews/rt-1.json",
-        "approve",
-        "route-000001",
-        &rt_sha,
+        &IsolatedReviewArtifactSpec {
+            rel_path: "reviews/rt-1.json",
+            decision: "approve",
+            target_id: "route-000001",
+            packet_sha256: &rt_sha,
+            reviewer_id: "sub-rev-rt",
+            subagent_id: "conv-rt",
+            openness_outcome: Some("supported_open"),
+        },
     )?;
     let _ = run(
         "review",
@@ -898,8 +943,18 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         },
     )?;
     let p2_sha = p2_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
-    let p2_art =
-        write_isolated_review_artifact(ws2.path(), "r/p2.json", "approve", &p2_id, &p2_sha)?;
+    let p2_art = write_isolated_review_artifact(
+        ws2.path(),
+        &IsolatedReviewArtifactSpec {
+            rel_path: "r/p2.json",
+            decision: "approve",
+            target_id: &p2_id,
+            packet_sha256: &p2_sha,
+            reviewer_id: "rev-hyp-1",
+            subagent_id: "c-p2",
+            openness_outcome: None,
+        },
+    )?;
     r2 = run2(
         "review",
         None,
@@ -971,8 +1026,18 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         },
     )?;
     let c2_sha = c2_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
-    let c2_art =
-        write_isolated_review_artifact(ws2.path(), "r/c2.json", "approve", &c2_id, &c2_sha)?;
+    let c2_art = write_isolated_review_artifact(
+        ws2.path(),
+        &IsolatedReviewArtifactSpec {
+            rel_path: "r/c2.json",
+            decision: "approve",
+            target_id: &c2_id,
+            packet_sha256: &c2_sha,
+            reviewer_id: "rev-hyp-2",
+            subagent_id: "c-c2",
+            openness_outcome: Some("supported_open"),
+        },
+    )?;
     r2 = run2(
         "review",
         None,
@@ -1219,18 +1284,6 @@ fn criterion3_imported_review_boundary_output_decision_binding_and_provenance() 
     // Math assignment verification must reject decision mismatch against verified JSON output (P0-4).
     let ws2 = tempdir()?;
     let p_rev = setup_parent_problem_store_with_verified_route(ws2.path())?;
-    let _ = seed_assignment_with_json_output(
-        ws2.path(),
-        SeededAssignment {
-            asg_id: "asg-prop-reject",
-            run_id: "run-prop-reject",
-            role: "native_math",
-            reviewer_id: "rev-1",
-            context: json!({"target_id": "proposal-000001"}),
-            output_json: json!({"decision": "reject", "blocking_objections": ["Missing base case."]}),
-        },
-        p_rev,
-    )?;
     let attack_root = ws2.path().join("attack");
     let contract = build_contract("main-root");
     let srev = execute_search_command(
@@ -1267,6 +1320,38 @@ fn criterion3_imported_review_boundary_output_decision_binding_and_provenance() 
     )?["revision"]
         .as_u64()
         .ok_or("srev")?;
+    let prop_pkt_sha = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some("proposal-000001"),
+            spec: json!({}),
+            workspace_root: Some(ws2.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?["packet_sha256"]
+        .as_str()
+        .ok_or("packet_sha256")?
+        .to_string();
+    let _ = seed_assignment_with_json_output(
+        ws2.path(),
+        SeededAssignment {
+            asg_id: "asg-prop-reject",
+            run_id: "run-prop-reject",
+            role: "native_math",
+            reviewer_id: "rev-1",
+            context: json!({"target_id": "proposal-000001", "packet_sha256": prop_pkt_sha}),
+            output_json: json!({
+                "decision": "reject",
+                "target_id": "proposal-000001",
+                "packet_sha256": prop_pkt_sha,
+                "blocking_objections": ["Missing base case."]
+            }),
+        },
+        p_rev,
+    )?;
     let mismatch_err = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -1360,27 +1445,34 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
             .ok_or("pid")?
             .to_string();
 
+        let prop_pkt = execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "review-packet",
+                target: Some(&prop_id),
+                spec: json!({}),
+                workspace_root: Some(ws.path()),
+                expected_revision: None,
+                request_id: None,
+                is_check: false,
+            },
+        )?;
+        let prop_pkt_sha = prop_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
+
         // Proposal review
         if mode == "proposal_only_iso" || mode == "superseded_iso_ok" {
-            let pkt = execute_search_command(
-                &attack_root,
-                &SearchCommandRequest {
-                    command: "review-packet",
-                    target: Some(&prop_id),
-                    spec: json!({}),
-                    workspace_root: Some(ws.path()),
-                    expected_revision: None,
-                    request_id: None,
-                    is_check: false,
-                },
-            )?;
-            let pkt_sha = pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
+            let pkt_sha = prop_pkt_sha.clone();
             let art_sha = write_isolated_review_artifact(
                 ws.path(),
-                "rev/prop-iso.json",
-                "approve",
-                &prop_id,
-                &pkt_sha,
+                &IsolatedReviewArtifactSpec {
+                    rel_path: "rev/prop-iso.json",
+                    decision: "approve",
+                    target_id: &prop_id,
+                    packet_sha256: &pkt_sha,
+                    reviewer_id: "iso-prop-rev",
+                    subagent_id: "c-iso-prop",
+                    openness_outcome: None,
+                },
             )?;
             rev = run(
                 "review",
@@ -1413,10 +1505,15 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                 // Supersede the isolated reviewer with a reject so ONLY the verified assignment authorizes admit.
                 let rej_sha = write_isolated_review_artifact(
                     ws.path(),
-                    "rev/prop-iso-rej.json",
-                    "reject",
-                    &prop_id,
-                    &pkt_sha,
+                    &IsolatedReviewArtifactSpec {
+                        rel_path: "rev/prop-iso-rej.json",
+                        decision: "reject",
+                        target_id: &prop_id,
+                        packet_sha256: &pkt_sha,
+                        reviewer_id: "iso-prop-rev",
+                        subagent_id: "c-iso-prop-rej",
+                        openness_outcome: None,
+                    },
                 )?;
                 rev = run(
                     "review",
@@ -1455,8 +1552,13 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-prop",
                     role: "native_math",
                     reviewer_id: "rev-prop",
-                    context: json!({"target_id": prop_id}),
-                    output_json: json!({"decision": "approve"}),
+                    context: json!({"target_id": prop_id, "packet_sha256": prop_pkt_sha}),
+                    output_json: json!({
+                        "decision": "approve",
+                        "target_id": prop_id,
+                        "packet_sha256": prop_pkt_sha,
+                        "blocking_objections": []
+                    }),
                 },
                 p_rev,
             )?;
@@ -1529,10 +1631,15 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
         if mode == "acceptance_only_iso" {
             let art_sha = write_isolated_review_artifact(
                 ws.path(),
-                "rev/acc-iso.json",
-                "approve",
-                &ckpt_id,
-                &ckpt_sha,
+                &IsolatedReviewArtifactSpec {
+                    rel_path: "rev/acc-iso.json",
+                    decision: "approve",
+                    target_id: &ckpt_id,
+                    packet_sha256: &ckpt_sha,
+                    reviewer_id: "iso-acc-rev",
+                    subagent_id: "c-iso-acc",
+                    openness_outcome: Some("supported_open"),
+                },
             )?;
             rev = run(
                 "review",
@@ -1569,8 +1676,14 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-acc",
                     role: "result",
                     reviewer_id: "rev-acc",
-                    context: json!({"checkpoint_sha256": ckpt_sha}),
-                    output_json: json!({"decision": "approve"}),
+                    context: json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha}),
+                    output_json: json!({
+                        "decision": "approve",
+                        "target_id": ckpt_id,
+                        "packet_sha256": ckpt_sha,
+                        "blocking_objections": [],
+                        "findings": {"openness": {"outcome": "supported_open"}}
+                    }),
                 },
                 p_rev,
             )?;
@@ -1610,26 +1723,31 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
             .to_string();
 
         // Closure review
+        let cls_pkt = execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "review-packet",
+                target: Some("objective-000001"),
+                spec: json!({}),
+                workspace_root: Some(ws.path()),
+                expected_revision: None,
+                request_id: None,
+                is_check: false,
+            },
+        )?;
+        let cls_sha = cls_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
         if mode == "closure_only_iso" {
-            let cls_pkt = execute_search_command(
-                &attack_root,
-                &SearchCommandRequest {
-                    command: "review-packet",
-                    target: Some("objective-000001"),
-                    spec: json!({}),
-                    workspace_root: Some(ws.path()),
-                    expected_revision: None,
-                    request_id: None,
-                    is_check: false,
-                },
-            )?;
-            let cls_sha = cls_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
             let art_sha = write_isolated_review_artifact(
                 ws.path(),
-                "rev/cls-iso.json",
-                "approve",
-                "objective-000001",
-                &cls_sha,
+                &IsolatedReviewArtifactSpec {
+                    rel_path: "rev/cls-iso.json",
+                    decision: "approve",
+                    target_id: "objective-000001",
+                    packet_sha256: &cls_sha,
+                    reviewer_id: "iso-cls-rev",
+                    subagent_id: "c-iso-cls",
+                    openness_outcome: Some("supported_open"),
+                },
             )?;
             rev = run(
                 "review",
@@ -1666,8 +1784,14 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-cls",
                     role: "result",
                     reviewer_id: "rev-cls",
-                    context: json!({"objective_id": "objective-000001"}),
-                    output_json: json!({"decision": "approve"}),
+                    context: json!({"objective_id": "objective-000001", "packet_sha256": cls_sha}),
+                    output_json: json!({
+                        "decision": "approve",
+                        "target_id": "objective-000001",
+                        "packet_sha256": cls_sha,
+                        "blocking_objections": [],
+                        "findings": {"openness": {"outcome": "supported_open"}}
+                    }),
                 },
                 p_rev,
             )?;
@@ -1825,10 +1949,15 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
         let sha = pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
         let art = write_isolated_review_artifact(
             ws.path(),
-            &format!("rev/p-{idx}.json"),
-            "approve",
-            &pid,
-            &sha,
+            &IsolatedReviewArtifactSpec {
+                rel_path: &format!("rev/p-{idx}.json"),
+                decision: "approve",
+                target_id: &pid,
+                packet_sha256: &sha,
+                reviewer_id: &format!("rev-{idx}"),
+                subagent_id: &format!("sub-{idx}"),
+                openness_outcome: None,
+            },
         )?;
         rev = run(
             "review",
@@ -1954,8 +2083,18 @@ fn criterion5_rendered_multilevel_tree_status_finish_reconcile_and_gates() -> Te
         },
     )?;
     let p3_sha = p3_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
-    let p3_art =
-        write_isolated_review_artifact(ws.path(), "rev/p3.json", "approve", &p3_id, &p3_sha)?;
+    let p3_art = write_isolated_review_artifact(
+        ws.path(),
+        &IsolatedReviewArtifactSpec {
+            rel_path: "rev/p3.json",
+            decision: "approve",
+            target_id: &p3_id,
+            packet_sha256: &p3_sha,
+            reviewer_id: "rev-3",
+            subagent_id: "sub-3",
+            openness_outcome: None,
+        },
+    )?;
     rev = run(
         "review",
         None,
@@ -2264,7 +2403,10 @@ async fn criterion8_binding_admission_enforcement_staging_collisions_and_outputs
             "id": "adm-1",
             "cycle_id": "cycle-1",
             "command": {
-                "argv": ["/usr/bin/python3", "/ws/experiment/code/run.py"],
+                "argv": [
+                    "python3",
+                    ws.path().join("experiment/code/run.py").display().to_string()
+                ],
                 "program": {"sha256": prog_sha},
                 "seed": 7
             }
@@ -2300,6 +2442,7 @@ async fn criterion8_binding_admission_enforcement_staging_collisions_and_outputs
         outputs: None,
         metric_output: None,
         interpreter: None,
+        args: None,
         usage_unit: None,
     };
     assert!(
@@ -2377,6 +2520,7 @@ async fn criterion8_binding_admission_enforcement_staging_collisions_and_outputs
         ]),
         metric_output: Some("results/metric.json".into()),
         interpreter: None,
+        args: None,
         usage_unit: None,
     };
     rev = bind_experiment_run_request(ws.path(), &bind_missing, rev, "req-bind-miss", false)?
@@ -2448,6 +2592,7 @@ async fn criterion8_binding_admission_enforcement_staging_collisions_and_outputs
         ]),
         metric_output: Some("results/metric.json".into()),
         interpreter: None,
+        args: None,
         usage_unit: None,
     };
     let _ = bind_experiment_run_request(

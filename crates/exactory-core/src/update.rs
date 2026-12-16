@@ -89,6 +89,8 @@ pub struct TargetVersionRecord {
     #[serde(default)]
     pub last_installed_version: Option<String>,
     #[serde(default)]
+    pub last_installed_sha256: Option<String>,
+    #[serde(default)]
     pub last_seen_version: Option<String>,
     #[serde(default)]
     pub updated_unix: i64,
@@ -145,8 +147,12 @@ impl UpdateState {
 
     pub fn record_target_installed(&mut self, target_path: &Path, version: &str, now_unix: i64) {
         let key = format_canonical_key(target_path);
+        let installed_sha = crate::fs_atomic::compute_file_hashes(target_path)
+            .ok()
+            .map(|hashes| hashes.sha256_hex);
         let entry = self.installed_targets.entry(key).or_default();
         entry.last_installed_version = Some(version.to_string());
+        entry.last_installed_sha256 = installed_sha;
         entry.updated_unix = now_unix;
         self.prune_installed_targets();
     }
@@ -1187,13 +1193,22 @@ fn check_installed_target_not_downgraded(
     manifest_version: &str,
     current_version: &str,
 ) -> Option<PluginStartupSyncOutcome> {
-    let installed = state
-        .find_target_record(native_path)
-        .and_then(|r| r.last_installed_version.as_deref())?;
+    // Missing or non-executable targets never suppress installation regardless of cached state (P2-4).
+    if !is_regular_executable_file(native_path) {
+        return None;
+    }
+    let actual_sha = crate::fs_atomic::compute_file_hashes(native_path)
+        .ok()?
+        .sha256_hex;
+    let record = state.find_target_record(native_path)?;
+    // Trust cached installed_version only when bound to the verified on-disk executable SHA-256.
+    if record.last_installed_sha256.as_deref() != Some(actual_sha.as_str()) {
+        return None;
+    }
+    let installed = record.last_installed_version.as_deref()?;
     if !should_sync_plugin_version(manifest_version, installed) {
-        let should_reexec = native_path != current_exe
-            && is_regular_executable_file(native_path)
-            && is_version_strictly_newer(installed, current_version);
+        let should_reexec =
+            native_path != current_exe && is_version_strictly_newer(installed, current_version);
         return Some(PluginStartupSyncOutcome::TargetAlreadyCurrentOrNewer {
             installed_version: installed.to_string(),
             native_path: native_path.to_path_buf(),

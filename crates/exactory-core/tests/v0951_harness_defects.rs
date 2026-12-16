@@ -10,8 +10,8 @@ use exactory_core::draft::init_draft_workspace;
 use exactory_core::error::CoreError;
 use exactory_core::execution::{
     DEFAULT_STREAM_LIMIT_BYTES, RunBindingInput, RunExperimentOptions, bind_experiment_run,
-    bind_experiment_run_request, parse_run_binding_request, record_execution_admission,
-    run_admitted_experiment,
+    bind_experiment_run_request, parse_run_binding_request, record_cycle_plan,
+    record_execution_admission, run_admitted_experiment,
 };
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
@@ -30,7 +30,7 @@ use exactory_core::research::{
     record_standards, record_strategy_dossier, record_study_intent, record_study_target,
     record_work_item, select_publication_scope,
 };
-use exactory_core::store::ResearchStore;
+use exactory_core::store::{ResearchStore, compute_canonical_digest};
 use exactory_core::update::{
     DEFAULT_ERROR_COOLDOWN_SECS, UNPUBLISHED_MANIFEST_COOLDOWN_SECS,
     is_same_core_prerelease_of_stable, resolve_plugin_sync_failure_cooldown_secs,
@@ -203,7 +203,20 @@ async fn bind_run_validates_example_preserves_admission_and_blocks_script_collis
     )?;
     fs::write(ws.path().join("experiment/data/input.json"), b"{\"x\":1}\n")?;
 
-    // Record admission first so bind-run can inherit cycle_id and preserve plan_digest.
+    // Record cycle plan and admission first so bind-run can verify plan_digest and inherit cycle_id.
+    let plan_rcpt = record_cycle_plan(
+        ws.path(),
+        json!({
+            "id": "cycle-plan-1",
+            "cycle_id": "cycle-1",
+            "summary": "Primary cycle plan",
+            "admissions": ["run-1"]
+        }),
+        0,
+        "req-plan-1",
+    )?;
+    let plan_rev = plan_rcpt["revision"].as_u64().ok_or("missing plan_rev")?;
+    let plan_digest = compute_canonical_digest(&plan_rcpt["result"])?;
     let admitted = put_named_record(
         ws.path(),
         "execution.admit",
@@ -211,11 +224,11 @@ async fn bind_run_validates_example_preserves_admission_and_blocks_script_collis
         json!({
             "id": "run-1",
             "cycle_id": "cycle-1",
-            "plan_digest": "a".repeat(64),
+            "plan_digest": plan_digest,
             "command": ["python3", "code/program.py"],
             "reserved_units": 1
         }),
-        0,
+        plan_rev,
         "req-admit-1",
     )?;
     let rev = admitted["revision"].as_u64().ok_or("missing revision")?;
@@ -322,7 +335,7 @@ async fn bind_run_validates_example_preserves_admission_and_blocks_script_collis
         .ok_or("missing execution_admission")?;
     assert_eq!(
         adm_after["plan_digest"],
-        json!("a".repeat(64)),
+        json!(plan_digest),
         "bind-run must preserve existing fields on execution_admission"
     );
 
@@ -567,6 +580,9 @@ fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult 
             "decision": "approve",
             "target_id": pid,
             "packet_sha256": pkt_sha,
+            "reviewer_id": format!("subagent-rev-{idx}"),
+            "subagent_id": format!("conv-prop-{idx}"),
+            "blocking_objections": [],
             "summary": format!("Valid branch proposal {idx}.")
         }))?;
         fs::write(mws.path().join(&rev_art_rel), &rev_art_bytes)?;
@@ -832,9 +848,6 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         .to_string();
 
     fs::create_dir_all(ws.path().join("work/reviews"))?;
-    let art_bytes = br#"{"decision":"approve","notes":"Independent same-family check."}"#;
-    fs::write(ws.path().join("work/reviews/r1.json"), art_bytes)?;
-    let art_sha = compute_sha256_hex(art_bytes);
     let prop_pkt = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -851,6 +864,17 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         .as_str()
         .ok_or("packet_sha256")?
         .to_string();
+    let art_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": prop_id,
+        "packet_sha256": prop_pkt_sha,
+        "reviewer_id": "sub-rev-1",
+        "subagent_id": "conv-sub-1",
+        "blocking_objections": [],
+        "notes": "Independent same-family check."
+    }))?;
+    fs::write(ws.path().join("work/reviews/r1.json"), &art_bytes)?;
+    let art_sha = compute_sha256_hex(&art_bytes);
 
     // Caller trying to forge cross_family_attested must be rejected.
     let forged = execute_search_command(
@@ -1019,6 +1043,10 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         "decision": "approve",
         "target_id": ckpt_id,
         "packet_sha256": ckpt_sha,
+        "reviewer_id": "sub-rev-2",
+        "subagent_id": "conv-sub-2",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}},
         "notes": "Independent same-family checkpoint check."
     }))?;
     fs::write(
@@ -1060,9 +1088,18 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
     )?;
     rev = rv_ok["revision"].as_u64().ok_or("rev")?;
 
-    let reject_bytes = br#"{"decision":"reject","notes":"Found gap in step 2."}"#;
-    fs::write(ws.path().join("work/reviews/r-rej.json"), reject_bytes)?;
-    let reject_sha = compute_sha256_hex(reject_bytes);
+    let reject_bytes = serde_json::to_vec(&json!({
+        "decision": "reject",
+        "target_id": ckpt_id,
+        "packet_sha256": ckpt_sha,
+        "reviewer_id": "sub-rev-3",
+        "subagent_id": "conv-sub-3",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "unresolved"}},
+        "notes": "Found gap in step 2."
+    }))?;
+    fs::write(ws.path().join("work/reviews/r-rej.json"), &reject_bytes)?;
+    let reject_sha = compute_sha256_hex(&reject_bytes);
     let rv_rej = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
@@ -1121,6 +1158,10 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         "decision": "approve",
         "target_id": ckpt_id,
         "packet_sha256": ckpt_sha,
+        "reviewer_id": "sub-rev-4",
+        "subagent_id": "conv-sub-4",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}},
         "notes": "Fresh approval after gap resolved."
     }))?;
     fs::write(
@@ -1427,10 +1468,21 @@ fn research_cli_examples_parse_and_pass_domain_validators_without_escalation() -
                 .ok_or_else(|| format!("missing example '{name}'"))?)
         };
 
-    // Admit run-1 with the actual script SHA-256 (placeholder hash must be refused by bind-run).
+    // Commit cycle-plan example and admit run-1 with actual canonical plan_digest, workspace script path, and script SHA-256.
+    let plan_rcpt = record_cycle_plan(ws.path(), ex("cycle-plan")?, rev, "req-ex-plan")?;
+    rev = plan_rcpt["revision"].as_u64().ok_or("rev")?;
+    let plan_digest = compute_canonical_digest(&plan_rcpt["result"])?;
     let prog_bytes = fs::read(ws.path().join("experiment/code/program.py"))?;
     let prog_sha = compute_sha256_hex(&prog_bytes);
     let mut admit_payload = ex("admit")?;
+    admit_payload["plan_digest"] = json!(plan_digest);
+    admit_payload["command"]["argv"][0] = json!("python3");
+    admit_payload["command"]["argv"][1] = json!(
+        ws.path()
+            .join("experiment/code/program.py")
+            .display()
+            .to_string()
+    );
     admit_payload["command"]["program"]["sha256"] = json!(prog_sha);
     let adm = record_execution_admission(ws.path(), admit_payload, rev, "req-ex-admit")?;
     rev = adm["revision"].as_u64().ok_or("rev")?;
@@ -1596,11 +1648,19 @@ fn math_search_check_is_side_effect_free_and_standalone_blocks_duplicate_subagen
     )?;
     let pkt_sha = pkt["packet_sha256"].as_str().ok_or("pkt_sha")?.to_string();
     fs::create_dir_all(ws.path().join("work/reviews"))?;
-    let art = br#"{"decision":"approve"}"#;
-    fs::write(ws.path().join("work/reviews/s.json"), art)?;
-    let sha = compute_sha256_hex(art);
 
     for (idx, rev_id) in ["rev-a", "rev-b"].iter().enumerate() {
+        let art_rel = format!("work/reviews/s-{idx}.json");
+        let art_bytes = serde_json::to_vec(&json!({
+            "decision": "approve",
+            "target_id": pid,
+            "packet_sha256": pkt_sha,
+            "reviewer_id": rev_id,
+            "subagent_id": "shared-subagent-conv",
+            "blocking_objections": []
+        }))?;
+        fs::write(ws.path().join(&art_rel), &art_bytes)?;
+        let sha = compute_sha256_hex(&art_bytes);
         let rv = execute_search_command(
             &attack_root,
             &SearchCommandRequest {
@@ -1618,7 +1678,7 @@ fn math_search_check_is_side_effect_free_and_standalone_blocks_duplicate_subagen
                             "model_family": "google",
                             "subagent_id": "shared-subagent-conv",
                             "blind_packet_sha256": pkt_sha,
-                            "artifact_path": "work/reviews/s.json",
+                            "artifact_path": art_rel,
                             "artifact_sha256": sha,
                             "author_context_excluded": true
                         }

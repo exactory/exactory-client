@@ -958,20 +958,6 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         .to_string();
     let stmt_digest = compute_statement_digest(&stmt_rcpt["result"])?;
 
-    // Seed proposal attestation before driving the workspace-attached search controller.
-    rev = record_completed_assignment(
-        root,
-        CompletedAssignmentSpec {
-            assignment_id: "asg-prop-1",
-            run_id: "run-prop-1",
-            dossier_id: "statement-1",
-            role: "native_math",
-            reviewer_id: "prop-rev-1",
-            context: json!({"target_id": "proposal-000001"}),
-        },
-        &out_ref,
-        rev,
-    )?;
     let attack_root = root.join("attack");
     let root_claim = json!({
         "statement": stmt_text,
@@ -1039,6 +1025,44 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         .ok_or("missing proposal_id")?
         .to_string();
     search_rev = extract_rev(&prop_rcpt)?;
+    let prop_packet = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&prop_id),
+            spec: json!({}),
+            workspace_root: Some(root),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let prop_sha = prop_packet["packet_sha256"]
+        .as_str()
+        .ok_or("missing proposal packet_sha256")?
+        .to_string();
+    let prop_out_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": prop_id,
+        "packet_sha256": prop_sha,
+        "blocking_objections": []
+    }))?;
+    let prop_out_ref = store
+        .build_artifact_store()
+        .put_bytes(&prop_out_bytes, "application/json")?;
+    rev = record_completed_assignment(
+        root,
+        CompletedAssignmentSpec {
+            assignment_id: "asg-prop-1",
+            run_id: "run-prop-1",
+            dossier_id: "statement-1",
+            role: "native_math",
+            reviewer_id: "prop-rev-1",
+            context: json!({"target_id": prop_id, "packet_sha256": prop_sha}),
+        },
+        &prop_out_ref,
+        rev,
+    )?;
     search_rev = extract_rev(&run_workspace_search_command(
         &attack_root,
         root,
@@ -1061,6 +1085,44 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         search_rev,
         "req-search-prop-rev",
     )?)?;
+    // Register a sub-obligation and route so the reduction checkpoint binds a valid route_id.
+    let sub_prop_rcpt = run_workspace_search_command(
+        &attack_root,
+        root,
+        "propose",
+        None,
+        json!({
+            "schema_version": 3,
+            "method": "balancing",
+            "category": "main",
+            "relationship": "main",
+            "role": "research",
+            "slug": "node-sub",
+            "native_parent": null,
+            "claim": {
+                "statement": "Balanced subfamily bound.",
+                "quantifiers": ["forall n >= 1"],
+                "assumption_ids": ["A1"],
+                "proof_policy": "reviewed",
+                "scope": {"kind": "named", "name": "balanced-subfamily"}
+            },
+            "route": {
+                "conclusion": "obligation-000001",
+                "premises": ["obligation-000002"]
+            },
+            "task": {"kind": "proof"},
+            "studies": {
+                "problem": "a".repeat(64),
+                "novelty": "b".repeat(64),
+                "strategies": [{"method": "balancing", "digest": "c".repeat(64)}]
+            },
+            "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
+            "account": {"mode": "new", "historical_usage": "known"}
+        }),
+        search_rev,
+        "req-search-propose-sub",
+    )?;
+    search_rev = extract_rev(&sub_prop_rcpt)?;
     let admit_rcpt = run_workspace_search_command(
         &attack_root,
         root,
@@ -1108,6 +1170,7 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         json!({
             "kind": "reduction",
             "obligation_id": "obligation-000001",
+            "route_id": "route-000001",
             "claim": root_claim,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [result_sha]
@@ -1136,6 +1199,16 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         .as_str()
         .ok_or("missing checkpoint_sha256")?
         .to_string();
+    let res_out_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": ckpt_id,
+        "packet_sha256": ckpt_sha,
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    }))?;
+    let res_out_ref = store
+        .build_artifact_store()
+        .put_bytes(&res_out_bytes, "application/json")?;
     let _ = record_completed_assignment(
         root,
         CompletedAssignmentSpec {
@@ -1144,9 +1217,9 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
             dossier_id: "statement-1",
             role: "result",
             reviewer_id: "solver-reviewer-1",
-            context: json!({"checkpoint_sha256": ckpt_sha}),
+            context: json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha}),
         },
-        &out_ref,
+        &res_out_ref,
         rev,
     )?;
     search_rev = extract_rev(&run_workspace_search_command(
@@ -1182,6 +1255,7 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         Some(&ckpt_id),
         json!({
             "outcome": "reduction",
+            "route_id": "route-000001",
             "classification": "analytical",
             "standard": "reviewed",
             "dependency_ids": []

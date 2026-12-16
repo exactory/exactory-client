@@ -876,6 +876,20 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
+    rev = record_completed_assignment(
+        root,
+        AssignmentSpec {
+            assignment_id: "asg-aux-reading",
+            run_id: "run-aux-reading",
+            route_id: "route-openai",
+            dossier_id: "stmt-1",
+            role: "result",
+            reviewer_id: "rev-aux-reading",
+            context: json!({"reading_id": SAMPLE_READING_ID}),
+        },
+        &out_ref,
+        rev,
+    )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
     let empty_accounts = build_base_accounts(json!([]), json!([]));
 
@@ -1164,10 +1178,24 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
 #[tokio::test]
 async fn v7_stage_claim_links_writes_default_sidecar_with_null_downgraded_and_sha256() -> TestResult
 {
-    let (ws, _, mut rev) = init_workspace_with_openai_route(None)?;
+    let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "stmt-1", None, None, rev)?;
+    rev = record_completed_assignment(
+        root,
+        AssignmentSpec {
+            assignment_id: "asg-links-reading",
+            run_id: "run-links-reading",
+            route_id: "route-openai",
+            dossier_id: "stmt-1",
+            role: "result",
+            reviewer_id: "rev-links-reading",
+            context: json!({"reading_id": SAMPLE_READING_ID}),
+        },
+        &out_ref,
+        rev,
+    )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
     let claims = json!([
         build_strong_local_claim(
@@ -2855,6 +2883,20 @@ fn v7_examples_parse_against_typed_contracts() -> TestResult {
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
     rev = record_statement(root, "statement-1", None, None, rev)?;
+    rev = record_completed_assignment(
+        root,
+        AssignmentSpec {
+            assignment_id: "asg-pv7-example-reading",
+            run_id: "run-pv7-example-reading",
+            route_id: "route-openai",
+            dossier_id: "statement-1",
+            role: "result",
+            reviewer_id: "rev-pv7-example-reading",
+            context: json!({"reading_id": SAMPLE_READING_ID}),
+        },
+        &out_ref,
+        rev,
+    )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
     let mut pv7_live = pv7.clone();
     pv7_live["auxiliary_claims"][0]["falsification_audit"]["checks"][0]["artifact_ref"] = cas_ref;
