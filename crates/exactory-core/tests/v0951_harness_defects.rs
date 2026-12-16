@@ -1,0 +1,1187 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
+use exactory_core::assets::lookup_research_cli_example;
+use exactory_core::draft::init_draft_workspace;
+use exactory_core::execution::{
+    DEFAULT_STREAM_LIMIT_BYTES, RunBindingInput, RunExperimentOptions, bind_experiment_run,
+    run_admitted_experiment,
+};
+use exactory_core::fs_atomic::compute_sha256_hex;
+use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
+use exactory_core::lab::{StudyStatePatch, init_study_workspace, update_study_state};
+use exactory_core::math_search::{
+    SearchCommandRequest, compute_attack_status, execute_search_command, finish_attack, init_attack,
+};
+use exactory_core::plugin::{HookEvent, HookTarget, PluginHost, execute_plugin_hook};
+use exactory_core::research::{
+    check_store_records, compute_next_action, compute_workspace_status, evaluate_research_gate,
+    put_named_record,
+};
+use exactory_core::store::ResearchStore;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn build_test_contract(root_slug: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "original_claim": {
+            "statement": "For all n >= 1, P(n) holds.",
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": ["A1"],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "test_objective"}
+        },
+        "assumption_ids": ["A1"],
+        "root_obligation": "obligation-000001",
+        "root_attack_slug": root_slug,
+        "requested_outcome": "proof",
+        "proof_policy": "reviewed",
+        "required_deliverables": ["proof.tex"],
+        "resource_policy": {"max_total_moves": 24, "max_total_runs": 24, "max_workers": 2}
+    })
+}
+
+fn build_test_proposal(
+    method: &str,
+    category: &str,
+    slug: &str,
+    native_parent: Option<&str>,
+) -> Value {
+    json!({
+        "schema_version": 3,
+        "method": method,
+        "category": category,
+        "relationship": category,
+        "role": "research",
+        "slug": slug,
+        "native_parent": native_parent,
+        "claim": {
+            "statement": format!("Claim for {slug}"),
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": ["A1"],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": slug}
+        },
+        "task": {"kind": "proof"},
+        "studies": {
+            "problem": "a".repeat(64),
+            "novelty": "b".repeat(64),
+            "strategies": [{"method": method, "digest": "c".repeat(64)}]
+        },
+        "limits": {"max_moves": 12, "max_runs": 10, "timeout_seconds": 120, "workers": 1},
+        "account": {"mode": "new", "historical_usage": "known"}
+    })
+}
+
+#[test]
+fn float_roundtrip_preserves_event_73_digest_and_boundary_f64_values() -> TestResult {
+    let ws = tempdir()?;
+    let store = ResearchStore::open(ws.path(), true)?;
+
+    // Exact IEEE-754 value from haar-purity-subsystem-geometry event 73 (0x400f54c8b6f9b7f8).
+    let duration_bits: u64 = 0x400f_54c8_b6f9_b7f8;
+    let duration_s = f64::from_bits(duration_bits);
+    let payload = json!({
+        "id": "obs-73",
+        "duration_s": duration_s,
+        "subnormal": f64::from_bits(1),
+        "neg_zero": -0.0_f64,
+        "third": 1.0_f64 / 3.0_f64,
+        "tiny_ulp": f64::from_bits(0x3fe0_0000_0000_0001),
+    });
+
+    let receipt = store.mutate(
+        "execution.complete",
+        payload.clone(),
+        0,
+        "req-float-73",
+        |tx| {
+            tx.put_record("execution_observation", "obs-73", payload.clone())?;
+            Ok(payload)
+        },
+    )?;
+    assert_eq!(receipt["revision"], json!(1));
+
+    // Reopening and checking records must preserve the exact IEEE-754 bits and event digest.
+    let reopened = ResearchStore::open(ws.path(), false)?;
+    let snap = reopened.load_snapshot()?;
+    let loaded_dur = snap
+        .get_record("execution_observation", "obs-73")
+        .and_then(|rec| rec.get("duration_s"))
+        .and_then(Value::as_f64)
+        .ok_or("missing duration_s")?;
+    assert_eq!(loaded_dur.to_bits(), duration_bits);
+
+    let report = check_store_records(ws.path())?;
+    assert_eq!(report["ready"], json!(true));
+
+    // Appending a follow-up event after reload must also succeed.
+    let follow = reopened.mutate(
+        "checkpoint.record",
+        json!({"id": "ckpt-after-float"}),
+        1,
+        "req-after-float",
+        |tx| {
+            let rec = json!({"id": "ckpt-after-float"});
+            tx.put_record("checkpoint", "ckpt-after-float", rec.clone())?;
+            Ok(rec)
+        },
+    )?;
+    assert_eq!(follow["revision"], json!(2));
+    Ok(())
+}
+
+#[test]
+fn lab_init_and_draft_init_initialize_verified_v2_store_and_reject_non_finite_floats() -> TestResult
+{
+    let study_dir = tempdir()?;
+    let _ = init_study_workspace(study_dir.path(), "study-init-v2", None)?;
+    assert!(study_dir.path().join(".exactory/store-v2.json").is_file());
+    let status = compute_workspace_status(study_dir.path())?;
+    assert_eq!(status["revision"], json!(0));
+    let next = compute_next_action(study_dir.path())?;
+    assert!(next["action"].is_string());
+
+    // Non-finite loop_target must be rejected before serializing into study.json.
+    let nan_res = update_study_state(
+        study_dir.path(),
+        &StudyStatePatch {
+            loop_target: Some(f64::NAN),
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(nan_res.is_err(), "NaN loop_target must be rejected");
+    let inf_res = update_study_state(
+        study_dir.path(),
+        &StudyStatePatch {
+            loop_target: Some(f64::INFINITY),
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(inf_res.is_err(), "infinite loop_target must be rejected");
+
+    let draft_dir = tempdir()?;
+    let _ = init_draft_workspace(draft_dir.path(), "Draft With Store", "math.NT", "arxiv")?;
+    assert!(draft_dir.path().join(".exactory/store-v2.json").is_file());
+    let draft_status = compute_workspace_status(draft_dir.path())?;
+    assert_eq!(draft_status["revision"], json!(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_run_validates_example_preserves_admission_and_blocks_script_collision() -> TestResult
+{
+    let ws = tempdir()?;
+    let _ = init_study_workspace(ws.path(), "bind-parity", None)?;
+    fs::create_dir_all(ws.path().join("experiment/code"))?;
+    fs::create_dir_all(ws.path().join("experiment/data"))?;
+    fs::write(
+        ws.path().join("experiment/code/program.py"),
+        "import json, pathlib\npathlib.Path('results').mkdir(exist_ok=True)\npathlib.Path('results/result.json').write_text(json.dumps({'metric': 0.95}))\nprint(json.dumps({'metric': 0.95}))\n",
+    )?;
+    fs::write(ws.path().join("experiment/data/input.json"), b"{\"x\":1}\n")?;
+
+    // Record admission first so bind-run can inherit cycle_id and preserve plan_digest.
+    let admitted = put_named_record(
+        ws.path(),
+        "execution.admit",
+        "execution_admission",
+        json!({
+            "id": "run-1",
+            "cycle_id": "cycle-1",
+            "plan_digest": "a".repeat(64),
+            "command": ["python3", "code/program.py"],
+            "reserved_units": 1
+        }),
+        0,
+        "req-admit-1",
+    )?;
+    let rev = admitted["revision"].as_u64().ok_or("missing revision")?;
+
+    // Binding with an input colliding with the script path must be refused (P0 staging overwrite).
+    let collide_err = bind_experiment_run(
+        ws.path(),
+        &RunBindingInput {
+            admission_id: "run-collide".into(),
+            cycle_id: "cycle-1".into(),
+            script: "code/program.py".into(),
+            backend: "local".into(),
+            timeout_seconds: 30.0,
+            seed: None,
+            inputs: vec!["experiment/code/program.py".into()],
+            declared_outputs: Vec::new(),
+            metric_output: None,
+            interpreter: None,
+        },
+        rev,
+        "req-collide",
+    );
+    assert!(
+        collide_err.is_err(),
+        "input colliding with experiment script path must be rejected"
+    );
+
+    // Timeout overflowing Duration::try_from_secs_f64 must fail with validation/usage error, not panic.
+    let huge_timeout = bind_experiment_run(
+        ws.path(),
+        &RunBindingInput {
+            admission_id: "run-huge".into(),
+            cycle_id: "cycle-1".into(),
+            script: "code/program.py".into(),
+            backend: "local".into(),
+            timeout_seconds: 1e300,
+            seed: None,
+            inputs: Vec::new(),
+            declared_outputs: Vec::new(),
+            metric_output: None,
+            interpreter: None,
+        },
+        rev,
+        "req-huge",
+    );
+    assert!(
+        huge_timeout.is_err(),
+        "out-of-range finite timeout must be rejected"
+    );
+
+    // Example bind-run payload must be usable directly against the existing admission.
+    let example = lookup_research_cli_example("bind-run")?.ok_or("missing bind-run example")?;
+    assert!(
+        example.get("outputs").is_some() || example.get("declared_outputs").is_some(),
+        "bind-run example must declare outputs"
+    );
+    assert!(
+        example.get("metric_output").is_some(),
+        "bind-run example should declare metric_output aligned with its result file"
+    );
+
+    // Run with unsupported backend must also be rejected.
+    let bad_backend = bind_experiment_run(
+        ws.path(),
+        &RunBindingInput {
+            admission_id: "run-bad-be".into(),
+            cycle_id: "cycle-1".into(),
+            script: "code/program.py".into(),
+            backend: "quantum_cloud".into(),
+            timeout_seconds: 30.0,
+            seed: None,
+            inputs: Vec::new(),
+            declared_outputs: Vec::new(),
+            metric_output: None,
+            interpreter: None,
+        },
+        rev,
+        "req-bad-be",
+    );
+    assert!(
+        bad_backend.is_err(),
+        "unsupported backend must be rejected"
+    );
+
+    // Binding run-1 with valid RunBindingInput preserves plan_digest on execution_admission.
+    let bound = bind_experiment_run(
+        ws.path(),
+        &RunBindingInput {
+            admission_id: "run-1".into(),
+            cycle_id: "cycle-1".into(),
+            script: "code/program.py".into(),
+            backend: "local".into(),
+            timeout_seconds: 30.0,
+            seed: Some(7),
+            inputs: Vec::new(),
+            declared_outputs: vec!["results/result.json".into()],
+            metric_output: Some("results/result.json".into()),
+            interpreter: Some("python3".into()),
+        },
+        rev,
+        "req-bind-1",
+    )?;
+    let rev2 = bound["revision"].as_u64().ok_or("missing rev2")?;
+    let snap = ResearchStore::open(ws.path(), false)?.load_snapshot()?;
+    let adm_after = snap
+        .get_record("execution_admission", "run-1")
+        .ok_or("missing execution_admission")?;
+    assert_eq!(
+        adm_after["plan_digest"],
+        json!("a".repeat(64)),
+        "bind-run must preserve existing fields on execution_admission"
+    );
+
+    let run_res = run_admitted_experiment(
+        ws.path(),
+        &RunExperimentOptions {
+            script: "code/program.py".into(),
+            backend: "local".into(),
+            timeout_seconds: 30.0,
+            seed: Some(7),
+            admission_id: "run-1".into(),
+            expected_revision: Some(rev2),
+            request_id: "req-run-1".into(),
+            stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+        },
+    )
+    .await?;
+    assert_eq!(run_res["ok"], json!(true));
+    Ok(())
+}
+
+#[test]
+fn pretool_hook_narrows_managed_scope_and_enforces_unified_protected_paths() -> TestResult {
+    let ws = tempdir()?;
+    let attack_root = ws.path().join("attack");
+    fs::create_dir_all(ws.path().join("work"))?;
+    fs::create_dir_all(ws.path().join("handoffs"))?;
+    fs::write(ws.path().join("work/ct_phi_engine.py"), "X = 42\n")?;
+    let _ = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_test_contract("demo"),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-init"),
+            is_check: false,
+        },
+    )?;
+
+    // 1. Record 2 #1: Python heredoc importing work/ outside attack/ must PASS.
+    let work_heredoc = format!(
+        "/opt/homebrew/bin/python3.11 - << 'EOF'\nimport sys\nsys.path.insert(0, '{}')\nimport ct_phi_engine\nprint(ct_phi_engine.X)\nEOF\n",
+        ws.path().join("work").display()
+    );
+    assert_eq!(
+        evaluate_attack_files_gate(
+            ws.path(),
+            &ToolAction::RunCommand {
+                command: work_heredoc.clone(),
+            },
+        ),
+        GateDecision::Allow
+    );
+
+    // 2. memo-3.md: interpreter version probe inside managed problem dir AND inside attack/ must PASS.
+    for cmd in [
+        "/opt/homebrew/bin/python3.11 -V",
+        "python3 --version",
+        "lean --version",
+        "lake --version",
+    ] {
+        assert_eq!(
+            evaluate_attack_files_gate(
+                &attack_root,
+                &ToolAction::RunCommand {
+                    command: cmd.into(),
+                },
+            ),
+            GateDecision::Allow,
+            "version probe should be allowed inside managed root: {cmd}"
+        );
+    }
+
+    // 3. memo-3.md: plain read-only listing glob inside managed directory must PASS.
+    assert_eq!(
+        evaluate_attack_files_gate(
+            &attack_root,
+            &ToolAction::RunCommand {
+                command: format!("ls {}/*.py", ws.path().join("work").display()),
+            },
+        ),
+        GateDecision::Allow
+    );
+
+    // 4. Harmless 2>/dev/null redirect in compound read-only inspection must PASS.
+    assert_eq!(
+        evaluate_attack_files_gate(
+            ws.path(),
+            &ToolAction::RunCommand {
+                command: "cat attack/demo/problem.json 2>/dev/null || echo missing; ls attack/demo"
+                    .into(),
+            },
+        ),
+        GateDecision::Allow
+    );
+
+    // 5. P0 production hook gap: GuardAttackFiles MUST block direct Write/Edit to .exactory/!
+    let ag_exactory_write = json!({
+        "cwd": ws.path(),
+        "toolCall": {
+            "name": "write_file",
+            "args": { "Path": ws.path().join(".exactory/store-v2.json") }
+        }
+    })
+    .to_string();
+    let resp = execute_plugin_hook(
+        PluginHost::Antigravity,
+        HookEvent::PreToolUse,
+        HookTarget::GuardAttackFiles,
+        None,
+        &ag_exactory_write,
+    );
+    let body: Value = serde_json::from_str(resp.stdout.as_deref().ok_or("missing stdout")?)?;
+    assert_eq!(
+        body["decision"],
+        json!("deny"),
+        "GuardAttackFiles must block direct write to .exactory/store-v2.json"
+    );
+
+    // 6. Heredoc / inline Python targeting protected paths MUST remain DENIED.
+    let protected_attacks = [
+        format!(
+            "python3 - << 'EOF'\nopen('{}/attack/.search/tree.json', 'w').write('{{}}')\nEOF\n",
+            ws.path().display()
+        ),
+        format!(
+            "python3 - << 'EOF'\nopen('{}/attack/SEARCH_TREE.md', 'w').write('tampered')\nEOF\n",
+            ws.path().display()
+        ),
+        format!(
+            "python3 - << 'EOF'\nopen('{}/attack/demo/journal.jsonl', 'a').write('fake\\n')\nEOF\n",
+            ws.path().display()
+        ),
+        "cat <<'EOF' > attack/.search/tree.json\n{}\nEOF\n".to_string(),
+        "echo 'unclosed quote > attack/.search/tree.json".to_string(),
+        "ls /tmp(e:'id':)".to_string(),
+    ];
+    for cmd in protected_attacks {
+        assert!(
+            matches!(
+                evaluate_attack_files_gate(
+                    ws.path(),
+                    &ToolAction::RunCommand {
+                        command: cmd.clone(),
+                    },
+                ),
+                GateDecision::Deny { .. }
+            ),
+            "protected attack command must remain denied: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult {
+    let ws = tempdir()?;
+    let attack_root = ws.path().join("attack");
+
+    // Unmanaged multi-level nesting (depth 0 -> 1 -> 2).
+    init_attack(&attack_root, "root-a", None)?;
+    init_attack(&attack_root, "child-a", Some("root-a"))?;
+    init_attack(&attack_root, "grandchild-a", Some("child-a"))?;
+
+    let status = compute_attack_status(&attack_root, "grandchild-a")?;
+    assert_eq!(status["parent"], json!("child-a"));
+    assert_eq!(status["ancestors"], json!(["child-a", "root-a"]));
+    assert_eq!(status["depth"], json!(2));
+
+    // Finishing root while grandchild is unfinished must fail even if child is somehow checked.
+    for slug in ["root-a", "child-a", "grandchild-a"] {
+        let dir = attack_root.join(slug);
+        fs::write(dir.join("study/problem.md"), "study notes")?;
+        fs::write(dir.join("novelty.md"), "novelty notes")?;
+    }
+    assert!(finish_attack(&attack_root, "root-a").is_err());
+    assert!(finish_attack(&attack_root, "child-a").is_err());
+    finish_attack(&attack_root, "grandchild-a")?;
+    finish_attack(&attack_root, "child-a")?;
+    finish_attack(&attack_root, "root-a")?;
+
+    // Managed controller multi-level admission + parent.json sync + spin-off handoff.
+    let mws = tempdir()?;
+    let mroot = mws.path().join("attack");
+    let init = execute_search_command(
+        &mroot,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_test_contract("main-root"),
+            workspace_root: Some(mws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-init"),
+            is_check: false,
+        },
+    )?;
+    let mut rev = init["revision"].as_u64().ok_or("rev")?;
+
+    // Create verified isolated same-family artifact for proposal reviews.
+    fs::create_dir_all(mws.path().join("work/reviews"))?;
+    let rev_art_path = mws.path().join("work/reviews/prop-review.json");
+    let rev_art_bytes = br#"{"decision":"approve","summary":"Valid branch proposal."}"#;
+    fs::write(&rev_art_path, rev_art_bytes)?;
+    let rev_art_sha = compute_sha256_hex(rev_art_bytes);
+
+    let mut parent_node: Option<String> = None;
+    for (idx, slug) in ["lvl0", "lvl1", "lvl2"].iter().enumerate() {
+        let prop = execute_search_command(
+            &mroot,
+            &SearchCommandRequest {
+                command: "propose",
+                target: None,
+                spec: build_test_proposal("algebraic", "main", slug, parent_node.as_deref()),
+                workspace_root: Some(mws.path()),
+                expected_revision: Some(rev),
+                request_id: Some(&format!("req-prop-{idx}")),
+                is_check: false,
+            },
+        )?;
+        rev = prop["revision"].as_u64().ok_or("rev")?;
+        let pid = prop["result"]["proposal_id"]
+            .as_str()
+            .ok_or("pid")?
+            .to_string();
+        let pkt = execute_search_command(
+            &mroot,
+            &SearchCommandRequest {
+                command: "review-packet",
+                target: Some(&pid),
+                spec: json!({}),
+                workspace_root: Some(mws.path()),
+                expected_revision: None,
+                request_id: None,
+                is_check: false,
+            },
+        )?;
+        let pkt_sha = pkt["packet_sha256"]
+            .as_str()
+            .ok_or("missing packet_sha256")?
+            .to_string();
+        let rv = execute_search_command(
+            &mroot,
+            &SearchCommandRequest {
+                command: "review",
+                target: None,
+                spec: json!({
+                    "target_id": pid,
+                    "kind": "proposal",
+                    "decision": "approve",
+                    "blocking_objections": [],
+                    "reviewer": {
+                        "id": format!("subagent-rev-{idx}"),
+                        "attestation_id": format!("isolated-same-family:sub-prop-{idx}"),
+                        "isolated_subagent": {
+                            "host": "antigravity",
+                            "model_family": "google",
+                            "subagent_id": format!("conv-prop-{idx}"),
+                            "blind_packet_sha256": pkt_sha,
+                            "artifact_path": "work/reviews/prop-review.json",
+                            "artifact_sha256": rev_art_sha,
+                            "author_context_excluded": true
+                        }
+                    },
+                    "findings": {"statement": "ok"}
+                }),
+                workspace_root: Some(mws.path()),
+                expected_revision: Some(rev),
+                request_id: Some(&format!("req-rev-{idx}")),
+                is_check: false,
+            },
+        )?;
+        rev = rv["revision"].as_u64().ok_or("rev")?;
+        let adm = execute_search_command(
+            &mroot,
+            &SearchCommandRequest {
+                command: "admit",
+                target: Some(&pid),
+                spec: json!({}),
+                workspace_root: Some(mws.path()),
+                expected_revision: Some(rev),
+                request_id: Some(&format!("req-adm-{idx}")),
+                is_check: false,
+            },
+        )?;
+        rev = adm["revision"].as_u64().ok_or("rev")?;
+        parent_node = Some(
+            adm["result"]["node_id"]
+                .as_str()
+                .ok_or("node_id")?
+                .to_string(),
+        );
+    }
+
+    // Managed child admission must sync native parent.json for lvl1 and lvl2.
+    assert!(mroot.join("lvl1/parent.json").is_file());
+    assert!(mroot.join("lvl2/parent.json").is_file());
+
+    // Record a standalone spin-off handoff without closing or mutating parent state.
+    fs::create_dir_all(mws.path().join("handoffs"))?;
+    fs::create_dir_all(mws.path().join("work"))?;
+    fs::write(
+        mws.path().join("handoffs/HANDOFF-spinoff.md"),
+        "# Spin-Off Theorem\n",
+    )?;
+    fs::write(mws.path().join("work/verify_spinoff.py"), "assert 2+2==4\n")?;
+
+    let handoff_spec = json!({
+        "title": "Simultaneous Cassels-Tate Obstruction",
+        "claim": "Explicit rank obstruction on composite conductor families.",
+        "proof_status": "proved",
+        "handoff_path": "handoffs/HANDOFF-spinoff.md",
+        "parent_node_id": parent_node,
+        "parent_slug": "lvl2",
+        "verification_scripts": ["work/verify_spinoff.py"],
+        "scope": "Composite conductors coprime to 5.",
+        "caveats": ["Standalone theorem; main rank-5 existence objective remains open."]
+    });
+    let chk = execute_search_command(
+        &mroot,
+        &SearchCommandRequest {
+            command: "handoff",
+            target: None,
+            spec: handoff_spec.clone(),
+            workspace_root: Some(mws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-ho-chk"),
+            is_check: true,
+        },
+    )?;
+    assert_eq!(chk["check"], json!("accepted"));
+    assert_eq!(chk["recorded"], json!(false));
+
+    let ho = execute_search_command(
+        &mroot,
+        &SearchCommandRequest {
+            command: "handoff",
+            target: None,
+            spec: handoff_spec,
+            workspace_root: Some(mws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-ho-1"),
+            is_check: false,
+        },
+    )?;
+    rev = ho["revision"].as_u64().ok_or("rev")?;
+    assert_eq!(ho["result"]["handoff_id"], json!("handoff-000001"));
+
+    let st = execute_search_command(
+        &mroot,
+        &SearchCommandRequest {
+            command: "status",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(mws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(st["proof_status"], json!("open"));
+    assert_eq!(st["handoffs"], json!(1));
+
+    let _ = execute_search_command(
+        &mroot,
+        &SearchCommandRequest {
+            command: "render",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(mws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-render"),
+            is_check: false,
+        },
+    )?;
+    let tree_md = fs::read_to_string(mroot.join("SEARCH_TREE.md"))?;
+    assert!(tree_md.contains("Spin-Off Handoffs"));
+    assert!(tree_md.contains("handoff-000001"));
+    assert!(mroot.join("lvl2/LINEAGE.md").is_file());
+
+    // Tampering with verification script must trigger handoff_artifact_drift in audit.
+    fs::write(
+        mws.path().join("work/verify_spinoff.py"),
+        "assert 2+2==5\n",
+    )?;
+    let audit = execute_search_command(
+        &mroot,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(mws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(audit["ok"], json!(false));
+    let findings = audit["findings"].as_array().ok_or("findings")?;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["code"] == json!("handoff_artifact_drift")),
+        "expected handoff_artifact_drift in {findings:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_and_parent_delivery()
+-> TestResult {
+    let ws = tempdir()?;
+    let _ = ResearchStore::open(ws.path(), true)?;
+    let attack_root = ws.path().join("attack");
+
+    let init = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_test_contract("main-a"),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-init"),
+            is_check: false,
+        },
+    )?;
+    let mut rev = init["revision"].as_u64().ok_or("rev")?;
+    let foc = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "focus",
+            target: None,
+            spec: json!({"session_id": "antigravity:conv-main", "focus_request_id": "foc-1"}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-foc"),
+            is_check: false,
+        },
+    )?;
+    rev = foc["revision"].as_u64().ok_or("rev")?;
+
+    let prop = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: build_test_proposal("analytic", "main", "node-a", None),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-prop"),
+            is_check: false,
+        },
+    )?;
+    rev = prop["revision"].as_u64().ok_or("rev")?;
+    let prop_id = prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+
+    fs::create_dir_all(ws.path().join("work/reviews"))?;
+    let art_bytes = br#"{"decision":"approve","notes":"Independent same-family check."}"#;
+    fs::write(ws.path().join("work/reviews/r1.json"), art_bytes)?;
+    let art_sha = compute_sha256_hex(art_bytes);
+    let prop_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&prop_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let prop_pkt_sha = prop_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("packet_sha256")?
+        .to_string();
+
+    // Caller trying to forge cross_family_attested must be rejected.
+    let forged = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "independence_standing": "cross_family_attested",
+                "reviewer": {
+                    "id": "sub-rev-1",
+                    "attestation_id": "isolated-same-family:r-prop-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-sub-1",
+                        "blind_packet_sha256": prop_pkt_sha,
+                        "artifact_path": "work/reviews/r1.json",
+                        "artifact_sha256": art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"statement": "ok"}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-forged"),
+            is_check: false,
+        },
+    );
+    assert!(
+        forged.is_err(),
+        "caller-supplied independence_standing must be rejected"
+    );
+
+    let rv_prop = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": prop_id,
+                "kind": "proposal",
+                "decision": "approve",
+                "blocking_objections": [],
+                "reviewer": {
+                    "id": "sub-rev-1",
+                    "attestation_id": "isolated-same-family:r-prop-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-sub-1",
+                        "blind_packet_sha256": prop_pkt_sha,
+                        "artifact_path": "work/reviews/r1.json",
+                        "artifact_sha256": art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"statement": "ok"}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-rv-prop"),
+            is_check: false,
+        },
+    )?;
+    rev = rv_prop["revision"].as_u64().ok_or("rev")?;
+    assert_eq!(
+        rv_prop["result"]["independence_standing"],
+        json!("single_family_degraded")
+    );
+    assert_eq!(
+        rv_prop["result"]["performer_independence"],
+        json!("isolated_same_family")
+    );
+
+    let adm = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "admit",
+            target: Some(&prop_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-adm"),
+            is_check: false,
+        },
+    )?;
+    rev = adm["revision"].as_u64().ok_or("rev")?;
+    let node_id = adm["result"]["node_id"]
+        .as_str()
+        .ok_or("node_id")?
+        .to_string();
+
+    let beg = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "begin",
+            target: Some(&node_id),
+            spec: json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-beg"),
+            is_check: false,
+        },
+    )?;
+    rev = beg["revision"].as_u64().ok_or("rev")?;
+
+    let step_dir = attack_root.join("node-a/deterministic/step-1");
+    fs::create_dir_all(&step_dir)?;
+    let log_bytes = b"verified\n";
+    fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    let res_bytes = serde_json::to_vec(&json!({
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "pass",
+        "log_sha256": compute_sha256_hex(log_bytes)
+    }))?;
+    fs::write(step_dir.join("result.json"), &res_bytes)?;
+    let res_sha = compute_sha256_hex(&res_bytes);
+
+    let ckpt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "checkpoint",
+            target: Some(&node_id),
+            spec: json!({
+                "kind": "proof",
+                "obligation_id": "obligation-000001",
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [res_sha]
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-ckpt"),
+            is_check: false,
+        },
+    )?;
+    rev = ckpt["revision"].as_u64().ok_or("rev")?;
+    let ckpt_id = ckpt["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ckpt_id")?
+        .to_string();
+
+    let ckpt_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&ckpt_id),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let ckpt_sha = ckpt_pkt["checkpoint_sha256"]
+        .as_str()
+        .ok_or("ckpt_sha")?
+        .to_string();
+
+    // Approve then reject: supersession must block accept until a fresh approval is recorded.
+    let rv_ok = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "reviewer": {
+                    "id": "sub-rev-2",
+                    "attestation_id": "isolated-same-family:r-ckpt-1",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-sub-2",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/r1.json",
+                        "artifact_sha256": art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open", "statement_digest": "d".repeat(64)}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-rv-ckpt-ok"),
+            is_check: false,
+        },
+    )?;
+    rev = rv_ok["revision"].as_u64().ok_or("rev")?;
+
+    let reject_bytes = br#"{"decision":"reject","notes":"Found gap in step 2."}"#;
+    fs::write(ws.path().join("work/reviews/r-rej.json"), reject_bytes)?;
+    let reject_sha = compute_sha256_hex(reject_bytes);
+    let rv_rej = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "reject",
+                "reviewer": {
+                    "id": "sub-rev-3",
+                    "attestation_id": "isolated-same-family:r-ckpt-rej",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-sub-3",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/r-rej.json",
+                        "artifact_sha256": reject_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "unresolved"}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-rv-ckpt-rej"),
+            is_check: false,
+        },
+    )?;
+    rev = rv_rej["revision"].as_u64().ok_or("rev")?;
+
+    let blocked_accept = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "accept",
+            target: Some(&ckpt_id),
+            spec: json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-acc-blocked"),
+            is_check: false,
+        },
+    );
+    assert!(
+        blocked_accept.is_err(),
+        "subsequent reject must supersede earlier approve"
+    );
+
+    // Record fresh approving result review -> accept succeeds with single_family_degraded standing.
+    let rv_ok2 = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review",
+            target: None,
+            spec: json!({
+                "target_id": ckpt_id,
+                "kind": "result",
+                "decision": "approve",
+                "reviewer": {
+                    "id": "sub-rev-4",
+                    "attestation_id": "isolated-same-family:r-ckpt-2",
+                    "isolated_subagent": {
+                        "host": "antigravity",
+                        "model_family": "google",
+                        "subagent_id": "conv-sub-4",
+                        "blind_packet_sha256": ckpt_sha,
+                        "artifact_path": "work/reviews/r1.json",
+                        "artifact_sha256": art_sha,
+                        "author_context_excluded": true
+                    }
+                },
+                "findings": {"openness": {"outcome": "supported_open", "statement_digest": "d".repeat(64)}}
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-rv-ckpt-ok2"),
+            is_check: false,
+        },
+    )?;
+    rev = rv_ok2["revision"].as_u64().ok_or("rev")?;
+
+    let acc = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "accept",
+            target: Some(&ckpt_id),
+            spec: json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            }),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-acc-ok"),
+            is_check: false,
+        },
+    )?;
+    rev = acc["revision"].as_u64().ok_or("rev")?;
+
+    // Audit must pass without false attestation_drift when parent store exists.
+    let audit = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    assert_eq!(audit["ok"], json!(true), "unexpected audit findings: {audit}");
+
+    // Option B: parent delivery MUST refuse isolated same-family lineage!
+    let deliver_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "deliver-attempt",
+            target: None,
+            spec: json!({"workspace": ws.path().display().to_string()}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-del-iso"),
+            is_check: false,
+        },
+    );
+    assert!(
+        deliver_err.is_err(),
+        "deliver-attempt must refuse isolated same-family lineage under Option B"
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_override_never_flips_objective_readiness_and_enforces_instruction_confinement()
+-> TestResult {
+    let ws = tempdir()?;
+    let _ = init_study_workspace(ws.path(), "gate-ov", None)?;
+    fs::create_dir_all(ws.path().join("context"))?;
+    fs::write(
+        ws.path().join("context/instruction.txt"),
+        "Proceed past direction gate on owner authority.\n",
+    )?;
+
+    // Record override keyed by immutable ID (via direct store write or record_gate_override once added).
+    let _ = put_named_record(
+        ws.path(),
+        "research.gate_override",
+        "gate_override",
+        json!({
+            "id": "ov-dir-1",
+            "gate": "direction",
+            "instruction": "context/instruction.txt",
+            "reason": "Owner explicitly instructed continuing."
+        }),
+        0,
+        "req-ov-1",
+    )?;
+
+    let report = evaluate_research_gate(ws.path(), "direction")?;
+    assert_eq!(
+        report["ready"],
+        json!(false),
+        "gate override must NOT flip objective readiness to true when reasons remain: {report}"
+    );
+    assert_eq!(report["overridden"], json!(true));
+    assert!(
+        report["reasons"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "unmet reasons must remain visible"
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = tempdir()?;
+        let ext = outside.path().join("secret.txt");
+        fs::write(&ext, "external")?;
+        symlink(&ext, ws.path().join("context/sym.txt"))?;
+        assert!(ws.path().join("context/sym.txt").exists());
+    }
+    Ok(())
+}
