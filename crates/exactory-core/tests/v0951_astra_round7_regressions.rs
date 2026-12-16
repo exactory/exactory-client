@@ -3,9 +3,9 @@
 use std::error::Error;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use exactory_core::error::CoreError;
 use exactory_core::execution::{
@@ -18,7 +18,8 @@ use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate_
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
     AttestationLookup, AttestationResolver, SearchCommandRequest, WorkspaceAttestationResolver,
-    execute_search_command, is_native_acceptance_eligible_for_credit, is_native_attempt_resolved,
+    execute_search_command, execute_search_command_with_delivery_hook,
+    is_native_acceptance_eligible_for_credit, is_native_attempt_resolved,
 };
 use exactory_core::problem::{
     init_problem_workspace, record_problem_attempt, record_problem_statement,
@@ -1856,23 +1857,21 @@ async fn round7_p1_4_p1_5_unified_managed_readiness_and_negative_assessment_resu
         );
     }
 
-    let bad_assessments = [
-        ("result_ok_false", json!({"ok": false}), json!([])),
-        ("result_passed_false", json!({"passed": false}), json!([])),
-        ("result_is_buggy", json!({"is_buggy": true}), json!([])),
-        (
-            "result_status_failed",
-            json!({"status": "failed"}),
-            json!([]),
-        ),
-        ("result_malformed_ok", json!({"ok": "yes"}), json!([])),
+    // Omit validity_checks on every negative `result` case so rejection proves the negative
+    // `result` validator fired directly rather than failing on an empty `validity_checks: []`.
+    let bad_assessments: [(&str, Value, Option<Value>); 6] = [
+        ("result_ok_false", json!({"ok": false}), None),
+        ("result_passed_false", json!({"passed": false}), None),
+        ("result_is_buggy", json!({"is_buggy": true}), None),
+        ("result_status_failed", json!({"status": "failed"}), None),
+        ("result_malformed_ok", json!({"ok": "yes"}), None),
         (
             "validity_malformed_passed",
             json!({"ok": true}),
-            json!([{"name": "c1", "status": "passed", "passed": "no"}]),
+            Some(json!([{"name": "c1", "status": "passed", "passed": "no"}])),
         ),
     ];
-    for (idx, (label, res_obj, vchecks)) in bad_assessments.iter().enumerate() {
+    for (idx, (label, res_obj, vchecks_opt)) in bad_assessments.iter().enumerate() {
         let cid = format!("cyc-neg-{idx}");
         let aid = format!("ass-neg-{idx}");
         let eid = format!("erg-{idx}");
@@ -1892,19 +1891,19 @@ async fn round7_p1_4_p1_5_unified_managed_readiness_and_negative_assessment_resu
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        r15 = record_cycle_assessment(
-            &ws15,
-            json!({
-                "id": aid,
-                "cycle_id": cid,
-                "disposition": "supported",
-                "execution_ids": [eid],
-                "result": res_obj,
-                "validity_checks": vchecks
-            }),
-            r15,
-            &format!("an-{idx}"),
-        )?["revision"]
+        let mut ass_payload = json!({
+            "id": aid,
+            "cycle_id": cid,
+            "disposition": "supported",
+            "execution_ids": [eid],
+            "result": res_obj
+        });
+        if let Some(vchecks) = vchecks_opt
+            && let Some(obj) = ass_payload.as_object_mut()
+        {
+            obj.insert("validity_checks".into(), vchecks.clone());
+        }
+        r15 = record_cycle_assessment(&ws15, ass_payload, r15, &format!("an-{idx}"))?["revision"]
             .as_u64()
             .ok_or("rev")?;
         let err = record_checkpoint(
@@ -2972,79 +2971,83 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
     })?;
     assert_eq!(verified.invocation_id, "run-p12c");
 
-    // Race test 1 (deliver-closure): hold destination store write lock while deliver-closure verifies
-    // clean rev N, contaminate run-p12o at rev N+1 before releasing lock -> deliver-closure hits
-    // stale_revision, reloads rev N+1, re-verifies, and REFUSES with attestation_contaminated!
+    // Deterministic coordination (zero sleeps): inject destination-store mutations right
+    // between pinned-snapshot verification and revision-checked commit via delivery hook.
+
+    // Race 1a (deliver-closure contamination): attempt 0 verifies clean at rev R, hook
+    // contaminates run-p12o advancing R -> R+1 -> mutate_with_revision(R) hits stale_revision ->
+    // retry reloads R+1, re-verifies, and fails closed with attestation_contaminated BEFORE hook runs again!
     {
-        let (tx_locked, rx_locked) = mpsc::channel();
-        let (tx_release, rx_release) = mpsc::channel();
-        let ws_clone = ws.clone();
-        let mutator = thread::spawn(move || -> Result<(), String> {
-            let st = ResearchStore::open(&ws_clone, false).map_err(|e| e.to_string())?;
-            st.mutate_serialized(
-                "test.race_contaminate_cls",
-                json!({}),
-                "race-contam-cls",
-                |tx, _| {
-                    tx_locked
-                        .send(())
-                        .map_err(|e| CoreError::Validation(e.to_string()))?;
-                    rx_release
-                        .recv()
-                        .map_err(|e| CoreError::Validation(e.to_string()))?;
-                    let mut run = tx
-                        .get_record("review_attempt", "run-p12o")
-                        .cloned()
-                        .ok_or_else(|| CoreError::Validation("missing run-p12o".into()))?;
-                    run["context_evidence"]["canary_clean"] = json!(false);
-                    tx.put_record("review_attempt", "run-p12o", run)?;
-                    Ok(json!({}))
-                },
-            )
-            .map_err(|e| e.to_string())?;
+        let start_rev = store.load_snapshot()?.revision;
+        let hook_calls = AtomicUsize::new(0);
+        let seen_revs = Mutex::new(Vec::new());
+        let ws_hook = ws.clone();
+        let hook = |pinned_rev: u64, attempt_idx: usize| -> Result<(), CoreError> {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            seen_revs
+                .lock()
+                .map_err(|_| CoreError::Validation("mutex poisoned".into()))?
+                .push((pinned_rev, attempt_idx));
+            if attempt_idx == 0 {
+                let st = ResearchStore::open(&ws_hook, false)?;
+                st.mutate_serialized(
+                    "test.race_contaminate_cls",
+                    json!({}),
+                    "race-contam-cls",
+                    |tx, _| {
+                        let mut run = tx
+                            .get_record("review_attempt", "run-p12o")
+                            .cloned()
+                            .ok_or_else(|| CoreError::Validation("missing run-p12o".into()))?;
+                        run["context_evidence"]["canary_clean"] = json!(false);
+                        tx.put_record("review_attempt", "run-p12o", run)?;
+                        Ok(json!({}))
+                    },
+                )?;
+            }
             Ok(())
-        });
-
-        rx_locked.recv()?;
-        let att_clone = att.clone();
-        let ws_for_del = ws.clone();
-        let deliverer = thread::spawn(move || {
-            execute_search_command(
-                &att_clone,
-                &SearchCommandRequest {
-                    command: "deliver-closure",
-                    target: None,
-                    spec: json!({"workspace": ws_for_del.to_string_lossy()}),
-                    workspace_root: Some(&ws_for_del),
-                    expected_revision: Some(rev),
-                    request_id: Some("del-race-cls"),
-                    is_check: false,
-                },
-            )
-        });
-        thread::sleep(Duration::from_millis(150));
-        tx_release.send(())?;
-
-        mutator.join().map_err(|_| "mutator panicked")??;
-        let cls_err = deliverer
-            .join()
-            .map_err(|_| "deliverer panicked")?
-            .err()
-            .ok_or("deliver-closure must fail when destination assignment is contaminated mid-delivery")?;
+        };
+        let cls_err = execute_search_command_with_delivery_hook(
+            &att,
+            &SearchCommandRequest {
+                command: "deliver-closure",
+                target: None,
+                spec: json!({"workspace": ws.to_string_lossy()}),
+                workspace_root: Some(&ws),
+                expected_revision: Some(rev),
+                request_id: Some("del-race-cls"),
+                is_check: false,
+            },
+            None,
+            Some(&hook),
+        )
+        .err()
+        .ok_or(
+            "deliver-closure must fail when destination assignment is contaminated mid-delivery",
+        )?;
         assert!(
             cls_err.to_string().contains("contaminat"),
             "expected contamination error after stale_revision retry on deliver-closure, got: {cls_err}"
         );
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            1,
+            "attempt 0 verified clean (hook called once), hit stale_revision, and retry failed re-verification before second hook"
+        );
+        assert_eq!(
+            *seen_revs.lock().map_err(|_| "mutex")?,
+            vec![(start_rev, 0)],
+            "initial clean verification must have pinned start_rev"
+        );
+        let post_snap = store.load_snapshot()?;
+        assert_eq!(post_snap.revision, start_rev + 1);
         assert!(
-            store
-                .load_snapshot()?
-                .list_kind("native_closure")
-                .is_empty(),
+            post_snap.list_kind("native_closure").is_empty(),
             "no native_closure may be committed after failed stale_revision retry"
         );
     }
 
-    // Restore run-p12o to clean so deliver-attempt verifies cleanly on its initial pinned snapshot!
+    // Restore run-p12o to clean.
     store.mutate_serialized("test.restore_p12o", json!({}), "restore-p12o", |tx, _| {
         let mut run = tx
             .get_record("review_attempt", "run-p12o")
@@ -3055,74 +3058,177 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
         Ok(json!({}))
     })?;
 
-    // Race test 2 (deliver-attempt): hold destination store write lock while deliver-attempt verifies
-    // clean rev M, contaminate run-p12c at rev M+1 before releasing the lock -> deliver-attempt sees
-    // stale_revision, reloads rev M+1, re-verifies, and REFUSES with attestation_contaminated!
-    let (tx_locked, rx_locked) = mpsc::channel();
-    let (tx_release, rx_release) = mpsc::channel();
-    let ws_clone = ws.clone();
-    let mutator = thread::spawn(move || -> Result<(), String> {
-        let st = ResearchStore::open(&ws_clone, false).map_err(|e| e.to_string())?;
-        st.mutate_serialized(
-            "test.race_contaminate",
-            json!({}),
-            "race-contam",
-            |tx, _| {
-                tx_locked
-                    .send(())
-                    .map_err(|e| CoreError::Validation(e.to_string()))?;
-                rx_release
-                    .recv()
-                    .map_err(|e| CoreError::Validation(e.to_string()))?;
-                let mut run = tx
-                    .get_record("review_attempt", "run-p12c")
-                    .cloned()
-                    .ok_or_else(|| CoreError::Validation("missing run-p12c".into()))?;
-                run["context_evidence"]["canary_clean"] = json!(false);
-                tx.put_record("review_attempt", "run-p12c", run)?;
-                Ok(json!({}))
+    // Race 1b (deliver-closure benign concurrent commit): attempt 0 verifies clean at rev R,
+    // hook commits a benign record advancing R -> R+1 -> stale_revision -> retry re-verifies
+    // at R+1 (hook called TWICE with (R, 0) and (R+1, 1)) -> commits native_closure cleanly!
+    {
+        let start_rev = store.load_snapshot()?.revision;
+        let seen_revs = Mutex::new(Vec::new());
+        let ws_hook = ws.clone();
+        let hook = |pinned_rev: u64, attempt_idx: usize| -> Result<(), CoreError> {
+            seen_revs
+                .lock()
+                .map_err(|_| CoreError::Validation("mutex poisoned".into()))?
+                .push((pinned_rev, attempt_idx));
+            if attempt_idx == 0 {
+                let st = ResearchStore::open(&ws_hook, false)?;
+                st.mutate_serialized(
+                    "test.benign_advance_cls",
+                    json!({}),
+                    "benign-adv-cls",
+                    |tx, _| {
+                        tx.put_record("benign_marker", "m-cls", json!({"ok": true}))?;
+                        Ok(json!({}))
+                    },
+                )?;
+            }
+            Ok(())
+        };
+        let cls_ok = execute_search_command_with_delivery_hook(
+            &att,
+            &SearchCommandRequest {
+                command: "deliver-closure",
+                target: None,
+                spec: json!({"workspace": ws.to_string_lossy()}),
+                workspace_root: Some(&ws),
+                expected_revision: Some(rev),
+                request_id: Some("del-race-cls-ok"),
+                is_check: false,
             },
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    });
+            None,
+            Some(&hook),
+        )?;
+        rev = cls_ok["revision"].as_u64().ok_or("rev")?;
+        assert_eq!(
+            *seen_revs.lock().map_err(|_| "mutex")?,
+            vec![(start_rev, 0), (start_rev + 1, 1)],
+            "deliver-closure must encounter stale_revision and re-verify on updated revision"
+        );
+        assert_eq!(store.load_snapshot()?.list_kind("native_closure").len(), 1);
+    }
 
-    rx_locked.recv()?;
-    let att_clone = att.clone();
-    let ws_for_del = ws.clone();
-    let deliverer = thread::spawn(move || {
-        execute_search_command(
-            &att_clone,
+    // Race 2a (deliver-attempt contamination): attempt 0 verifies clean at rev R, hook
+    // contaminates run-p12c advancing R -> R+1 -> stale_revision -> retry fails closed!
+    {
+        let start_rev = store.load_snapshot()?.revision;
+        let hook_calls = AtomicUsize::new(0);
+        let seen_revs = Mutex::new(Vec::new());
+        let ws_hook = ws.clone();
+        let hook = |pinned_rev: u64, attempt_idx: usize| -> Result<(), CoreError> {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            seen_revs
+                .lock()
+                .map_err(|_| CoreError::Validation("mutex poisoned".into()))?
+                .push((pinned_rev, attempt_idx));
+            if attempt_idx == 0 {
+                let st = ResearchStore::open(&ws_hook, false)?;
+                st.mutate_serialized(
+                    "test.race_contaminate_att",
+                    json!({}),
+                    "race-contam-att",
+                    |tx, _| {
+                        let mut run = tx
+                            .get_record("review_attempt", "run-p12c")
+                            .cloned()
+                            .ok_or_else(|| CoreError::Validation("missing run-p12c".into()))?;
+                        run["context_evidence"]["canary_clean"] = json!(false);
+                        tx.put_record("review_attempt", "run-p12c", run)?;
+                        Ok(json!({}))
+                    },
+                )?;
+            }
+            Ok(())
+        };
+        let del_err = execute_search_command_with_delivery_hook(
+            &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
                 target: None,
-                spec: json!({"workspace": ws_for_del.to_string_lossy()}),
-                workspace_root: Some(&ws_for_del),
+                spec: json!({"workspace": ws.to_string_lossy()}),
+                workspace_root: Some(&ws),
                 expected_revision: Some(rev),
                 request_id: Some("del-race-att"),
                 is_check: false,
             },
+            None,
+            Some(&hook),
         )
-    });
-    thread::sleep(Duration::from_millis(150));
-    tx_release.send(())?;
+        .err()
+        .ok_or(
+            "deliver-attempt must fail when destination assignment is contaminated mid-delivery",
+        )?;
+        assert!(
+            del_err.to_string().contains("contaminat"),
+            "expected contamination error after stale_revision retry, got: {del_err}"
+        );
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_revs.lock().map_err(|_| "mutex")?,
+            vec![(start_rev, 0)]
+        );
+        assert!(
+            store
+                .load_snapshot()?
+                .list_kind("native_attempt")
+                .is_empty(),
+            "no native_attempt may be committed after failed stale_revision retry"
+        );
+    }
 
-    mutator.join().map_err(|_| "mutator panicked")??;
-    let del_res = deliverer.join().map_err(|_| "deliverer panicked")?;
-    let del_err = del_res.err().ok_or(
-        "deliver-attempt must fail when destination assignment is contaminated mid-delivery",
-    )?;
-    assert!(
-        del_err.to_string().contains("contaminat"),
-        "expected contamination error after stale_revision retry, got: {del_err}"
-    );
-    assert!(
-        store
-            .load_snapshot()?
-            .list_kind("native_attempt")
-            .is_empty(),
-        "no native_attempt may be committed after failed stale_revision retry"
-    );
+    // Restore run-p12c to clean and prove benign concurrent mutation retries and succeeds on deliver-attempt!
+    store.mutate_serialized("test.restore_p12c", json!({}), "restore-p12c", |tx, _| {
+        let mut run = tx
+            .get_record("review_attempt", "run-p12c")
+            .cloned()
+            .ok_or_else(|| CoreError::Validation("missing run-p12c".into()))?;
+        run["context_evidence"]["canary_clean"] = json!(true);
+        tx.put_record("review_attempt", "run-p12c", run)?;
+        Ok(json!({}))
+    })?;
+    {
+        let start_rev = store.load_snapshot()?.revision;
+        let seen_revs = Mutex::new(Vec::new());
+        let ws_hook = ws.clone();
+        let hook = |pinned_rev: u64, attempt_idx: usize| -> Result<(), CoreError> {
+            seen_revs
+                .lock()
+                .map_err(|_| CoreError::Validation("mutex poisoned".into()))?
+                .push((pinned_rev, attempt_idx));
+            if attempt_idx == 0 {
+                let st = ResearchStore::open(&ws_hook, false)?;
+                st.mutate_serialized(
+                    "test.benign_advance_att",
+                    json!({}),
+                    "benign-adv-att",
+                    |tx, _| {
+                        tx.put_record("benign_marker", "m-att", json!({"ok": true}))?;
+                        Ok(json!({}))
+                    },
+                )?;
+            }
+            Ok(())
+        };
+        let _att_ok = execute_search_command_with_delivery_hook(
+            &att,
+            &SearchCommandRequest {
+                command: "deliver-attempt",
+                target: None,
+                spec: json!({"workspace": ws.to_string_lossy()}),
+                workspace_root: Some(&ws),
+                expected_revision: Some(rev),
+                request_id: Some("del-race-att-ok"),
+                is_check: false,
+            },
+            None,
+            Some(&hook),
+        )?;
+        assert_eq!(
+            *seen_revs.lock().map_err(|_| "mutex")?,
+            vec![(start_rev, 0), (start_rev + 1, 1)],
+            "deliver-attempt must encounter stale_revision and re-verify on updated revision"
+        );
+        assert_eq!(store.load_snapshot()?.list_kind("native_attempt").len(), 1);
+    }
     Ok(())
 }
 

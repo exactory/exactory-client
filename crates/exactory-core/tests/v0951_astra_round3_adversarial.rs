@@ -2568,56 +2568,184 @@ fn round3_req6_exact_0950_golden_replay_multiple_approvals_delivery_and_metadata
         }))
     };
     let contract_digest = compute_canonical_digest(&contract)?;
+    let base_events = vec![
+        mk_ev(
+            1,
+            "r1",
+            "init",
+            None,
+            contract.clone(),
+            json!({
+                "contract_digest": contract_digest,
+                "objective_id": "objective-000001",
+                "root_obligation": "obligation-000001"
+            }),
+        )?,
+        mk_ev(
+            2,
+            "r2",
+            "focus",
+            None,
+            json!({"session_id": "codex:s0", "focus_request_id": "f0"}),
+            json!({
+                "focus": "focused",
+                "session_id": "codex:s0"
+            }),
+        )?,
+        mk_ev(
+            3,
+            "r3",
+            "propose",
+            None,
+            prop_spec,
+            json!({
+                "obligation_id": "obligation-000001",
+                "proposal_id": "proposal-000001"
+            }),
+        )?,
+        mk_ev(
+            4,
+            "r4",
+            "review",
+            None,
+            rev_prop,
+            json!({"review_id": "review-000001"}),
+        )?,
+        mk_ev(
+            5,
+            "r5",
+            "admit",
+            Some("proposal-000001"),
+            json!({}),
+            json!({
+                "account_id": "account-000001",
+                "node_id": "node-000001",
+                "slug": "node-a"
+            }),
+        )?,
+        mk_ev(
+            6,
+            "r6",
+            "begin",
+            Some("node-000001"),
+            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            json!({
+                "move_id": "move-node-000001-1",
+                "node_id": "node-000001"
+            }),
+        )?,
+        mk_ev(
+            7,
+            "r7",
+            "checkpoint",
+            Some("node-000001"),
+            ckpt_spec,
+            json!({"checkpoint_id": "checkpoint-000001"}),
+        )?,
+        mk_ev(
+            8,
+            "r8",
+            "review",
+            None,
+            rev_res_1,
+            json!({"review_id": "review-000002"}),
+        )?,
+        mk_ev(
+            9,
+            "r9",
+            "review",
+            None,
+            rev_res_2,
+            json!({"review_id": "review-000003"}),
+        )?,
+        mk_ev(
+            10,
+            "r10",
+            "accept",
+            Some("checkpoint-000001"),
+            acc_spec,
+            json!({
+                "acceptance_id": "acceptance-000001",
+                "claims_openness": true
+            }),
+        )?,
+        mk_ev(
+            11,
+            "r11",
+            "review",
+            None,
+            rev_cls_1,
+            json!({"review_id": "review-000004"}),
+        )?,
+        mk_ev(
+            12,
+            "r12",
+            "review",
+            None,
+            rev_cls_2,
+            json!({"review_id": "review-000005"}),
+        )?,
+        mk_ev(
+            13,
+            "r13",
+            "complete",
+            None,
+            comp_spec,
+            json!({
+                "closure_digest": expected_cls_digest,
+                "execution_status": "resolved",
+                "proof_status": "proved"
+            }),
+        )?,
+    ];
+    let tree_path = attack_root.join(".search/tree.json");
+    let pre_del_tree = json!({
+        "schema_version": 1,
+        "objective_id": "objective-000001",
+        "contract": contract.clone(),
+        "events": base_events.clone()
+    });
+    fs::write(&tree_path, serde_json::to_vec_pretty(&pre_del_tree)?)?;
+    let pre_pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let canon_attack_str = fs::canonicalize(&attack_root)?.display().to_string();
+    let real_v1_summary = pre_pkt["summary"].clone();
+    let real_v1_digest = compute_canonical_digest(&real_v1_summary)?;
+
+    // Historical 0.95.0 deliver-attempt event (without delivery_workspace, carrying genuine
+    // 0.95.0 attack_root + summary + native_attempt_digest fields):
+    let mut full_events = base_events;
+    full_events.push(mk_ev(
+        14,
+        "r14-del",
+        "deliver-attempt",
+        None,
+        del_spec.clone(),
+        json!({
+            "objective_id": "objective-000001",
+            "attack_root": canon_attack_str,
+            "workspace": ws.path().display().to_string(),
+            "native_attempt_digest": real_v1_digest,
+            "state": real_v1_summary["state"],
+            "summary": real_v1_summary
+        }),
+    )?);
     let frozen_tree = json!({
         "schema_version": 1,
         "objective_id": "objective-000001",
         "contract": contract,
-        "events": [
-            mk_ev(1, "r1", "init", None, contract, json!({
-                "contract_digest": contract_digest,
-                "objective_id": "objective-000001",
-                "root_obligation": "obligation-000001"
-            }))?,
-            mk_ev(2, "r2", "focus", None, json!({"session_id": "codex:s0", "focus_request_id": "f0"}), json!({
-                "focus": "focused",
-                "session_id": "codex:s0"
-            }))?,
-            mk_ev(3, "r3", "propose", None, prop_spec, json!({
-                "obligation_id": "obligation-000001",
-                "proposal_id": "proposal-000001"
-            }))?,
-            mk_ev(4, "r4", "review", None, rev_prop, json!({"review_id": "review-000001"}))?,
-            mk_ev(5, "r5", "admit", Some("proposal-000001"), json!({}), json!({
-                "account_id": "account-000001",
-                "node_id": "node-000001",
-                "slug": "node-a"
-            }))?,
-            mk_ev(6, "r6", "begin", Some("node-000001"), json!({"move": 1, "author_id": "author-1", "runs_used": 1}), json!({
-                "move_id": "move-node-000001-1",
-                "node_id": "node-000001"
-            }))?,
-            mk_ev(7, "r7", "checkpoint", Some("node-000001"), ckpt_spec, json!({"checkpoint_id": "checkpoint-000001"}))?,
-            mk_ev(8, "r8", "review", None, rev_res_1, json!({"review_id": "review-000002"}))?,
-            mk_ev(9, "r9", "review", None, rev_res_2, json!({"review_id": "review-000003"}))?,
-            mk_ev(10, "r10", "accept", Some("checkpoint-000001"), acc_spec, json!({
-                "acceptance_id": "acceptance-000001",
-                "claims_openness": true
-            }))?,
-            mk_ev(11, "r11", "review", None, rev_cls_1, json!({"review_id": "review-000004"}))?,
-            mk_ev(12, "r12", "review", None, rev_cls_2, json!({"review_id": "review-000005"}))?,
-            mk_ev(13, "r13", "complete", None, comp_spec, json!({
-                "closure_digest": expected_cls_digest,
-                "execution_status": "resolved",
-                "proof_status": "proved"
-            }))?,
-            // Historical 0.95.0 deliver-attempt event without delivery_workspace field:
-            mk_ev(14, "r14-del", "deliver-attempt", None, del_spec.clone(), json!({
-                "native_attempt_digest": "b".repeat(64),
-                "objective_id": "objective-000001"
-            }))?,
-        ]
+        "events": full_events
     });
-    let tree_path = attack_root.join(".search/tree.json");
     fs::write(&tree_path, serde_json::to_vec_pretty(&frozen_tree)?)?;
 
     let pkt = execute_search_command(

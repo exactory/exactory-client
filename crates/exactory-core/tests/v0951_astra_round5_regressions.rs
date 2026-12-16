@@ -939,7 +939,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
         }
     };
 
-    // D (reviewed, standard=reviewed) -> C (reviewed, standard=lean-kernel, depends on D).
+    // D (reviewed, standard=reviewed).
     let acc_d = accept_node(
         3,
         "n-d",
@@ -951,20 +951,37 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
         &mut rev,
     )?
     .map_err(|e| format!("D should accept: {e}"))?;
+    // Attempting C with standard=lean-kernel on reviewed obligation depending on reviewed D MUST FAIL
+    // because max(obligation_policy, acceptance_standard) propagates lean-kernel to dependencies (P0-C).
+    let c_lean_err = accept_node(
+        2,
+        "n-c",
+        claim_c.clone(),
+        "lean",
+        "lean-kernel",
+        vec![acc_d.clone()],
+        "c-lean-bad",
+        &mut rev,
+    )?;
+    assert!(
+        c_lean_err.is_err(),
+        "C(standard=lean-kernel) depending on reviewed D must be rejected at accept time"
+    );
+    // C (reviewed, standard=reviewed, depends on D) succeeds under matching reviewed policy.
     let acc_c = accept_node(
         2,
         "n-c",
         claim_c,
-        "lean",
-        "lean-kernel",
+        "certificate",
+        "reviewed",
         vec![acc_d.clone()],
         "c",
         &mut rev,
     )?
-    .map_err(|e| format!("C should accept under reviewed claim policy: {e}"))?;
+    .map_err(|e| format!("C should accept under reviewed claim policy and standard: {e}"))?;
 
-    // (a) 4-level chain: B (lean-kernel) depends on C (lean-kernel) which depends on D (reviewed)!
-    // Must FAIL because B's lean-kernel policy propagates transitively to D!
+    // (a) 4-level chain: B (lean-kernel) depends on C (reviewed) which depends on D (reviewed)!
+    // Must FAIL because B's lean-kernel policy propagates transitively through C to D!
     let b_err = accept_node(
         1,
         "n-b",

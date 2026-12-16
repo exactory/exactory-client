@@ -39,7 +39,48 @@ const STREAM_DRAIN_GRACE_SECS: u64 = 5;
 const METRIC_JSON_MAX_DEPTH: usize = 32;
 const BINDING_LAYOUT_VERSION_V2: u64 = 2;
 const EXECUTION_PROTOCOL_VERSION_V2: u64 = 2;
+const LAUNCH_SUPERVISION_POSIX_STDIN_GATE: &str = "posix_stdin_gate";
+const LAUNCH_SUPERVISION_DIRECT_SPAWN: &str = "direct_spawn";
+const STREAM_CANCEL_FLUSH_GRACE_SECS: u64 = 2;
+const MAX_CONFINED_TEMP_ATTEMPTS: u32 = 64;
 pub const SUPPORTED_EXECUTION_BACKENDS: &[&str] = &["local", "colab"];
+
+const fn resolve_platform_launch_supervision() -> &'static str {
+    #[cfg(unix)]
+    {
+        LAUNCH_SUPERVISION_POSIX_STDIN_GATE
+    }
+    #[cfg(not(unix))]
+    {
+        LAUNCH_SUPERVISION_DIRECT_SPAWN
+    }
+}
+
+fn kill_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid == 0 {
+            return;
+        }
+        let target = format!("-{pgid}");
+        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+            if let Ok(status) = std::process::Command::new(kill_bin)
+                .args(["-KILL", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                && status.success()
+            {
+                return;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
 
 #[derive(Debug, Clone)]
 enum LaunchClaim {
@@ -492,27 +533,118 @@ fn write_confined_new_json_file(
                 "unsafe_run_directory: target directory for '{file_name}' does not exist"
             ))
         })?;
-    let encoded = format!("{}\n", encode_canonical_json(value)?);
-    let target = verified_dir.join(file_name);
-    // Atomic O_CREAT | O_EXCL creation refuses any symlink or unexpected pre-existing target (P1-2).
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    let dir_handle =
+        File::open(&verified_dir).map_err(|e| CoreError::format_io(&verified_dir, e))?;
+    let dir_meta = dir_handle
+        .metadata()
+        .map_err(|e| CoreError::format_io(&verified_dir, e))?;
+    if !dir_meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "unsafe_run_directory: '{}' is not a directory",
+            verified_dir.display()
+        )));
+    }
     #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(&target)
-        .map_err(|e| CoreError::format_io(&target, e))?;
-    file.write_all(encoded.as_bytes())
-        .map_err(|e| CoreError::format_io(&target, e))?;
-    file.sync_all()
-        .map_err(|e| CoreError::format_io(&target, e))?;
-    drop(file);
+    let pinned_dir_identity = (dir_meta.dev(), dir_meta.ino());
+
+    // Confirm the confined chain resolves to the exact directory handle pinned above.
+    let pre_dir =
+        verify_existing_confined_dir_chain(workspace, dir_components)?.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "unsafe_run_directory: target directory for '{file_name}' disappeared before write"
+            ))
+        })?;
+    #[cfg(unix)]
+    {
+        let pre_meta =
+            fs::symlink_metadata(&pre_dir).map_err(|e| CoreError::format_io(&pre_dir, e))?;
+        if (pre_meta.dev(), pre_meta.ino()) != pinned_dir_identity {
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: confined directory for '{file_name}' changed before write"
+            )));
+        }
+    }
+
+    // Match write_canonical_json_file encoding (canonical JSON without trailing newline) and
+    // readonly permissions (0o400 on Unix), publishing via atomic no-replace hard_link so a crash
+    // mid-write never leaves a partial or truncated target file (P1-G).
+    let encoded = encode_canonical_json(value)?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut created_tmp: Option<(PathBuf, File)> = None;
+    for attempt in 0..MAX_CONFINED_TEMP_ATTEMPTS {
+        let candidate =
+            verified_dir.join(format!(".{file_name}.{pid}.{nanos}.{attempt}.recover.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created_tmp = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CoreError::format_io(&candidate, err)),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created_tmp.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "failed to allocate unique recovery temp file for '{file_name}'"
+        ))
+    })?;
+
+    let stage_result = (|| -> io::Result<()> {
+        tmp_file.write_all(encoded.as_bytes())?;
+        tmp_file.sync_all()?;
+        #[cfg(unix)]
+        tmp_file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(err) = stage_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::format_io(&tmp_path, err));
+    }
+
+    let target = verified_dir.join(file_name);
+    if let Err(err) = verify_existing_confined_dir_chain(workspace, dir_components) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::hard_link(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::format_io(&target, err));
+    }
+    let _ = fs::remove_file(&tmp_path);
+
+    if let Err(err) = dir_handle.sync_all()
+        && !matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+        )
+    {
+        return Err(CoreError::format_io(&verified_dir, err));
+    }
+
     let post_dir =
         verify_existing_confined_dir_chain(workspace, dir_components)?.ok_or_else(|| {
             CoreError::Validation(format!(
                 "unsafe_run_directory: target directory for '{file_name}' disappeared after write"
             ))
         })?;
+    #[cfg(unix)]
+    {
+        let post_meta =
+            fs::symlink_metadata(&post_dir).map_err(|e| CoreError::format_io(&post_dir, e))?;
+        if (post_meta.dev(), post_meta.ino()) != pinned_dir_identity {
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: confined directory for '{file_name}' changed during publication"
+            )));
+        }
+    }
     let canon_target = fs::canonicalize(&target).map_err(|e| CoreError::format_io(&target, e))?;
     if !canon_target.starts_with(&post_dir) {
         return Err(CoreError::Validation(format!(
@@ -760,6 +892,7 @@ struct StreamCaptureEvidence {
     bytes: Vec<u8>,
     bytes_written: u64,
     sha256: String,
+    drain_incomplete: bool,
     #[cfg(unix)]
     file_identity: Option<(u64, u64)>,
 }
@@ -1245,17 +1378,23 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
     mut file: File,
     dest_path: PathBuf,
     limit_bytes: u64,
-    notify: Arc<Notify>,
+    overflow_notify: Arc<Notify>,
+    cancel_notify: Arc<Notify>,
 ) -> StreamPumpOutcome {
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut written: u64 = 0;
     let mut overflow = false;
+    let mut drain_incomplete = false;
     let mut hasher = Sha256::new();
     let mut captured: Vec<u8> = Vec::new();
     #[cfg(unix)]
     let file_identity = file.metadata().ok().map(|m| (m.dev(), m.ino()));
 
-    let make_capture = |bytes: Vec<u8>, bytes_written: u64, h: Sha256| -> StreamCaptureEvidence {
+    let make_capture = |bytes: Vec<u8>,
+                        bytes_written: u64,
+                        h: Sha256,
+                        incomplete: bool|
+     -> StreamCaptureEvidence {
         let mut digest = String::with_capacity(64);
         for b in h.finalize() {
             use std::fmt::Write as _;
@@ -1265,13 +1404,22 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
             bytes,
             bytes_written,
             sha256: digest,
+            drain_incomplete: incomplete,
             #[cfg(unix)]
             file_identity,
         }
     };
 
     loop {
-        match reader.read(&mut buf).await {
+        let read_outcome = tokio::select! {
+            biased;
+            () = cancel_notify.notified() => {
+                drain_incomplete = true;
+                break;
+            }
+            res = reader.read(&mut buf) => res,
+        };
+        match read_outcome {
             Ok(0) => break,
             Ok(n) => {
                 let remaining = limit_bytes.saturating_sub(written);
@@ -1285,7 +1433,7 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
                                 "failed to write {}: {err}",
                                 dest_path.display()
                             )),
-                            capture: make_capture(captured, written, hasher),
+                            capture: make_capture(captured, written, hasher, drain_incomplete),
                         };
                     }
                     hasher.update(slice);
@@ -1294,7 +1442,7 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
                 written = written.saturating_add(to_write as u64);
                 if (n as u64) > remaining {
                     overflow = true;
-                    notify.notify_waiters();
+                    overflow_notify.notify_waiters();
                     break;
                 }
             }
@@ -1302,7 +1450,7 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
                 return StreamPumpOutcome {
                     overflow,
                     io_error: Some(format!("stream read error: {err}")),
-                    capture: make_capture(captured, written, hasher),
+                    capture: make_capture(captured, written, hasher, drain_incomplete),
                 };
             }
         }
@@ -1312,14 +1460,14 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
         return StreamPumpOutcome {
             overflow,
             io_error: Some(format!("failed to sync {}: {err}", dest_path.display())),
-            capture: make_capture(captured, written, hasher),
+            capture: make_capture(captured, written, hasher, drain_incomplete),
         };
     }
 
     StreamPumpOutcome {
         overflow,
         io_error: None,
-        capture: make_capture(captured, written, hasher),
+        capture: make_capture(captured, written, hasher, drain_incomplete),
     }
 }
 
@@ -1347,6 +1495,10 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         direct_cmd.args(params.args);
         direct_cmd
     };
+    // Place the child in its own process group on Unix so timeout/overflow kills clean up
+    // non-detached descendants holding inherited stdio pipes (P1-H).
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.current_dir(params.work_dir)
         .stdin(if use_supervised_gate {
             Stdio::piped()
@@ -1410,6 +1562,7 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         }
         if let Err(err) = write_canonical_json_file(marker.path, &marker_doc, true) {
             drop(child.stdin.take());
+            kill_process_group(child_pid);
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(err);
@@ -1418,6 +1571,7 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
             && let Err(err) = persist_fn(child_pid, spawned_start_time.clone())
         {
             drop(child.stdin.take());
+            kill_process_group(child_pid);
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(err);
@@ -1429,6 +1583,9 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         })?;
         if let Err(err) = gate_stdin.write_all(b"GO\n").await {
             drop(gate_stdin);
+            if let Some(pid) = spawned_pid {
+                kill_process_group(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(CoreError::Validation(format!(
@@ -1450,12 +1607,15 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         .ok_or_else(|| CoreError::Validation("child stderr pipe unavailable".into()))?;
 
     let overflow_notify = Arc::new(Notify::new());
+    let stdout_cancel = Arc::new(Notify::new());
+    let stderr_cancel = Arc::new(Notify::new());
     let out_handle = tokio::spawn(pump_capped_stream(
         stdout_pipe,
         stdout_file,
         params.stdout_path.to_path_buf(),
         params.stream_limit_bytes,
         Arc::clone(&overflow_notify),
+        Arc::clone(&stdout_cancel),
     ));
     let err_handle = tokio::spawn(pump_capped_stream(
         stderr_pipe,
@@ -1463,6 +1623,7 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         params.stderr_path.to_path_buf(),
         params.stream_limit_bytes,
         Arc::clone(&overflow_notify),
+        Arc::clone(&stderr_cancel),
     ));
 
     let timeout_dur = validate_positive_timeout(params.timeout_seconds)?;
@@ -1477,56 +1638,76 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         }
         () = tokio::time::sleep(timeout_dur) => {
             timed_out = true;
+            if let Some(pid) = spawned_pid {
+                kill_process_group(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
         () = overflow_notify.notified() => {
             stream_exceeded = true;
+            if let Some(pid) = spawned_pid {
+                kill_process_group(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
     }
 
-    let drain_stream = |handle: tokio::task::JoinHandle<StreamPumpOutcome>, label: &'static str| async move {
+    let drain_stream = |handle: tokio::task::JoinHandle<StreamPumpOutcome>,
+                        cancel: Arc<Notify>,
+                        label: &'static str,
+                        pgid: Option<u32>| async move {
         let mut handle = handle;
         match tokio::time::timeout(Duration::from_secs(STREAM_DRAIN_GRACE_SECS), &mut handle).await
         {
             Ok(Ok(res)) => Ok(res),
             Ok(Err(e)) => Err(CoreError::Validation(format!("{label} task failed: {e}"))),
             Err(_) => {
-                handle.abort();
-                Ok(StreamPumpOutcome {
-                    overflow: false,
-                    io_error: Some(format!(
-                        "{label} stream remained open past {STREAM_DRAIN_GRACE_SECS}s drain grace after process exit"
-                    )),
-                    capture: StreamCaptureEvidence {
-                        bytes: Vec::new(),
-                        bytes_written: 0,
-                        sha256: compute_sha256_hex(b""),
-                        #[cfg(unix)]
-                        file_identity: None,
-                    },
-                })
+                // First terminate any lingering same-pgrp descendants, then cooperatively cancel
+                // the pump so it flushes/syncs and returns its exact accumulated capture (P1-H).
+                if let Some(pid) = pgid {
+                    kill_process_group(pid);
+                }
+                cancel.notify_one();
+                match tokio::time::timeout(
+                    Duration::from_secs(STREAM_CANCEL_FLUSH_GRACE_SECS),
+                    &mut handle,
+                )
+                .await
+                {
+                    Ok(Ok(res)) => Ok(res),
+                    Ok(Err(e)) => Err(CoreError::Validation(format!(
+                        "{label} task failed during cooperative drain shutdown: {e}"
+                    ))),
+                    Err(_) => {
+                        handle.abort();
+                        Err(CoreError::Validation(format!(
+                            "{label} stream pump failed to flush within {STREAM_CANCEL_FLUSH_GRACE_SECS}s after cooperative cancellation"
+                        )))
+                    }
+                }
             }
         }
     };
-    let out_res = drain_stream(out_handle, "stdout").await?;
-    let err_res = drain_stream(err_handle, "stderr").await?;
+    let (out_res, err_res) = tokio::join!(
+        drain_stream(out_handle, stdout_cancel, "stdout", spawned_pid),
+        drain_stream(err_handle, stderr_cancel, "stderr", spawned_pid),
+    );
+    let out_res = out_res?;
+    let err_res = err_res?;
 
     if out_res.overflow || err_res.overflow {
         stream_exceeded = true;
     }
-    if let Some(msg) = out_res.io_error.or(err_res.io_error)
-        && !timed_out
-        && !stream_exceeded
-    {
+    if let Some(msg) = out_res.io_error.or(err_res.io_error) {
         return Err(CoreError::Validation(msg));
     }
+    let drain_incomplete = out_res.capture.drain_incomplete || err_res.capture.drain_incomplete;
 
     let status = if timed_out {
         "timed_out"
-    } else if stream_exceeded {
+    } else if stream_exceeded || drain_incomplete {
         "partial"
     } else if exit_code == Some(0) {
         "completed"
@@ -1755,23 +1936,6 @@ fn capture_and_seal_outputs(
         captured_bytes,
         missing_outputs,
     })
-}
-
-fn build_output_seal_with_streams(
-    run_root: &Path,
-    stem: &str,
-    declared_outputs: &[String],
-    metric_output: Option<&str>,
-    pumped_streams: Option<(&StreamCaptureEvidence, &StreamCaptureEvidence)>,
-) -> CoreResult<CapturedOutputSeal> {
-    capture_and_seal_outputs(
-        run_root,
-        stem,
-        declared_outputs,
-        &[],
-        metric_output,
-        pumped_streams,
-    )
 }
 
 fn validate_plan_matches_admission(
@@ -2692,6 +2856,7 @@ fn verify_and_build_execution_finalization(
     run_dir: &Path,
     prelaunch: &Value,
     artifacts: &ArtifactStore,
+    allow_cas_write: bool,
 ) -> CoreResult<VerifiedExecutionFinalization> {
     let req_str = |obj: &Value, field: &str, ctx: &str| -> CoreResult<String> {
         obj.get(field)
@@ -2705,59 +2870,38 @@ fn verify_and_build_execution_finalization(
                 ))
             })
     };
+    let opt_str = |obj: &Value, field: &str, ctx: &str| -> CoreResult<Option<String>> {
+        match obj.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: {ctx} field '{field}' must be a non-empty string"
+                    ))
+                }),
+        }
+    };
+
+    let protocol_version = prelaunch
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let is_v2 = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2;
 
     let admission_id = req_str(prelaunch, "admission_id", "execution_prelaunch")?;
-    let cycle_id = req_str(prelaunch, "cycle_id", "execution_prelaunch")?;
-    let stem = req_str(prelaunch, "node", "execution_prelaunch")?;
     let run_id = req_str(prelaunch, "run_id", "execution_prelaunch")?;
-    let generation_id = req_str(prelaunch, "generation_id", "execution_prelaunch")?;
-    let owner_request_id = req_str(prelaunch, "request_id", "execution_prelaunch")?;
-    let invocation_digest = req_str(prelaunch, "invocation_digest", "execution_prelaunch")?;
     let expected_config_sha = req_str(prelaunch, "config_sha256", "execution_prelaunch")?;
     let expected_binding_digest = req_str(prelaunch, "binding_digest", "execution_prelaunch")?;
     let expected_program_sha = req_str(prelaunch, "program_sha256", "execution_prelaunch")?;
     let expected_backend = req_str(prelaunch, "backend", "execution_prelaunch")?;
-    let expected_timeout = prelaunch
-        .get("timeout_seconds")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "execution_terminal_evidence_invalid: execution_prelaunch missing valid 'timeout_seconds'".into(),
-            )
-        })?;
-    let expected_seed = prelaunch.get("seed").and_then(Value::as_i64);
-    let expected_argv: Vec<String> = prelaunch
-        .get("actual_argv")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let declared_outputs: Vec<String> = prelaunch
-        .get("declared_outputs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let output_specs: Vec<DeclaredOutputSpec> = prelaunch
-        .get("outputs")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let metric_output = prelaunch
-        .get("metric_output")
-        .and_then(Value::as_str)
-        .map(str::to_string);
 
-    // 1. Verify staged config.json bytes and canonical digest against prelaunch.config_sha256.
+    // 1. Verify staged config.json bytes and canonical digest against prelaunch.config_sha256 FIRST
+    // so genuine 0.95.0 (protocol_version < 2) prelaunch records can derive missing metadata
+    // strictly from the SHA-256-pinned config.json (P1-F).
     let config_bytes = read_confined_regular_file(run_dir, "config.json")?.ok_or_else(|| {
         CoreError::Validation(
             "execution_terminal_evidence_invalid: missing staged config.json in run directory"
@@ -2777,12 +2921,125 @@ fn verify_and_build_execution_finalization(
             "execution_terminal_evidence_invalid: staged config.json digest '{config_canon_sha}' (raw '{config_raw_sha}') does not match prelaunch config_sha256 '{expected_config_sha}'"
         )));
     }
+    if req_str(&config_val, "admission_id", "config.json")? != admission_id
+        || req_str(&config_val, "binding_digest", "config.json")? != expected_binding_digest
+        || req_str(&config_val, "program_sha256", "config.json")? != expected_program_sha
+        || req_str(&config_val, "backend", "config.json")? != expected_backend
+    {
+        return Err(CoreError::Validation(
+            "execution_terminal_evidence_invalid: config.json identity fields do not match execution_prelaunch".into(),
+        ));
+    }
+
+    let cycle_id = if is_v2 {
+        req_str(prelaunch, "cycle_id", "execution_prelaunch")?
+    } else if let Some(cid) = opt_str(prelaunch, "cycle_id", "execution_prelaunch")? {
+        cid
+    } else {
+        req_str(&config_val, "cycle_id", "config.json")?
+    };
+    let stem = if is_v2 {
+        req_str(prelaunch, "node", "execution_prelaunch")?
+    } else if let Some(node) = opt_str(prelaunch, "node", "execution_prelaunch")? {
+        node
+    } else {
+        let script_rel = req_str(&config_val, "script", "config.json")?;
+        Path::new(&script_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: config.json script '{script_rel}' has no file stem"
+                ))
+            })?
+            .to_string()
+    };
+    let generation_id = if is_v2 {
+        Some(req_str(prelaunch, "generation_id", "execution_prelaunch")?)
+    } else {
+        opt_str(prelaunch, "generation_id", "execution_prelaunch")?
+    };
+    let owner_request_id = if is_v2 {
+        Some(req_str(prelaunch, "request_id", "execution_prelaunch")?)
+    } else {
+        opt_str(prelaunch, "request_id", "execution_prelaunch")?
+    };
+    let invocation_digest = if is_v2 {
+        Some(req_str(
+            prelaunch,
+            "invocation_digest",
+            "execution_prelaunch",
+        )?)
+    } else {
+        opt_str(prelaunch, "invocation_digest", "execution_prelaunch")?
+    };
+    let expected_timeout = prelaunch
+        .get("timeout_seconds")
+        .or_else(|| (!is_v2).then(|| config_val.get("timeout_seconds")).flatten())
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "execution_terminal_evidence_invalid: missing valid 'timeout_seconds' in execution_prelaunch/config.json".into(),
+            )
+        })?;
+    let expected_seed = prelaunch
+        .get("seed")
+        .or_else(|| (!is_v2).then(|| config_val.get("seed")).flatten())
+        .and_then(Value::as_i64);
+    let expected_argv: Vec<String> = prelaunch
+        .get("actual_argv")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            if !is_v2
+                && let (Some(interp), Some(script_rel)) = (
+                    config_val.get("interpreter").and_then(Value::as_str),
+                    config_val.get("script").and_then(Value::as_str),
+                )
+            {
+                let mut argv = vec![interp.to_string(), script_rel.to_string()];
+                if let Some(extra) = config_val.get("args").and_then(Value::as_array) {
+                    argv.extend(extra.iter().filter_map(Value::as_str).map(str::to_string));
+                }
+                argv
+            } else {
+                Vec::new()
+            }
+        });
+    let declared_outputs: Vec<String> = prelaunch
+        .get("declared_outputs")
+        .or_else(|| {
+            (!is_v2)
+                .then(|| config_val.get("declared_outputs"))
+                .flatten()
+        })
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let output_specs: Vec<DeclaredOutputSpec> = prelaunch
+        .get("outputs")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let metric_output = prelaunch
+        .get("metric_output")
+        .or_else(|| (!is_v2).then(|| config_val.get("metric_output")).flatten())
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     // 2. Read and strictly validate terminal.json + independently pinned completion receipt (P0-1, P1-A).
-    let protocol_version = prelaunch
-        .get("protocol_version")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
     let pinned_receipt: Option<(ArtifactRef, Value)> = match prelaunch
         .get("terminal_receipt")
         .filter(|v| !v.is_null())
@@ -2808,7 +3065,7 @@ fn verify_and_build_execution_finalization(
         }
         None => None,
     };
-    if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 && pinned_receipt.is_none() {
+    if is_v2 && pinned_receipt.is_none() {
         return Err(CoreError::Validation(
             "execution_terminal_evidence_invalid: v2 execution requires independently store-pinned terminal_receipt".into(),
         ));
@@ -2900,21 +3157,46 @@ fn verify_and_build_execution_finalization(
             ));
         }
     };
-    if req_str(&terminal_doc, "admission_id", "terminal.json")? != admission_id
-        || req_str(&terminal_doc, "cycle_id", "terminal.json")? != cycle_id
-        || req_str(&terminal_doc, "run_id", "terminal.json")? != run_id
-        || req_str(&terminal_doc, "generation_id", "terminal.json")? != generation_id
-        || req_str(&terminal_doc, "request_id", "terminal.json")? != owner_request_id
-        || req_str(&terminal_doc, "invocation_digest", "terminal.json")? != invocation_digest
-        || req_str(&terminal_doc, "binding_digest", "terminal.json")? != expected_binding_digest
+
+    // Always verify core binding fields present in both 0.95.0 and v2 terminal.json.
+    if req_str(&terminal_doc, "binding_digest", "terminal.json")? != expected_binding_digest
         || req_str(&terminal_doc, "config_sha256", "terminal.json")? != expected_config_sha
-        || req_str(&terminal_doc, "program_sha256", "terminal.json")? != expected_program_sha
         || req_str(&terminal_doc, "backend", "terminal.json")? != expected_backend
     {
         return Err(CoreError::Validation(
             "execution_terminal_evidence_invalid: terminal.json identity fields do not match execution_prelaunch".into(),
         ));
     }
+    let check_terminal_identity_field = |field: &str, expected: Option<&str>| -> CoreResult<()> {
+        if is_v2 {
+            let exp = expected.ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: execution_prelaunch missing '{field}'"
+                ))
+            })?;
+            if req_str(&terminal_doc, field, "terminal.json")? != exp {
+                return Err(CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: terminal.json '{field}' does not match execution_prelaunch"
+                )));
+            }
+        } else if let Some(actual) = opt_str(&terminal_doc, field, "terminal.json")?
+            && let Some(exp) = expected
+            && actual != exp
+        {
+            return Err(CoreError::Validation(format!(
+                "execution_terminal_evidence_invalid: terminal.json '{field}' does not match execution_prelaunch"
+            )));
+        }
+        Ok(())
+    };
+    check_terminal_identity_field("admission_id", Some(admission_id.as_str()))?;
+    check_terminal_identity_field("cycle_id", Some(cycle_id.as_str()))?;
+    check_terminal_identity_field("run_id", Some(run_id.as_str()))?;
+    check_terminal_identity_field("generation_id", generation_id.as_deref())?;
+    check_terminal_identity_field("request_id", owner_request_id.as_deref())?;
+    check_terminal_identity_field("invocation_digest", invocation_digest.as_deref())?;
+    check_terminal_identity_field("program_sha256", Some(expected_program_sha.as_str()))?;
+
     let term_argv: Vec<String> = terminal_doc
         .get("actual_argv")
         .and_then(Value::as_array)
@@ -2939,6 +3221,19 @@ fn verify_and_build_execution_finalization(
         return Err(CoreError::Validation(format!(
             "execution_terminal_evidence_invalid: unrecognized terminal status '{status}'"
         )));
+    }
+    let stream_drain_incomplete = match terminal_doc.get("stream_drain_incomplete") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            CoreError::Validation(
+                "execution_terminal_evidence_invalid: terminal.json stream_drain_incomplete must be a boolean".into(),
+            )
+        })?,
+    };
+    if status == "completed" && stream_drain_incomplete {
+        return Err(CoreError::Validation(
+            "execution_terminal_evidence_invalid: terminal status 'completed' is incompatible with stream_drain_incomplete=true".into(),
+        ));
     }
     let exit_code: Option<i32> = match terminal_doc.get("exit_code") {
         Some(Value::Null) => None,
@@ -3052,133 +3347,186 @@ fn verify_and_build_execution_finalization(
         .filter(|p| !seal_map.contains_key(*p))
         .cloned()
         .collect();
-    let declared_missing: Vec<String> = terminal_doc
-        .get("missing_outputs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "execution_terminal_evidence_invalid: terminal.json missing 'missing_outputs' array".into(),
-            )
-        })?
-        .iter()
-        .map(|v| {
-            v.as_str().map(str::to_string).ok_or_else(|| {
+    let has_terminal_missing_outputs = terminal_doc.get("missing_outputs").is_some();
+    if is_v2 || has_terminal_missing_outputs {
+        let declared_missing: Vec<String> = terminal_doc
+            .get("missing_outputs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
                 CoreError::Validation(
-                    "execution_terminal_evidence_invalid: missing_outputs entries must be strings".into(),
+                    "execution_terminal_evidence_invalid: terminal.json missing 'missing_outputs' array".into(),
                 )
+            })?
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    CoreError::Validation(
+                        "execution_terminal_evidence_invalid: missing_outputs entries must be strings".into(),
+                    )
+                })
             })
-        })
-        .collect::<CoreResult<Vec<String>>>()?;
-    if declared_missing != expected_missing {
-        return Err(CoreError::Validation(format!(
-            "execution_terminal_evidence_invalid: terminal.json missing_outputs {declared_missing:?} disagrees with expected {expected_missing:?}"
-        )));
+            .collect::<CoreResult<Vec<String>>>()?;
+        if declared_missing != expected_missing {
+            return Err(CoreError::Validation(format!(
+                "execution_terminal_evidence_invalid: terminal.json missing_outputs {declared_missing:?} disagrees with expected {expected_missing:?}"
+            )));
+        }
     }
 
     // 4. Verify log_artifact in CAS and match against verified stdout + stderr bytes.
-    let log_ref: ArtifactRef =
-        serde_json::from_value(terminal_doc.get("log_artifact").cloned().ok_or_else(|| {
-            CoreError::Validation(
-                "execution_terminal_evidence_invalid: terminal.json missing 'log_artifact'".into(),
-            )
-        })?)
-        .map_err(|e| {
-            CoreError::Validation(format!(
-                "execution_terminal_evidence_invalid: invalid terminal.json log_artifact: {e}"
-            ))
-        })?;
-    let verified_log_bytes = artifacts.read_verified(&log_ref).map_err(|e| {
-        CoreError::Validation(format!(
-            "execution_terminal_evidence_invalid: log_artifact CAS verification failed: {e}"
-        ))
-    })?;
+    // Historical 0.95.0 terminal.json omitted log_artifact (which was stored when writing summary.json).
     let mut expected_log = Vec::with_capacity(stdout_bytes.len() + stderr_bytes.len() + 48);
     expected_log.extend_from_slice(b"----- STDOUT -----\n");
     expected_log.extend_from_slice(stdout_bytes);
     expected_log.extend_from_slice(b"\n----- STDERR -----\n");
     expected_log.extend_from_slice(stderr_bytes);
-    if verified_log_bytes != expected_log {
+
+    let disk_summary_opt: Option<Value> =
+        if let Some(sum_bytes) = read_confined_regular_file(run_dir, "summary.json")? {
+            let sum_str = std::str::from_utf8(&sum_bytes).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: summary.json invalid UTF-8: {e}"
+                ))
+            })?;
+            Some(parse_strict_json(sum_str, DEFAULT_JSON_MAX_DEPTH)?)
+        } else {
+            None
+        };
+
+    let log_ref: ArtifactRef = if let Some(log_val) = terminal_doc
+        .get("log_artifact")
+        .filter(|v| !v.is_null())
+        .cloned()
+    {
+        let parsed: ArtifactRef = serde_json::from_value(log_val).map_err(|e| {
+            CoreError::Validation(format!(
+                "execution_terminal_evidence_invalid: invalid terminal.json log_artifact: {e}"
+            ))
+        })?;
+        let verified_log_bytes = artifacts.read_verified(&parsed).map_err(|e| {
+            CoreError::Validation(format!(
+                "execution_terminal_evidence_invalid: log_artifact CAS verification failed: {e}"
+            ))
+        })?;
+        if verified_log_bytes != expected_log {
+            return Err(CoreError::Validation(
+                "execution_terminal_evidence_invalid: log_artifact CAS bytes do not match verified stdout/stderr".into(),
+            ));
+        }
+        parsed
+    } else if !is_v2 {
+        if let Some(sum_log_val) = disk_summary_opt
+            .as_ref()
+            .and_then(|s| s.get("log_artifact"))
+            .filter(|v| !v.is_null())
+            .cloned()
+        {
+            let parsed: ArtifactRef = serde_json::from_value(sum_log_val).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: invalid legacy summary.json log_artifact: {e}"
+                ))
+            })?;
+            let verified_log_bytes = artifacts.read_verified(&parsed).map_err(|e| {
+                CoreError::Validation(format!(
+                    "execution_terminal_evidence_invalid: legacy log_artifact CAS verification failed: {e}"
+                ))
+            })?;
+            if verified_log_bytes != expected_log {
+                return Err(CoreError::Validation(
+                    "execution_terminal_evidence_invalid: legacy log_artifact CAS bytes do not match verified stdout/stderr".into(),
+                ));
+            }
+            parsed
+        } else if allow_cas_write {
+            artifacts.put_bytes(&expected_log, "text/plain")?
+        } else {
+            artifacts.preview_ref(&expected_log, "text/plain")?
+        }
+    } else {
         return Err(CoreError::Validation(
-            "execution_terminal_evidence_invalid: log_artifact CAS bytes do not match verified stdout/stderr".into(),
+            "execution_terminal_evidence_invalid: terminal.json missing 'log_artifact'".into(),
         ));
-    }
+    };
 
     // 5. Verify structured outputs CAS descriptors and match against output_specs and output_seal.
-    let terminal_outputs_map = terminal_doc
-        .get("outputs")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            CoreError::Validation(
-                "execution_terminal_evidence_invalid: terminal.json missing 'outputs' object"
-                    .into(),
-            )
-        })?;
     let mut verified_output_artifacts: Map<String, Value> = Map::new();
-    for spec in &output_specs {
-        let seal_key = if spec.path == "stdout" || spec.path == "stderr" {
-            spec.path.clone()
-        } else {
-            format!("work/{}", spec.path)
-        };
-        let out_key = spec
-            .id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(spec.path.as_str())
-            .to_string();
-        if let Some((expected_sha, expected_size)) = seal_map.get(&seal_key) {
-            let desc = terminal_outputs_map.get(&out_key).ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "execution_terminal_evidence_invalid: terminal.json outputs missing descriptor for '{out_key}'"
-                ))
-            })?;
-            let aref: ArtifactRef = serde_json::from_value(desc.clone()).map_err(|e| {
-                CoreError::Validation(format!(
-                    "execution_terminal_evidence_invalid: invalid output ArtifactRef for '{out_key}': {e}"
-                ))
-            })?;
-            let cas_bytes = artifacts.read_verified(&aref).map_err(|e| {
-                CoreError::Validation(format!(
-                    "execution_terminal_evidence_invalid: CAS verification failed for output '{out_key}': {e}"
-                ))
-            })?;
-            if &aref.sha256 != expected_sha
-                || aref.size != *expected_size
-                || cas_bytes.len() as u64 != *expected_size
-            {
-                return Err(CoreError::Validation(format!(
-                    "execution_terminal_evidence_invalid: output '{out_key}' CAS digest/size mismatches output_seal"
-                )));
-            }
-            let expected_media = spec
-                .media_type
+    let terminal_outputs_opt = terminal_doc.get("outputs").filter(|v| !v.is_null());
+    if is_v2 || terminal_outputs_opt.is_some() {
+        let terminal_outputs_map =
+            terminal_outputs_opt
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                    "execution_terminal_evidence_invalid: terminal.json missing 'outputs' object"
+                        .into(),
+                )
+                })?;
+        for spec in &output_specs {
+            let seal_key = if spec.path == "stdout" || spec.path == "stderr" {
+                spec.path.clone()
+            } else {
+                format!("work/{}", spec.path)
+            };
+            let out_key = spec
+                .id
                 .as_deref()
-                .unwrap_or("application/octet-stream");
-            if aref.media_type != expected_media {
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(spec.path.as_str())
+                .to_string();
+            if let Some((expected_sha, expected_size)) = seal_map.get(&seal_key) {
+                let desc = terminal_outputs_map.get(&out_key).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: terminal.json outputs missing descriptor for '{out_key}'"
+                    ))
+                })?;
+                let aref: ArtifactRef = serde_json::from_value(desc.clone()).map_err(|e| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: invalid output ArtifactRef for '{out_key}': {e}"
+                    ))
+                })?;
+                let cas_bytes = artifacts.read_verified(&aref).map_err(|e| {
+                    CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: CAS verification failed for output '{out_key}': {e}"
+                    ))
+                })?;
+                if &aref.sha256 != expected_sha
+                    || aref.size != *expected_size
+                    || cas_bytes.len() as u64 != *expected_size
+                {
+                    return Err(CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: output '{out_key}' CAS digest/size mismatches output_seal"
+                    )));
+                }
+                let expected_media = spec
+                    .media_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
+                if aref.media_type != expected_media {
+                    return Err(CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: output '{out_key}' media_type '{}' mismatches declared '{expected_media}'",
+                        aref.media_type
+                    )));
+                }
+                let mut normalized_desc =
+                    serde_json::to_value(&aref).map_err(|e| CoreError::Json(e.to_string()))?;
+                if let Some(obj) = normalized_desc.as_object_mut() {
+                    if let Some(ref req_id) = spec.requirement_id {
+                        obj.insert("requirement_id".into(), Value::String(req_id.clone()));
+                    }
+                    obj.insert("declared_path".into(), Value::String(spec.path.clone()));
+                }
+                verified_output_artifacts.insert(out_key, normalized_desc);
+            } else if terminal_outputs_map.contains_key(&out_key) {
                 return Err(CoreError::Validation(format!(
-                    "execution_terminal_evidence_invalid: output '{out_key}' media_type '{}' mismatches declared '{expected_media}'",
-                    aref.media_type
+                    "execution_terminal_evidence_invalid: terminal.json outputs includes unsealed descriptor '{out_key}'"
                 )));
             }
-            let mut normalized_desc =
-                serde_json::to_value(&aref).map_err(|e| CoreError::Json(e.to_string()))?;
-            if let Some(obj) = normalized_desc.as_object_mut() {
-                if let Some(ref req_id) = spec.requirement_id {
-                    obj.insert("requirement_id".into(), Value::String(req_id.clone()));
-                }
-                obj.insert("declared_path".into(), Value::String(spec.path.clone()));
-            }
-            verified_output_artifacts.insert(out_key, normalized_desc);
-        } else if terminal_outputs_map.contains_key(&out_key) {
-            return Err(CoreError::Validation(format!(
-                "execution_terminal_evidence_invalid: terminal.json outputs includes unsealed descriptor '{out_key}'"
-            )));
         }
-    }
-    if terminal_outputs_map.len() != verified_output_artifacts.len() {
-        return Err(CoreError::Validation(
-            "execution_terminal_evidence_invalid: terminal.json outputs contains undeclared descriptors".into(),
-        ));
+        if terminal_outputs_map.len() != verified_output_artifacts.len() {
+            return Err(CoreError::Validation(
+                "execution_terminal_evidence_invalid: terminal.json outputs contains undeclared descriptors".into(),
+            ));
+        }
     }
 
     // 6. Deterministically derive metric, ok, returncode, stderr_tail from verified bytes.
@@ -3193,7 +3541,10 @@ fn verify_and_build_execution_finalization(
         None
     };
     let timed_out = status == "timed_out";
-    let ok = status == "completed" && metric.is_some() && expected_missing.is_empty();
+    let ok = status == "completed"
+        && metric.is_some()
+        && expected_missing.is_empty()
+        && !stream_drain_incomplete;
     let returncode = if timed_out {
         -1
     } else {
@@ -3201,29 +3552,57 @@ fn verify_and_build_execution_finalization(
     };
     let stderr_tail = format_stderr_tail(stderr_bytes);
 
-    let summary_doc = json!({
-        "admission_id": admission_id,
-        "cycle_id": cycle_id,
-        "node": stem,
-        "run_id": run_id,
-        "generation_id": generation_id,
-        "ok": ok,
-        "is_buggy": !ok,
-        "returncode": returncode,
-        "timed_out": timed_out,
-        "duration_s": duration_s,
-        "metric": metric,
-        "missing_outputs": expected_missing,
-        "seed": expected_seed,
-        "log": log_ref.path,
-        "log_artifact": log_ref,
-        "stderr_tail": stderr_tail,
-        "backend": expected_backend,
-        "program_sha256": expected_program_sha,
-        "timeout_seconds": expected_timeout,
-        "scientific_validation": false,
-        "status": status,
-    });
+    let legacy_0950_summary_shape =
+        !is_v2 && generation_id.is_none() && !has_terminal_missing_outputs;
+    let mut summary_doc = if legacy_0950_summary_shape {
+        json!({
+            "admission_id": admission_id,
+            "cycle_id": cycle_id,
+            "node": stem,
+            "ok": ok,
+            "is_buggy": !ok,
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "duration_s": duration_s,
+            "metric": metric,
+            "seed": expected_seed,
+            "log": log_ref.path,
+            "log_artifact": log_ref,
+            "stderr_tail": stderr_tail,
+            "backend": expected_backend,
+            "program_sha256": expected_program_sha,
+            "timeout_seconds": expected_timeout,
+            "scientific_validation": false,
+            "status": status,
+        })
+    } else {
+        json!({
+            "admission_id": admission_id,
+            "cycle_id": cycle_id,
+            "node": stem,
+            "run_id": run_id,
+            "generation_id": generation_id.as_deref().unwrap_or(""),
+            "ok": ok,
+            "is_buggy": !ok,
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "duration_s": duration_s,
+            "metric": metric,
+            "missing_outputs": expected_missing,
+            "seed": expected_seed,
+            "log": log_ref.path,
+            "log_artifact": log_ref,
+            "stderr_tail": stderr_tail,
+            "backend": expected_backend,
+            "program_sha256": expected_program_sha,
+            "timeout_seconds": expected_timeout,
+            "scientific_validation": false,
+            "status": status,
+        })
+    };
+    if stream_drain_incomplete && let Some(obj) = summary_doc.as_object_mut() {
+        obj.insert("stream_drain_incomplete".into(), Value::Bool(true));
+    }
 
     let summary_sha256 = compute_canonical_digest(&summary_doc)?;
     if let Some(expected_summary_sha_val) =
@@ -3243,19 +3622,11 @@ fn verify_and_build_execution_finalization(
         }
     }
 
-    let summary_missing_on_disk = if let Some(sum_bytes) =
-        read_confined_regular_file(run_dir, "summary.json")?
-    {
-        let sum_str = std::str::from_utf8(&sum_bytes).map_err(|e| {
-            CoreError::Validation(format!(
-                "execution_terminal_evidence_invalid: summary.json invalid UTF-8: {e}"
-            ))
-        })?;
-        let disk_summary = parse_strict_json(sum_str, DEFAULT_JSON_MAX_DEPTH)?;
-        if encode_canonical_json(&disk_summary)? != encode_canonical_json(&summary_doc)? {
+    let summary_missing_on_disk = if let Some(ref disk_summary) = disk_summary_opt {
+        if encode_canonical_json(disk_summary)? != encode_canonical_json(&summary_doc)? {
             return Err(CoreError::Validation(
-                    "execution_terminal_evidence_invalid: summary.json does not match deterministically verified terminal evidence".into(),
-                ));
+                "execution_terminal_evidence_invalid: summary.json does not match deterministically verified terminal evidence".into(),
+            ));
         }
         false
     } else {
@@ -3268,25 +3639,37 @@ fn verify_and_build_execution_finalization(
         "admission_id": admission_id,
         "cycle_id": cycle_id,
         "run_id": run_id,
-        "generation_id": generation_id,
         "status": status,
         "terminal": terminal_doc,
         "log_artifact": log_ref,
     });
+    if let Some(ref gen_id) = generation_id
+        && let Some(obj) = exec_doc.as_object_mut()
+    {
+        obj.insert("generation_id".into(), Value::String(gen_id.clone()));
+    }
     if !verified_output_artifacts.is_empty()
         && let Some(obj) = exec_doc.as_object_mut()
     {
         obj.insert("outputs".into(), Value::Object(verified_output_artifacts));
     }
-    let obs_doc = json!({
+    let mut obs_doc = json!({
         "id": admission_id,
         "admission_id": admission_id,
         "execution_id": exec_key,
-        "generation_id": generation_id,
-        "request_id": owner_request_id,
-        "invocation_digest": invocation_digest,
         "summary": summary_doc,
     });
+    if let Some(obj) = obs_doc.as_object_mut() {
+        if let Some(gen_id) = generation_id {
+            obj.insert("generation_id".into(), Value::String(gen_id));
+        }
+        if let Some(req_id) = owner_request_id {
+            obj.insert("request_id".into(), Value::String(req_id));
+        }
+        if let Some(inv_dig) = invocation_digest {
+            obj.insert("invocation_digest".into(), Value::String(inv_dig));
+        }
+    }
 
     Ok(VerifiedExecutionFinalization {
         exec_key,
@@ -3302,6 +3685,7 @@ fn verify_and_build_execution_finalization(
 fn inspect_interrupted_run_dir(
     run_dir: &Path,
     protocol_version: u64,
+    launch_supervision: Option<&str>,
 ) -> CoreResult<(bool, &'static str)> {
     match fs::symlink_metadata(run_dir) {
         Ok(meta) => {
@@ -3323,16 +3707,22 @@ fn inspect_interrupted_run_dir(
     if check_path_exists_strict(&run_dir.join("spawn.json"))? {
         return Ok((false, "spawned"));
     }
-    // For legacy v1 runs without the supervised launch handshake, log presence conservatively
-    // indicates possible child execution. For v2 supervised Unix launches, exclusive pre-spawn
-    // log files precede spawn commitment and cannot by themselves establish workload execution (P1-1).
+    // For legacy v1 runs or non-supervised direct-spawn launches, log presence conservatively
+    // indicates possible child execution. Pre-spawn log files classify as "staged" ONLY when
+    // protocol_version >= 2 AND launch_supervision confirms the POSIX stdin gate (P1-1, P2-A).
     let has_stdout_or_stderr = check_path_exists_strict(&run_dir.join("stdout"))?
         || check_path_exists_strict(&run_dir.join("stderr"))?;
     if has_stdout_or_stderr {
-        if protocol_version < EXECUTION_PROTOCOL_VERSION_V2 {
-            return Ok((false, "spawned"));
+        let is_supervised_pre_spawn = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2
+            && match launch_supervision {
+                Some(LAUNCH_SUPERVISION_POSIX_STDIN_GATE) => true,
+                Some(LAUNCH_SUPERVISION_DIRECT_SPAWN) | Some(_) => false,
+                None => cfg!(unix),
+            };
+        if is_supervised_pre_spawn {
+            return Ok((false, "staged"));
         }
-        return Ok((false, "staged"));
+        return Ok((false, "spawned"));
     }
     if check_path_exists_strict(&run_dir.join("config.json"))?
         || check_path_exists_strict(&run_dir.join("work"))?
@@ -3463,8 +3853,9 @@ pub fn preview_reconcile_experiment_run(
     } else {
         verify_existing_confined_dir_chain(workspace, &["research", "runs", run_id])?
     };
+    let launch_supervision = existing.get("launch_supervision").and_then(Value::as_str);
     let (has_terminal, stage) = match run_dir_opt {
-        Some(ref rdir) => inspect_interrupted_run_dir(rdir, protocol_version)?,
+        Some(ref rdir) => inspect_interrupted_run_dir(rdir, protocol_version, launch_supervision)?,
         None => (false, "claimed"),
     };
     // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
@@ -3493,7 +3884,7 @@ pub fn preview_reconcile_experiment_run(
             )
         })?;
         let artifacts = store.build_artifact_store();
-        let verified = verify_and_build_execution_finalization(rdir, existing, &artifacts)?;
+        let verified = verify_and_build_execution_finalization(rdir, existing, &artifacts, false)?;
         return Ok(json!({
             "valid": true,
             "check_only": true,
@@ -3642,8 +4033,11 @@ pub fn reconcile_experiment_run(
             } else {
                 verify_existing_confined_dir_chain(workspace, &["research", "runs", &run_id])?
             };
+            let launch_supervision = existing.get("launch_supervision").and_then(Value::as_str);
             let (has_terminal_or_summary, interrupted_stage) = match run_dir {
-                Some(ref rdir) => inspect_interrupted_run_dir(rdir, protocol_version)?,
+                Some(ref rdir) => {
+                    inspect_interrupted_run_dir(rdir, protocol_version, launch_supervision)?
+                }
                 None => (false, "claimed"),
             };
 
@@ -3673,7 +4067,7 @@ pub fn reconcile_experiment_run(
                 // Validate full terminal evidence via the exact same validator used by normal finalization (P0-2, P1-A).
                 // On validation failure, refuse recovery and never mark the claim 'reconciled'.
                 let verified =
-                    verify_and_build_execution_finalization(rdir, &existing, &artifacts)?;
+                    verify_and_build_execution_finalization(rdir, &existing, &artifacts, true)?;
                 if verified.terminal_missing_on_disk {
                     write_confined_new_json_file(
                         workspace,
@@ -4160,6 +4554,85 @@ pub fn bind_experiment_run_request(
     )
 }
 
+struct ObserveReceiptLookupContext<'a> {
+    store: &'a ResearchStore,
+    options: &'a RunExperimentOptions,
+    binding: &'a RunBindingInput,
+    binding_is_layout_v2: bool,
+    normalized_opt_script: &'a str,
+    backend: &'a str,
+    observe_req: &'a str,
+    invocation_identity: &'a Value,
+}
+
+fn read_committed_execution_observe_result(
+    ctx: &ObserveReceiptLookupContext<'_>,
+) -> CoreResult<Option<Value>> {
+    match ctx.store.read_committed_request_checked(
+        ctx.observe_req,
+        "execution.observe",
+        ctx.invocation_identity,
+    ) {
+        Ok(Some(committed)) => Ok(committed.get("result").cloned()),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            if !err.to_string().starts_with("request_id_conflict:") {
+                return Err(err);
+            }
+            // Genuine 0.95.0 stores committed `execution.observe` with a 2-field payload
+            // `{"admission_id", "run_id"}` where `run_id = digest({"admission_id"})`.
+            // Accept that historical receipt ONLY when payload and caller execution identity
+            // both match the historical binding and committed summary (P1-F).
+            let legacy_run_id =
+                compute_canonical_digest(&json!({"admission_id": ctx.options.admission_id}))?;
+            let legacy_payload = json!({
+                "admission_id": ctx.options.admission_id,
+                "run_id": legacy_run_id,
+            });
+            let Some(legacy_committed) = ctx
+                .store
+                .read_committed_request_checked(
+                    ctx.observe_req,
+                    "execution.observe",
+                    &legacy_payload,
+                )
+                .ok()
+                .flatten()
+            else {
+                return Err(err);
+            };
+            let bound_script_rel = if ctx.binding_is_layout_v2 {
+                ctx.binding.script.as_str()
+            } else {
+                ctx.binding
+                    .script
+                    .strip_prefix("experiment/")
+                    .unwrap_or(&ctx.binding.script)
+            };
+            let caller_matches_binding = bound_script_rel == ctx.normalized_opt_script
+                && ctx.binding.backend == ctx.backend
+                && ctx.binding.timeout_seconds.to_bits() == ctx.options.timeout_seconds.to_bits()
+                && ctx.binding.seed == ctx.options.seed;
+            let Some(summary) = legacy_committed.get("result") else {
+                return Err(err);
+            };
+            let summary_matches = summary.get("admission_id").and_then(Value::as_str)
+                == Some(ctx.options.admission_id.as_str())
+                && summary.get("backend").and_then(Value::as_str) == Some(ctx.backend)
+                && summary
+                    .get("timeout_seconds")
+                    .and_then(Value::as_f64)
+                    .map(f64::to_bits)
+                    == Some(ctx.options.timeout_seconds.to_bits())
+                && summary.get("seed").and_then(Value::as_i64) == ctx.options.seed;
+            if caller_matches_binding && summary_matches {
+                return Ok(Some(summary.clone()));
+            }
+            Err(err)
+        }
+    }
+}
+
 pub async fn run_admitted_experiment(
     workspace: &Path,
     options: &RunExperimentOptions,
@@ -4234,15 +4707,21 @@ pub async fn run_admitted_experiment(
     });
     let invocation_digest = compute_canonical_digest(&invocation_identity)?;
     let observe_req = format!("{}:observe", options.request_id);
+    let observe_lookup = ObserveReceiptLookupContext {
+        store: &store,
+        options,
+        binding: &binding,
+        binding_is_layout_v2,
+        normalized_opt_script: &normalized_opt_script,
+        backend,
+        observe_req: &observe_req,
+        invocation_identity: &invocation_identity,
+    };
 
-    // Inspect committed observation receipt BEFORE resolving live files on disk (P1-1), verifying canonical identity.
-    if let Some(committed) = store.read_committed_request_checked(
-        &observe_req,
-        "execution.observe",
-        &invocation_identity,
-    )? && let Some(summary) = committed.get("result")
-    {
-        return Ok(summary.clone());
+    // Inspect committed observation receipt BEFORE resolving live files on disk (P1-1, P1-F),
+    // verifying canonical v2 identity or genuine 0.95.0 legacy receipt + execution parameters.
+    if let Some(summary) = read_committed_execution_observe_result(&observe_lookup)? {
+        return Ok(summary);
     }
     if let Some(obs) = snapshot.get_record("execution_observation", &options.admission_id)
         && obs.get("request_id").and_then(Value::as_str) == Some(options.request_id.as_str())
@@ -4272,13 +4751,8 @@ pub async fn run_admitted_experiment(
     let Some(_admission_lock) = try_acquire_admission_lock(workspace, &options.admission_id)?
     else {
         // Re-check once in case the previous worker just committed.
-        if let Some(committed) = store.read_committed_request_checked(
-            &observe_req,
-            "execution.observe",
-            &invocation_identity,
-        )? && let Some(summary) = committed.get("result")
-        {
-            return Ok(summary.clone());
+        if let Some(summary) = read_committed_execution_observe_result(&observe_lookup)? {
+            return Ok(summary);
         }
         return Err(CoreError::Validation(format!(
             "execution_in_progress: admission '{}' is actively locked by a running worker",
@@ -4419,6 +4893,7 @@ pub async fn run_admitted_experiment(
 
     let prelaunch_doc = json!({
         "protocol_version": EXECUTION_PROTOCOL_VERSION_V2,
+        "launch_supervision": resolve_platform_launch_supervision(),
         "id": options.admission_id,
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
@@ -4616,15 +5091,8 @@ pub async fn run_admitted_experiment(
             run_id: run_id.clone(),
         },
         Err(err) => {
-            if let Some(committed) = store.read_committed_request_checked(
-                &observe_req,
-                "execution.observe",
-                &invocation_identity,
-            )? && let Some(summary) = committed.get("result")
-            {
-                LaunchClaim::Completed {
-                    summary: summary.clone(),
-                }
+            if let Some(summary) = read_committed_execution_observe_result(&observe_lookup)? {
+                LaunchClaim::Completed { summary }
             } else if let Some(recorded_claim) = claim_outcome {
                 recorded_claim
             } else {
@@ -4831,16 +5299,19 @@ pub async fn run_admitted_experiment(
     } else {
         None
     };
+    let stream_drain_incomplete =
+        outcome.stdout_capture.drain_incomplete || outcome.stderr_capture.drain_incomplete;
     let pre_timed_out = outcome.status == "timed_out";
     let pre_ok = outcome.status == "completed"
         && pre_metric.is_some()
-        && captured_seal.missing_outputs.is_empty();
+        && captured_seal.missing_outputs.is_empty()
+        && !stream_drain_incomplete;
     let pre_returncode = if pre_timed_out {
         -1
     } else {
         outcome.exit_code.unwrap_or(-1)
     };
-    let pre_summary_doc = json!({
+    let mut pre_summary_doc = json!({
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
         "node": stem,
@@ -4863,9 +5334,12 @@ pub async fn run_admitted_experiment(
         "scientific_validation": false,
         "status": outcome.status,
     });
+    if stream_drain_incomplete && let Some(obj) = pre_summary_doc.as_object_mut() {
+        obj.insert("stream_drain_incomplete".into(), Value::Bool(true));
+    }
     let summary_sha256 = compute_canonical_digest(&pre_summary_doc)?;
 
-    let terminal_core = json!({
+    let mut terminal_core = json!({
         "schema_version": 2,
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
@@ -4892,6 +5366,9 @@ pub async fn run_admitted_experiment(
         },
         "summary_sha256": summary_sha256,
     });
+    if stream_drain_incomplete && let Some(obj) = terminal_core.as_object_mut() {
+        obj.insert("stream_drain_incomplete".into(), Value::Bool(true));
+    }
     let terminal_core_canonical = encode_canonical_json(&terminal_core)?;
     let receipt_ref =
         artifacts.put_bytes(terminal_core_canonical.as_bytes(), "application/json")?;
@@ -4960,7 +5437,7 @@ pub async fn run_admitted_experiment(
 
     // Build and verify finalization records through the exact same shared validator used by reconciliation (P0-2).
     let verified =
-        verify_and_build_execution_finalization(&run_dir, &sealed_prelaunch, &artifacts)?;
+        verify_and_build_execution_finalization(&run_dir, &sealed_prelaunch, &artifacts, false)?;
     let _ = write_canonical_json_file(&run_dir.join("summary.json"), &verified.summary_doc, false)?;
 
     let mut completed_prelaunch = sealed_prelaunch.clone();
@@ -5119,7 +5596,34 @@ fn store_probe_blob(
     }
 }
 
+fn ensure_preplan_cycle_unfrozen(
+    cycle_id: &str,
+    plans: &BTreeMap<String, Value>,
+) -> CoreResult<()> {
+    let is_frozen = plans.iter().any(|(key, val)| {
+        key == cycle_id
+            || val.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id)
+    });
+    if is_frozen {
+        return Err(CoreError::Validation(format!(
+            "preplan_cycle_frozen: cycle '{cycle_id}' already has a committed cycle_plan"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> CoreResult<Value> {
+    run_exploratory_probe_with_launch_hook(workspace, options, None::<fn() -> CoreResult<()>>).await
+}
+
+pub async fn run_exploratory_probe_with_launch_hook<F>(
+    workspace: &Path,
+    options: &ProbeOptions,
+    on_staged_before_launch: Option<F>,
+) -> CoreResult<Value>
+where
+    F: FnOnce() -> CoreResult<()>,
+{
     validate_identifier_token("id", &options.id)?;
     if options.question.trim().is_empty() {
         return Err(CoreError::Usage("probe question must not be empty".into()));
@@ -5154,16 +5658,7 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
     let store = ResearchStore::open(workspace, false)?;
     let snapshot = store.load_snapshot()?;
     if let Some(cycle_id) = options.cycle_id.as_deref() {
-        let plans = snapshot.list_kind("cycle_plan");
-        let is_frozen = plans.iter().any(|(key, val)| {
-            key == cycle_id
-                || val.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id)
-        });
-        if is_frozen {
-            return Err(CoreError::Validation(format!(
-                "preplan_cycle_frozen: cycle '{cycle_id}' already has a committed cycle_plan"
-            )));
-        }
+        ensure_preplan_cycle_unfrozen(cycle_id, &snapshot.list_kind("cycle_plan"))?;
     }
 
     let script_bytes = read_regular_file(&options.script)?;
@@ -5238,12 +5733,21 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
     let config_sha256 =
         write_canonical_json_file(&run_dir.join("config.json"), &config_doc, false)?;
 
+    if let Some(hook) = on_staged_before_launch {
+        hook()?;
+    }
+
     let intent_req = format!("probe:{run_key}:intent");
     let _ = store.mutate_serialized(
         "probe.launch",
         json!({"id": options.id, "run_tag": run_tag, "config_sha256": config_sha256}),
         &intent_req,
         |tx, _| {
+            // Re-check cycle_plan inside the serialized launch transaction so a plan committed
+            // concurrently during probe staging blocks the preplan launch atomically (P1-J).
+            if let Some(cycle_id) = options.cycle_id.as_deref() {
+                ensure_preplan_cycle_unfrozen(cycle_id, &tx.list_kind("cycle_plan"))?;
+            }
             tx.put_record(
                 "probe_intent",
                 &run_key,
@@ -5285,6 +5789,11 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
     })
     .await?;
 
+    // Verify pump-captured stdout/stderr integrity against on-disk files and store the
+    // verified in-memory captured bytes directly without rereading mutable disk paths (P1-I).
+    verify_pumped_log_file_integrity(&run_dir, "stdout", &outcome.stdout_capture)?;
+    verify_pumped_log_file_integrity(&run_dir, "stderr", &outcome.stderr_capture)?;
+
     let mut after_tree = BTreeMap::new();
     let capture_failure = snapshot_output_tree(&scan_root, "", &mut after_tree)
         .err()
@@ -5292,10 +5801,18 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
 
     let outputs_unread = options.cycle_id.is_some() && options.read_outputs.is_empty();
     let artifacts = store.build_artifact_store();
-    let stdout_bytes = read_regular_file(&stdout_path)?;
-    let stderr_bytes = read_regular_file(&stderr_path)?;
-    let stdout_ref = store_probe_blob(&artifacts, &stdout_bytes, "text/plain", outputs_unread)?;
-    let stderr_ref = store_probe_blob(&artifacts, &stderr_bytes, "text/plain", outputs_unread)?;
+    let stdout_ref = store_probe_blob(
+        &artifacts,
+        &outcome.stdout_capture.bytes,
+        "text/plain",
+        outputs_unread,
+    )?;
+    let stderr_ref = store_probe_blob(
+        &artifacts,
+        &outcome.stderr_capture.bytes,
+        "text/plain",
+        outputs_unread,
+    )?;
 
     let mut captured_outputs: Vec<Value> = Vec::new();
     let mut artifact_entries: Vec<Value> = vec![
@@ -5329,7 +5846,7 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
         }
     };
 
-    let terminal_doc = json!({
+    let mut terminal_doc = json!({
         "status": outcome.status,
         "exit_code": outcome.exit_code,
         "exit_status": exit_status,
@@ -5338,6 +5855,11 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
         "capture_failure": capture_failure,
         "runtime": build_runtime_json(),
     });
+    if (outcome.stdout_capture.drain_incomplete || outcome.stderr_capture.drain_incomplete)
+        && let Some(obj) = terminal_doc.as_object_mut()
+    {
+        obj.insert("stream_drain_incomplete".into(), Value::Bool(true));
+    }
     let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false)?;
 
     let probe_record = json!({
@@ -5467,35 +5989,6 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         .job_doc
         .get("config")
         .ok_or_else(|| CoreError::Validation("colab job missing config object".into()))?;
-    let work_parent = ctx.sync_root.join("_work").join(ctx.job_id).join(ctx.nonce);
-    let work_dir = work_parent.join("work");
-    for sub in ["logs", "results", "plots"] {
-        fs::create_dir_all(work_dir.join(sub))
-            .map_err(|e| CoreError::format_io(&work_dir.join(sub), e))?;
-    }
-
-    if let Some(files) = config.get("files").and_then(Value::as_array) {
-        for item in files {
-            let rel_raw = item
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| CoreError::Validation("colab file entry missing path".into()))?;
-            let expected_sha = item
-                .get("sha256")
-                .and_then(Value::as_str)
-                .ok_or_else(|| CoreError::Validation("colab file entry missing sha256".into()))?;
-            let rel = normalize_safe_rel_path("config.files.path", rel_raw, false)?;
-            let src = verify_no_symlink_components(ctx.job_dir, &rel)?;
-            let bytes = read_regular_file(&src)?;
-            if compute_sha256_hex(&bytes) != expected_sha {
-                return Err(CoreError::Validation(format!(
-                    "colab input digest mismatch for '{rel}'"
-                )));
-            }
-            stage_readonly_file(&work_dir.join(&rel), &bytes)?;
-        }
-    }
-
     let script_raw = config
         .get("script")
         .and_then(Value::as_str)
@@ -5504,6 +5997,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     let stem = Path::new(&script_rel)
         .file_stem()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or("run")
         .to_string();
     let interpreter = config
@@ -5518,16 +6012,106 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
     validate_positive_timeout(timeout_seconds)?;
     let seed = config.get("seed").and_then(Value::as_i64);
-    let declared_outputs: Vec<String> = config
-        .get("declared_outputs")
-        .and_then(Value::as_array)
-        .map(|arr| {
+
+    let raw_declared_outputs: Option<Vec<String>> = match config.get("declared_outputs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => Some(
             arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_str().map(str::to_string).ok_or_else(|| {
+                        CoreError::Validation(
+                            "colab config declared_outputs entries must be strings".into(),
+                        )
+                    })
+                })
+                .collect::<CoreResult<Vec<String>>>()?,
+        ),
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "colab config declared_outputs must be an array".into(),
+            ));
+        }
+    };
+    let raw_outputs: Option<Vec<RunOutputEntry>> = match config.get("outputs") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value(val.clone())
+                .map_err(|e| CoreError::Validation(format!("colab config outputs invalid: {e}")))?,
+        ),
+    };
+    let (declared_outputs, output_specs) =
+        normalize_run_outputs(raw_declared_outputs.as_deref(), raw_outputs.as_deref())?;
+    let metric_output = match config.get("metric_output").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let raw = val.as_str().ok_or_else(|| {
+                CoreError::Validation("colab config metric_output must be a string".into())
+            })?;
+            Some(normalize_safe_rel_path("config.metric_output", raw, false)?)
+        }
+        None => None,
+    };
+
+    let mut verified_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut staged_paths: Vec<String> = Vec::new();
+    if let Some(files) = config.get("files").and_then(Value::as_array) {
+        for item in files {
+            let rel_raw = item
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CoreError::Validation("colab file entry missing path".into()))?;
+            let expected_sha = item
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CoreError::Validation("colab file entry missing sha256".into()))?;
+            let rel = normalize_safe_rel_path("config.files.path", rel_raw, false)?;
+            if staged_paths
+                .iter()
+                .any(|existing| paths_collide_in_stage_tree(existing, &rel))
+            {
+                return Err(CoreError::Validation(format!(
+                    "staging_collision: duplicate or overlapping colab staged path '{rel}'"
+                )));
+            }
+            let src = verify_no_symlink_components(ctx.job_dir, &rel)?;
+            let bytes = read_regular_file(&src)?;
+            if compute_sha256_hex(&bytes) != expected_sha {
+                return Err(CoreError::Validation(format!(
+                    "colab input digest mismatch for '{rel}'"
+                )));
+            }
+            staged_paths.push(rel.clone());
+            verified_files.push((rel, bytes));
+        }
+    }
+    let mut namespace_staged_paths = staged_paths.clone();
+    if !namespace_staged_paths.iter().any(|p| p == &script_rel) {
+        if namespace_staged_paths
+            .iter()
+            .any(|existing| paths_collide_in_stage_tree(existing, &script_rel))
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: colab script '{script_rel}' collides with staged file"
+            )));
+        }
+        namespace_staged_paths.push(script_rel.clone());
+    }
+    // Share the local runner's combined staging/output namespace validation before staging (P2-B).
+    validate_staging_and_output_namespaces(
+        &namespace_staged_paths,
+        &declared_outputs,
+        metric_output.as_deref(),
+        &stem,
+    )?;
+
+    let work_parent = ctx.sync_root.join("_work").join(ctx.job_id).join(ctx.nonce);
+    let work_dir = work_parent.join("work");
+    for sub in RESERVED_STAGING_DIRS {
+        fs::create_dir_all(work_dir.join(sub))
+            .map_err(|e| CoreError::format_io(&work_dir.join(sub), e))?;
+    }
+    for (rel, bytes) in &verified_files {
+        stage_readonly_file_exclusive(&work_dir.join(rel), bytes)?;
+    }
 
     let stdout_path = work_parent.join("stdout");
     let stderr_path = work_parent.join("stderr");
@@ -5545,14 +6129,16 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     })
     .await?;
 
-    let captured_seal = build_output_seal_with_streams(
+    let captured_seal = capture_and_seal_outputs(
         &work_parent,
         &stem,
         &declared_outputs,
-        None,
+        &output_specs,
+        metric_output.as_deref(),
         Some((&outcome.stdout_capture, &outcome.stderr_capture)),
     )?;
     let sealed_files = captured_seal.sealed_files;
+    let missing_outputs = captured_seal.missing_outputs;
     fs::create_dir_all(&result_dir).map_err(|e| CoreError::format_io(&result_dir, e))?;
     for entry in &sealed_files {
         if let Some(rel) = entry.get("path").and_then(Value::as_str)
@@ -5566,7 +6152,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         }
     }
 
-    let terminal_doc = json!({
+    let mut terminal_doc = json!({
         "status": outcome.status,
         "exit_code": outcome.exit_code,
         "duration_s": outcome.duration_s,
@@ -5574,16 +6160,23 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         "actual_argv": [interpreter, script_rel],
         "runtime": build_runtime_json(),
         "backend": "colab",
+        "missing_outputs": missing_outputs,
         "output_seal": {
             "schema_version": 1,
             "origin": "worker",
             "files": sealed_files,
         },
     });
+    if (outcome.stdout_capture.drain_incomplete || outcome.stderr_capture.drain_incomplete)
+        && let Some(obj) = terminal_doc.as_object_mut()
+    {
+        obj.insert("stream_drain_incomplete".into(), Value::Bool(true));
+    }
     let manifest_doc = json!({
         "job_sha256": ctx.job_sha,
         "worker": ctx.worker,
         "terminal": terminal_doc,
+        "missing_outputs": missing_outputs,
         "files": sealed_files,
     });
     let manifest_sha =

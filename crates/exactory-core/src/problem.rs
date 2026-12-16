@@ -2513,43 +2513,69 @@ pub fn record_problem_attempt(
             .get("root_obligation")
             .and_then(Value::as_str)
             .unwrap_or("obligation-000001");
-        if let Some(footholds) = outcomes.get("footholds").and_then(Value::as_array) {
-            for fh in footholds {
-                if let Some(acc_id) = fh["evidence"].get("acceptance_id").and_then(Value::as_str) {
-                    let valid = acceptances.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(acc_id)
-                            && a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("proof" | "reduction")
-                            )
-                            && is_native_acceptance_eligible_for_credit(native, a)
-                    });
+        for (field_name, expect_non_root) in [("footholds", false), ("obstructions", true)] {
+            if let Some(raw_list) = outcomes.get(field_name).filter(|v| !v.is_null()) {
+                let items = raw_list.as_array().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "outcomes_invalid: outcomes.{field_name} must be an array"
+                    ))
+                })?;
+                for (idx, item) in items.iter().enumerate() {
+                    let item_obj = item.as_object().ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
+                        ))
+                    })?;
+                    let ev_obj = item_obj
+                        .get("evidence")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "outcomes_invalid: solver outcomes.{field_name}[{idx}] requires an 'evidence' object with non-empty 'acceptance_id'"
+                            ))
+                        })?;
+                    let acc_id = ev_obj
+                        .get("acceptance_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "outcomes_invalid: solver outcomes.{field_name}[{idx}].evidence requires non-empty string 'acceptance_id'"
+                            ))
+                        })?;
+                    let valid = if expect_non_root {
+                        acceptances.iter().any(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(acc_id)
+                                && a.get("status").and_then(Value::as_str) == Some("accepted")
+                                && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
+                                && matches!(
+                                    a.get("outcome").and_then(Value::as_str),
+                                    Some("obstruction" | "counterexample")
+                                )
+                                && is_native_acceptance_eligible_for_credit(native, a)
+                        })
+                    } else {
+                        acceptances.iter().any(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(acc_id)
+                                && a.get("status").and_then(Value::as_str) == Some("accepted")
+                                && matches!(
+                                    a.get("outcome").and_then(Value::as_str),
+                                    Some("proof" | "reduction")
+                                )
+                                && is_native_acceptance_eligible_for_credit(native, a)
+                        })
+                    };
                     if !valid {
-                        return Err(CoreError::Validation(format!(
-                            "foothold acceptance '{acc_id}' must be an accepted proof or reduction"
-                        )));
-                    }
-                }
-            }
-        }
-        if let Some(obstructions) = outcomes.get("obstructions").and_then(Value::as_array) {
-            for ob in obstructions {
-                if let Some(acc_id) = ob["evidence"].get("acceptance_id").and_then(Value::as_str) {
-                    let valid = acceptances.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(acc_id)
-                            && a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("obstruction" | "counterexample")
+                        return Err(CoreError::Validation(if expect_non_root {
+                            format!(
+                                "obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
                             )
-                            && is_native_acceptance_eligible_for_credit(native, a)
-                    });
-                    if !valid {
-                        return Err(CoreError::Validation(format!(
-                            "obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
-                        )));
+                        } else {
+                            format!(
+                                "foothold acceptance '{acc_id}' must be an accepted proof or reduction"
+                            )
+                        }));
                     }
                 }
             }
@@ -4051,16 +4077,98 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
         }
         obligations.push(Value::Object(entry));
         attempt_ok = false;
-    } else if attempts
-        .iter()
-        .any(|a| a["outcomes"].get("resolved").and_then(Value::as_bool) == Some(true))
-    {
-        obligations.push(Value::Object(build_statement_obligation(
-            "problem_attempt_resolved",
-            has_stmt,
-            stmt_id,
-        )));
-        attempt_ok = false;
+    } else {
+        let current_stmt_text = stmt
+            .as_ref()
+            .and_then(|s| s.get("statement"))
+            .and_then(Value::as_str);
+        let mut any_resolved = false;
+        for a in &attempts {
+            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind == "solver" {
+                let recorded_dig = a
+                    .pointer("/solver/native_attempt_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let recorded_native =
+                    recorded_dig.and_then(|d| snap.get_record("native_attempt", d));
+                let Some(recorded_native) = recorded_native else {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                };
+                let attack_root = recorded_native
+                    .get("attack_root")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let objective_id = recorded_native
+                    .get("objective_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let current_key = compute_canonical_digest(&json!({
+                    "attack_root": attack_root,
+                    "objective_id": objective_id,
+                }))
+                .ok();
+                let latest_native = current_key
+                    .as_deref()
+                    .and_then(|k| snap.get_record("native_attempt_current", k))
+                    .and_then(|p| p.get("native_attempt_digest"))
+                    .and_then(Value::as_str)
+                    .and_then(|d| snap.get_record("native_attempt", d));
+                let Some(latest_native) = latest_native else {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                };
+                let latest_stmt = latest_native
+                    .pointer("/contract/original_claim/statement")
+                    .and_then(Value::as_str);
+                if latest_stmt != current_stmt_text {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                }
+                if is_native_attempt_resolved(latest_native) {
+                    any_resolved = true;
+                }
+            } else if a["outcomes"].get("resolved").and_then(Value::as_bool) == Some(true) {
+                any_resolved = true;
+            }
+        }
+        if any_resolved {
+            obligations.push(Value::Object(build_statement_obligation(
+                "problem_attempt_resolved",
+                has_stmt,
+                stmt_id,
+            )));
+            attempt_ok = false;
+        }
     }
 
     let open_obs = assess_openness(snap);
@@ -4126,10 +4234,11 @@ pub fn record_problem_decision(
 
     if action == "post" {
         let is_v7 = is_meta_problem_review_v7(meta);
+        let artifacts = store.build_artifact_store();
         let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap);
         obs.extend(evaluate_problem_reviews(&snap));
         if is_v7 {
-            let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
+            let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts));
             let verified_families = collect_verified_live_model_families(&snap);
             append_v7_auxiliary_obligations(&mut obs, &aux_status, verified_families.len());
             if verified_families.len() >= 3 {
@@ -4147,7 +4256,6 @@ pub fn record_problem_decision(
                 }
             }
         }
-        let artifacts = store.build_artifact_store();
         let (is_beta_deferred, beta_items) =
             is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
         if is_beta_deferred {
@@ -4740,6 +4848,7 @@ struct V7AuxiliaryStatus {
     has_session_only_strong_local: bool,
     has_isolated_same_family_strong_local: bool,
     parse_error: Option<String>,
+    support_error: Option<String>,
 }
 
 impl V7AuxiliaryStatus {
@@ -4776,7 +4885,10 @@ fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
         })
 }
 
-fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliaryStatus {
+fn inspect_workspace_v7_auxiliary_status(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+) -> V7AuxiliaryStatus {
     let is_v7 = snap
         .get_record("problem_meta", "workspace")
         .is_some_and(is_meta_problem_review_v7);
@@ -4786,6 +4898,7 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
             has_session_only_strong_local: false,
             has_isolated_same_family_strong_local: false,
             parse_error: None,
+            support_error: None,
         };
     }
     let Some(value_rec) = find_active_problem_value(snap) else {
@@ -4794,16 +4907,33 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
             has_session_only_strong_local: false,
             has_isolated_same_family_strong_local: false,
             parse_error: None,
+            support_error: None,
         };
     };
     match parse_stored_v7_auxiliary_claims(value_rec) {
         Ok(claims) => {
             let flags = inspect_v7_auxiliary_standing(&claims);
+            // Revalidate live auxiliary support against current snapshot and verified CAS artifacts
+            // so superseded native proofs or contaminated/revoked reviews cannot keep stale credit (P1-A).
+            let support_error = if let Some(raw_claims) =
+                value_rec.get("auxiliary_claims").filter(|v| !v.is_null())
+            {
+                if let Some(art_store) = artifacts {
+                    validate_auxiliary_claims(raw_claims, snap, art_store)
+                        .err()
+                        .map(|e| e.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             V7AuxiliaryStatus {
                 has_unsurvived_strong_local: flags.has_unsurvived,
                 has_session_only_strong_local: flags.has_session_only,
                 has_isolated_same_family_strong_local: flags.has_isolated_same_family,
                 parse_error: None,
+                support_error,
             }
         }
         Err(err) => V7AuxiliaryStatus {
@@ -4811,6 +4941,7 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
             has_session_only_strong_local: false,
             has_isolated_same_family_strong_local: false,
             parse_error: Some(err.to_string()),
+            support_error: None,
         },
     }
 }
@@ -4820,6 +4951,12 @@ fn append_v7_auxiliary_obligations(
     status: &V7AuxiliaryStatus,
     verified_family_count: usize,
 ) {
+    if let Some(detail) = &status.support_error {
+        obligations.push(json!({
+            "code": "problem_auxiliary_claims_stale",
+            "detail": detail,
+        }));
+    }
     if status.has_unsurvived_strong_local {
         let mut entry = Map::new();
         entry.insert(
@@ -5222,7 +5359,7 @@ fn compute_problem_post_readiness_with_artifacts(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
 ) -> CoreResult<Value> {
-    let aux_status = inspect_workspace_v7_auxiliary_status(snap);
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, Some(artifacts));
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(snap, artifacts)?;
     Ok(build_problem_post_readiness(
         snap,
@@ -5231,8 +5368,11 @@ fn compute_problem_post_readiness_with_artifacts(
     ))
 }
 
-pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot) -> Value {
-    let aux_status = inspect_workspace_v7_auxiliary_status(snap);
+pub(crate) fn compute_problem_post_readiness_from_snapshot(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+) -> Value {
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, artifacts);
     build_problem_post_readiness(snap, &aux_status, None)
 }
 
@@ -6749,7 +6889,7 @@ pub fn export_problem_bundle_with_kind(
         .is_some_and(is_meta_problem_review_v7);
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
-    let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
+    let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts));
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
     let mut readiness =
         build_problem_post_readiness(&snap, &aux_status, is_beta_deferred.then_some(beta_items));

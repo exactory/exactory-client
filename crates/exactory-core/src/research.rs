@@ -2814,7 +2814,11 @@ pub fn compute_workspace_status(workspace: &Path) -> CoreResult<Value> {
     let has_problem_meta = crate::problem::has_problem_workspace(&snap);
     if let Some(map) = status.as_object_mut() {
         if has_problem_meta {
-            let readiness = crate::problem::compute_problem_post_readiness_from_snapshot(&snap);
+            let artifacts = store.build_artifact_store();
+            let readiness = crate::problem::compute_problem_post_readiness_from_snapshot(
+                &snap,
+                Some(&artifacts),
+            );
             map.insert("post".into(), readiness["post"].clone());
             map.insert("problem_post".into(), readiness["post"].clone());
             map.insert("milestone".into(), readiness["milestone"].clone());
@@ -2870,9 +2874,14 @@ fn find_pending_problem_assignment(snap: &StoreSnapshot) -> Option<String> {
     None
 }
 
-fn compute_problem_next_action(snap: &StoreSnapshot, has_problem_meta: bool) -> Value {
-    let readiness = has_problem_meta
-        .then(|| crate::problem::compute_problem_post_readiness_from_snapshot(snap));
+fn compute_problem_next_action(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    has_problem_meta: bool,
+) -> Value {
+    let readiness = has_problem_meta.then(|| {
+        crate::problem::compute_problem_post_readiness_from_snapshot(snap, Some(artifacts))
+    });
     let milestone = readiness
         .as_ref()
         .and_then(|r| r.get("milestone").and_then(Value::as_str))
@@ -3263,47 +3272,119 @@ fn parse_strict_exit_status_pair(obj: &Map<String, Value>) -> Result<Option<i64>
     }
 }
 
-fn is_positive_assessment_result_object(res_obj: &Map<String, Value>) -> bool {
-    if res_obj.is_empty() {
-        return false;
-    }
+const POSITIVE_EVIDENCE_STATUSES: &[&str] = &[
+    "passed",
+    "pass",
+    "verified",
+    "completed",
+    "ok",
+    "succeeded",
+    "success",
+    "supported",
+    "confirmed",
+    "valid",
+    "resolved",
+    "accepted",
+    "true",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvidenceObjectSignals {
+    has_explicit_positive: bool,
+    has_numeric_measurement: bool,
+    has_structured_evidence: bool,
+}
+
+fn inspect_evidence_object_signals(obj: &Map<String, Value>) -> Option<EvidenceObjectSignals> {
+    let mut signals = EvidenceObjectSignals {
+        has_explicit_positive: false,
+        has_numeric_measurement: false,
+        has_structured_evidence: false,
+    };
     for pos_key in ["ok", "passed", "success", "valid"] {
-        match parse_strict_optional_bool(res_obj, pos_key) {
-            Ok(Some(false)) | Err(()) => return false,
-            Ok(Some(true) | None) => {}
+        match parse_strict_optional_bool(obj, pos_key) {
+            Ok(Some(true)) => signals.has_explicit_positive = true,
+            Ok(Some(false)) | Err(()) => return None,
+            Ok(None) => {}
         }
     }
-    for neg_key in ["is_buggy", "failed", "invalid"] {
-        match parse_strict_optional_bool(res_obj, neg_key) {
-            Ok(Some(true)) | Err(()) => return false,
+    for neg_key in ["is_buggy", "buggy", "failed", "invalid", "timed_out"] {
+        match parse_strict_optional_bool(obj, neg_key) {
+            Ok(Some(true)) | Err(()) => return None,
             Ok(Some(false) | None) => {}
         }
     }
-    if let Some(err_val) = res_obj.get("error").filter(|v| !v.is_null()) {
+    if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
         let benign_error = match err_val {
             Value::Bool(false) => true,
             Value::String(s) => s.trim().is_empty(),
             _ => false,
         };
         if !benign_error {
-            return false;
+            return None;
         }
     }
     for status_key in ["status", "outcome", "disposition", "verdict"] {
-        if let Some(st_val) = res_obj.get(status_key).filter(|v| !v.is_null()) {
-            let Some(st_str) = st_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            if NON_POSITIVE_OBJECTIVE_STATUSES.contains(&st_str.to_ascii_lowercase().as_str()) {
-                return false;
+        if let Some(st_val) = obj.get(status_key).filter(|v| !v.is_null()) {
+            let st_str = st_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            let lower = st_str.to_ascii_lowercase();
+            if NON_POSITIVE_OBJECTIVE_STATUSES.contains(&lower.as_str())
+                || !POSITIVE_EVIDENCE_STATUSES.contains(&lower.as_str())
+            {
+                return None;
             }
+            signals.has_explicit_positive = true;
         }
     }
-    match parse_strict_exit_status_pair(res_obj) {
-        Ok(Some(0) | None) => {}
-        Ok(Some(_)) | Err(()) => return false,
+    match parse_strict_exit_status_pair(obj) {
+        Ok(Some(0)) => signals.has_explicit_positive = true,
+        Ok(None) => {}
+        Ok(Some(_)) | Err(()) => return None,
     }
-    true
+    for (k, v) in obj {
+        if matches!(k.as_str(), "exit_code" | "returncode" | "schema_version") {
+            continue;
+        }
+        if v.as_f64().is_some_and(f64::is_finite) {
+            signals.has_numeric_measurement = true;
+        } else if k == "metrics"
+            && let Some(m_obj) = v.as_object()
+            && m_obj
+                .values()
+                .any(|mv| mv.as_f64().is_some_and(f64::is_finite))
+        {
+            signals.has_numeric_measurement = true;
+        }
+    }
+    if obj
+        .get("statement")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && obj
+            .get("evidence")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|item| item.as_object().is_some_and(|o| !o.is_empty()))
+            })
+    {
+        signals.has_structured_evidence = true;
+    }
+    Some(signals)
+}
+
+fn is_positive_assessment_result_object(res_obj: &Map<String, Value>) -> bool {
+    if res_obj.is_empty() {
+        return false;
+    }
+    let Some(signals) = inspect_evidence_object_signals(res_obj) else {
+        return false;
+    };
+    signals.has_explicit_positive
+        || signals.has_numeric_measurement
+        || signals.has_structured_evidence
 }
 
 fn is_imported_execution_result_successful<'a>(
@@ -3344,16 +3425,10 @@ fn is_imported_execution_result_successful<'a>(
     if imp_obj.get("status").and_then(Value::as_str).map(str::trim) != Some("completed") {
         return false;
     }
-    if matches!(
-        parse_strict_optional_bool(imp_obj, "ok"),
-        Ok(Some(false)) | Err(())
-    ) || matches!(
-        parse_strict_optional_bool(imp_obj, "is_buggy"),
-        Ok(Some(true)) | Err(())
-    ) {
+    if inspect_evidence_object_signals(imp_obj).is_none() {
         return false;
     }
-    // Require strict typed agreement across both exit_code and returncode, resolving to 0 (P1-5).
+    // Require strict typed agreement across both exit_code and returncode, resolving to 0 (P1-5, P1-D).
     matches!(parse_strict_exit_status_pair(imp_obj), Ok(Some(0)))
 }
 
@@ -3387,26 +3462,19 @@ fn classify_cited_execution<'a>(
 }
 
 fn is_positive_validity_check_object(chk_obj: &Map<String, Value>) -> bool {
-    let Ok(passed_opt) = parse_strict_optional_bool(chk_obj, "passed") else {
+    let Some(signals) = inspect_evidence_object_signals(chk_obj) else {
         return false;
     };
-    if passed_opt == Some(false) {
+    if let Some(st_str) = chk_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !matches!(st_str.to_ascii_lowercase().as_str(), "passed" | "verified")
+    {
         return false;
     }
-    let status_opt = match chk_obj.get("status").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => {
-            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            Some(s.to_ascii_lowercase())
-        }
-    };
-    match status_opt.as_deref() {
-        Some("passed" | "verified") => true,
-        Some(_) => false,
-        None => passed_opt == Some(true),
-    }
+    signals.has_explicit_positive
 }
 
 fn is_valid_positive_assessment_with_lookup<'a>(
@@ -3942,7 +4010,12 @@ pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
     let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
     let has_problem_meta = crate::problem::has_problem_workspace(&snap);
     if has_problem_meta || crate::problem::find_authoritative_problem_post(&snap).is_some() {
-        return Ok(compute_problem_next_action(&snap, has_problem_meta));
+        let artifacts = store.build_artifact_store();
+        return Ok(compute_problem_next_action(
+            &snap,
+            &artifacts,
+            has_problem_meta,
+        ));
     }
 
     let (action, reason) = if !has("work") && !has("collection") {

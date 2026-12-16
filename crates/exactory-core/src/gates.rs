@@ -1999,8 +1999,12 @@ fn is_trusted_system_command_exec(
     let norm_cwd = resolve_effective_path(cwd, Path::new("."));
     if let Some(dir) = prepended_bin_dir {
         let candidate = dir.join(raw_exec);
-        if candidate.exists() {
-            return is_trusted_system_exec_path(cwd, &candidate, roots);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => {
+                return is_trusted_system_exec_path(cwd, &candidate, roots);
+            }
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
         }
     }
     let Some(path_var) = std::env::var_os("PATH") else {
@@ -2009,17 +2013,21 @@ fn is_trusted_system_command_exec(
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             let candidate = cwd.join(&dir).join(raw_exec);
-            if candidate.exists() {
-                return false;
+            match check_effective_executable_file(&candidate) {
+                EffectiveExecAccess::NotExecutable => continue,
+                EffectiveExecAccess::Executable | EffectiveExecAccess::Ambiguous => return false,
             }
-            continue;
         }
         let candidate = dir.join(raw_exec);
-        if candidate.exists() {
-            if dir.starts_with(&norm_cwd) || roots.iter().any(|r| dir.starts_with(r)) {
-                return false;
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => {
+                if dir.starts_with(&norm_cwd) || roots.iter().any(|r| dir.starts_with(r)) {
+                    return false;
+                }
+                return is_trusted_system_exec_path(cwd, &candidate, roots);
             }
-            return is_trusted_system_exec_path(cwd, &candidate, roots);
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
         }
     }
     // Not installed anywhere on PATH (and not shadowed locally); invoking it only yields command-not-found.
@@ -2184,18 +2192,60 @@ fn is_allowed_harness_script(
     false
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectiveExecAccess {
+    Executable,
+    NotExecutable,
+    Ambiguous,
+}
+
+fn check_effective_executable_file(path: &Path) -> EffectiveExecAccess {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return EffectiveExecAccess::NotExecutable;
+        }
+        Err(_) => return EffectiveExecAccess::Ambiguous,
     };
     if !meta.is_file() {
-        return false;
+        return EffectiveExecAccess::NotExecutable;
     }
     #[cfg(unix)]
-    if meta.permissions().mode() & 0o111 == 0 {
-        return false;
+    {
+        if meta.permissions().mode() & 0o111 == 0 {
+            return EffectiveExecAccess::NotExecutable;
+        }
+        if !path.is_absolute() {
+            return EffectiveExecAccess::Ambiguous;
+        }
+        // Query kernel effective credentials (euid, egid, supplementary groups, ACLs, noexec)
+        // via POSIX `test -x` without unsafe code; fail closed as Ambiguous if unavailable (P1-K).
+        for test_bin in ["/bin/test", "/usr/bin/test"] {
+            if !Path::new(test_bin).is_file() {
+                continue;
+            }
+            let Ok(status) = std::process::Command::new(test_bin)
+                .arg("-x")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            else {
+                return EffectiveExecAccess::Ambiguous;
+            };
+            return match status.code() {
+                Some(0) => EffectiveExecAccess::Executable,
+                Some(1) => EffectiveExecAccess::NotExecutable,
+                _ => EffectiveExecAccess::Ambiguous,
+            };
+        }
+        EffectiveExecAccess::Ambiguous
     }
-    true
+    #[cfg(not(unix))]
+    {
+        EffectiveExecAccess::Executable
+    }
 }
 
 fn is_allowed_harness_exec(
@@ -2213,7 +2263,9 @@ fn is_allowed_harness_exec(
         return is_allowed_harness_script(cwd, raw_exec, roots, trusted_plugin_roots);
     }
     let check_abs = |exec_path: &Path| -> bool {
-        if !exec_path.is_absolute() || !is_executable_file(exec_path) {
+        if !exec_path.is_absolute()
+            || check_effective_executable_file(exec_path) != EffectiveExecAccess::Executable
+        {
             return false;
         }
         let Ok(meta) = fs::metadata(exec_path) else {
@@ -2250,12 +2302,14 @@ fn is_allowed_harness_exec(
     if raw_exec.contains('/') {
         return check_abs(Path::new(raw_exec));
     }
-    // Mirror POSIX shell PATH search semantics: skip non-regular and non-executable entries so
-    // an unexecutable decoy cannot mask a later executable binary on PATH (P1-11).
+    // Mirror POSIX shell PATH search semantics using kernel effective credentials: skip confirmed
+    // non-executable entries, and fail closed immediately on any ambiguous resolution (P1-11, P1-K).
     if let Some(dir) = prepended_bin_dir {
         let candidate = dir.join(raw_exec);
-        if is_executable_file(&candidate) {
-            return check_abs(&candidate);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => return check_abs(&candidate),
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
         }
     }
     let Some(path_var) = std::env::var_os("PATH") else {
@@ -2264,14 +2318,16 @@ fn is_allowed_harness_exec(
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             let candidate = cwd.join(&dir).join(raw_exec);
-            if is_executable_file(&candidate) {
-                return false;
+            match check_effective_executable_file(&candidate) {
+                EffectiveExecAccess::NotExecutable => continue,
+                EffectiveExecAccess::Executable | EffectiveExecAccess::Ambiguous => return false,
             }
-            continue;
         }
         let candidate = dir.join(raw_exec);
-        if is_executable_file(&candidate) {
-            return check_abs(&candidate);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => return check_abs(&candidate),
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
         }
     }
     // Fail closed when bare harness executable identity cannot be resolved on PATH (P1-I).
@@ -2421,7 +2477,9 @@ fn is_version_probe_executable_name(base: &str) -> bool {
 }
 
 fn is_trusted_system_exec_path(cwd: &Path, exec_path: &Path, roots: &[PathBuf]) -> bool {
-    if !exec_path.is_absolute() {
+    if !exec_path.is_absolute()
+        || check_effective_executable_file(exec_path) != EffectiveExecAccess::Executable
+    {
         return false;
     }
     let Ok(canon_exec) = fs::canonicalize(exec_path) else {
@@ -2431,6 +2489,10 @@ fn is_trusted_system_exec_path(cwd: &Path, exec_path: &Path, roots: &[PathBuf]) 
         return false;
     };
     if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o002 != 0 {
         return false;
     }
     let norm_cwd = resolve_effective_path(cwd, Path::new("."));

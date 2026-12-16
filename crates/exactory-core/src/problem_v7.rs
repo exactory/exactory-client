@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -571,15 +571,14 @@ fn validate_optional_formal_guards(field: &str, record: &Value) -> CoreResult<()
     Ok(())
 }
 
-fn validate_formal_acceptance(
+fn validate_formal_acceptance_standing(
     field: &str,
     entry: &Value,
     parent: &Value,
-    claim: &AuxiliaryClaim,
 ) -> CoreResult<()> {
     if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
         return Err(CoreError::Validation(format!(
-            "{field}: matching solver proof entry is not accepted"
+            "{field}: formally_checked solver proof entry must have status '{ACCEPTED_STATUS_VALUE}'"
         )));
     }
     if has_disallowed_standing(parent) || has_disallowed_standing(entry) {
@@ -602,17 +601,6 @@ fn validate_formal_acceptance(
     if !is_native_acceptance_eligible_for_credit(parent, entry) {
         return Err(CoreError::Validation(format!(
             "formal_proof_ineligible: {field} solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
-        )));
-    }
-    let proved_stmt = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
-        CoreError::Validation(format!(
-            "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
-        ))
-    })?;
-    let expected_stmt = collapse_whitespace(&claim.statement);
-    if proved_stmt != expected_stmt {
-        return Err(CoreError::Validation(format!(
-            "formal_claim_mismatch: {field} solver proof statement does not match auxiliary claim statement"
         )));
     }
     let raw_tier = entry
@@ -643,6 +631,154 @@ fn validate_formal_acceptance(
         })?;
     let _ = parse_axiom_check_status_value(field, raw_axiom)?;
     Ok(())
+}
+
+fn walk_native_acceptance_dependencies<F>(
+    field: &str,
+    entry: &Value,
+    parent: &Value,
+    err_prefix: &str,
+    validate_dep: &F,
+) -> CoreResult<()>
+where
+    F: Fn(&str, &Value, &Value) -> CoreResult<()>,
+{
+    struct DepWalkCtx<'a, F> {
+        field: &'a str,
+        acc_by_id: BTreeMap<&'a str, &'a Value>,
+        parent: &'a Value,
+        err_prefix: &'a str,
+        validate_dep: &'a F,
+        visiting: BTreeSet<String>,
+        visited: BTreeSet<String>,
+    }
+
+    fn visit_dep<F>(ctx: &mut DepWalkCtx<'_, F>, dep_id: &str) -> CoreResult<()>
+    where
+        F: Fn(&str, &Value, &Value) -> CoreResult<()>,
+    {
+        if ctx.visiting.contains(dep_id) {
+            return Err(CoreError::Validation(format!(
+                "{}: {} dependency cycle involving acceptance '{dep_id}'",
+                ctx.err_prefix, ctx.field
+            )));
+        }
+        if ctx.visited.contains(dep_id) {
+            return Ok(());
+        }
+        let dep = ctx.acc_by_id.get(dep_id).copied().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{}: {} references unknown dependency acceptance '{dep_id}'",
+                ctx.err_prefix, ctx.field
+            ))
+        })?;
+        (ctx.validate_dep)(ctx.field, dep, ctx.parent)?;
+        ctx.visiting.insert(dep_id.to_string());
+        if let Some(raw_deps) = dep.get("dependency_ids").filter(|v| !v.is_null()) {
+            let arr = raw_deps.as_array().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "{}: {} acceptance '{dep_id}' has non-array dependency_ids",
+                    ctx.err_prefix, ctx.field
+                ))
+            })?;
+            for item in arr {
+                let next_id = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "{}: {} acceptance '{dep_id}' has invalid dependency_ids entry",
+                            ctx.err_prefix, ctx.field
+                        ))
+                    })?;
+                visit_dep(ctx, next_id)?;
+            }
+        }
+        ctx.visiting.remove(dep_id);
+        ctx.visited.insert(dep_id.to_string());
+        Ok(())
+    }
+
+    let acc_by_id: BTreeMap<&str, &Value> = parent
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|id| (id, a))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let self_id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let mut ctx = DepWalkCtx {
+        field,
+        acc_by_id,
+        parent,
+        err_prefix,
+        validate_dep,
+        visiting: BTreeSet::new(),
+        visited: BTreeSet::new(),
+    };
+    if !self_id.is_empty() {
+        ctx.visiting.insert(self_id.to_string());
+    }
+    if let Some(raw_deps) = entry.get("dependency_ids").filter(|v| !v.is_null()) {
+        let arr = raw_deps.as_array().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{err_prefix}: {field} solver proof entry has non-array dependency_ids"
+            ))
+        })?;
+        for item in arr {
+            let dep_id = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{err_prefix}: {field} solver proof entry has invalid dependency_ids entry"
+                    ))
+                })?;
+            visit_dep(&mut ctx, dep_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_formal_acceptance(
+    field: &str,
+    entry: &Value,
+    parent: &Value,
+    claim: &AuxiliaryClaim,
+) -> CoreResult<()> {
+    validate_formal_acceptance_standing(field, entry, parent)?;
+    let proved_stmt = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
+        ))
+    })?;
+    let expected_stmt = collapse_whitespace(&claim.statement);
+    if proved_stmt != expected_stmt {
+        return Err(CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} solver proof statement does not match auxiliary claim statement"
+        )));
+    }
+    walk_native_acceptance_dependencies(
+        field,
+        entry,
+        parent,
+        "formal_proof_ineligible",
+        &validate_formal_acceptance_standing,
+    )
 }
 
 fn is_native_attempt_superseded(
@@ -709,61 +845,45 @@ fn validate_formally_checked_result(
                 "{field}: native_attempt '{target_id}' has no accepted solver proof entry"
             )));
         }
+        // Whole-attempt formal citation requires every accepted entry (and its transitive
+        // dependency chain) to hold full formal standing, preventing partial proof trees.
+        for acc in &accepted {
+            validate_formal_acceptance_standing(field, acc, native)?;
+            walk_native_acceptance_dependencies(
+                field,
+                acc,
+                native,
+                "formal_proof_ineligible",
+                &validate_formal_acceptance_standing,
+            )?;
+        }
         let expected_stmt = collapse_whitespace(&claim.statement);
-        let mut matched_formal_proof = false;
-        for acc in accepted {
-            if has_disallowed_standing(native) || has_disallowed_standing(acc) {
-                return Err(CoreError::Validation(format!(
-                    "{field}: solver proof entry has disallowed standing for formally_checked claim"
-                )));
-            }
-            if acc.get("standard").and_then(Value::as_str).map(str::trim)
-                != Some(LEAN_KERNEL_STANDARD_VALUE)
-            {
-                return Err(CoreError::Validation(format!(
-                    "{field}: formally_checked solver proof entry requires standard '{LEAN_KERNEL_STANDARD_VALUE}'"
-                )));
-            }
-            let raw_tier = acc
-                .get("isolation_assurance_tier")
-                .filter(|value| !value.is_null())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "{field}: formally_checked solver proof entry is missing isolation_assurance_tier"
-                    ))
-                })?;
-            let _ = parse_isolation_assurance_tier_value(field, raw_tier)?;
-            let raw_standing = acc
-                .get("independence_standing")
-                .filter(|value| !value.is_null())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "{field}: formally_checked solver proof entry is missing independence_standing"
-                    ))
-                })?;
-            let _ = parse_independence_standing_value(field, raw_standing)?;
-            let raw_axiom = acc
-                .get("axiom_check_status")
-                .filter(|value| !value.is_null())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "{field}: formally_checked solver proof entry is missing axiom_check_status"
-                    ))
-                })?;
-            let _ = parse_axiom_check_status_value(field, raw_axiom)?;
-            if resolve_native_acceptance_proved_claim(native, acc)?.as_deref()
-                == Some(expected_stmt.as_str())
-            {
-                validate_formal_acceptance(field, acc, native, claim)?;
-                matched_formal_proof = true;
+        let mut matched = false;
+        let mut first_matching_err: Option<CoreError> = None;
+        for acc in &accepted {
+            match resolve_native_acceptance_proved_claim(native, acc) {
+                Ok(Some(stmt)) if stmt == expected_stmt => {
+                    validate_formal_acceptance(field, acc, native, claim)?;
+                    matched = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if first_matching_err.is_none() {
+                        first_matching_err = Some(err);
+                    }
+                }
             }
         }
-        if !matched_formal_proof {
-            return Err(CoreError::Validation(format!(
-                "formal_claim_mismatch: {field} native_attempt '{target_id}' has no formally checked proof matching auxiliary claim statement"
-            )));
+        if matched {
+            return Ok(());
         }
-        return Ok(());
+        if let Some(err) = first_matching_err {
+            return Err(err);
+        }
+        return Err(CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} native_attempt '{target_id}' has no formally checked proof matching auxiliary claim statement"
+        )));
     }
 
     let matches = collect_native_attempt_acceptances(snap, target_id);
@@ -1410,13 +1530,26 @@ fn review_entry_matches_claim_support(
     }
 }
 
-fn extract_entry_claim_id(entry: &serde_json::Map<String, Value>) -> Option<&str> {
-    entry
-        .get("claim_id")
-        .or_else(|| entry.get("auxiliary_claim_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn parse_entry_claim_id(entry: &serde_json::Map<String, Value>) -> Result<Option<&str>, ()> {
+    let parse_opt = |key: &str| -> Result<Option<&str>, ()> {
+        match entry.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+    let primary = parse_opt("claim_id")?;
+    let alias = parse_opt("auxiliary_claim_id")?;
+    match (primary, alias) {
+        (Some(a), Some(b)) if a != b => Err(()),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
 }
 
 fn review_entry_affirmatively_approves_claim(
@@ -1432,7 +1565,7 @@ fn review_entry_affirmatively_approves_claim(
     if !has_consistent_affirmative_claim_decision(entry) {
         return false;
     }
-    let Some(entry_claim_id) = extract_entry_claim_id(entry) else {
+    let Ok(Some(entry_claim_id)) = parse_entry_claim_id(entry) else {
         return false;
     };
     if entry_claim_id != claim.id.trim() {
@@ -1572,9 +1705,13 @@ fn has_verified_claim_bound_review(
             return false;
         }
         // Scan ALL entries addressing this claim across top-level, claims, and claim_reviews;
-        // require exactly one unambiguous affirmative entry (P0-6).
+        // strictly reject malformed or contradictory claim_id/auxiliary_claim_id aliases before
+        // filtering, and require exactly one unambiguous affirmative entry (P0-6, P1-C).
         let mut matching_entries: Vec<&serde_json::Map<String, Value>> = Vec::new();
-        if extract_entry_claim_id(output_obj) == Some(trimmed_id) {
+        let Ok(top_claim_id) = parse_entry_claim_id(output_obj) else {
+            return false;
+        };
+        if top_claim_id == Some(trimmed_id) {
             matching_entries.push(output_obj);
         }
         for list_key in ["claims", "claim_reviews"] {
@@ -1586,7 +1723,10 @@ fn has_verified_claim_bound_review(
                     let Some(entry) = item.as_object() else {
                         return false;
                     };
-                    if extract_entry_claim_id(entry) == Some(trimmed_id) {
+                    let Ok(item_claim_id) = parse_entry_claim_id(entry) else {
+                        return false;
+                    };
+                    if item_claim_id == Some(trimmed_id) {
                         matching_entries.push(entry);
                     }
                 }
@@ -1697,11 +1837,10 @@ fn resolve_native_acceptance_proved_claim(
     Ok(collected.into_iter().next())
 }
 
-fn validate_cross_family_native_acceptance(
+fn validate_cross_family_native_acceptance_standing(
     field_prefix: &str,
-    native: &Value,
     acc: &Value,
-    claim: &AuxiliaryClaim,
+    native: &Value,
 ) -> CoreResult<()> {
     if has_disallowed_standing(native) || has_disallowed_standing(acc) {
         return Err(CoreError::Validation(format!(
@@ -1742,6 +1881,16 @@ fn validate_cross_family_native_acceptance(
             ))
         })?;
     let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
+    Ok(())
+}
+
+fn validate_cross_family_native_acceptance(
+    field_prefix: &str,
+    native: &Value,
+    acc: &Value,
+    claim: &AuxiliaryClaim,
+) -> CoreResult<()> {
+    validate_cross_family_native_acceptance_standing(field_prefix, acc, native)?;
     // Bind native proof support to the exact canonical claim statement and positive proof outcome (P0-6).
     let expected_stmt = collapse_whitespace(&claim.statement);
     let proved_stmt = resolve_native_acceptance_proved_claim(native, acc)?.ok_or_else(|| {
@@ -1755,7 +1904,13 @@ fn validate_cross_family_native_acceptance(
             claim.id
         )));
     }
-    Ok(())
+    walk_native_acceptance_dependencies(
+        field_prefix,
+        acc,
+        native,
+        "cross_family_proof_ineligible",
+        &validate_cross_family_native_acceptance_standing,
+    )
 }
 
 fn validate_cross_family_attested_claim(

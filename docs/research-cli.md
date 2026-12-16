@@ -7404,21 +7404,35 @@ as citations and exported with the problem, even when no value paragraph or
 openness finding cites them.
 
 `outcomes` is `{resolved, footholds, unresolved, obstructions}`. `resolved` is
-boolean; an `invalidated` native proof status is unresolved. Otherwise a solver attempt is resolved when `state.proof_status` is `proved` or
-`disproved`, the root obligation (`contract.root_obligation`) has status
-`accepted`, or an accepted root acceptance has outcome `proof` or `counterexample`.
-This includes accepted root support delivered before closure while proof status
-is still `open`. A different `resolved` flag gives `problem_attempt_outcome_mismatch`.
-A root reduction remains eligible foothold and result evidence.
+boolean; an `invalidated` native proof status is unresolved. Otherwise, for v2
+deliveries that include the authoritative `state.root_resolution_eligible`
+boolean (recomputed from the full policy-valid, conflict-free dependency DAG),
+a solver attempt is resolved when `state.proof_status` is `proved` or
+`disproved`, or when `state.root_resolution_eligible` is `true` (covering open
+attempts with a valid, conflict-free root witness before closure). Contradictory
+root acceptances (for example both `proof` and `counterexample` on the root) or
+dependency cycles prevent `root_resolution_eligible` from becoming `true` and
+also mark affected acceptances `witness_eligible: false`. For historical v1
+deliveries that omit `state.root_resolution_eligible`, the harness falls back to
+inferring resolution when `state.proof_status` is `proved` or `disproved`, the
+root obligation (`contract.root_obligation`) has status `accepted`, or an
+accepted root acceptance has outcome `proof` or `counterexample`, while still
+rejecting conflicting root proofs and counterexamples. A different `resolved`
+flag gives `problem_attempt_outcome_mismatch`. A root reduction remains eligible
+foothold and result evidence.
 `footholds` is an array of `{claim, evidence}`,
 `unresolved` of `{description}`, and `obstructions` of `{claim, scope, evidence}`.
 These arrays may be empty; their text fields are nonempty. Evidence is either
 `{kind: "acceptance", acceptance_id}` for the solver binding or
 `{kind: "reading", version_id, reading_id}` for a reading in the literature
-binding. Solver footholds require accepted `proof` or `reduction` acceptances;
+binding. Solver footholds require accepted `proof` or `reduction` acceptances
+that pass transitive dependency eligibility (`witness_eligible: true` in v2
+deliveries, plus no missing, non-accepted, or conflicting dependency chain);
 obstructions require accepted `obstruction` or `counterexample` acceptances on an
-obligation other than `contract.root_obligation`. Invalid support returns
-`problem_attempt_evidence_missing`, naming the acceptance or reading ids.
+obligation other than `contract.root_obligation` meeting the same eligibility
+rules. Missing or malformed evidence entries return `outcomes_invalid`; ineligible
+or missing support returns `problem_attempt_evidence_missing`, naming the
+acceptance or reading ids.
 An unresolved inventory describes unfinished work and supplies no obstruction
 or difficulty claim.
 

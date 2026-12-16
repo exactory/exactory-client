@@ -2660,13 +2660,15 @@ and an explicit destination research workspace via `--workspace-root <workspace>
 
 ```sh
 exactory math --workspace-root <workspace> search --attack-root attack deliver-closure \
-  --spec '{}' --expected-revision N --request-id deliver-closure --json
+  --expected-revision N --request-id deliver-closure --json
 exactory math --workspace-root <workspace> search --attack-root attack deliver-attempt \
-  --spec '{}' --expected-revision N --request-id deliver-attempt --json
+  --expected-revision N --request-id deliver-attempt --json
 ```
 
-`--file` and `--spec` are aliases for these commands (`deliver-attempt` also accepts
-optional `authoring_provenance` in its spec when attaching attempt provenance).
+When passing extra fields (such as `workspace` or `deliver-attempt`'s optional
+`authoring_provenance`), supply a JSON file path to `--spec <file.json>` (or its
+alias `--file <file.json>`); `--spec` reads a file path rather than inline JSON,
+and omitting it defaults to `{}`.
 The destination store must already exist. These records provide the common-store
 boundary for consumers; the research harness reads no native store. It shows each
 delivered record in the workspace root's `final/math/deliveries/`: the attempt
@@ -2697,7 +2699,7 @@ native_closure/<digest(closure)> = {
   schema_version: 1, objective_id: ID, attack_root: AbsolutePath,
   contract: Contract, closure: Closure,
   provenance: {source: "operator", actor_id: "search-controller",
-               delivery_integrity_id: "delivery:deliver-closure"}
+               delivery_integrity_id: "filesystem-audit:deliver-closure"}
 }
 ```
 
@@ -2743,14 +2745,16 @@ keeps its bytes and its digest.
 
 The record is `native_attempt/<digest(summary)>`, containing `summary` plus
 `provenance: {source: "operator", actor_id: "search-controller",
-delivery_integrity_id: "delivery:deliver-attempt"}`, `recorded_revision`,
+delivery_integrity_id: "filesystem-audit:deliver-attempt"}`, `recorded_revision`,
 the common-store revision at first delivery, and `recorded_at`, the UTC time
 of that first delivery as a timestamp with an offset. The digest excludes
 provenance, `recorded_revision` and `recorded_at` and uses the controller's canonical digest, identical to
 `research_harness.evidence.digest`. A record that a release before 0.91.2
 delivered has no `recorded_at`, and a repeat of its delivery keeps its bytes.
 The operation is `native_math.deliver_attempt`
-with common request ID `native-attempt:<digest(summary)>`. Output has
+with common request ID `native-attempt:<digest(summary)>` on first delivery
+(or `native-attempt:<digest(summary)>:current:<next-common-revision>` when
+re-delivering an already stored snapshot to update its current pointer). Output has
 `{objective_id, attack_root, native_attempt_digest, workspace, state, summary}`, where
 `state` is the summary's state record.
 

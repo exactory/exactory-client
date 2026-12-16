@@ -6274,7 +6274,25 @@ fn solve_positive_obligation_witness(
 
     let mut result: Option<ObligationProofWitness> = None;
     if let Some(direct_accs) = ctx.direct_proofs.get(obligation_id) {
-        for aid in direct_accs {
+        // Prefer acceptances with the strictest verified standard (lean-kernel > certificate > reviewed)
+        // so upgrading a reviewed premise with a stronger certificate/lean acceptance is selected by
+        // both open-attempt policy verification and closure witness reconstruction (P0-A).
+        let mut ordered_accs: Vec<&String> = direct_accs.iter().collect();
+        ordered_accs.sort_by(|a, b| {
+            let rank = |aid: &str| {
+                let std_name = state
+                    .acceptances
+                    .get(aid)
+                    .and_then(|v| v.get("standard"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("reviewed");
+                resolve_proof_policy_rank(std_name)
+            };
+            rank(b.as_str())
+                .cmp(&rank(a.as_str()))
+                .then_with(|| a.cmp(b))
+        });
+        for aid in ordered_accs {
             let mut seed = BTreeMap::new();
             seed.insert(aid.clone(), effective_policy.to_string());
             if let Some(expanded_policies) =
@@ -6569,11 +6587,14 @@ fn compute_acceptance_witness_eligibility(
         return Ok(false);
     }
     if matches!(outcome, "proof" | "counterexample" | "reduction") {
+        let standard = acc
+            .get("standard")
+            .and_then(Value::as_str)
+            .unwrap_or("reviewed");
+        let effective_seed =
+            select_stricter_proof_policy(resolve_obligation_policy(state, ob_id), standard);
         let mut seed = BTreeMap::new();
-        seed.insert(
-            acc_id.to_string(),
-            resolve_obligation_policy(state, ob_id).to_string(),
-        );
+        seed.insert(acc_id.to_string(), effective_seed.to_string());
         return Ok(collect_valid_acceptance_dependencies(
             state,
             &seed,
@@ -8257,6 +8278,7 @@ fn apply_operation(
             } else {
                 None
             };
+            let effective_dep_policy = select_stricter_proof_policy(req_policy, standard);
             for did in &dep_ids {
                 let dep = state.acceptances.get(did).ok_or_else(|| {
                     CoreError::Validation(format!("unknown dependency acceptance '{did}'"))
@@ -8288,9 +8310,9 @@ fn apply_operation(
                             "dependency_conflicted: dependency acceptance '{did}' belongs to disproved or conflicted obligation '{dep_ob}'"
                         )));
                     }
-                    if !acceptance_satisfies_policy(dep, req_policy) {
+                    if !acceptance_satisfies_policy(dep, effective_dep_policy) {
                         return Err(CoreError::Validation(format!(
-                            "dependency_policy_mismatch: dependency acceptance '{did}' does not satisfy required proof policy '{req_policy}'"
+                            "dependency_policy_mismatch: dependency acceptance '{did}' does not satisfy required proof policy '{effective_dep_policy}'"
                         )));
                     }
                 }
@@ -8298,10 +8320,11 @@ fn apply_operation(
             if let Some(ref table) = pre_accept_table
                 && !dep_ids.is_empty()
             {
-                // Enforce transitive policy propagation and v2 eligibility across explicit dependencies at accept time too (P0-3, P0-B).
+                // Enforce transitive policy propagation (including lean-kernel standard) and v2 eligibility
+                // across explicit dependencies at accept time (P0-3, P0-B, P0-C).
                 let dep_seeds: BTreeMap<String, String> = dep_ids
                     .iter()
-                    .map(|did| (did.clone(), req_policy.to_string()))
+                    .map(|did| (did.clone(), effective_dep_policy.to_string()))
                     .collect();
                 if collect_valid_acceptance_dependencies(
                     state,
@@ -8312,7 +8335,7 @@ fn apply_operation(
                 .is_none()
                 {
                     return Err(CoreError::Validation(format!(
-                        "dependency_policy_mismatch: transitive dependency chain for checkpoint '{ckpt_id}' violates inherited proof policy, references an ineligible legacy acceptance, or references a conflicted obligation"
+                        "dependency_policy_mismatch: transitive dependency chain for checkpoint '{ckpt_id}' violates inherited proof policy '{effective_dep_policy}', references an ineligible legacy acceptance, or references a conflicted obligation"
                     )));
                 }
             }
@@ -8981,14 +9004,14 @@ fn validate_replayed_event_result(
             .get("attack_root")
             .or_else(|| stored.pointer("/summary/attack_root"))
             .and_then(Value::as_str)
-            .unwrap_or("");
-        if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 && stored_attack_root.trim().is_empty()
-        {
-            return Err(CoreError::Validation(format!(
-                "tree_event_result_invalid: event {} ('deliver-attempt') missing attack_root",
-                ev.sequence
-            )));
-        }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "tree_event_result_invalid: event {} ('deliver-attempt') missing attack_root required to verify native_attempt_digest",
+                    ev.sequence
+                ))
+            })?;
         let mut expected_summary =
             build_attempt_summary_with_root_str(stored_attack_root, state, policy_version)?;
         apply_attempt_authoring_provenance(
@@ -9011,33 +9034,24 @@ fn validate_replayed_event_result(
                 ev.sequence
             )));
         }
-        if let Some(summary) = stored_obj.get("summary") {
-            if encode_canonical_json(summary)? != encode_canonical_json(&expected_summary)? {
-                return Err(CoreError::Validation(format!(
-                    "tree_event_result_mismatch: event {} ('deliver-attempt') summary disagrees with deterministically reconstructed replay state",
-                    ev.sequence
-                )));
-            }
-            let recomputed_dig = compute_canonical_digest(&expected_summary)?;
-            if recomputed_dig != dig {
-                return Err(CoreError::Validation(format!(
-                    "tree_event_result_mismatch: event {} ('deliver-attempt') native_attempt_digest '{dig}' disagrees with summary digest '{recomputed_dig}'",
-                    ev.sequence
-                )));
-            }
-        } else if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+        let summary = stored_obj.get("summary").ok_or_else(|| {
+            CoreError::Validation(format!(
+                "tree_event_result_invalid: event {} ('deliver-attempt') missing summary required to verify native_attempt_digest",
+                ev.sequence
+            ))
+        })?;
+        if encode_canonical_json(summary)? != encode_canonical_json(&expected_summary)? {
             return Err(CoreError::Validation(format!(
-                "tree_event_result_invalid: event {} ('deliver-attempt') missing summary",
+                "tree_event_result_mismatch: event {} ('deliver-attempt') summary disagrees with deterministically reconstructed replay state",
                 ev.sequence
             )));
-        } else if !stored_attack_root.trim().is_empty() {
-            let recomputed_dig = compute_canonical_digest(&expected_summary)?;
-            if recomputed_dig != dig {
-                return Err(CoreError::Validation(format!(
-                    "tree_event_result_mismatch: event {} ('deliver-attempt') native_attempt_digest '{dig}' disagrees with summary digest '{recomputed_dig}'",
-                    ev.sequence
-                )));
-            }
+        }
+        let recomputed_dig = compute_canonical_digest(&expected_summary)?;
+        if recomputed_dig != dig {
+            return Err(CoreError::Validation(format!(
+                "tree_event_result_mismatch: event {} ('deliver-attempt') native_attempt_digest '{dig}' disagrees with summary digest '{recomputed_dig}'",
+                ev.sequence
+            )));
         }
         if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
             let expected_ws = ev
@@ -10400,25 +10414,49 @@ fn verify_accepted_attestations(
         DeliveryVerificationScope::AllAttempt => {
             // Whenever an active closure exists, enforce the EXACT same mandatory witness
             // reconstruction as deliver-closure and audit (fail closed on mismatch; P0-2).
+            // For open attempts, also compute the applicable root proof witness so route-mediated
+            // inherited policies (e.g. analytical route from reviewed premise to certificate root)
+            // are enforced identically across complete, audit, and deliver-attempt (P0-A).
             if let Some(active_cls) = resolve_active_closure(state) {
                 let witness = validate_active_closure_witness(state, active_cls)?;
                 merge_stricter_acceptance_policies(
                     &mut closure_witness_policies,
                     &witness.acceptance_policies,
                 );
+            } else if let Ok(Some(open_witness)) =
+                compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
+            {
+                merge_stricter_acceptance_policies(
+                    &mut closure_witness_policies,
+                    &open_witness.acceptance_policies,
+                );
             }
             // Propagate inherited proof policies transitively along every explicit dependency edge
-            // without ignoring failures, while still permitting delivery of open conflicted attempts (P0-1, P1-L).
+            // starting from the stricter of local obligation policy, acceptance standard, and any
+            // route-inherited policy from the root witness (P0-A, P0-C, P1-L).
             for acc_id in &scoped_acceptance_ids {
                 if let Some(acc) = state.acceptances.get(acc_id)
                     && acc.get("status").and_then(Value::as_str) == Some("accepted")
                     && let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str)
                 {
                     let local_pol = resolve_obligation_policy(state, ob_id);
+                    let acc_std = acc
+                        .get("standard")
+                        .and_then(Value::as_str)
+                        .unwrap_or("reviewed");
+                    let existing_pol = closure_witness_policies
+                        .get(acc_id)
+                        .cloned()
+                        .unwrap_or_else(|| "reviewed".to_string());
+                    let seed_pol = select_stricter_proof_policy(
+                        select_stricter_proof_policy(local_pol, acc_std),
+                        &existing_pol,
+                    )
+                    .to_string();
                     propagate_inherited_acceptance_policies(
                         state,
                         acc_id,
-                        local_pol,
+                        &seed_pol,
                         &mut closure_witness_policies,
                     )?;
                 }
@@ -10527,11 +10565,14 @@ fn verify_accepted_attestations(
 
 const DELIVERY_MAX_REVISION_RETRIES: usize = 4;
 
+type DeliveryVerifiedHook<'a> = dyn Fn(u64, usize) -> CoreResult<()> + 'a;
+
 fn deliver_attempt_records(
     attack_root: &Path,
     state: &ControllerState,
     target_workspace: &Path,
     spec: &Map<String, Value>,
+    on_delivery_verified: Option<&DeliveryVerifiedHook<'_>>,
 ) -> CoreResult<Value> {
     // Pass v2 effective policy explicitly so the first post-migration deliver-attempt on a v1
     // journal omits invalidated historical closures while keeping active v1 closures intact (P2-D).
@@ -10565,9 +10606,12 @@ fn deliver_attempt_records(
             &resolver,
             &DeliveryVerificationScope::AllAttempt,
         )?;
-        let req_id = if store
-            .read_committed_request(&format!("native-attempt:{summary_digest}"))?
-            .is_some()
+        if let Some(hook) = on_delivery_verified {
+            hook(snap.revision, attempt_idx)?;
+        }
+        let req_id = if snap
+            .receipts
+            .contains_key(&format!("native-attempt:{summary_digest}"))
         {
             format!(
                 "native-attempt:{summary_digest}:current:{}",
@@ -10669,6 +10713,7 @@ fn deliver_closure_record(
     attack_root: &Path,
     state: &ControllerState,
     target_workspace: &Path,
+    on_delivery_verified: Option<&DeliveryVerifiedHook<'_>>,
 ) -> CoreResult<Value> {
     if !matches!(state.proof_status.as_str(), "proved" | "disproved")
         || state.execution_status != "resolved"
@@ -10729,6 +10774,9 @@ fn deliver_closure_record(
             &resolver,
             &DeliveryVerificationScope::ActiveClosure(closure),
         )?;
+        if let Some(hook) = on_delivery_verified {
+            hook(snap.revision, attempt_idx)?;
+        }
         match store.mutate_with_revision(
             "native_math.deliver_closure",
             json!({"digest": cls_digest}),
@@ -11103,6 +11151,49 @@ fn build_audit_report(
         );
     }
 
+    let mut audit_inherited_policies: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(active_cls) = resolve_active_closure(state) {
+        if let Ok(witness) = validate_active_closure_witness(state, active_cls) {
+            merge_stricter_acceptance_policies(
+                &mut audit_inherited_policies,
+                &witness.acceptance_policies,
+            );
+        }
+    } else if let Ok(Some(open_witness)) =
+        compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
+    {
+        merge_stricter_acceptance_policies(
+            &mut audit_inherited_policies,
+            &open_witness.acceptance_policies,
+        );
+    }
+    for (acc_id, acc) in &state.acceptances {
+        if acc.get("status").and_then(Value::as_str) == Some("accepted")
+            && let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str)
+        {
+            let local_pol = resolve_obligation_policy(state, ob_id);
+            let acc_std = acc
+                .get("standard")
+                .and_then(Value::as_str)
+                .unwrap_or("reviewed");
+            let existing_pol = audit_inherited_policies
+                .get(acc_id)
+                .cloned()
+                .unwrap_or_else(|| "reviewed".to_string());
+            let seed_pol = select_stricter_proof_policy(
+                select_stricter_proof_policy(local_pol, acc_std),
+                &existing_pol,
+            )
+            .to_string();
+            let _ = propagate_inherited_acceptance_policies(
+                state,
+                acc_id,
+                &seed_pol,
+                &mut audit_inherited_policies,
+            );
+        }
+    }
+
     for (acc_id, acc) in &state.acceptances {
         let checkpoint_id = acc
             .get("checkpoint_id")
@@ -11139,9 +11230,10 @@ fn build_audit_report(
         let has_non_empty_digests = acc
             .get("evidence_digests")
             .is_some_and(|v| v.as_array().is_some_and(|arr| !arr.is_empty()));
+        let inherited_pol = audit_inherited_policies.get(acc_id).map(String::as_str);
         if (is_accepted || has_non_empty_digests)
             && let Err(err) =
-                verify_acceptance_live_step_evidence(attack_root, state, acc_id, acc, None)
+                verify_acceptance_live_step_evidence(attack_root, state, acc_id, acc, inherited_pol)
         {
             findings.push(json!({
                 "code": "evidence_drift",
@@ -12636,6 +12728,15 @@ pub fn execute_search_command_with_resolver(
     request: &SearchCommandRequest<'_>,
     resolver: Option<&dyn AttestationResolver>,
 ) -> CoreResult<Value> {
+    execute_search_command_with_delivery_hook(attack_root, request, resolver, None)
+}
+
+pub fn execute_search_command_with_delivery_hook(
+    attack_root: &Path,
+    request: &SearchCommandRequest<'_>,
+    resolver: Option<&dyn AttestationResolver>,
+    on_delivery_verified: Option<&dyn Fn(u64, usize) -> CoreResult<()>>,
+) -> CoreResult<Value> {
     let search_dir = attack_root.join(".search");
     let tree_path = search_dir.join("tree.json");
     let effective_ws_root = resolve_effective_workspace_root(attack_root, request.workspace_root);
@@ -12850,7 +12951,6 @@ pub fn execute_search_command_with_resolver(
         let delivery_ws_matches =
             match (delivery_ws_str.as_deref(), recorded_delivery_ws.as_deref()) {
                 (Some(cur), Some(prev)) => cur == prev,
-                (Some(_), None) if existing_policy < SEARCH_EVENT_POLICY_VERSION_V2 => true,
                 (None, None) => true,
                 _ => false,
             };
@@ -13059,13 +13159,19 @@ pub fn execute_search_command_with_resolver(
             let target_ws = delivery_target_ws
                 .as_deref()
                 .ok_or_else(|| CoreError::Validation("missing target workspace".into()))?;
-            result = deliver_attempt_records(attack_root, &state, target_ws, spec_obj)?;
+            result = deliver_attempt_records(
+                attack_root,
+                &state,
+                target_ws,
+                spec_obj,
+                on_delivery_verified,
+            )?;
         }
         "deliver-closure" => {
             let target_ws = delivery_target_ws
                 .as_deref()
                 .ok_or_else(|| CoreError::Validation("missing target workspace".into()))?;
-            result = deliver_closure_record(attack_root, &state, target_ws)?;
+            result = deliver_closure_record(attack_root, &state, target_ws, on_delivery_verified)?;
         }
         _ => {}
     }

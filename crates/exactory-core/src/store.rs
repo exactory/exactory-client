@@ -206,6 +206,17 @@ impl ArtifactStore {
         self.store_blob(bytes, media_type, OBJECTS_DIR_REL)
     }
 
+    pub fn preview_ref(&self, bytes: &[u8], media_type: &str) -> CoreResult<ArtifactRef> {
+        validate_media_type(media_type)?;
+        let sha = compute_sha256_hex(bytes);
+        Ok(ArtifactRef {
+            path: format!("{OBJECTS_DIR_REL}/{sha}"),
+            sha256: sha,
+            size: bytes.len() as u64,
+            media_type: media_type.to_string(),
+        })
+    }
+
     pub fn put_sealed(&self, bytes: &[u8], media_type: &str) -> CoreResult<ArtifactRef> {
         self.store_blob(bytes, media_type, SEALED_DIR_REL)
     }
