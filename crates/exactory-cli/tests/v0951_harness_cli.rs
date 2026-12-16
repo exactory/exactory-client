@@ -667,6 +667,31 @@ fn sealed_relative_paths_from_subdirectory_fail_closed_across_cli_commands() -> 
                 "req-ft-sealed",
             ],
         ),
+        (
+            "research intent --check (sealed JSON mutation payload)",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "intent",
+                "--file",
+                &rel_sealed,
+                "--check",
+            ],
+        ),
+        (
+            "research cycle (sealed JSON mutation payload)",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "cycle",
+                "--file",
+                &rel_sealed,
+                "--request-id",
+                "req-cycle-sealed",
+            ],
+        ),
     ];
 
     for (label, args) in cases {

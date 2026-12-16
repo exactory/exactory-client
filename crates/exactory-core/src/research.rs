@@ -1659,6 +1659,13 @@ fn read_confined_workspace_file(
         )));
     }
 
+    crate::store::reject_sealed_workspace_path_with_base(
+        workspace,
+        workspace,
+        Path::new(&normalized),
+        field_name,
+    )?;
+
     let mut cur = workspace.to_path_buf();
     for seg in &parts {
         cur.push(seg);
@@ -2400,9 +2407,9 @@ pub fn record_cycle_assessment(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
-    let obj = require_object(&payload, "assess payload")?;
-    let _id = require_non_empty_str(obj, "id")?;
-    let _cycle_id = require_non_empty_str(obj, "cycle_id")?;
+    let obj = require_object(&payload, "assess payload")?.clone();
+    let id = require_non_empty_str(&obj, "id")?.to_string();
+    let cycle_id = require_non_empty_str(&obj, "cycle_id")?.to_string();
     let has_disposition = obj
         .get("disposition")
         .and_then(Value::as_str)
@@ -2417,13 +2424,94 @@ pub fn record_cycle_assessment(
             "assess payload must include 'disposition', 'result', or non-empty 'findings'".into(),
         ));
     }
-    put_named_record(
-        workspace,
+    let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
+    store.mutate(
         "research.assess",
-        "cycle_assessment",
-        payload,
+        payload.clone(),
         expected_revision,
         request_id,
+        |tx| {
+            if let Some(vc_val) = obj.get("validity_checks").filter(|v| !v.is_null()) {
+                match vc_val {
+                    Value::Bool(true) => {
+                        return Err(CoreError::Validation(
+                            "validity_evidence_missing: boolean validity_checks=true cannot establish passed validation; cite completed validation outputs (check_ids: [\"validity_checks\"])".into(),
+                        ));
+                    }
+                    Value::Bool(false) => {}
+                    Value::Array(checks) => {
+                        let declared_exec_ids = collect_declared_execution_ids(&obj);
+                        let plans = tx.list_kind("cycle_plan");
+                        let admissions = tx.list_kind("execution_admission");
+                        let planned_reqs = build_planned_requirements_index(
+                            &cycle_id,
+                            tx.get_record("cycle", &cycle_id),
+                            &plans,
+                            &admissions,
+                        );
+                        let mut missing_ids: Vec<String> = Vec::new();
+                        for (idx, chk) in checks.iter().enumerate() {
+                            if let Some(chk_obj) = chk.as_object()
+                                && is_validity_check_claiming_passed(chk_obj)
+                                && !is_positive_validity_check_object_with_lookup(
+                                    chk_obj,
+                                    &cycle_id,
+                                    &declared_exec_ids,
+                                    &planned_reqs,
+                                    &artifacts,
+                                    &mut |kind, key| tx.get_record(kind, key),
+                                )
+                            {
+                                missing_ids.push(resolve_validity_check_label(chk_obj, idx));
+                            }
+                        }
+                        if !missing_ids.is_empty() {
+                            let encoded = serde_json::to_string(&missing_ids)
+                                .unwrap_or_else(|_| format!("{missing_ids:?}"));
+                            return Err(CoreError::Validation(format!(
+                                "validity_evidence_missing: passed validity checks lack verified validation output evidence (check_ids: {encoded})"
+                            )));
+                        }
+                    }
+                    Value::Object(chk_obj) => {
+                        if is_validity_check_claiming_passed(chk_obj) {
+                            let declared_exec_ids = collect_declared_execution_ids(&obj);
+                            let plans = tx.list_kind("cycle_plan");
+                            let admissions = tx.list_kind("execution_admission");
+                            let planned_reqs = build_planned_requirements_index(
+                                &cycle_id,
+                                tx.get_record("cycle", &cycle_id),
+                                &plans,
+                                &admissions,
+                            );
+                            if !is_positive_validity_check_object_with_lookup(
+                                chk_obj,
+                                &cycle_id,
+                                &declared_exec_ids,
+                                &planned_reqs,
+                                &artifacts,
+                                &mut |kind, key| tx.get_record(kind, key),
+                            ) {
+                                let label = resolve_validity_check_label(chk_obj, 0);
+                                let encoded = serde_json::to_string(&vec![label])
+                                    .unwrap_or_else(|_| "[\"validity_checks\"]".into());
+                                return Err(CoreError::Validation(format!(
+                                    "validity_evidence_missing: passed validity check lacks verified validation output evidence (check_ids: {encoded})"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(CoreError::Validation(
+                            "validity_evidence_missing: validity_checks must be an array of check objects, a check object, or false (check_ids: [\"validity_checks\"])".into(),
+                        ));
+                    }
+                }
+            }
+            tx.put_record("cycle_assessment", &id, payload.clone())?;
+            Ok(payload)
+        },
     )
 }
 
@@ -3327,87 +3415,566 @@ const DECLARED_MEASUREMENT_KEYS: &[&str] = &[
     "estimate",
 ];
 
-fn is_verified_local_or_probe_artifact<'a>(
+enum ResolvedArtifactData {
+    Single(ArtifactRef, Vec<u8>),
+    Multiple,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedExecutionOutput {
+    output_key: String,
+    artifact: ArtifactRef,
+    requirement_id: Option<String>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default, Debug)]
+struct PlannedRequirementsIndex {
+    validation_ids: BTreeSet<String>,
+    non_validation_ids: BTreeSet<String>,
+}
+
+impl PlannedRequirementsIndex {
+    fn has_any_declared(&self) -> bool {
+        !self.validation_ids.is_empty() || !self.non_validation_ids.is_empty()
+    }
+}
+
+fn collect_requirements_from_value(val: &Value, index: &mut PlannedRequirementsIndex) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    for (field, default_validation) in [
+        ("evidence_requirements", false),
+        ("requirements", false),
+        ("validation_requirements", true),
+    ] {
+        let Some(arr) = obj.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            if let Some(id_str) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && default_validation
+            {
+                index.validation_ids.insert(id_str.to_string());
+                continue;
+            }
+            let Some(req_obj) = item.as_object() else {
+                continue;
+            };
+            let Some(req_id) = req_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let kind_opt = req_obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            match kind_opt.as_deref() {
+                Some("validation") => {
+                    index.validation_ids.insert(req_id.to_string());
+                }
+                Some(_) => {
+                    index.non_validation_ids.insert(req_id.to_string());
+                }
+                None if default_validation => {
+                    index.validation_ids.insert(req_id.to_string());
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn build_planned_requirements_index(
+    cycle_id: &str,
+    cycle: Option<&Value>,
+    plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
+) -> PlannedRequirementsIndex {
+    let mut index = PlannedRequirementsIndex::default();
+    if let Some(cyc) = cycle {
+        collect_requirements_from_value(cyc, &mut index);
+    }
+    let cycle_admission_ids: BTreeSet<&str> = admissions
+        .iter()
+        .filter_map(|(aid, adm)| {
+            (adm.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id))
+                .then_some(aid.as_str())
+        })
+        .collect();
+    for plan in plans.values() {
+        let owns_cycle = plan.get("cycle_id").and_then(Value::as_str).map(str::trim)
+            == Some(cycle_id)
+            || plan
+                .get("admissions")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .is_some_and(|aid| cycle_admission_ids.contains(aid))
+                    })
+                });
+        if owns_cycle {
+            collect_requirements_from_value(plan, &mut index);
+        }
+    }
+    index
+}
+
+fn collect_declared_execution_ids(assessment_obj: &Map<String, Value>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(arr) = assessment_obj
+        .get("execution_ids")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(eid.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_validity_check_label(chk_obj: &Map<String, Value>, idx: usize) -> String {
+    chk_obj
+        .get("id")
+        .or_else(|| chk_obj.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("validity_checks[{idx}]"))
+}
+
+fn resolve_local_or_probe_artifact<'a>(
     aid: &str,
-    artifacts: Option<&ArtifactStore>,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> bool {
+) -> Option<ResolvedArtifactData> {
     if let Some(local) = lookup_record("local_artifact", aid) {
-        let Some(aref_val) = local.get("artifact").filter(|v| !v.is_null()) else {
-            return false;
-        };
-        let Ok(aref) = serde_json::from_value::<ArtifactRef>(aref_val.clone()) else {
-            return false;
-        };
+        let aref_val = local.get("artifact").filter(|v| !v.is_null())?;
+        let aref = serde_json::from_value::<ArtifactRef>(aref_val.clone()).ok()?;
         if crate::store::validate_sha256_hex(&aref.sha256).is_err()
             || crate::store::is_sealed_source_rel_path(&aref.path)
         {
-            return false;
+            return None;
         }
-        return artifacts.is_none_or(|store| store.read_verified(&aref).is_ok());
+        let bytes = artifacts.read_verified(&aref).ok()?;
+        return Some(ResolvedArtifactData::Single(aref, bytes));
     }
     if let Some(probe_art) = lookup_record("probe_artifact", aid) {
         if probe_art.get("sealed").and_then(Value::as_bool) == Some(true) {
-            return false;
+            return None;
         }
-        return probe_art
-            .get("artifacts")
-            .and_then(Value::as_array)
-            .is_some_and(|entries| {
-                !entries.is_empty()
-                    && entries.iter().all(|entry| {
-                        entry
-                            .get("artifact")
-                            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
-                            .is_some_and(|aref| {
-                                !crate::store::is_sealed_source_rel_path(&aref.path)
-                                    && artifacts
-                                        .is_none_or(|store| store.read_verified(&aref).is_ok())
-                            })
-                    })
-            });
+        let entries = probe_art.get("artifacts").and_then(Value::as_array)?;
+        if entries.is_empty() {
+            return None;
+        }
+        for entry in entries {
+            let aref = entry
+                .get("artifact")
+                .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
+            if crate::store::validate_sha256_hex(&aref.sha256).is_err()
+                || crate::store::is_sealed_source_rel_path(&aref.path)
+                || artifacts.read_verified(&aref).is_err()
+            {
+                return None;
+            }
+        }
+        return Some(ResolvedArtifactData::Multiple);
     }
-    false
+    None
+}
+
+fn resolve_cited_execution_record<'a>(
+    eid: &str,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Option<&'a Value> {
+    if let Some(exec_rec) = lookup_record("execution", eid) {
+        return Some(exec_rec);
+    }
+    if let Some(obs_rec) = lookup_record("execution_observation", eid) {
+        if let Some(exec_id) = obs_rec
+            .get("execution_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(exec_rec) = lookup_record("execution", exec_id)
+        {
+            return Some(exec_rec);
+        }
+        return Some(obs_rec);
+    }
+    lookup_record("execution_result", eid)
+}
+
+fn lookup_binding_output_requirement_id<'a>(
+    exec_rec: &Value,
+    output_key: &str,
+    declared_path: Option<&str>,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Option<String> {
+    let adm_id = exec_rec
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let binding = lookup_record("execution_binding", adm_id)?;
+    let outputs = binding.get("outputs").and_then(Value::as_array)?;
+    for entry in outputs {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let entry_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let entry_path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_key = entry_id.or(entry_path);
+        if effective_key == Some(output_key)
+            || (declared_path.is_some() && entry_path == declared_path)
+        {
+            return obj
+                .get("requirement_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
+fn parse_execution_output_descriptor(
+    val: &Value,
+) -> Option<(ArtifactRef, Option<String>, Option<String>)> {
+    let obj = val.as_object()?;
+    let art_val = obj.get("artifact").unwrap_or(val);
+    let aref = serde_json::from_value::<ArtifactRef>(art_val.clone()).ok()?;
+    let req_id = obj
+        .get("requirement_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let decl_path = obj
+        .get("declared_path")
+        .or_else(|| obj.get("path").filter(|_| obj.contains_key("artifact")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((aref, req_id, decl_path))
+}
+
+fn collect_execution_recorded_outputs<'a>(
+    exec_rec: &Value,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Vec<(String, ArtifactRef, Option<String>)> {
+    let mut out = Vec::new();
+    match exec_rec.get("outputs") {
+        Some(Value::Object(map)) => {
+            for (key, val) in map {
+                if let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(val) {
+                    let req_id = req_opt.or_else(|| {
+                        lookup_binding_output_requirement_id(
+                            exec_rec,
+                            key,
+                            decl_path.as_deref(),
+                            lookup_record,
+                        )
+                    });
+                    out.push((key.clone(), aref, req_id));
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let key = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        obj.get("declared_path")
+                            .or_else(|| obj.get("path"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                let Some(output_key) = key else {
+                    continue;
+                };
+                if let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(entry) {
+                    let req_id = req_opt.or_else(|| {
+                        lookup_binding_output_requirement_id(
+                            exec_rec,
+                            output_key,
+                            decl_path.as_deref(),
+                            lookup_record,
+                        )
+                    });
+                    out.push((output_key.to_string(), aref, req_id));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn resolve_execution_log_artifact(exec_rec: &Value) -> Option<ArtifactRef> {
+    exec_rec
+        .get("log_artifact")
+        .or_else(|| exec_rec.pointer("/summary/log_artifact"))
+        .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
+}
+
+fn validate_evidence_locator(
+    loc_obj: &Map<String, Value>,
+    target_bytes: Option<(Option<&str>, &[u8])>,
+) -> bool {
+    let Some(kind) = loc_obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    match kind {
+        "artifact" => loc_obj.len() == 1,
+        "span" => {
+            let Some(start) = loc_obj.get("start").and_then(Value::as_u64) else {
+                return false;
+            };
+            let Some(end) = loc_obj.get("end").and_then(Value::as_u64) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
+            let Some(sha) = loc_obj
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            if validate_sha256_hex(sha).is_err() {
+                return false;
+            }
+            if let Some(exc) = loc_obj.get("excerpt").filter(|v| !v.is_null()) {
+                let Some(s) = exc.as_str() else {
+                    return false;
+                };
+                if s.chars().count() > 200 {
+                    return false;
+                }
+            }
+            if let Some((_, bytes)) = target_bytes {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return false;
+                };
+                let Ok(start_idx) = usize::try_from(start) else {
+                    return false;
+                };
+                let Ok(end_idx) = usize::try_from(end) else {
+                    return false;
+                };
+                let chars: Vec<char> = text.chars().collect();
+                if end_idx > chars.len() {
+                    return false;
+                }
+                let slice_str: String = chars[start_idx..end_idx].iter().collect();
+                if compute_sha256_hex(slice_str.as_bytes()) != sha {
+                    return false;
+                }
+            }
+            true
+        }
+        "text" => {
+            let Some(start) = loc_obj.get("start").and_then(Value::as_u64) else {
+                return false;
+            };
+            let Some(end) = loc_obj.get("end").and_then(Value::as_u64) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
+            let Some(quote) = loc_obj.get("quote").and_then(Value::as_str) else {
+                return false;
+            };
+            if let Some((_, bytes)) = target_bytes {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return false;
+                };
+                let Ok(start_idx) = usize::try_from(start) else {
+                    return false;
+                };
+                let Ok(end_idx) = usize::try_from(end) else {
+                    return false;
+                };
+                let chars: Vec<char> = text.chars().collect();
+                if end_idx > chars.len() {
+                    return false;
+                }
+                let slice_str: String = chars[start_idx..end_idx].iter().collect();
+                if slice_str != quote {
+                    return false;
+                }
+            }
+            true
+        }
+        "json" => {
+            let Some(ptr) = loc_obj.get("pointer").and_then(Value::as_str) else {
+                return false;
+            };
+            if !ptr.is_empty() && !ptr.starts_with('/') {
+                return false;
+            }
+            let Some(expected_val) = loc_obj.get("value") else {
+                return false;
+            };
+            if let Some((_, bytes)) = target_bytes {
+                let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
+                    return false;
+                };
+                if doc.pointer(ptr) != Some(expected_val) {
+                    return false;
+                }
+            }
+            true
+        }
+        "pdf" => {
+            if loc_obj.get("page_index").and_then(Value::as_u64).is_none() {
+                return false;
+            }
+            if let Some(pp) = loc_obj.get("printed_page")
+                && !pp.is_null()
+                && pp.as_str().is_none()
+            {
+                return false;
+            }
+            let Some(region) = loc_obj.get("region").and_then(Value::as_array) else {
+                return false;
+            };
+            if region.len() != 4 {
+                return false;
+            }
+            let nums: Option<Vec<f64>> = region
+                .iter()
+                .map(|v| v.as_f64().filter(|n| n.is_finite()))
+                .collect();
+            let Some(r) = nums else {
+                return false;
+            };
+            let (x, y, w, h) = (r[0], r[1], r[2], r[3]);
+            if !(0.0..=1.0).contains(&x)
+                || !(0.0..=1.0).contains(&y)
+                || w <= 0.0
+                || h <= 0.0
+                || x + w > 1.0 + 1e-9
+                || y + h > 1.0 + 1e-9
+            {
+                return false;
+            }
+            if let Some((media_opt, bytes)) = target_bytes {
+                if !bytes.starts_with(b"%PDF-") {
+                    return false;
+                }
+                if let Some(mt) = media_opt
+                    && mt != "application/pdf"
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+struct ValidatedEvidenceBinding {
+    bound_execution_output: Option<ResolvedExecutionOutput>,
 }
 
 fn validate_structured_evidence_item<'a>(
     item_obj: &Map<String, Value>,
     expected_cycle_id: &str,
     declared_exec_ids: &BTreeSet<String>,
-    artifacts: Option<&ArtifactStore>,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> bool {
-    let Some(item_signals) = inspect_evidence_object_signals(item_obj) else {
-        return false;
-    };
+) -> Option<ValidatedEvidenceBinding> {
+    let item_signals = inspect_evidence_object_signals(item_obj)?;
     let mut has_verified_binding = item_signals.has_numeric_measurement;
+    let mut resolved_exec: Option<&'a Value> = None;
 
     if let Some(exec_val) = item_obj.get("execution_id") {
-        let Some(eid) = exec_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
+        let eid = exec_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
         match classify_cited_execution(expected_cycle_id, eid, lookup_record) {
             CitedExecutionStanding::ManagedSuccess | CitedExecutionStanding::ImportedSuccess => {
                 if !declared_exec_ids.is_empty() && !declared_exec_ids.contains(eid) {
-                    return false;
+                    return None;
                 }
+                resolved_exec = resolve_cited_execution_record(eid, lookup_record);
+                resolved_exec?;
                 has_verified_binding = true;
             }
-            CitedExecutionStanding::InvalidOrFailed => return false,
+            CitedExecutionStanding::InvalidOrFailed => return None,
         }
     }
 
+    let mut resolved_output: Option<ResolvedExecutionOutput> = None;
+    if item_obj.contains_key("output_id") {
+        let oid = item_obj
+            .get("output_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let exec_rec = resolved_exec?;
+        let recorded_outputs = collect_execution_recorded_outputs(exec_rec, lookup_record);
+        let (out_key, out_aref, req_id) =
+            recorded_outputs.into_iter().find(|(k, _, _)| k == oid)?;
+        if crate::store::validate_sha256_hex(&out_aref.sha256).is_err()
+            || crate::store::is_sealed_source_rel_path(&out_aref.path)
+        {
+            return None;
+        }
+        let bytes = artifacts.read_verified(&out_aref).ok()?;
+        resolved_output = Some(ResolvedExecutionOutput {
+            output_key: out_key,
+            artifact: out_aref,
+            requirement_id: req_id,
+            bytes,
+        });
+        has_verified_binding = true;
+    }
+
     if let Some(read_val) = item_obj.get("reading_id") {
-        let Some(rid) = read_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let Some(reading) = lookup_record("reading", rid) else {
-            return false;
-        };
+        let rid = read_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        let reading = lookup_record("reading", rid)?;
         if let Some(ver_val) = item_obj.get("version_id").filter(|v| !v.is_null()) {
-            let Some(vid) = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
+            let vid = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
             if let Some(rec_vid) = reading
                 .get("version_id")
                 .and_then(Value::as_str)
@@ -3415,76 +3982,200 @@ fn validate_structured_evidence_item<'a>(
                 .filter(|s| !s.is_empty())
                 && rec_vid != vid
             {
-                return false;
+                return None;
             }
         }
         has_verified_binding = true;
     }
 
+    let mut artifact_id_str: Option<String> = None;
+    let mut resolved_artifact_id: Option<ResolvedArtifactData> = None;
     if let Some(art_id_val) = item_obj.get("artifact_id") {
-        let Some(aid) = art_id_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if !is_verified_local_or_probe_artifact(aid, artifacts, lookup_record) {
-            return false;
-        }
+        let aid = art_id_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let resolved = resolve_local_or_probe_artifact(aid, artifacts, lookup_record)?;
+        artifact_id_str = Some(aid.to_string());
+        resolved_artifact_id = Some(resolved);
         has_verified_binding = true;
     }
 
+    let mut explicit_artifact_ref: Option<(ArtifactRef, Vec<u8>)> = None;
     if let Some(art_val) = item_obj.get("artifact") {
         match art_val {
             Value::Object(_) => {
-                let Ok(aref) = serde_json::from_value::<ArtifactRef>(art_val.clone()) else {
-                    return false;
-                };
+                let aref = serde_json::from_value::<ArtifactRef>(art_val.clone()).ok()?;
                 if crate::store::validate_sha256_hex(&aref.sha256).is_err()
                     || crate::store::is_sealed_source_rel_path(&aref.path)
                 {
-                    return false;
+                    return None;
                 }
-                if artifacts.is_some_and(|store| store.read_verified(&aref).is_err()) {
-                    return false;
-                }
+                let bytes = artifacts.read_verified(&aref).ok()?;
+                explicit_artifact_ref = Some((aref, bytes));
                 has_verified_binding = true;
             }
             Value::String(s) => {
                 let aid = s.trim();
-                if aid.is_empty()
-                    || !is_verified_local_or_probe_artifact(aid, artifacts, lookup_record)
-                {
-                    return false;
+                if aid.is_empty() {
+                    return None;
                 }
+                if let Some(ref existing_aid) = artifact_id_str
+                    && existing_aid != aid
+                {
+                    return None;
+                }
+                let resolved = resolve_local_or_probe_artifact(aid, artifacts, lookup_record)?;
+                resolved_artifact_id = Some(resolved);
                 has_verified_binding = true;
             }
-            _ => return false,
+            _ => return None,
         }
     }
 
+    let mut bare_sha256: Option<String> = None;
     if let Some(sha_val) = item_obj.get("sha256") {
-        let Some(sha) = sha_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if crate::store::validate_sha256_hex(sha).is_err() {
-            return false;
+        let sha = sha_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        // P1-2: verify confined regular-file CAS object bytes and SHA-256 digest (rejecting
+        // missing, sealed, symlinked, or corrupted objects).
+        let verified_size = artifacts.verify_digest(sha).ok()?;
+        if let Some(size_val) = item_obj.get("size").filter(|v| !v.is_null())
+            && size_val.as_u64() != Some(verified_size)
+        {
+            return None;
         }
-        if let Some(store) = artifacts {
-            let obj_path = store
-                .workspace_root()
-                .join("research")
-                .join("sources")
-                .join("objects")
-                .join(sha);
-            let sealed_path = store
-                .workspace_root()
-                .join("research")
-                .join("sources")
-                .join("sealed")
-                .join(sha);
-            if !obj_path.is_file() || sealed_path.exists() {
-                return false;
+        bare_sha256 = Some(sha.to_string());
+        has_verified_binding = true;
+    }
+
+    // Cross-field artifact identity and digest alias consistency (P1-3).
+    if let (Some((exp_aref, _)), Some(res_aid)) = (
+        explicit_artifact_ref.as_ref(),
+        resolved_artifact_id.as_ref(),
+    ) {
+        match res_aid {
+            ResolvedArtifactData::Single(aid_aref, _) if aid_aref == exp_aref => {}
+            _ => return None,
+        }
+    }
+    if let Some(ref sha) = bare_sha256 {
+        if let Some(ref out) = resolved_output
+            && out.artifact.sha256 != *sha
+        {
+            return None;
+        }
+        if let Some((exp_aref, _)) = explicit_artifact_ref.as_ref()
+            && exp_aref.sha256 != *sha
+        {
+            return None;
+        }
+        if let Some(res_aid) = resolved_artifact_id.as_ref() {
+            match res_aid {
+                ResolvedArtifactData::Single(aid_aref, _) if aid_aref.sha256 == *sha => {}
+                _ => return None,
             }
         }
-        has_verified_binding = true;
+    }
+
+    // Bind cited execution outputs strictly to the cited execution record (P1-3).
+    let mut bound_execution_output: Option<ResolvedExecutionOutput> = None;
+    if let Some(out) = resolved_output {
+        if let Some((exp_aref, _)) = explicit_artifact_ref.as_ref()
+            && *exp_aref != out.artifact
+        {
+            return None;
+        }
+        if let Some(res_aid) = resolved_artifact_id.as_ref() {
+            match res_aid {
+                ResolvedArtifactData::Single(aid_aref, _) if *aid_aref == out.artifact => {}
+                _ => return None,
+            }
+        }
+        bound_execution_output = Some(out);
+    } else if let Some(exec_rec) = resolved_exec {
+        let recorded_outputs = collect_execution_recorded_outputs(exec_rec, lookup_record);
+        let log_aref = resolve_execution_log_artifact(exec_rec);
+        if let Some((exp_aref, exp_bytes)) = explicit_artifact_ref.as_ref() {
+            if let Some((out_key, out_aref, req_id)) = recorded_outputs
+                .iter()
+                .find(|(_, aref, _)| aref == exp_aref)
+            {
+                bound_execution_output = Some(ResolvedExecutionOutput {
+                    output_key: out_key.clone(),
+                    artifact: out_aref.clone(),
+                    requirement_id: req_id.clone(),
+                    bytes: exp_bytes.clone(),
+                });
+            } else if log_aref.as_ref() != Some(exp_aref) {
+                return None;
+            }
+        } else if let Some(res_aid) = resolved_artifact_id.as_ref() {
+            match res_aid {
+                ResolvedArtifactData::Single(aid_aref, aid_bytes) => {
+                    if let Some((out_key, out_aref, req_id)) = recorded_outputs
+                        .iter()
+                        .find(|(_, aref, _)| aref == aid_aref)
+                    {
+                        bound_execution_output = Some(ResolvedExecutionOutput {
+                            output_key: out_key.clone(),
+                            artifact: out_aref.clone(),
+                            requirement_id: req_id.clone(),
+                            bytes: aid_bytes.clone(),
+                        });
+                    } else if log_aref.as_ref() != Some(aid_aref) {
+                        return None;
+                    }
+                }
+                ResolvedArtifactData::Multiple => return None,
+            }
+        } else if let Some(ref sha) = bare_sha256 {
+            if let Some((out_key, out_aref, req_id)) = recorded_outputs
+                .iter()
+                .find(|(_, aref, _)| aref.sha256 == *sha)
+            {
+                let bytes = artifacts.read_verified(out_aref).ok()?;
+                bound_execution_output = Some(ResolvedExecutionOutput {
+                    output_key: out_key.clone(),
+                    artifact: out_aref.clone(),
+                    requirement_id: req_id.clone(),
+                    bytes,
+                });
+            } else if log_aref.as_ref().map(|a| a.sha256.as_str()) != Some(sha.as_str()) {
+                return None;
+            }
+        }
+    }
+
+    if item_obj.contains_key("locator") {
+        let loc_obj = item_obj.get("locator").and_then(Value::as_object)?;
+        let bare_bytes_holder = if bound_execution_output.is_none()
+            && explicit_artifact_ref.is_none()
+            && !matches!(
+                resolved_artifact_id,
+                Some(ResolvedArtifactData::Single(_, _))
+            ) {
+            match bare_sha256.as_deref() {
+                Some(sha) => Some(artifacts.read_verified_digest(sha).ok()?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let target_bytes: Option<(Option<&str>, &[u8])> =
+            if let Some(ref out) = bound_execution_output {
+                Some((Some(out.artifact.media_type.as_str()), out.bytes.as_slice()))
+            } else if let Some((aref, bytes)) = explicit_artifact_ref.as_ref() {
+                Some((Some(aref.media_type.as_str()), bytes.as_slice()))
+            } else if let Some(ResolvedArtifactData::Single(aref, bytes)) =
+                resolved_artifact_id.as_ref()
+            {
+                Some((Some(aref.media_type.as_str()), bytes.as_slice()))
+            } else {
+                bare_bytes_holder.as_deref().map(|bytes| (None, bytes))
+            };
+        if !validate_evidence_locator(loc_obj, target_bytes) {
+            return None;
+        }
     }
 
     for num_key in ["value", "metric", "score"] {
@@ -3496,28 +4187,35 @@ fn validate_structured_evidence_item<'a>(
         }
     }
 
-    has_verified_binding
+    let _ = bound_execution_output.as_ref().map(|o| &o.output_key);
+    has_verified_binding.then_some(ValidatedEvidenceBinding {
+        bound_execution_output,
+    })
 }
 
 fn validate_structured_evidence_array<'a>(
     arr: &[Value],
     expected_cycle_id: &str,
     declared_exec_ids: &BTreeSet<String>,
-    artifacts: Option<&ArtifactStore>,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> bool {
-    !arr.is_empty()
-        && arr.iter().all(|item| {
-            item.as_object().is_some_and(|item_obj| {
-                validate_structured_evidence_item(
-                    item_obj,
-                    expected_cycle_id,
-                    declared_exec_ids,
-                    artifacts,
-                    lookup_record,
-                )
-            })
-        })
+) -> Option<Vec<ValidatedEvidenceBinding>> {
+    if arr.is_empty() {
+        return None;
+    }
+    let mut bindings = Vec::with_capacity(arr.len());
+    for item in arr {
+        let item_obj = item.as_object()?;
+        let bound = validate_structured_evidence_item(
+            item_obj,
+            expected_cycle_id,
+            declared_exec_ids,
+            artifacts,
+            lookup_record,
+        )?;
+        bindings.push(bound);
+    }
+    Some(bindings)
 }
 
 const POSITIVE_EVIDENCE_STATUSES: &[&str] = &[
@@ -3614,7 +4312,7 @@ fn is_positive_assessment_result_object_with_lookup<'a>(
     res_obj: &Map<String, Value>,
     expected_cycle_id: &str,
     declared_exec_ids: &BTreeSet<String>,
-    artifacts: Option<&ArtifactStore>,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     if res_obj.is_empty() {
@@ -3628,13 +4326,15 @@ fn is_positive_assessment_result_object_with_lookup<'a>(
         let Some(arr) = ev_val.as_array() else {
             return false;
         };
-        if !validate_structured_evidence_array(
+        if validate_structured_evidence_array(
             arr,
             expected_cycle_id,
             declared_exec_ids,
             artifacts,
             lookup_record,
-        ) {
+        )
+        .is_none()
+        {
             return false;
         }
         if res_obj
@@ -3722,7 +4422,7 @@ fn classify_cited_execution<'a>(
     CitedExecutionStanding::InvalidOrFailed
 }
 
-fn is_positive_validity_check_object(chk_obj: &Map<String, Value>) -> bool {
+fn is_validity_check_claiming_passed(chk_obj: &Map<String, Value>) -> bool {
     let Some(signals) = inspect_evidence_object_signals(chk_obj) else {
         return false;
     };
@@ -3738,10 +4438,113 @@ fn is_positive_validity_check_object(chk_obj: &Map<String, Value>) -> bool {
     signals.has_explicit_positive
 }
 
+fn is_positive_validity_check_object_with_lookup<'a>(
+    chk_obj: &Map<String, Value>,
+    expected_cycle_id: &str,
+    declared_exec_ids: &BTreeSet<String>,
+    planned_reqs: &PlannedRequirementsIndex,
+    artifacts: &ArtifactStore,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    if !is_validity_check_claiming_passed(chk_obj) {
+        return false;
+    }
+    let declared_req_id = if chk_obj.contains_key("requirement_id") {
+        let Some(rid) = chk_obj
+            .get("requirement_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if planned_reqs.has_any_declared() && !planned_reqs.validation_ids.contains(rid) {
+            return false;
+        }
+        Some(rid)
+    } else {
+        None
+    };
+
+    let mut bound_outputs: Vec<ResolvedExecutionOutput> = Vec::new();
+    if let Some(ev_val) = chk_obj.get("evidence").filter(|v| !v.is_null()) {
+        if let Some(arr) = ev_val.as_array() {
+            let Some(bindings) = validate_structured_evidence_array(
+                arr,
+                expected_cycle_id,
+                declared_exec_ids,
+                artifacts,
+                lookup_record,
+            ) else {
+                return false;
+            };
+            for b in bindings {
+                if let Some(out) = b.bound_execution_output {
+                    bound_outputs.push(out);
+                }
+            }
+        } else if let Some(ev_obj) = ev_val.as_object() {
+            let Some(b) = validate_structured_evidence_item(
+                ev_obj,
+                expected_cycle_id,
+                declared_exec_ids,
+                artifacts,
+                lookup_record,
+            ) else {
+                return false;
+            };
+            if let Some(out) = b.bound_execution_output {
+                bound_outputs.push(out);
+            }
+        } else {
+            return false;
+        }
+    } else if chk_obj.contains_key("execution_id") {
+        let Some(b) = validate_structured_evidence_item(
+            chk_obj,
+            expected_cycle_id,
+            declared_exec_ids,
+            artifacts,
+            lookup_record,
+        ) else {
+            return false;
+        };
+        if let Some(out) = b.bound_execution_output {
+            bound_outputs.push(out);
+        }
+    } else {
+        return false;
+    }
+
+    if bound_outputs.is_empty() {
+        return false;
+    }
+
+    bound_outputs.iter().any(|out| {
+        if let Some(req_id) = declared_req_id {
+            return out.requirement_id.as_deref() == Some(req_id);
+        }
+        if !planned_reqs.validation_ids.is_empty() {
+            return out
+                .requirement_id
+                .as_deref()
+                .is_some_and(|rid| planned_reqs.validation_ids.contains(rid));
+        }
+        if let Some(ref rid) = out.requirement_id
+            && planned_reqs.non_validation_ids.contains(rid)
+        {
+            return false;
+        }
+        true
+    })
+}
+
 fn is_valid_positive_assessment_with_lookup<'a>(
     assessment: &Value,
     expected_cycle_id: &str,
-    artifacts: Option<&ArtifactStore>,
+    plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
+    artifacts: &ArtifactStore,
     mut lookup_record: impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     if assessment
@@ -3812,6 +4615,12 @@ fn is_valid_positive_assessment_with_lookup<'a>(
         }
         has_positive_result = true;
     }
+    let planned_reqs = build_planned_requirements_index(
+        expected_cycle_id,
+        lookup_record("cycle", expected_cycle_id),
+        plans,
+        admissions,
+    );
     let mut has_positive_validity = false;
     if let Some(vc_val) = assessment.get("validity_checks").filter(|v| !v.is_null()) {
         if let Some(checks) = vc_val.as_array() {
@@ -3822,25 +4631,41 @@ fn is_valid_positive_assessment_with_lookup<'a>(
                 let Some(chk_obj) = chk.as_object() else {
                     return false;
                 };
-                if !is_positive_validity_check_object(chk_obj) {
+                if !is_positive_validity_check_object_with_lookup(
+                    chk_obj,
+                    expected_cycle_id,
+                    &declared_exec_ids,
+                    &planned_reqs,
+                    artifacts,
+                    &mut lookup_record,
+                ) {
                     return false;
                 }
             }
             has_positive_validity = true;
         } else if let Some(vc_obj) = vc_val.as_object() {
-            if !is_positive_validity_check_object(vc_obj) {
+            if !is_positive_validity_check_object_with_lookup(
+                vc_obj,
+                expected_cycle_id,
+                &declared_exec_ids,
+                &planned_reqs,
+                artifacts,
+                &mut lookup_record,
+            ) {
                 return false;
             }
             has_positive_validity = true;
         } else if vc_val.as_bool() == Some(true) {
-            has_positive_validity = true;
+            // Historical boolean validity_checks=true is tolerated for replay compatibility
+            // when another verified evidence representation is present, but grants zero
+            // standalone readiness credit (P1-4).
         } else {
             return false;
         }
     }
-    // Require at least one positively validated evidence representation (P1-B, P1-C, P1-5, P1-2).
+    // Require at least one positively validated evidence representation (P1-B, P1-C, P1-5, P1-2, P1-4).
     // Imported execution_result entries are validated when cited, but cannot substitute on
-    // their own for structured assessment result, positive validity_checks, or a full managed execution.
+    // their own for structured assessment result, verified validity_checks, or a full managed execution.
     has_positive_result || has_positive_validity || has_verified_managed_execution
 }
 
@@ -3850,10 +4675,14 @@ fn is_valid_positive_assessment_record(
     assessment: &Value,
     expected_cycle_id: &str,
 ) -> bool {
+    let plans = snap.list_kind("cycle_plan");
+    let admissions = snap.list_kind("execution_admission");
     is_valid_positive_assessment_with_lookup(
         assessment,
         expected_cycle_id,
-        Some(artifacts),
+        &plans,
+        &admissions,
+        artifacts,
         |kind, id| snap.get_record(kind, id),
     )
 }
@@ -4202,11 +5031,15 @@ pub fn record_checkpoint(
                         "checkpoint_assessment_mismatch: cycle_assessment '{aid}' does not belong to cycle '{cycle_id}'"
                     )));
                 }
+                let plans = tx.list_kind("cycle_plan");
+                let admissions = tx.list_kind("execution_admission");
                 if is_positive_checkpoint
                     && !is_valid_positive_assessment_with_lookup(
                         &ass,
                         &cycle_id,
-                        Some(&artifacts),
+                        &plans,
+                        &admissions,
+                        &artifacts,
                         |kind, key| tx.get_record(kind, key),
                     )
                 {

@@ -1483,7 +1483,10 @@ fn research_cli_examples_parse_and_pass_domain_validators_without_escalation() -
                 .ok_or_else(|| format!("missing example '{name}'"))?)
         };
 
-    // Commit cycle-plan example and admit run-1 with actual canonical plan_digest, workspace script path, and script SHA-256.
+    // Commit cycle + cycle-plan examples and admit run-1 with actual canonical plan_digest, workspace script path, and script SHA-256.
+    let cyc_rcpt =
+        exactory_core::research::record_cycle(ws.path(), ex("cycle")?, rev, "req-ex-cycle")?;
+    rev = cyc_rcpt["revision"].as_u64().ok_or("rev")?;
     let plan_rcpt = record_cycle_plan(ws.path(), ex("cycle-plan")?, rev, "req-ex-plan")?;
     rev = plan_rcpt["revision"].as_u64().ok_or("rev")?;
     let plan_digest = compute_canonical_digest(&plan_rcpt["result"])?;
@@ -1506,6 +1509,15 @@ fn research_cli_examples_parse_and_pass_domain_validators_without_escalation() -
     assert_eq!(bind_chk["valid"], json!(true));
     let bound = bind_experiment_run_request(ws.path(), &bind_req, rev, "req-ex-bind", false)?;
     rev = bound["revision"].as_u64().ok_or("rev")?;
+
+    // Pin a verified JSON CAS artifact matching the canonical `result` and `assess` example locators.
+    let example_art = exactory_core::store::ResearchStore::open(ws.path(), false)?
+        .build_artifact_store()
+        .put_bytes(
+            br#"{"result":{"bound":9},"validation":{"passed":true}}"#,
+            "application/json",
+        )?;
+    let example_art_val = serde_json::to_value(&example_art)?;
 
     type WriterFn =
         fn(&std::path::Path, Value, u64, &str) -> exactory_core::error::CoreResult<Value>;
@@ -1532,7 +1544,15 @@ fn research_cli_examples_parse_and_pass_domain_validators_without_escalation() -
         ("select-publication-scope", select_publication_scope),
     ];
     for (idx, (name, writer)) in writers.iter().enumerate() {
-        let out = writer(ws.path(), ex(name)?, rev, &format!("req-ex-{idx}"))?;
+        let mut payload = ex(name)?;
+        if *name == "result" {
+            payload["outputs"][0]["artifact"] = example_art_val.clone();
+            payload["outputs"][1]["artifact"] = example_art_val.clone();
+        } else if *name == "assess" {
+            payload["result"]["evidence"][0]["artifact"] = example_art_val.clone();
+            payload["validity_checks"][0]["evidence"][0]["artifact"] = example_art_val.clone();
+        }
+        let out = writer(ws.path(), payload, rev, &format!("req-ex-{idx}"))?;
         rev = out["revision"].as_u64().ok_or("rev")?;
     }
     let scoped = record_scoped_review(ws.path(), ex("scoped-review")?, rev, "req-ex-scoped")?;

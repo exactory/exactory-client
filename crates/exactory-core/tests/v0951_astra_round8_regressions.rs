@@ -100,7 +100,8 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let res = if kind == "lean" {
+    let execution_id = format!("test-exec-{slug}-{step_name}");
+    let (res, receipt_body, receipt_sha) = if kind == "lean" {
         let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r8\n";
         let axioms_out_bytes =
             b"'Main.theorem_r8' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
@@ -114,6 +115,9 @@ fn write_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
+            "slug": slug,
             "step": step_name,
             "kind": "lean",
             "status": status,
@@ -134,10 +138,12 @@ fn write_step_evidence(
             step_dir.join("verification-receipt.json"),
             serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
         )?;
-        json!({
+        let res = json!({
             "step": step_name,
             "kind": "lean",
             "status": status,
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
             "log_sha256": log_sha,
             "exit_code": 0,
             "checker_input_sha256": axioms_sha,
@@ -148,7 +154,8 @@ fn write_step_evidence(
             "axioms": ["propext", "Classical.choice", "Quot.sound"],
             "verification_receipt": receipt_body,
             "receipt_sha256": receipt_sha
-        })
+        });
+        (res, receipt_body, receipt_sha)
     } else {
         let check_bytes = b"#!/bin/sh\necho 'certificate step verification'\n";
         let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
@@ -159,6 +166,9 @@ fn write_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
+            "slug": slug,
             "step": step_name,
             "kind": kind,
             "status": status,
@@ -174,20 +184,33 @@ fn write_step_evidence(
             step_dir.join("verification-receipt.json"),
             serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
         )?;
-        json!({
+        let res = json!({
             "step": step_name,
             "kind": kind,
             "status": status,
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
             "log_sha256": log_sha,
             "exit_code": 0,
             "checker_input_sha256": check_sha,
             "verification_receipt": receipt_body,
             "receipt_sha256": receipt_sha
-        })
+        });
+        (res, receipt_body, receipt_sha)
     };
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let res_sha = compute_sha256_hex(&res_bytes);
+    let registry_dir = attack_root.join(".search").join("verified-steps");
+    fs::create_dir_all(&registry_dir)?;
+    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
+    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
+    reg_map.insert("result_sha256".into(), json!(res_sha));
+    fs::write(
+        registry_dir.join(format!("{receipt_sha}.json")),
+        serde_json::to_vec(&Value::Object(reg_map))?,
+    )?;
+    Ok(res_sha)
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -969,7 +992,23 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
             "schema_version": 1,
             "objective_id": objective_id,
             "attack_root": attack_root,
-            "contract": build_contract("n-live", stmt, "reviewed"),
+            "contract": {
+                "schema_version": 1,
+                "original_claim": {
+                    "statement": stmt,
+                    "quantifiers": ["forall n >= 1"],
+                    "assumption_ids": [],
+                    "proof_policy": "reviewed",
+                    "scope": {"kind": "named", "name": "round8_regression"}
+                },
+                "assumption_ids": [],
+                "root_obligation": "obligation-000001",
+                "root_attack_slug": "n-live",
+                "requested_outcome": "proof",
+                "proof_policy": "reviewed",
+                "required_deliverables": ["proof.tex"],
+                "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2}
+            },
             "state": {
                 "proof_status": proof_status,
                 "execution_status": if proof_status == "open" { "active" } else { "resolved" },
@@ -1132,6 +1171,12 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         "attack_root": aux_attack_root,
         "objective_id": "obj-aux",
     }))?;
+    let aux_rcpt = "c".repeat(64);
+    let aux_sv_key = compute_canonical_digest(&json!({
+        "attack_root": aux_attack_root,
+        "objective_id": "obj-aux",
+        "receipt_sha256": aux_rcpt
+    }))?;
     let aux_native = json!({
         "attack_root": aux_attack_root,
         "objective_id": "obj-aux",
@@ -1147,12 +1192,43 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
             "axiom_check_status": "passed_standard",
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
-            "dependency_ids": []
+            "dependency_ids": [],
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": "step-aux-lean",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": aux_rcpt,
+                    "receipt_sha256": aux_rcpt,
+                    "axiom_check_status": "passed_standard"
+                }]
+            }
         }]
     });
     let aux_dig_1 = "a".repeat(64);
     let aux_dig_2 = "b".repeat(64);
     let _ = store.mutate_serialized("test.seed_aux", json!({}), "seed-aux", |tx, _| {
+        tx.put_record(
+            "native_step_verification",
+            &aux_sv_key,
+            json!({
+                "schema_version": 1,
+                "attack_root": aux_attack_root,
+                "objective_id": "obj-aux",
+                "execution_id": "exec-aux-lean",
+                "verifier_standing": "production_verified",
+                "slug": "main",
+                "step": "step-aux-lean",
+                "kind": "lean",
+                "status": "pass",
+                "exit_code": 0,
+                "result_sha256": aux_rcpt,
+                "receipt_sha256": aux_rcpt,
+                "axiom_check_status": "passed_standard"
+            }),
+        )?;
         tx.put_record("native_attempt", &aux_dig_1, aux_native.clone())?;
         tx.put_record(
             "native_attempt_current",
@@ -1268,6 +1344,7 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "objective_id": "obj-xf"
     }))?;
 
+    let diamond_receipt_sha = "d".repeat(64);
     let mk_lean = |id: &str, claim_stmt: &str, deps: Value| {
         json!({
             "id": id,
@@ -1278,7 +1355,19 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
             "axiom_check_status": "passed_standard",
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
-            "dependency_ids": deps
+            "dependency_ids": deps,
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": format!("step-{id}"),
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": diamond_receipt_sha,
+                    "receipt_sha256": diamond_receipt_sha,
+                    "axiom_check_status": "passed_standard"
+                }]
+            }
         })
     };
 
@@ -1350,6 +1439,35 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
     });
 
     let _ = store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
+        for (ar, oid) in [
+            ("/tmp/att-mixed", "obj-mixed"),
+            ("/tmp/att-diamond", "obj-diamond"),
+        ] {
+            let sv_key = compute_canonical_digest(&json!({
+                "attack_root": ar,
+                "objective_id": oid,
+                "receipt_sha256": diamond_receipt_sha
+            }))?;
+            tx.put_record(
+                "native_step_verification",
+                &sv_key,
+                json!({
+                    "schema_version": 1,
+                    "attack_root": ar,
+                    "objective_id": oid,
+                    "execution_id": format!("exec-{oid}"),
+                    "verifier_standing": "production_verified",
+                    "slug": "main",
+                    "step": "step-lean",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": diamond_receipt_sha,
+                    "receipt_sha256": diamond_receipt_sha,
+                    "axiom_check_status": "passed_standard"
+                }),
+            )?;
+        }
         tx.put_record("native_attempt", "att-mixed", att_mixed)?;
         tx.put_record(
             "native_attempt_current",
@@ -3023,13 +3141,20 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
                 "worker": worker1
             }))?,
         )?;
-        let col_err = serve_colab_once(sync1.path(), DEFAULT_STREAM_LIMIT_BYTES)
-            .await
-            .err()
-            .ok_or("Colab staged input colliding with declared_outputs must fail")?;
+        let col_scan = serve_colab_once(sync1.path(), DEFAULT_STREAM_LIMIT_BYTES).await?;
         assert!(
-            col_err.to_string().contains("staging_collision"),
-            "expected staging_collision in Colab, got: {col_err}"
+            col_scan.executed.is_none(),
+            "Colab staged input colliding with declared_outputs must not execute"
+        );
+        assert!(
+            col_scan.skipped_errors.iter().any(|e| {
+                e["job_id"] == json!("job-collide")
+                    && e["error"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("staging_collision"))
+            }),
+            "expected staging_collision in Colab skipped_errors, got: {:?}",
+            col_scan.skipped_errors
         );
 
         // (2) Colab missing mandatory declared output records missing_outputs in manifest & terminal!

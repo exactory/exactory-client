@@ -27,9 +27,9 @@ use crate::fs_atomic::{
 };
 use crate::research::UNVERIFIED_HISTORICAL_RECOVERY_STANDING_STR;
 use crate::store::{
-    ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, compute_canonical_digest,
-    encode_canonical_json, is_sealed_source_rel_path, read_non_sealed_regular_file,
-    reject_sealed_workspace_path,
+    ArtifactRef, ArtifactStore, ResearchStore, SEALED_PROBE_MARKER_FILE_NAME, StoreSnapshot,
+    compute_canonical_digest, encode_canonical_json, is_sealed_source_rel_path,
+    read_non_sealed_regular_file, reject_sealed_workspace_path,
 };
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
@@ -257,10 +257,22 @@ fn is_spawned_process_alive(identity: &SpawnProcessIdentity) -> CoreResult<bool>
     Ok(true)
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedSpawnIdentity {
+    durable: Option<SpawnProcessIdentity>,
+    marker_only: Option<SpawnProcessIdentity>,
+}
+
+impl ResolvedSpawnIdentity {
+    fn liveness_target(&self) -> Option<&SpawnProcessIdentity> {
+        self.durable.as_ref().or(self.marker_only.as_ref())
+    }
+}
+
 fn read_spawn_marker_identity(
     run_dir: Option<&Path>,
     prelaunch: &Value,
-) -> CoreResult<Option<SpawnProcessIdentity>> {
+) -> CoreResult<ResolvedSpawnIdentity> {
     let expected_run_id = prelaunch
         .get("run_id")
         .and_then(Value::as_str)
@@ -422,15 +434,26 @@ fn read_spawn_marker_identity(
                 .into(),
         ));
     }
-    let authoritative_start = if store_pid.is_some() {
-        store_start
+    // Durable store identity is authoritative for ownership and confirmation (P1-5).
+    // A mutable spawn.json marker without durable child_pid may still justify conservative
+    // liveness refusal while that PID appears alive, but never establishes durable ownership
+    // or authorizes releasing an ambiguous launch.
+    let durable = store_pid.map(|pid| SpawnProcessIdentity {
+        pid,
+        start_time: store_start,
+    });
+    let marker_only = if durable.is_none() {
+        marker_pid.map(|pid| SpawnProcessIdentity {
+            pid,
+            start_time: None,
+        })
     } else {
         None
     };
-    Ok(store_pid.or(marker_pid).map(|pid| SpawnProcessIdentity {
-        pid,
-        start_time: authoritative_start,
-    }))
+    Ok(ResolvedSpawnIdentity {
+        durable,
+        marker_only,
+    })
 }
 
 fn validate_single_dir_component(comp: &str) -> CoreResult<()> {
@@ -585,7 +608,7 @@ fn write_confined_new_json_file_with_hook(
             AtFlags, FileType, Mode, OFlags, fstat, fsync, linkat, openat, statat, unlinkat,
         };
         use rustix::io::Errno;
-        use std::io::Read;
+        use std::io::{Read, Seek, SeekFrom};
 
         let unlink_if_same_identity = |dir_fd: &rustix::fd::OwnedFd, name: &str, expected_id| {
             if let Ok(st) = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -673,7 +696,8 @@ fn write_confined_new_json_file_with_hook(
             }
         }
 
-        // Verify the staged temporary directory entry still refers to our open staged inode BEFORE linkat.
+        // Verify the staged temporary directory entry still refers to our open staged inode AND
+        // verify the exact staged bytes directly through our retained descriptor BEFORE linkat (P1-6).
         let pre_link_stat = match statat(&dir_fd, &tmp_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
             Err(err) => {
@@ -692,6 +716,22 @@ fn write_confined_new_json_file_with_hook(
                 "unsafe_run_directory: staged temp leaf '{tmp_name}' identity or permissions drifted before publication"
             )));
         }
+        let mut pre_link_bytes = Vec::with_capacity(encoded.len());
+        if let Err(err) = tmp_file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| tmp_file.read_to_end(&mut pre_link_bytes))
+        {
+            unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
+            drop(tmp_file);
+            return Err(CoreError::format_io(&PathBuf::from(&tmp_name), err));
+        }
+        if pre_link_bytes != encoded.as_bytes() {
+            unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
+            drop(tmp_file);
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: staged temp leaf '{tmp_name}' bytes drifted before publication"
+            )));
+        }
 
         if let Err(err) = linkat(&dir_fd, &tmp_name, &dir_fd, file_name, AtFlags::empty()) {
             unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
@@ -703,9 +743,15 @@ fn write_confined_new_json_file_with_hook(
         }
         unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
 
+        let rollback_published_staged_inode = || {
+            unlink_if_same_identity(&dir_fd, file_name, staged_identity);
+            let _ = fsync(&dir_fd);
+        };
+
         if let Err(err) = fsync(&dir_fd)
             && !matches!(err, Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
         {
+            rollback_published_staged_inode();
             drop(tmp_file);
             return Err(CoreError::format_io(
                 &PathBuf::from(file_name),
@@ -713,44 +759,77 @@ fn write_confined_new_json_file_with_hook(
             ));
         }
 
-        let (_post_fd, post_stat) = open_confined_dir_fd(workspace, dir_components)?;
+        let (_post_fd, post_stat) = match open_confined_dir_fd(workspace, dir_components) {
+            Ok(pair) => pair,
+            Err(err) => {
+                rollback_published_staged_inode();
+                drop(tmp_file);
+                return Err(err);
+            }
+        };
         if (post_stat.st_dev, post_stat.st_ino) != pinned_dir_identity {
+            rollback_published_staged_inode();
             drop(tmp_file);
             return Err(CoreError::Validation(format!(
                 "unsafe_run_directory: confined directory for '{file_name}' changed during publication"
             )));
         }
-        let pub_fd = openat(
+        let pub_fd = match openat(
             &dir_fd,
             file_name,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .map_err(|err| CoreError::format_io(&PathBuf::from(file_name), io::Error::from(err)))?;
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                rollback_published_staged_inode();
+                drop(tmp_file);
+                return Err(CoreError::format_io(
+                    &PathBuf::from(file_name),
+                    io::Error::from(err),
+                ));
+            }
+        };
         let mut pub_file = File::from(pub_fd);
-        let pub_stat = fstat(&pub_file)
-            .map_err(|err| CoreError::format_io(&PathBuf::from(file_name), io::Error::from(err)))?;
+        let pub_stat = match fstat(&pub_file) {
+            Ok(st) => st,
+            Err(err) => {
+                drop(pub_file);
+                rollback_published_staged_inode();
+                drop(tmp_file);
+                return Err(CoreError::format_io(
+                    &PathBuf::from(file_name),
+                    io::Error::from(err),
+                ));
+            }
+        };
         if FileType::from_raw_mode(pub_stat.st_mode) != FileType::RegularFile
             || (pub_stat.st_dev, pub_stat.st_ino) != staged_identity
             || (pub_stat.st_mode & 0o777) != 0o400
         {
             drop(pub_file);
+            rollback_published_staged_inode();
             drop(tmp_file);
             return Err(CoreError::Validation(format!(
                 "unsafe_run_directory: published '{file_name}' identity or permissions do not match staged descriptor"
             )));
         }
         let mut published_bytes = Vec::with_capacity(encoded.len());
-        pub_file
-            .read_to_end(&mut published_bytes)
-            .map_err(|err| CoreError::format_io(&PathBuf::from(file_name), err))?;
+        if let Err(err) = pub_file.read_to_end(&mut published_bytes) {
+            drop(pub_file);
+            rollback_published_staged_inode();
+            drop(tmp_file);
+            return Err(CoreError::format_io(&PathBuf::from(file_name), err));
+        }
         drop(pub_file);
-        drop(tmp_file);
         if published_bytes != encoded.as_bytes() {
+            rollback_published_staged_inode();
+            drop(tmp_file);
             return Err(CoreError::Validation(format!(
                 "unsafe_run_directory: published '{file_name}' bytes do not match canonical staged content"
             )));
         }
+        drop(tmp_file);
         Ok(())
     }
 
@@ -1062,6 +1141,8 @@ pub struct ProbeOptions {
 pub struct ColabScanResult {
     pub claimed: Vec<String>,
     pub executed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_errors: Vec<Value>,
 }
 
 type SpawnPersistHook<'a> = Box<dyn FnOnce(u32, Option<String>) -> CoreResult<()> + Send + 'a>;
@@ -4349,10 +4430,10 @@ pub fn preview_reconcile_experiment_run(
         has_pinned_receipt,
         dir_state,
     );
-    // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
+    // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1, P1-5).
     if !recovery.is_sealed_terminal {
         let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
-        if let Some(ref ident) = spawn_ident
+        if let Some(ident) = spawn_ident.liveness_target()
             && is_spawned_process_alive(ident)?
         {
             return Err(CoreError::Validation(format!(
@@ -4403,8 +4484,7 @@ pub fn preview_reconcile_experiment_run(
 
     if recovery.was_spawned {
         let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
-        let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
-        if let Some(ref ident) = spawn_ident
+        if let Some(ident) = spawn_ident.liveness_target()
             && is_spawned_process_alive(ident)?
         {
             return Err(CoreError::Validation(format!(
@@ -4412,23 +4492,30 @@ pub fn preview_reconcile_experiment_run(
                 ident.pid
             )));
         }
-        if spawn_pid.is_none() && confirm.confirm_terminated {
+        let durable_pid = spawn_ident.durable.as_ref().map(|i| i.pid);
+        if durable_pid.is_none() && confirm.confirm_terminated {
             return Err(CoreError::Validation(format!(
-                "execution_ownership_unestablished: cannot release spawned execution for admission '{admission_id}' because generation process ownership (child_pid) was never established; record remains in recovery_required"
+                "execution_ownership_unestablished: cannot release spawned execution for admission '{admission_id}' because durable generation process ownership (child_pid) was never established; record remains in recovery_required"
             )));
         }
         if !confirm.confirm_terminated {
+            let mut preview_obj = json!({
+                "admission_id": admission_id,
+                "status": "recovery_required",
+                "interrupted_stage": "spawned",
+                "spawn_pid": durable_pid,
+                "ownership_established": durable_pid.is_some(),
+            });
+            if let Some(ref marker) = spawn_ident.marker_only
+                && let Some(map) = preview_obj.as_object_mut()
+            {
+                map.insert("marker_pid".into(), Value::from(marker.pid));
+            }
             return Ok(json!({
                 "valid": true,
                 "check_only": true,
                 "operation": "research reconcile-run",
-                "preview": {
-                    "admission_id": admission_id,
-                    "status": "recovery_required",
-                    "interrupted_stage": "spawned",
-                    "spawn_pid": spawn_pid,
-                    "ownership_established": spawn_pid.is_some(),
-                }
+                "preview": preview_obj,
             }));
         }
     }
@@ -4563,15 +4650,17 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 dir_state,
             );
 
-            // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
-            if !recovery.is_sealed_terminal
-                && let Some(ref ident) = read_spawn_marker_identity(run_dir.as_deref(), &existing)?
-                && is_spawned_process_alive(ident)?
-            {
-                return Err(CoreError::Validation(format!(
-                    "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {} is still running",
-                    ident.pid
-                )));
+            // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1, P1-5).
+            if !recovery.is_sealed_terminal {
+                let liveness_ident = read_spawn_marker_identity(run_dir.as_deref(), &existing)?;
+                if let Some(ident) = liveness_ident.liveness_target()
+                    && is_spawned_process_alive(ident)?
+                {
+                    return Err(CoreError::Validation(format!(
+                        "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {} is still running",
+                        ident.pid
+                    )));
+                }
             }
 
             if recovery.can_recover_terminal {
@@ -4663,8 +4752,7 @@ pub fn reconcile_experiment_run_with_publish_hook(
 
             if recovery.was_spawned {
                 let spawn_ident = read_spawn_marker_identity(run_dir.as_deref(), &existing)?;
-                let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
-                if let Some(ref ident) = spawn_ident
+                if let Some(ident) = spawn_ident.liveness_target()
                     && is_spawned_process_alive(ident)?
                 {
                     return Err(CoreError::Validation(format!(
@@ -4672,9 +4760,10 @@ pub fn reconcile_experiment_run_with_publish_hook(
                         ident.pid
                     )));
                 }
-                if spawn_pid.is_none() && confirm.confirm_terminated {
+                let durable_pid = spawn_ident.durable.as_ref().map(|i| i.pid);
+                if durable_pid.is_none() && confirm.confirm_terminated {
                     return Err(CoreError::Validation(format!(
-                        "execution_ownership_unestablished: cannot release spawned execution for admission '{admission_id}' because generation process ownership (child_pid) was never established; record remains in recovery_required"
+                        "execution_ownership_unestablished: cannot release spawned execution for admission '{admission_id}' because durable generation process ownership (child_pid) was never established; record remains in recovery_required"
                     )));
                 }
                 if !confirm.confirm_terminated {
@@ -4682,7 +4771,8 @@ pub fn reconcile_experiment_run_with_publish_hook(
                     blocked.insert("status".into(), Value::String("recovery_required".into()));
                     blocked.insert("interrupted_stage".into(), Value::String("spawned".into()));
                     blocked.insert("reconcile_reason".into(), Value::String(reason));
-                    if let Some(ref ident) = spawn_ident {
+                    // Never persist a marker-only PID into durable execution_prelaunch (P1-5).
+                    if let Some(ref ident) = spawn_ident.durable {
                         blocked.insert("child_pid".into(), Value::from(ident.pid));
                         if let Some(ref st) = ident.start_time {
                             blocked.insert("child_start_time".into(), Value::String(st.clone()));
@@ -4703,14 +4793,20 @@ pub fn reconcile_experiment_run_with_publish_hook(
                             Value::Object(req_map),
                         )?;
                     }
-                    return Ok(json!({
+                    let mut out = json!({
                         "admission_id": admission_id,
                         "status": "recovery_required",
                         "interrupted_stage": "spawned",
-                        "spawn_pid": spawn_pid,
-                        "ownership_established": spawn_pid.is_some(),
+                        "spawn_pid": durable_pid,
+                        "ownership_established": durable_pid.is_some(),
                         "prelaunch": blocked_val,
-                    }));
+                    });
+                    if let Some(ref marker) = spawn_ident.marker_only
+                        && let Some(map) = out.as_object_mut()
+                    {
+                        map.insert("marker_pid".into(), Value::from(marker.pid));
+                    }
+                    return Ok(out);
                 }
             }
 
@@ -6149,6 +6245,7 @@ pub async fn run_admitted_experiment(
         .unwrap_or(verified.summary_doc))
 }
 
+#[cfg(not(unix))]
 fn compute_mtime_ns(meta: &fs::Metadata) -> u128 {
     #[cfg(unix)]
     {
@@ -6165,10 +6262,130 @@ fn compute_mtime_ns(meta: &fs::Metadata) -> u128 {
     }
 }
 
-fn snapshot_output_tree(
+struct CapturedProbeFile {
+    mtime_ns: u128,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn snapshot_probe_dir_fd_recursive(
+    dir_fd: &rustix::fd::OwnedFd,
+    rel_prefix: &str,
+    retain_bytes: bool,
+    out: &mut BTreeMap<String, CapturedProbeFile>,
+) -> CoreResult<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, openat, statat};
+    use std::io::Read;
+
+    let list_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| CoreError::format_io(Path::new(rel_prefix), io::Error::from(e)))?;
+    let mut dir_iter = Dir::new(list_fd)
+        .map_err(|e| CoreError::format_io(Path::new(rel_prefix), io::Error::from(e)))?;
+    let mut entries: Vec<String> = Vec::new();
+    while let Some(entry_res) = dir_iter.read() {
+        let entry = entry_res
+            .map_err(|e| CoreError::format_io(Path::new(rel_prefix), io::Error::from(e)))?;
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| {
+                CoreError::Validation(format!(
+                    "capture_failure: non-UTF-8 file name inside probe output dir '{rel_prefix}'"
+                ))
+            })?
+            .to_string();
+        entries.push(name);
+    }
+    entries.sort();
+
+    for name in entries {
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let st = statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| CoreError::format_io(Path::new(&rel), io::Error::from(e)))?;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Symlink => {
+                return Err(CoreError::Validation(format!(
+                    "capture_failure: symlink encountered at '{rel}'"
+                )));
+            }
+            FileType::Directory => {
+                let child_fd = openat(
+                    dir_fd,
+                    &name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    CoreError::Validation(format!(
+                        "unsafe_probe_output_directory: failed confined directory open at '{rel}': {e}"
+                    ))
+                })?;
+                snapshot_probe_dir_fd_recursive(&child_fd, &rel, retain_bytes, out)?;
+            }
+            FileType::RegularFile => {
+                let file_fd = openat(
+                    dir_fd,
+                    &name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    CoreError::Validation(format!(
+                        "capture_failure: failed confined regular-file open at '{rel}': {e}"
+                    ))
+                })?;
+                let mut file = File::from(file_fd);
+                let fst = fstat(&file)
+                    .map_err(|e| CoreError::format_io(Path::new(&rel), io::Error::from(e)))?;
+                if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile {
+                    return Err(CoreError::Validation(format!(
+                        "capture_failure: non-regular file encountered at '{rel}'"
+                    )));
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|e| CoreError::format_io(Path::new(&rel), e))?;
+                let secs = u128::try_from(fst.st_mtime).unwrap_or(0);
+                let nsecs = u128::try_from(fst.st_mtime_nsec).unwrap_or(0);
+                let mtime_ns = secs.saturating_mul(1_000_000_000).saturating_add(nsecs);
+                let sha256 = compute_sha256_hex(&bytes);
+                out.insert(
+                    rel,
+                    CapturedProbeFile {
+                        mtime_ns,
+                        sha256,
+                        bytes: if retain_bytes { bytes } else { Vec::new() },
+                    },
+                );
+            }
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "capture_failure: unsupported special file encountered at '{rel}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn snapshot_probe_tree_fallback(
     root: &Path,
     rel_prefix: &str,
-    out: &mut BTreeMap<String, (u128, String)>,
+    retain_bytes: bool,
+    out: &mut BTreeMap<String, CapturedProbeFile>,
 ) -> CoreResult<()> {
     let dir = if rel_prefix.is_empty() {
         root.to_path_buf()
@@ -6206,13 +6423,126 @@ fn snapshot_output_tree(
             )));
         }
         if meta.is_dir() {
-            snapshot_output_tree(root, &rel, out)?;
+            snapshot_probe_tree_fallback(root, &rel, retain_bytes, out)?;
         } else if meta.is_file() {
             let bytes = read_regular_file(&path)?;
-            out.insert(rel, (compute_mtime_ns(&meta), compute_sha256_hex(&bytes)));
+            let sha256 = compute_sha256_hex(&bytes);
+            out.insert(
+                rel,
+                CapturedProbeFile {
+                    mtime_ns: compute_mtime_ns(&meta),
+                    sha256,
+                    bytes: if retain_bytes { bytes } else { Vec::new() },
+                },
+            );
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn snapshot_output_tree_confined(
+    workspace: &Path,
+    scan_root_components: &[&str],
+    expected_identity: Option<(i128, i128)>,
+    retain_bytes: bool,
+) -> CoreResult<((i128, i128), BTreeMap<String, CapturedProbeFile>)> {
+    let (root_fd, root_stat) =
+        open_confined_dir_fd(workspace, scan_root_components).map_err(|e| {
+            CoreError::Validation(format!(
+                "unsafe_probe_output_directory: probe output directory confinement failed: {e}"
+            ))
+        })?;
+    let current_identity = (i128::from(root_stat.st_dev), i128::from(root_stat.st_ino));
+    if let Some(exp) = expected_identity
+        && current_identity != exp
+    {
+        return Err(CoreError::Validation(
+            "unsafe_probe_output_directory: probe output directory changed identity during execution"
+                .into(),
+        ));
+    }
+    let mut out = BTreeMap::new();
+    snapshot_probe_dir_fd_recursive(&root_fd, "", retain_bytes, &mut out)?;
+    Ok((current_identity, out))
+}
+
+#[cfg(not(unix))]
+fn snapshot_output_tree_confined(
+    workspace: &Path,
+    scan_root_components: &[&str],
+    _expected_identity: Option<(i128, i128)>,
+    retain_bytes: bool,
+) -> CoreResult<((i128, i128), BTreeMap<String, CapturedProbeFile>)> {
+    let scan_root = verify_existing_confined_dir_chain(workspace, scan_root_components)
+        .map_err(|e| {
+            CoreError::Validation(format!(
+                "unsafe_probe_output_directory: probe output directory confinement failed: {e}"
+            ))
+        })?
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "unsafe_probe_output_directory: probe output directory disappeared during execution"
+                    .into(),
+            )
+        })?;
+    let mut out = BTreeMap::new();
+    snapshot_probe_tree_fallback(&scan_root, "", retain_bytes, &mut out)?;
+    Ok(((0, 0), out))
+}
+
+fn remove_confined_probe_output_file(
+    workspace: &Path,
+    scan_root_components: &[&str],
+    expected_identity: (i128, i128),
+    rel: &str,
+) {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
+        let Ok((mut cur_fd, root_stat)) = open_confined_dir_fd(workspace, scan_root_components)
+        else {
+            return;
+        };
+        if (i128::from(root_stat.st_dev), i128::from(root_stat.st_ino)) != expected_identity {
+            return;
+        }
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((leaf, parents)) = parts.split_last() else {
+            return;
+        };
+        for comp in parents {
+            let Ok(next_fd) = openat(
+                &cur_fd,
+                *comp,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                return;
+            };
+            cur_fd = next_fd;
+        }
+        if let Ok(st) = statat(&cur_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        {
+            let _ = unlinkat(&cur_fd, *leaf, AtFlags::empty());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_identity;
+        if let Ok(Some(scan_root)) =
+            verify_existing_confined_dir_chain(workspace, scan_root_components)
+        {
+            let target = scan_root.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
 }
 
 fn guess_media_type(rel_path: &str) -> &'static str {
@@ -6396,28 +6726,34 @@ where
     let pid = std::process::id();
     let run_tag = format!("run-{now_nanos}-{pid}");
     let run_key = format!("{}:{run_tag}", options.id);
-    let run_dir = workspace
-        .join("research")
-        .join("probes")
-        .join(&options.id)
-        .join(&run_tag);
-    let work_dir = run_dir.join("work");
+    let run_dir =
+        ensure_confined_dir_chain(workspace, &["research", "probes", &options.id, &run_tag])?;
+    let work_dir = ensure_confined_dir_chain(
+        workspace,
+        &["research", "probes", &options.id, &run_tag, "work"],
+    )?;
     let prog_rel = format!("program/{script_name}");
     stage_readonly_file(&work_dir.join(&prog_rel), &script_bytes)?;
     for (rel, bytes) in &staged_inputs {
         stage_readonly_file(&work_dir.join(rel), bytes)?;
     }
 
-    let scan_root = if output_dir_rel == "." {
-        work_dir.clone()
-    } else {
-        let dir = work_dir.join(&output_dir_rel);
-        fs::create_dir_all(&dir).map_err(|e| CoreError::format_io(&dir, e))?;
-        dir
-    };
-
-    let mut before_tree = BTreeMap::new();
-    snapshot_output_tree(&scan_root, "", &mut before_tree)?;
+    let mut scan_root_owned: Vec<String> = vec![
+        "research".to_string(),
+        "probes".to_string(),
+        options.id.clone(),
+        run_tag.clone(),
+        "work".to_string(),
+    ];
+    if output_dir_rel != "." {
+        for comp in output_dir_rel.split('/').filter(|s| !s.is_empty()) {
+            scan_root_owned.push(comp.to_string());
+        }
+    }
+    let scan_root_components: Vec<&str> = scan_root_owned.iter().map(String::as_str).collect();
+    let _scan_root = ensure_confined_dir_chain(workspace, &scan_root_components)?;
+    let (pinned_scan_identity, before_tree) =
+        snapshot_output_tree_confined(workspace, &scan_root_components, None, false)?;
 
     let interpreter = detect_probe_interpreter(&options.script, &script_bytes);
     let config_doc = json!({
@@ -6505,10 +6841,18 @@ where
     verify_pumped_log_file_integrity(&run_dir, "stdout", &outcome.stdout_capture)?;
     verify_pumped_log_file_integrity(&run_dir, "stderr", &outcome.stderr_capture)?;
 
-    let mut after_tree = BTreeMap::new();
-    let capture_failure = snapshot_output_tree(&scan_root, "", &mut after_tree)
-        .err()
-        .map(|e| e.to_string());
+    // Revalidate the pinned scan_root identity and capture output bytes ONCE through confined
+    // descriptors so replaced/symlinked output roots fail safely with zero reopening TOCTOU (P1-8).
+    let (after_tree, capture_error) = match snapshot_output_tree_confined(
+        workspace,
+        &scan_root_components,
+        Some(pinned_scan_identity),
+        true,
+    ) {
+        Ok((_, tree)) => (tree, None),
+        Err(err) => (BTreeMap::new(), Some(err)),
+    };
+    let capture_failure = capture_error.as_ref().map(ToString::to_string);
 
     let outputs_unread = validated_cycle_id.is_some() && validated_read_outputs.is_empty();
     let artifacts = store.build_artifact_store();
@@ -6530,19 +6874,21 @@ where
     captured_digests.insert("stderr".to_string(), stderr_ref.sha256.clone());
 
     let mut captured_outputs: Vec<Value> = Vec::new();
+    let mut captured_output_rels: Vec<String> = Vec::new();
     let mut artifact_entries: Vec<Value> = vec![
         json!({"role": "stdout", "artifact": stdout_ref}),
         json!({"role": "stderr", "artifact": stderr_ref}),
     ];
     if capture_failure.is_none() {
-        for (rel, after_sig) in &after_tree {
-            let changed = before_tree.get(rel).is_none_or(|prev| prev != after_sig);
+        for (rel, after_file) in &after_tree {
+            let changed = before_tree.get(rel).is_none_or(|prev| {
+                prev.mtime_ns != after_file.mtime_ns || prev.sha256 != after_file.sha256
+            });
             if !changed {
                 continue;
             }
-            let bytes = read_regular_file(&scan_root.join(rel))?;
             let media = guess_media_type(rel);
-            let aref = store_probe_blob(&artifacts, &bytes, media, outputs_unread)?;
+            let aref = store_probe_blob(&artifacts, &after_file.bytes, media, outputs_unread)?;
             let run_rel = if output_dir_rel == "." {
                 format!("work/{rel}")
             } else {
@@ -6550,27 +6896,74 @@ where
             };
             captured_digests.insert(run_rel, aref.sha256.clone());
             captured_outputs.push(json!({"path": rel, "artifact": aref}));
+            captured_output_rels.push(rel.clone());
             artifact_entries.push(json!({"role": "output", "path": rel, "artifact": aref}));
         }
     }
 
-    // Validate every declared read_output path against the captured inventory, bind its SHA-256
-    // digest, and fail closed if any declared disclosure was not produced (P2-3).
-    let mut resolved_read_outputs: Vec<Value> = Vec::with_capacity(validated_read_outputs.len());
-    for declared_path in &validated_read_outputs {
-        let Some(sha) = captured_digests.get(declared_path) else {
-            return Err(CoreError::Validation(format!(
-                "probe_read_output_missing: declared read_output '{declared_path}' was not produced by probe '{}'",
-                options.id
-            )));
-        };
-        resolved_read_outputs.push(json!({
-            "path": declared_path,
-            "sha256": sha,
-        }));
+    // For completion-only probes (`outputs_unread == true`), mark the run directory `.sealed` and
+    // purge unsealed plaintext run copies immediately after sealing into CAS (P1-7).
+    if outputs_unread {
+        let marker_path = run_dir.join(SEALED_PROBE_MARKER_FILE_NAME);
+        write_atomic_bytes(&marker_path, b"sealed\n", false)?;
+        let _ = fs::remove_file(&stdout_path);
+        let _ = fs::remove_file(&stderr_path);
+        if capture_failure.is_none() {
+            for rel in &captured_output_rels {
+                remove_confined_probe_output_file(
+                    workspace,
+                    &scan_root_components,
+                    pinned_scan_identity,
+                    rel,
+                );
+            }
+        }
     }
 
-    let exit_status = if capture_failure.is_some() {
+    // Validate every declared read_output path against the captured inventory, collect missing
+    // disclosures without short-circuiting terminal accounting, and commit durable failed
+    // probe evidence BEFORE returning the validation error (P1-9).
+    let mut resolved_read_outputs: Vec<Value> = Vec::with_capacity(validated_read_outputs.len());
+    let mut missing_read_outputs: Vec<String> = Vec::new();
+    for declared_path in &validated_read_outputs {
+        if let Some(sha) = captured_digests.get(declared_path) {
+            resolved_read_outputs.push(json!({
+                "path": declared_path,
+                "sha256": sha,
+            }));
+        } else {
+            missing_read_outputs.push(declared_path.clone());
+        }
+    }
+
+    let post_launch_error: Option<CoreError> = if let Some(cap_err) = capture_error {
+        let msg = cap_err.to_string();
+        if msg.contains("unsafe_probe_output_directory") {
+            Some(cap_err)
+        } else {
+            None
+        }
+    } else if !missing_read_outputs.is_empty() {
+        let first = &missing_read_outputs[0];
+        Some(CoreError::Validation(format!(
+            "probe_read_output_missing: declared read_output '{first}' was not produced by probe '{}' (missing: {:?})",
+            options.id, missing_read_outputs
+        )))
+    } else {
+        None
+    };
+
+    let has_post_launch_failure = capture_failure.is_some() || !missing_read_outputs.is_empty();
+    let diagnostic = post_launch_error
+        .as_ref()
+        .map(ToString::to_string)
+        .or_else(|| capture_failure.clone());
+    let terminal_status = if has_post_launch_failure {
+        "failed"
+    } else {
+        outcome.status.as_str()
+    };
+    let exit_status = if has_post_launch_failure {
         Value::String("failed".into())
     } else {
         match outcome.status.as_str() {
@@ -6584,12 +6977,15 @@ where
     };
 
     let mut terminal_doc = json!({
-        "status": outcome.status,
+        "status": terminal_status,
         "exit_code": outcome.exit_code,
         "exit_status": exit_status,
         "duration_s": outcome.duration_s,
         "config_sha256": config_sha256,
         "capture_failure": capture_failure,
+        "requested_read_outputs": validated_read_outputs,
+        "missing_read_outputs": missing_read_outputs,
+        "diagnostic": diagnostic,
         "runtime": build_runtime_json(),
     });
     if (outcome.stdout_capture.drain_incomplete || outcome.stderr_capture.drain_incomplete)
@@ -6606,7 +7002,11 @@ where
         "observation": options.observation,
         "cycle_id": validated_cycle_id,
         "program_path": validated_program_path,
+        "status": terminal_status,
+        "exit_code": outcome.exit_code,
         "read_outputs": resolved_read_outputs,
+        "requested_read_outputs": validated_read_outputs,
+        "missing_read_outputs": missing_read_outputs,
         "outputs_unread": outputs_unread,
         "exit_status": exit_status,
         "duration_s": outcome.duration_s,
@@ -6614,10 +7014,11 @@ where
         "stderr": stderr_ref,
         "outputs": captured_outputs,
         "capture_failure": capture_failure,
+        "diagnostic": diagnostic,
     });
 
     let finish_req = format!("probe:{run_key}:record");
-    store.mutate_serialized(
+    let committed = store.mutate_serialized(
         "probe.record",
         json!({"id": options.id, "run_key": run_key}),
         &finish_req,
@@ -6635,7 +7036,11 @@ where
             tx.put_record("probe", &options.id, probe_record.clone())?;
             Ok(probe_record)
         },
-    )
+    )?;
+    if let Some(err) = post_launch_error {
+        return Err(err);
+    }
+    Ok(committed)
 }
 
 fn write_runner_alive(sync_root: &Path) -> CoreResult<()> {
@@ -6872,17 +7277,31 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         &stem,
     )?;
 
-    let work_job_root = ctx.sync_root.join("_work").join(ctx.job_id);
-    fs::create_dir_all(&work_job_root).map_err(|e| CoreError::format_io(&work_job_root, e))?;
+    let work_job_root = ensure_confined_dir_chain(ctx.sync_root, &["_work", ctx.job_id])?;
     let work_parent = work_job_root.join(ctx.nonce);
-    // Reserve the exclusive work directory atomically BEFORE committing STARTED-{nonce} (P1-8).
-    // If STARTED-{nonce} loses a race or fails to write, remove the empty reservation immediately.
+    // Reserve the exclusive work directory atomically BEFORE committing STARTED-{nonce} (P1-8, P2-2).
+    // If an existing reservation is encountered, classify it explicitly without corrupting it.
     fs::create_dir(&work_parent).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
-            CoreError::Validation(format!(
-                "colab_workspace_exists: exclusive colab work directory '{}' already exists",
-                work_parent.display()
-            ))
+            if started_path.exists() {
+                CoreError::Validation(format!(
+                    "colab_workspace_active_reservation: exclusive colab work directory '{}' is already reserved by an active STARTED marker",
+                    work_parent.display()
+                ))
+            } else if fs::symlink_metadata(&work_parent)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
+            {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: colab work reservation '{}' is not a regular directory",
+                    work_parent.display()
+                ))
+            } else {
+                CoreError::Validation(format!(
+                    "colab_workspace_orphaned_reservation: orphaned colab work reservation '{}' exists without a STARTED marker; operator recovery required",
+                    work_parent.display()
+                ))
+            }
         } else {
             CoreError::format_io(&work_parent, e)
         }
@@ -6940,16 +7359,22 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     )?;
     let sealed_files = captured_seal.sealed_files;
     let missing_outputs = captured_seal.missing_outputs;
-    fs::create_dir_all(&result_dir).map_err(|e| CoreError::format_io(&result_dir, e))?;
+    let result_dir = ensure_confined_dir_chain(ctx.sync_root, &["results", ctx.job_id])?;
     for entry in &sealed_files {
         if let Some(rel) = entry.get("path").and_then(Value::as_str)
             && let Some(bytes) = captured_seal.captured_bytes.get(rel)
         {
-            let dest = result_dir.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
+            let norm_rel = normalize_safe_rel_path("colab result output", rel, false)?;
+            let parts: Vec<&str> = norm_rel.split('/').filter(|s| !s.is_empty()).collect();
+            if let Some((leaf, parents)) = parts.split_last() {
+                let mut parent_chain: Vec<&str> = Vec::with_capacity(2 + parents.len());
+                parent_chain.push("results");
+                parent_chain.push(ctx.job_id);
+                parent_chain.extend_from_slice(parents);
+                let confined_parent = ensure_confined_dir_chain(ctx.sync_root, &parent_chain)?;
+                let dest = confined_parent.join(leaf);
+                write_atomic_bytes(&dest, bytes, false)?;
             }
-            write_atomic_bytes(&dest, bytes, false)?;
         }
     }
 
@@ -6986,6 +7411,21 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     Ok(true)
 }
 
+fn classify_colab_job_error(err: &CoreError) -> &'static str {
+    let msg = err.to_string();
+    if msg.contains("colab_workspace_active_reservation") {
+        "active_reservation"
+    } else if msg.contains("colab_workspace_orphaned_reservation") {
+        "orphaned_reservation"
+    } else if msg.contains("colab_workspace_operator_recovery_required")
+        || msg.contains("unsafe_run_directory")
+    {
+        "operator_recovery_required"
+    } else {
+        "job_execution_error"
+    }
+}
+
 pub async fn serve_colab_once(
     sync_root: &Path,
     stream_limit_bytes: u64,
@@ -7008,6 +7448,7 @@ pub async fn serve_colab_once(
         return Ok(ColabScanResult {
             claimed: Vec::new(),
             executed: None,
+            skipped_errors: Vec::new(),
         });
     }
 
@@ -7027,6 +7468,7 @@ pub async fn serve_colab_once(
 
     let mut claimed = Vec::new();
     let mut executed: Option<String> = None;
+    let mut skipped_errors: Vec<Value> = Vec::new();
 
     for (idx, job_id) in job_ids.iter().enumerate() {
         let job_dir = jobs_dir.join(job_id);
@@ -7042,17 +7484,30 @@ pub async fn serve_colab_once(
                 "runtime": build_runtime_json(),
                 "job_sha256": job_sha,
             });
-            let worker_bytes = encode_canonical_json(&worker)?;
-            if create_exclusive_private_file(&processed_path, worker_bytes.as_bytes())? {
-                let claims_dir = job_dir.join("claims");
-                fs::create_dir_all(&claims_dir)
-                    .map_err(|e| CoreError::format_io(&claims_dir, e))?;
-                write_atomic_bytes(
-                    &claims_dir.join(format!("{nonce}.json")),
-                    worker_bytes.as_bytes(),
-                    false,
-                )?;
-                claimed.push(job_id.clone());
+            let claim_res: CoreResult<bool> = (|| {
+                let worker_bytes = encode_canonical_json(&worker)?;
+                if create_exclusive_private_file(&processed_path, worker_bytes.as_bytes())? {
+                    let claims_dir =
+                        ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
+                    write_atomic_bytes(
+                        &claims_dir.join(format!("{nonce}.json")),
+                        worker_bytes.as_bytes(),
+                        false,
+                    )?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })();
+            match claim_res {
+                Ok(true) => claimed.push(job_id.clone()),
+                Ok(false) => {}
+                Err(err) => {
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
+                }
             }
             continue;
         }
@@ -7064,7 +7519,8 @@ pub async fn serve_colab_once(
             && worker.get("job_sha256").and_then(Value::as_str) == Some(job_sha.as_str())
             && let Some(nonce) = worker.get("worker_nonce").and_then(Value::as_str)
             && validate_identifier_token("worker_nonce", nonce).is_ok()
-            && execute_released_colab_job(&ColabReleaseContext {
+        {
+            match execute_released_colab_job(&ColabReleaseContext {
                 sync_root,
                 job_dir: &job_dir,
                 job_id,
@@ -7075,13 +7531,28 @@ pub async fn serve_colab_once(
                 nonce,
                 stream_limit_bytes,
             })
-            .await?
-        {
-            executed = Some(job_id.clone());
+            .await
+            {
+                Ok(true) => {
+                    executed = Some(job_id.clone());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
+                }
+            }
         }
     }
 
-    Ok(ColabScanResult { claimed, executed })
+    Ok(ColabScanResult {
+        claimed,
+        executed,
+        skipped_errors,
+    })
 }
 
 pub async fn serve_colab_loop(

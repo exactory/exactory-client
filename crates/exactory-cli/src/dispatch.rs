@@ -49,7 +49,7 @@ use exactory_core::execution::{
     reconcile_experiment_run, record_cycle_plan, record_execution_admission,
     run_admitted_experiment, run_exploratory_probe, serve_colab_loop,
 };
-use exactory_core::fs_atomic::{ensure_private_dir, read_regular_file};
+use exactory_core::fs_atomic::ensure_private_dir;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::{
     StudyStatePatch, append_decision, check_colab_status, find_study_workspace,
@@ -205,6 +205,17 @@ fn print_json(value: &Value) -> CoreResult<()> {
     write_stdout_line(&rendered)
 }
 
+fn read_non_sealed_cli_file(
+    workspace: Option<&Path>,
+    path: &Path,
+    label: &str,
+) -> CoreResult<Vec<u8>> {
+    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+    let (_resolved, bytes) =
+        exactory_core::store::read_non_sealed_regular_file_any(workspace, &cwd, path, label)?;
+    Ok(bytes)
+}
+
 fn read_text_arg(
     inline: Option<String>,
     file: Option<PathBuf>,
@@ -213,7 +224,7 @@ fn read_text_arg(
     match (inline, file) {
         (Some(text), None) => Ok(text),
         (None, Some(path)) => {
-            let bytes = read_regular_file(&path)?;
+            let bytes = read_non_sealed_cli_file(None, &path, field_name)?;
             String::from_utf8(bytes).map_err(|e| {
                 CoreError::Validation(format!("{field_name} file is invalid UTF-8: {e}"))
             })
@@ -1001,11 +1012,15 @@ fn resolve_research_root(explicit: Option<PathBuf>, cwd: &Path) -> CoreResult<Pa
     }
 }
 
-fn read_json_payload_file(path: &Path) -> CoreResult<Value> {
-    let bytes = read_regular_file(path)?;
+fn read_json_payload_file_in_workspace(workspace: Option<&Path>, path: &Path) -> CoreResult<Value> {
+    let bytes = read_non_sealed_cli_file(workspace, path, "JSON payload")?;
     let raw = String::from_utf8(bytes)
         .map_err(|e| CoreError::Validation(format!("JSON file is invalid UTF-8: {e}")))?;
     parse_strict_json(&raw, DEFAULT_JSON_MAX_DEPTH)
+}
+
+fn read_json_payload_file(path: &Path) -> CoreResult<Value> {
+    read_json_payload_file_in_workspace(None, path)
 }
 
 fn resolve_expected_revision(
@@ -1167,8 +1182,8 @@ fn execute_json_mutation(
     args: ResearchJsonMutationArgs,
     mutate_fn: impl FnOnce(&Path, Value, u64, &str) -> CoreResult<Value>,
 ) -> CoreResult<i32> {
+    let payload = read_json_payload_file_in_workspace(Some(workspace), &args.file)?;
     let rev = resolve_expected_revision(workspace, args.expected_revision, false)?;
-    let payload = read_json_payload_file(&args.file)?;
     let req_id = resolve_mutation_request_id(args.request_id.as_deref(), args.check)?;
     let out = if args.check {
         run_with_dry_run_workspace(workspace, operation, |dry_ws| {
@@ -2897,9 +2912,10 @@ async fn dispatch_market_command(ctx: &RuntimeContext, cmd: Command) -> CoreResu
             Ok(EXIT_CODE_OK)
         }
         Command::Verify { identifier, file } => {
-            let raw = String::from_utf8(read_regular_file(&file)?).map_err(|e| {
-                CoreError::Validation(format!("verdict file is invalid UTF-8: {e}"))
-            })?;
+            let raw = String::from_utf8(read_non_sealed_cli_file(None, &file, "verdict file")?)
+                .map_err(|e| {
+                    CoreError::Validation(format!("verdict file is invalid UTF-8: {e}"))
+                })?;
             let verdict = parse_strict_json(&raw, DEFAULT_JSON_MAX_DEPTH)?;
             let pred = verdict
                 .get("prediction")
@@ -3410,8 +3426,12 @@ async fn dispatch_post_challenge(
         5000,
         true,
     )?;
-    let citations_raw = String::from_utf8(read_regular_file(&args.citations_file)?)
-        .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
+    let citations_raw = String::from_utf8(read_non_sealed_cli_file(
+        None,
+        &args.citations_file,
+        "citations file",
+    )?)
+    .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
     let citations = parse_citations_json(&citations_raw)?;
 
     let mut payload = json!({
@@ -3520,8 +3540,12 @@ async fn dispatch_post_problem(client: &MarketClient, args: PostProblemArgs) -> 
         )?),
         None => None,
     };
-    let citations_raw = String::from_utf8(read_regular_file(&args.citations_file)?)
-        .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
+    let citations_raw = String::from_utf8(read_non_sealed_cli_file(
+        None,
+        &args.citations_file,
+        "citations file",
+    )?)
+    .map_err(|e| CoreError::Validation(format!("citations file is invalid UTF-8: {e}")))?;
     let citations = parse_citations_json(&citations_raw)?;
 
     let mut github_links = Vec::new();
@@ -3753,8 +3777,12 @@ async fn dispatch_post_lean_check(
         "evidenceUrl": evidence_url,
     });
     if let Some(excerpt_path) = args.output_excerpt_file {
-        let raw = String::from_utf8(read_regular_file(&excerpt_path)?)
-            .map_err(|e| CoreError::Validation(format!("excerpt file is invalid UTF-8: {e}")))?;
+        let raw = String::from_utf8(read_non_sealed_cli_file(
+            None,
+            &excerpt_path,
+            "output excerpt file",
+        )?)
+        .map_err(|e| CoreError::Validation(format!("excerpt file is invalid UTF-8: {e}")))?;
         let checked = validate_plain_text_bounds("outputExcerpt", &raw, 0, 20_000, false)?;
         if !checked.is_empty()
             && let Some(obj) = payload.as_object_mut()

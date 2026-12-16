@@ -100,7 +100,8 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let res = if kind == "lean" {
+    let execution_id = format!("test-exec-{slug}-{step_name}");
+    let (res, receipt_body, receipt_sha) = if kind == "lean" {
         let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r9\n";
         let axioms_out_bytes =
             b"'Main.theorem_r9' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
@@ -114,6 +115,9 @@ fn write_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
+            "slug": slug,
             "step": step_name,
             "kind": "lean",
             "status": status,
@@ -134,10 +138,12 @@ fn write_step_evidence(
             step_dir.join("verification-receipt.json"),
             serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
         )?;
-        json!({
+        let res = json!({
             "step": step_name,
             "kind": "lean",
             "status": status,
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
             "log_sha256": log_sha,
             "exit_code": 0,
             "checker_input_sha256": axioms_sha,
@@ -148,7 +154,8 @@ fn write_step_evidence(
             "axioms": ["propext", "Classical.choice", "Quot.sound"],
             "verification_receipt": receipt_body,
             "receipt_sha256": receipt_sha
-        })
+        });
+        (res, receipt_body, receipt_sha)
     } else {
         let check_bytes = b"#!/bin/sh\necho 'certificate step verification'\n";
         let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
@@ -159,6 +166,9 @@ fn write_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
+            "slug": slug,
             "step": step_name,
             "kind": kind,
             "status": status,
@@ -174,20 +184,33 @@ fn write_step_evidence(
             step_dir.join("verification-receipt.json"),
             serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
         )?;
-        json!({
+        let res = json!({
             "step": step_name,
             "kind": kind,
             "status": status,
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
             "log_sha256": log_sha,
             "exit_code": 0,
             "checker_input_sha256": check_sha,
             "verification_receipt": receipt_body,
             "receipt_sha256": receipt_sha
-        })
+        });
+        (res, receipt_body, receipt_sha)
     };
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let res_sha = compute_sha256_hex(&res_bytes);
+    let registry_dir = attack_root.join(".search").join("verified-steps");
+    fs::create_dir_all(&registry_dir)?;
+    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
+    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
+    reg_map.insert("result_sha256".into(), json!(res_sha));
+    fs::write(
+        registry_dir.join(format!("{receipt_sha}.json")),
+        serde_json::to_vec(&Value::Object(reg_map))?,
+    )?;
+    Ok(res_sha)
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -2972,13 +2995,20 @@ async fn round9_p1_e_p1_f_p1_g_colab_script_sealed_artifacts_and_probe_ids() -> 
         fs::create_dir_all(&pre_work)?;
         write_atomic_bytes(&pre_work.join("run.py"), b"print('unverified!')\n", false)?;
 
-        let err = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES)
-            .await
-            .err()
-            .ok_or("colab job omitting script from config.files must fail")?;
+        let scan_unver = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
         assert!(
-            err.to_string().contains("colab_script_unverified"),
-            "expected colab_script_unverified, got: {err}"
+            scan_unver.executed.is_none(),
+            "colab job omitting script from config.files must not execute"
+        );
+        assert!(
+            scan_unver.skipped_errors.iter().any(|e| {
+                e["job_id"] == json!(job_id)
+                    && e["error"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("colab_script_unverified"))
+            }),
+            "expected colab_script_unverified in skipped_errors, got: {:?}",
+            scan_unver.skipped_errors
         );
         assert!(
             !job_dir.join(format!("STARTED-{nonce}")).exists(),
@@ -3031,13 +3061,21 @@ async fn round9_p1_e_p1_f_p1_g_colab_script_sealed_artifacts_and_probe_ids() -> 
             false,
         )?;
         fs::create_dir_all(sync_root.join("_work").join(job_id2).join(&nonce2))?;
-        let err_exists = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES)
-            .await
-            .err()
-            .ok_or("pre-existing colab _work/{job_id}/{nonce} must fail")?;
+        let scan_exists = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
         assert!(
-            err_exists.to_string().contains("colab_workspace_exists"),
-            "expected colab_workspace_exists, got: {err_exists}"
+            scan_exists.executed.is_none(),
+            "pre-existing colab _work/{job_id2}/{nonce2} must not execute"
+        );
+        assert!(
+            scan_exists.skipped_errors.iter().any(|e| {
+                e["job_id"] == json!(job_id2)
+                    && e["classification"] == json!("orphaned_reservation")
+                    && e["error"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("colab_workspace_orphaned_reservation"))
+            }),
+            "expected colab_workspace_orphaned_reservation, got: {:?}",
+            scan_exists.skipped_errors
         );
         assert!(
             !job_dir2.join(format!("STARTED-{nonce2}")).exists(),

@@ -17,6 +17,7 @@ use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomi
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{
     AttestationLookup, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW,
+    STEP_VERIFIER_STANDING_PRODUCTION, compute_native_step_verification_key,
     is_native_acceptance_eligible_for_credit, resolve_review_attestation_in_snapshot,
 };
 pub use crate::review::PerformerIndependence;
@@ -1132,6 +1133,12 @@ fn validate_formal_acceptance_standing(
             ))
         })?;
     let _ = parse_independence_standing_value(field, raw_standing)?;
+    let acc_standard = entry.get("standard").and_then(Value::as_str).unwrap_or("");
+    if acc_standard != "lean-kernel" {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_lean_required: {field} formally_checked standing requires a 'lean-kernel' acceptance (got standard '{acc_standard}')"
+        )));
+    }
     let raw_axiom = entry
         .get("axiom_check_status")
         .filter(|value| !value.is_null())
@@ -1140,29 +1147,114 @@ fn validate_formal_acceptance_standing(
                 "{field}: formally_checked solver proof entry is missing axiom_check_status"
             ))
         })?;
-    let _ = parse_axiom_check_status_value(field, raw_axiom)?;
-    if let Some(vse) = entry
+    let parsed_axiom = parse_axiom_check_status_value(field, raw_axiom)?;
+    let vse = entry
         .get("verified_step_evidence")
         .filter(|value| !value.is_null())
-    {
-        let entries = vse
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "evidence_receipt_missing: {field} formally_checked solver proof entry has invalid verified_step_evidence.entries"
-                ))
-            })?;
-        let has_receipt = entries.iter().any(|item| {
-            item.get("receipt_sha256")
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_receipt_missing: {field} formally_checked solver proof entry is missing verified_step_evidence"
+            ))
+        })?;
+    let entries = vse
+        .get("entries")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_receipt_missing: {field} formally_checked solver proof entry has missing or empty verified_step_evidence.entries"
+            ))
+        })?;
+    let attack_root = parent
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_verifier_record_missing: {field} parent native_attempt missing attack_root"
+            ))
+        })?;
+    let objective_id = parent
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_verifier_record_missing: {field} parent native_attempt missing objective_id"
+            ))
+        })?;
+    let mut has_verified_production_lean = false;
+    let mut saw_non_production = false;
+    let mut saw_missing_record = false;
+    for item in entries {
+        let Some(receipt_sha) = item
+            .get("receipt_sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|sha| validate_sha256_hex(sha).is_ok())
+        else {
+            continue;
+        };
+        let Some(result_sha) = item
+            .get("result_sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|sha| validate_sha256_hex(sha).is_ok())
+        else {
+            continue;
+        };
+        let step_key =
+            compute_native_step_verification_key(attack_root, objective_id, receipt_sha)?;
+        let Some(step_rec) = snap.get_record("native_step_verification", &step_key) else {
+            saw_missing_record = true;
+            continue;
+        };
+        let standing = step_rec
+            .get("verifier_standing")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if standing != STEP_VERIFIER_STANDING_PRODUCTION {
+            saw_non_production = true;
+            continue;
+        }
+        let exec_id_ok = step_rec
+            .get("execution_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let matches_lean = exec_id_ok
+            && step_rec.get("kind").and_then(Value::as_str) == Some("lean")
+            && step_rec.get("status").and_then(Value::as_str) == Some("pass")
+            && step_rec.get("exit_code").and_then(Value::as_i64) == Some(0)
+            && step_rec.get("receipt_sha256").and_then(Value::as_str) == Some(receipt_sha)
+            && step_rec.get("result_sha256").and_then(Value::as_str) == Some(result_sha)
+            && step_rec
+                .get("axiom_check_status")
                 .and_then(Value::as_str)
-                .is_some_and(|sha| validate_sha256_hex(sha).is_ok())
-        });
-        if !has_receipt {
+                .is_some_and(|ax| {
+                    matches!(ax, "passed_zero_axioms" | "passed_standard")
+                        && ax == parsed_axiom.as_str()
+                });
+        if matches_lean {
+            has_verified_production_lean = true;
+            break;
+        }
+    }
+    if !has_verified_production_lean {
+        if saw_non_production {
             return Err(CoreError::Validation(format!(
-                "evidence_receipt_missing: {field} formally_checked solver proof entry verified_step_evidence lacks an authenticated receipt_sha256"
+                "evidence_verifier_non_production: {field} formally_checked standing refuses non-production/simulated verifier step records"
             )));
         }
+        if saw_missing_record {
+            return Err(CoreError::Validation(format!(
+                "evidence_verifier_record_missing: {field} formally_checked standing requires a store-pinned native_step_verification record for verified_step_evidence"
+            )));
+        }
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_lean_required: {field} formally_checked standing requires at least one production-verified Lean step verification record"
+        )));
     }
     validate_live_native_acceptance_review_standing(field, snap, artifacts, parent, entry, false)?;
     Ok(())
@@ -1838,7 +1930,32 @@ fn has_explicit_empty_blocking_objections(obj: &serde_json::Map<String, Value>) 
     )
 }
 
+fn normalize_auxiliary_claim_assumptions(raw: Option<&[String]>) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    if let Some(items) = raw {
+        for item in items {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 pub fn compute_auxiliary_claim_digest(claim: &AuxiliaryClaim) -> CoreResult<String> {
+    let normalized_assumptions =
+        normalize_auxiliary_claim_assumptions(claim.assumption_ids.as_deref());
+    compute_canonical_digest(&json!({
+        "schema_version": 2,
+        "id": claim.id.trim(),
+        "statement": collapse_whitespace(&claim.statement),
+        "assumption_ids": normalized_assumptions,
+        "support_ref": claim.support_ref,
+    }))
+}
+
+fn compute_auxiliary_claim_digest_v1_unconditional(claim: &AuxiliaryClaim) -> CoreResult<String> {
     compute_canonical_digest(&json!({
         "id": claim.id.trim(),
         "statement": collapse_whitespace(&claim.statement),
@@ -2135,10 +2252,55 @@ fn parse_entry_claim_id(entry: &serde_json::Map<String, Value>) -> Result<Option
     }
 }
 
+fn parse_optional_entry_assumptions(
+    entry: &serde_json::Map<String, Value>,
+) -> Result<Option<Vec<String>>, ()> {
+    let Some(raw) = entry.get("assumption_ids") else {
+        return Ok(None);
+    };
+    let Some(arr) = raw.as_array() else {
+        return Err(());
+    };
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(());
+        };
+        set.insert(s.to_string());
+    }
+    Ok(Some(set.into_iter().collect()))
+}
+
+fn parse_optional_entry_claim_digest<'a>(
+    entry: &'a serde_json::Map<String, Value>,
+) -> Result<Option<&'a str>, ()> {
+    let parse_opt = |key: &str| -> Result<Option<&'a str>, ()> {
+        match entry.get(key) {
+            None => Ok(None),
+            Some(val) => val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+    let primary = parse_opt("claim_digest")?;
+    let alias = parse_opt("auxiliary_claim_digest")?;
+    match (primary, alias) {
+        (Some(a), Some(b)) if a != b => Err(()),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn review_entry_affirmatively_approves_claim(
     entry: &serde_json::Map<String, Value>,
     claim: &AuxiliaryClaim,
-    expected_claim_digest: &str,
+    expected_claim_digest_v2: &str,
+    expected_claim_digest_v1: &str,
+    expected_assumptions: &[String],
     expected_stmt_norm: &str,
     expected_stmt_sha: &str,
 ) -> bool {
@@ -2154,8 +2316,15 @@ fn review_entry_affirmatively_approves_claim(
     if entry_claim_id != claim.id.trim() {
         return false;
     }
+    let Ok(entry_assumptions) = parse_optional_entry_assumptions(entry) else {
+        return false;
+    };
+    let Ok(entry_claim_digest) = parse_optional_entry_claim_digest(entry) else {
+        return false;
+    };
 
     let mut has_statement_binding = false;
+    let mut has_v2_assumption_bound_digest = false;
     if let Some(raw_stmt) = entry.get("statement") {
         let Some(stmt_str) = raw_stmt.as_str() else {
             return false;
@@ -2174,16 +2343,32 @@ fn review_entry_affirmatively_approves_claim(
         }
         has_statement_binding = true;
     }
-    if let Some(raw_claim_dig) = entry.get("claim_digest") {
-        let Some(dig_str) = raw_claim_dig.as_str().map(str::trim) else {
-            return false;
-        };
-        if dig_str != expected_claim_digest {
+    if let Some(dig_str) = entry_claim_digest {
+        if dig_str == expected_claim_digest_v2 {
+            has_statement_binding = true;
+            has_v2_assumption_bound_digest = true;
+        } else if expected_assumptions.is_empty() && dig_str == expected_claim_digest_v1 {
+            // Legacy v1 claim_digest (prior to assumption_ids) is admitted ONLY for unconditional claims.
+            has_statement_binding = true;
+        } else {
             return false;
         }
-        has_statement_binding = true;
     }
     if !has_statement_binding {
+        return false;
+    }
+    // Enforce exact assumption-context agreement across both digest-bound and statement-bound reviews (P0-2).
+    if expected_assumptions.is_empty() {
+        if entry_assumptions.as_ref().is_some_and(|ea| !ea.is_empty()) {
+            return false;
+        }
+    } else if has_v2_assumption_bound_digest {
+        if let Some(ref ea) = entry_assumptions
+            && ea.as_slice() != expected_assumptions
+        {
+            return false;
+        }
+    } else if entry_assumptions.as_deref() != Some(expected_assumptions) {
         return false;
     }
     review_entry_matches_claim_support(entry, &claim.support_ref)
@@ -2202,9 +2387,15 @@ fn has_verified_claim_bound_review(
     let Some(author_families) = resolve_current_subject_author_families(snap) else {
         return false;
     };
-    let Ok(expected_claim_digest) = compute_auxiliary_claim_digest(claim) else {
+    let Ok(expected_claim_digest_v2) = compute_auxiliary_claim_digest(claim) else {
         return false;
     };
+    let Ok(expected_claim_digest_v1) = compute_auxiliary_claim_digest_v1_unconditional(claim)
+    else {
+        return false;
+    };
+    let expected_assumptions =
+        normalize_auxiliary_claim_assumptions(claim.assumption_ids.as_deref());
     let expected_stmt_norm = collapse_whitespace(&claim.statement);
     let expected_stmt_sha = compute_sha256_hex(expected_stmt_norm.as_bytes());
 
@@ -2319,7 +2510,9 @@ fn has_verified_claim_bound_review(
             && review_entry_affirmatively_approves_claim(
                 matching_entries[0],
                 claim,
-                &expected_claim_digest,
+                &expected_claim_digest_v2,
+                &expected_claim_digest_v1,
+                &expected_assumptions,
                 &expected_stmt_norm,
                 &expected_stmt_sha,
             )
@@ -3784,7 +3977,19 @@ mod tests {
             "claim": "Every valid witness satisfies the bound.",
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
-            "axiom_check_status": "passed_zero_axioms"
+            "axiom_check_status": "passed_zero_axioms",
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": "step-lean-unit",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": SAMPLE_DIGEST_HEX,
+                    "receipt_sha256": SAMPLE_DIGEST_HEX,
+                    "axiom_check_status": "passed_zero_axioms"
+                }]
+            }
         })
     }
 
@@ -3894,6 +4099,28 @@ mod tests {
             "native_attempt_current",
             &current_key,
             json!({"native_attempt_digest": "att-current"}),
+        );
+        let step_ver_key =
+            compute_native_step_verification_key("/tmp/attack-a", "obj-a", SAMPLE_DIGEST_HEX)?;
+        insert_snapshot_record(
+            &mut snap,
+            "native_step_verification",
+            &step_ver_key,
+            json!({
+                "schema_version": 1,
+                "attack_root": "/tmp/attack-a",
+                "objective_id": "obj-a",
+                "execution_id": "unit-exec-lean-1",
+                "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
+                "slug": "main-attack",
+                "step": "step-lean-unit",
+                "kind": "lean",
+                "status": "pass",
+                "exit_code": 0,
+                "result_sha256": SAMPLE_DIGEST_HEX,
+                "receipt_sha256": SAMPLE_DIGEST_HEX,
+                "axiom_check_status": "passed_zero_axioms"
+            }),
         );
         assert!(
             validate_auxiliary_claims(&make_formal_claim_json("att-current"), &snap, &artifacts)

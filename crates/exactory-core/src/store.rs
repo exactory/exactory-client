@@ -57,7 +57,108 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     normalized
 }
 
-pub(crate) fn reject_sealed_workspace_path_with_base(
+pub const SEALED_PROBE_MARKER_FILE_NAME: &str = ".sealed";
+
+fn has_sealed_path_components(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    let mut comps: Vec<String> = Vec::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        if let std::path::Component::Normal(os) = comp {
+            comps.push(os.to_string_lossy().to_string());
+            let len = comps.len();
+            if len >= 3
+                && comps[len - 3] == "research"
+                && comps[len - 2] == "sources"
+                && comps[len - 1] == "sealed"
+            {
+                return true;
+            }
+            if len >= 4 && comps[len - 4] == "research" && comps[len - 3] == "probes" {
+                let marker = prefix.join(SEALED_PROBE_MARKER_FILE_NAME);
+                if fs::symlink_metadata(&marker).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_inside_sealed_probe_run_dir(root: &Path, rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_start_matches("./");
+    let Some(rest) = trimmed.strip_prefix("research/probes/") else {
+        return false;
+    };
+    let mut comps = rest.split('/').filter(|c| !c.is_empty());
+    let (Some(probe_id), Some(run_tag)) = (comps.next(), comps.next()) else {
+        return false;
+    };
+    let marker = root
+        .join("research")
+        .join("probes")
+        .join(probe_id)
+        .join(run_tag)
+        .join(SEALED_PROBE_MARKER_FILE_NAME);
+    fs::symlink_metadata(&marker).is_ok()
+}
+
+pub fn reject_sealed_path_with_base(
+    workspace: Option<&Path>,
+    base_dir: &Path,
+    path: &Path,
+    label: &str,
+) -> CoreResult<PathBuf> {
+    if let Some(ws) = workspace {
+        let resolved = reject_sealed_workspace_path_with_base(ws, base_dir, path, label)?;
+        let norm = normalize_lexical_path(&resolved);
+        if has_sealed_path_components(&resolved) || has_sealed_path_components(&norm) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+                path.display()
+            )));
+        }
+        return Ok(resolved);
+    }
+    let candidate_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    let candidate_norm = normalize_lexical_path(&candidate_abs);
+    if has_sealed_path_components(&candidate_abs) || has_sealed_path_components(&candidate_norm) {
+        return Err(CoreError::Validation(format!(
+            "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+            path.display()
+        )));
+    }
+    if let Ok(canon) = fs::canonicalize(&candidate_abs) {
+        if has_sealed_path_components(&canon) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+                path.display()
+            )));
+        }
+    } else if let Ok(link_target) = fs::read_link(&candidate_abs) {
+        let resolved_link = if link_target.is_absolute() {
+            link_target
+        } else {
+            candidate_abs
+                .parent()
+                .map_or_else(|| link_target.clone(), |p| p.join(&link_target))
+        };
+        let norm_link = normalize_lexical_path(&resolved_link);
+        if has_sealed_path_components(&resolved_link) || has_sealed_path_components(&norm_link) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+                path.display()
+            )));
+        }
+    }
+    Ok(candidate_abs)
+}
+
+pub fn reject_sealed_workspace_path_with_base(
     workspace: &Path,
     base_dir: &Path,
     path: &Path,
@@ -81,20 +182,50 @@ pub(crate) fn reject_sealed_workspace_path_with_base(
     ] {
         if let Ok(rel) = cand.strip_prefix(root) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if is_sealed_source_rel_path(&rel_str) {
+            if is_sealed_source_rel_path(&rel_str) || is_inside_sealed_probe_run_dir(root, &rel_str)
+            {
                 return Err(CoreError::Validation(format!(
                     "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
                 )));
             }
         }
     }
-    if let Ok(canon) = fs::canonicalize(&candidate_abs)
-        && canon.starts_with(&sealed_root)
-    {
+    if has_sealed_path_components(&candidate_abs) || has_sealed_path_components(&candidate_norm) {
         return Err(CoreError::Validation(format!(
             "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
             path.display()
         )));
+    }
+    if let Ok(canon) = fs::canonicalize(&candidate_abs) {
+        if canon.starts_with(&sealed_root) || has_sealed_path_components(&canon) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+                path.display()
+            )));
+        }
+        if let Ok(rel) = canon.strip_prefix(&ws_canon) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_inside_sealed_probe_run_dir(&ws_canon, &rel_str) {
+                return Err(CoreError::Validation(format!(
+                    "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
+                )));
+            }
+        }
+    } else if let Ok(link_target) = fs::read_link(&candidate_abs) {
+        let resolved_link = if link_target.is_absolute() {
+            link_target
+        } else {
+            candidate_abs
+                .parent()
+                .map_or_else(|| link_target.clone(), |p| p.join(&link_target))
+        };
+        let norm_link = normalize_lexical_path(&resolved_link);
+        if has_sealed_path_components(&resolved_link) || has_sealed_path_components(&norm_link) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+                path.display()
+            )));
+        }
     }
     Ok(candidate_abs)
 }
@@ -108,13 +239,24 @@ pub(crate) fn reject_sealed_workspace_path(
     Ok(())
 }
 
-pub(crate) fn read_non_sealed_regular_file(
+pub fn read_non_sealed_regular_file(
     workspace: &Path,
     base_dir: &Path,
     path: &Path,
     label: &str,
 ) -> CoreResult<(PathBuf, Vec<u8>)> {
     let resolved = reject_sealed_workspace_path_with_base(workspace, base_dir, path, label)?;
+    let bytes = read_regular_file(&resolved)?;
+    Ok((resolved, bytes))
+}
+
+pub fn read_non_sealed_regular_file_any(
+    workspace: Option<&Path>,
+    base_dir: &Path,
+    path: &Path,
+    label: &str,
+) -> CoreResult<(PathBuf, Vec<u8>)> {
+    let resolved = reject_sealed_path_with_base(workspace, base_dir, path, label)?;
     let bytes = read_regular_file(&resolved)?;
     Ok((resolved, bytes))
 }
@@ -342,6 +484,62 @@ impl ArtifactStore {
             )));
         }
         self.load_and_verify_bytes(artifact, OBJECTS_DIR_REL)
+    }
+
+    pub fn verify_digest(&self, sha256: &str) -> CoreResult<u64> {
+        let (expected_rel, abs) = self.resolve_verified_object_path_by_digest(sha256)?;
+        let (size_bytes, digest, _, _) = stream_regular_file_sha256_and_prefix(&abs, None)
+            .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+        if digest != sha256 {
+            return Err(CoreError::Validation(format!(
+                "artifact_corrupt: {expected_rel} failed SHA-256 verification (computed '{digest}')"
+            )));
+        }
+        Ok(size_bytes)
+    }
+
+    pub fn read_verified_digest(&self, sha256: &str) -> CoreResult<Vec<u8>> {
+        let (expected_rel, abs) = self.resolve_verified_object_path_by_digest(sha256)?;
+        let bytes =
+            read_regular_file(&abs).map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+        let digest = compute_sha256_hex(&bytes);
+        if digest != sha256 {
+            return Err(CoreError::Validation(format!(
+                "artifact_corrupt: {expected_rel} failed SHA-256 verification (computed '{digest}')"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn resolve_verified_object_path_by_digest(
+        &self,
+        sha256: &str,
+    ) -> CoreResult<(String, PathBuf)> {
+        validate_sha256_hex(sha256)?;
+        let sealed_path = self.root.join(SEALED_DIR_REL).join(sha256);
+        if fs::symlink_metadata(&sealed_path).is_ok() {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing sealed CAS digest '{sha256}'"
+            )));
+        }
+        let mut cursor = self.root.clone();
+        for comp in ["research", "sources", "objects"] {
+            cursor.push(comp);
+            let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+                CoreError::Validation(format!(
+                    "artifact_missing: {OBJECTS_DIR_REL}/{sha256} not found"
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::Validation(format!(
+                    "artifact_corrupt: unsafe CAS ancestor directory '{}'",
+                    cursor.display()
+                )));
+            }
+        }
+        let expected_rel = format!("{OBJECTS_DIR_REL}/{sha256}");
+        let abs = cursor.join(sha256);
+        Ok((expected_rel, abs))
     }
 
     pub fn verify_sealed(&self, artifact: &ArtifactRef) -> CoreResult<()> {

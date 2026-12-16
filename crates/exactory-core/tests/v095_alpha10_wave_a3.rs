@@ -1045,11 +1045,38 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                     }]
                 }),
             )?;
+            let att_rcpt = "f".repeat(64);
+            let sv_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": "/tmp/alpha10-att",
+                "objective_id": "obj-alpha10",
+                "receipt_sha256": att_rcpt
+            }))?;
+            tx.put_record(
+                "native_step_verification",
+                &sv_key,
+                json!({
+                    "schema_version": 1,
+                    "attack_root": "/tmp/alpha10-att",
+                    "objective_id": "obj-alpha10",
+                    "execution_id": "exec-alpha10-lean",
+                    "verifier_standing": "production_verified",
+                    "slug": "main",
+                    "step": "step-lean",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": att_rcpt,
+                    "receipt_sha256": att_rcpt,
+                    "axiom_check_status": "passed_standard"
+                }),
+            )?;
             tx.put_record(
                 "native_attempt",
                 "na-attested",
                 json!({
                     "id": "na-attested",
+                    "attack_root": "/tmp/alpha10-att",
+                    "objective_id": "obj-alpha10",
                     "acceptances": [{
                         "id": "acc-attested",
                         "status": "accepted",
@@ -1058,7 +1085,19 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "claim": "For every integer n >= 2, B(n) >= n^2.",
                         "isolation_assurance_tier": "harness_constructed_http_wire",
                         "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "passed_standard"
+                        "axiom_check_status": "passed_standard",
+                        "verified_step_evidence": {
+                            "schema_version": 1,
+                            "entries": [{
+                                "step": "step-lean",
+                                "kind": "lean",
+                                "status": "pass",
+                                "exit_code": 0,
+                                "result_sha256": att_rcpt,
+                                "receipt_sha256": att_rcpt,
+                                "axiom_check_status": "passed_standard"
+                            }]
+                        }
                     }]
                 }),
             )?;

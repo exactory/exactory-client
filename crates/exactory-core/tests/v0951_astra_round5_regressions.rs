@@ -205,14 +205,17 @@ fn write_step_evidence(
     };
     fs::write(step_dir.join("inspection.log"), log_bytes)?;
     let log_sha = compute_sha256_hex(log_bytes);
+    let execution_id = format!("test-exec-{slug}-{step}");
     let mut doc = json!({
         "step": step,
         "kind": kind,
         "status": "pass",
+        "execution_id": execution_id,
+        "verifier_standing": "production_verified",
         "exit_code": 0,
         "log_sha256": log_sha
     });
-    if kind == "lean" {
+    let (receipt_body, receipt_sha) = if kind == "lean" {
         let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_s\n";
         let axioms_out_bytes =
             b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
@@ -223,6 +226,9 @@ fn write_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
+            "slug": slug,
             "step": step,
             "kind": "lean",
             "status": "pass",
@@ -253,9 +259,10 @@ fn write_step_evidence(
                 "axioms".into(),
                 json!(["propext", "Classical.choice", "Quot.sound"]),
             );
-            obj.insert("verification_receipt".into(), receipt_body);
+            obj.insert("verification_receipt".into(), receipt_body.clone());
             obj.insert("receipt_sha256".into(), json!(receipt_sha));
         }
+        (receipt_body, receipt_sha)
     } else {
         let check_bytes = b"#!/bin/sh\necho 'certificate passed'\n";
         fs::write(step_dir.join("check.sh"), check_bytes)?;
@@ -263,6 +270,9 @@ fn write_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": "production_verified",
+            "slug": slug,
             "step": step,
             "kind": kind,
             "status": "pass",
@@ -280,13 +290,24 @@ fn write_step_evidence(
         )?;
         if let Some(obj) = doc.as_object_mut() {
             obj.insert("checker_input_sha256".into(), json!(check_sha));
-            obj.insert("verification_receipt".into(), receipt_body);
+            obj.insert("verification_receipt".into(), receipt_body.clone());
             obj.insert("receipt_sha256".into(), json!(receipt_sha));
         }
-    }
+        (receipt_body, receipt_sha)
+    };
     let res_bytes = serde_json::to_vec(&doc)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let res_sha = compute_sha256_hex(&res_bytes);
+    let registry_dir = attack_root.join(".search").join("verified-steps");
+    fs::create_dir_all(&registry_dir)?;
+    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
+    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
+    reg_map.insert("result_sha256".into(), json!(res_sha));
+    fs::write(
+        registry_dir.join(format!("{receipt_sha}.json")),
+        serde_json::to_vec(&Value::Object(reg_map))?,
+    )?;
+    Ok(res_sha)
 }
 
 struct ReviewParams<'a> {

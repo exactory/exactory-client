@@ -273,6 +273,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
             "title": "Girth-Seven Bipartite Spectral Bound",
             "area": "math.CO",
             "statement": stmt,
+            "assumption_ids": ["A1"],
             "resolution_criteria": "Provide a complete proof of S(G) >= 2 for all finite 5-regular girth-seven bipartite graphs or exhibit a counterexample.",
             "neighbours": []
         }),

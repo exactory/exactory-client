@@ -208,9 +208,13 @@ fn write_step_evidence(
     } else {
         "check.sh"
     };
+    let execution_id = format!("test-exec-{slug}-{step_name}");
     let mut receipt_body = json!({
         "schema_version": 1,
         "runner": "exactory-math-verify",
+        "execution_id": execution_id,
+        "verifier_standing": "production_verified",
+        "slug": slug,
         "step": res["step"],
         "kind": res["kind"],
         "status": res["status"],
@@ -256,12 +260,24 @@ fn write_step_evidence(
         serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
     )?;
     if let Some(obj) = res.as_object_mut() {
-        obj.insert("verification_receipt".into(), receipt_body);
+        obj.insert("execution_id".into(), json!(execution_id));
+        obj.insert("verifier_standing".into(), json!("production_verified"));
+        obj.insert("verification_receipt".into(), receipt_body.clone());
         obj.insert("receipt_sha256".into(), json!(receipt_sha));
     }
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let res_sha = compute_sha256_hex(&res_bytes);
+    let registry_dir = attack_root.join(".search").join("verified-steps");
+    fs::create_dir_all(&registry_dir)?;
+    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
+    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
+    reg_map.insert("result_sha256".into(), json!(res_sha));
+    fs::write(
+        registry_dir.join(format!("{receipt_sha}.json")),
+        serde_json::to_vec(&Value::Object(reg_map))?,
+    )?;
+    Ok(res_sha)
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -745,13 +761,52 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     let store = ResearchStore::open(ws.path(), false)?;
     let target_stmt = "Every balanced graph G has chromatic index at most Delta(G) + 1.";
 
+    let fake_receipt_sha = "e".repeat(64);
+    let fake_step_ev = json!({
+        "schema_version": 1,
+        "entries": [{
+            "step": "step-lean-p0a",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "result_sha256": fake_receipt_sha,
+            "receipt_sha256": fake_receipt_sha,
+            "axiom_check_status": "passed_standard"
+        }]
+    });
     let _ = store.mutate("test.seed_p0a", json!({}), rev, "req-p0a", |tx| {
+        let sv_key = compute_canonical_digest(&json!({
+            "attack_root": "/tmp/r6-p0a",
+            "objective_id": "obj-r6-p0a",
+            "receipt_sha256": fake_receipt_sha
+        }))?;
+        tx.put_record(
+            "native_step_verification",
+            &sv_key,
+            json!({
+                "schema_version": 1,
+                "attack_root": "/tmp/r6-p0a",
+                "objective_id": "obj-r6-p0a",
+                "execution_id": "test-exec-p0a",
+                "verifier_standing": "production_verified",
+                "slug": "main",
+                "step": "step-lean-p0a",
+                "kind": "lean",
+                "status": "pass",
+                "exit_code": 0,
+                "result_sha256": fake_receipt_sha,
+                "receipt_sha256": fake_receipt_sha,
+                "axiom_check_status": "passed_standard"
+            }),
+        )?;
         // Unrelated Lean proof
         tx.put_record(
             "native_attempt",
             "na-unrelated",
             json!({
                 "id": "na-unrelated",
+                "attack_root": "/tmp/r6-p0a",
+                "objective_id": "obj-r6-p0a",
                 "acceptances": [{
                     "id": "acc-unrelated",
                     "status": "accepted",
@@ -760,7 +815,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": "For all x, x + 0 = x.",
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard"
+                    "axiom_check_status": "passed_standard",
+                    "verified_step_evidence": fake_step_ev
                 }]
             }),
         )?;
@@ -770,6 +826,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-cex",
             json!({
                 "id": "na-cex",
+                "attack_root": "/tmp/r6-p0a",
+                "objective_id": "obj-r6-p0a",
                 "acceptances": [{
                     "id": "acc-cex",
                     "status": "accepted",
@@ -778,7 +836,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard"
+                    "axiom_check_status": "passed_standard",
+                    "verified_step_evidence": fake_step_ev
                 }]
             }),
         )?;
@@ -788,6 +847,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-red",
             json!({
                 "id": "na-red",
+                "attack_root": "/tmp/r6-p0a",
+                "objective_id": "obj-r6-p0a",
                 "acceptances": [{
                     "id": "acc-red",
                     "status": "accepted",
@@ -796,7 +857,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard"
+                    "axiom_check_status": "passed_standard",
+                    "verified_step_evidence": fake_step_ev
                 }]
             }),
         )?;
@@ -806,6 +868,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-conflict",
             json!({
                 "id": "na-conflict",
+                "attack_root": "/tmp/r6-p0a",
+                "objective_id": "obj-r6-p0a",
                 "obligations": [{
                     "id": "obligation-000001",
                     "claim": {"statement": "Different obligation claim."}
@@ -819,7 +883,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard"
+                    "axiom_check_status": "passed_standard",
+                    "verified_step_evidence": fake_step_ev
                 }]
             }),
         )?;
@@ -829,6 +894,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-exact",
             json!({
                 "id": "na-exact",
+                "attack_root": "/tmp/r6-p0a",
+                "objective_id": "obj-r6-p0a",
                 "obligations": [{
                     "id": "obligation-000001",
                     "claim": {"statement": target_stmt}
@@ -842,7 +909,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard"
+                    "axiom_check_status": "passed_standard",
+                    "verified_step_evidence": fake_step_ev
                 }]
             }),
         )?;

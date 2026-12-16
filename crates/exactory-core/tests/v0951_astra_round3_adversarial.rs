@@ -3478,9 +3478,28 @@ fn round3_req8_positive_evidence_validation_problem_v7_research_gates_and_reserv
 
     let mut srev2 = record_cycle(
         sws.path(),
-        json!({"id": "c-ok", "hypothesis": "H1"}),
+        json!({"id": "c-ok", "hypothesis": "H1", "evidence_requirements": [{"id": "val-req", "kind": "validation"}]}),
         srev,
         "rc-ok",
+    )?["revision"]
+        .as_u64()
+        .ok_or("r")?;
+    let val_art = ResearchStore::open(sws.path(), false)?
+        .build_artifact_store()
+        .put_bytes(br#"{"passed":true}"#, "application/json")?;
+    srev2 = exactory_core::research::record_execution_result(
+        sws.path(),
+        json!({
+            "id": "er-ok",
+            "cycle_id": "c-ok",
+            "status": "completed",
+            "exit_code": 0,
+            "ok": true,
+            "origin": {"kind": "imported"},
+            "outputs": [{"id": "val-out", "requirement_id": "val-req", "artifact": val_art}]
+        }),
+        srev2,
+        "rer-ok",
     )?["revision"]
         .as_u64()
         .ok_or("r")?;
@@ -3490,7 +3509,19 @@ fn round3_req8_positive_evidence_validation_problem_v7_research_gates_and_reserv
             "id": "ass-ok",
             "cycle_id": "c-ok",
             "disposition": "supported",
-            "validity_checks": [{"id": "vc1", "status": "passed"}]
+            "execution_ids": ["er-ok"],
+            "validity_checks": [{
+                "id": "vc1",
+                "requirement_id": "val-req",
+                "status": "passed",
+                "evidence": [{
+                    "kind": "result",
+                    "execution_id": "er-ok",
+                    "output_id": "val-out",
+                    "artifact": val_art,
+                    "locator": {"kind": "json", "pointer": "/passed", "value": true}
+                }]
+            }]
         }),
         srev2,
         "ra-ok",

@@ -308,15 +308,21 @@ fn load_draft_title(workspace: &Path) -> CoreResult<String> {
         .ok_or_else(|| CoreError::Usage("draft.json must contain a non-empty 'title'".into()))
 }
 
-fn resolve_pdf_path(workspace: &Path, override_path: Option<&Path>) -> CoreResult<PathBuf> {
+fn resolve_pdf_path(
+    workspace: &Path,
+    cwd: &Path,
+    override_path: Option<&Path>,
+) -> CoreResult<PathBuf> {
     if let Some(p) = override_path {
-        if !p.is_file() {
+        let resolved =
+            crate::store::reject_sealed_workspace_path_with_base(workspace, cwd, p, "draft PDF")?;
+        if !resolved.is_file() {
             return Err(CoreError::Usage(format!(
                 "PDF file not found: {}",
                 p.display()
             )));
         }
-        return Ok(p.to_path_buf());
+        return Ok(resolved);
     }
     let draft_dir = workspace.join("draft");
     let entries = fs::read_dir(&draft_dir).map_err(|e| {
@@ -343,9 +349,10 @@ fn resolve_pdf_path(workspace: &Path, override_path: Option<&Path>) -> CoreResul
             newest = Some((mtime, path));
         }
     }
-    newest
+    let chosen = newest
         .map(|(_, path)| path)
-        .ok_or_else(|| CoreError::Usage("no PDF found under draft/; pass --pdf PATH".into()))
+        .ok_or_else(|| CoreError::Usage("no PDF found under draft/; pass --pdf PATH".into()))?;
+    crate::store::reject_sealed_workspace_path_with_base(workspace, cwd, &chosen, "draft PDF")
 }
 
 fn format_sources_upload_name(sources_path: &Path) -> String {
@@ -489,12 +496,25 @@ impl<'a> ZenodoSession<'a> {
     async fn upload_verified_file(
         &self,
         bucket_url: &str,
+        cwd: &Path,
         source_path: &Path,
         upload_name: &str,
+        label: &str,
     ) -> CoreResult<()> {
-        let first_hashes = compute_file_hashes(source_path)?;
-        let bytes = read_regular_file(source_path)?;
-        let second_hashes = compute_file_hashes(source_path)?;
+        let resolved_source = crate::store::reject_sealed_workspace_path_with_base(
+            self.workspace,
+            cwd,
+            source_path,
+            label,
+        )?;
+        let first_hashes = compute_file_hashes(&resolved_source)?;
+        let (_rechecked, bytes) = crate::store::read_non_sealed_regular_file(
+            self.workspace,
+            cwd,
+            &resolved_source,
+            label,
+        )?;
+        let second_hashes = compute_file_hashes(&resolved_source)?;
         if first_hashes != second_hashes || bytes.len() as u64 != first_hashes.size_bytes {
             return Err(CoreError::Validation(format!(
                 "file changed while snapshotting upload: {}",
@@ -667,8 +687,27 @@ pub async fn deposit_draft(
     }
 
     let title = load_draft_title(&options.workspace)?;
-    let pdf_path = resolve_pdf_path(&options.workspace, options.pdf_path.as_deref())?;
     let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+    let pdf_path = resolve_pdf_path(&options.workspace, &cwd, options.pdf_path.as_deref())?;
+    // Validate PDF and optional sources archive against the sealed-artifact policy and regular-file
+    // checks BEFORE making any external API or Zenodo mutation calls (P1-7).
+    let _ = crate::store::read_non_sealed_regular_file(
+        &options.workspace,
+        &cwd,
+        &pdf_path,
+        "draft PDF",
+    )?;
+    let validated_sources_path = if let Some(ref sp) = options.sources_path {
+        let (resolved_sp, _bytes) = crate::store::read_non_sealed_regular_file(
+            &options.workspace,
+            &cwd,
+            sp,
+            "draft sources archive",
+        )?;
+        Some(resolved_sp)
+    } else {
+        None
+    };
     let (_resolved_abs, abs_bytes) = crate::store::read_non_sealed_regular_file(
         &options.workspace,
         &cwd,
@@ -796,13 +835,19 @@ pub async fn deposit_draft(
     ));
 
     zenodo
-        .upload_verified_file(&bucket_url, &pdf_path, "paper.pdf")
+        .upload_verified_file(&bucket_url, &cwd, &pdf_path, "paper.pdf", "draft PDF")
         .await?;
 
-    if let Some(ref sources_path) = options.sources_path {
+    if let Some(ref sources_path) = validated_sources_path {
         let upload_name = format_sources_upload_name(sources_path);
         zenodo
-            .upload_verified_file(&bucket_url, sources_path, &upload_name)
+            .upload_verified_file(
+                &bucket_url,
+                &cwd,
+                sources_path,
+                &upload_name,
+                "draft sources archive",
+            )
             .await?;
     }
 

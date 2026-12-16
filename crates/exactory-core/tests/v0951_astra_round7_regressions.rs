@@ -111,9 +111,13 @@ fn write_lean_step_evidence(
     let log_sha = compute_sha256_hex(log_bytes);
     let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
     let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
+    let execution_id = format!("test-exec-{slug}-{step_name}");
     let receipt_body = json!({
         "schema_version": 1,
         "runner": "exactory-math-verify",
+        "execution_id": execution_id,
+        "verifier_standing": "production_verified",
+        "slug": slug,
         "step": step_name,
         "kind": "lean",
         "status": "pass",
@@ -138,6 +142,8 @@ fn write_lean_step_evidence(
         "step": step_name,
         "kind": "lean",
         "status": "pass",
+        "execution_id": execution_id,
+        "verifier_standing": "production_verified",
         "log_sha256": log_sha,
         "exit_code": 0,
         "checker_input_sha256": axioms_sha,
@@ -151,7 +157,17 @@ fn write_lean_step_evidence(
     });
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let res_sha = compute_sha256_hex(&res_bytes);
+    let registry_dir = attack_root.join(".search").join("verified-steps");
+    fs::create_dir_all(&registry_dir)?;
+    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
+    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
+    reg_map.insert("result_sha256".into(), json!(res_sha));
+    fs::write(
+        registry_dir.join(format!("{receipt_sha}.json")),
+        serde_json::to_vec(&Value::Object(reg_map))?,
+    )?;
+    Ok(res_sha)
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -188,6 +204,7 @@ fn init_problem_with_openai_route(ws: &Path, statement: &str) -> Result<u64, Box
             "title": "Round 7 target",
             "area": "math.CO",
             "statement": statement,
+            "assumption_ids": ["A1"],
             "resolution_criteria": "Prove P(n) for every positive integer n >= 1 or construct an explicit finite counterexample.",
             "neighbours": [],
             "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
@@ -1960,14 +1977,30 @@ async fn round7_p1_4_p1_5_unified_managed_readiness_and_negative_assessment_resu
         );
     }
 
-    // Passing control: clean positive assessment result + valid execution_result SUCCEEDS!
+    // Passing control: clean positive assessment result + valid execution_result + verified validation output SUCCEEDS!
     let cid_ok = "cyc-pos-ok";
-    r15 = record_cycle(&ws15, json!({"id": cid_ok, "hypothesis": "H"}), r15, "c-ok")?["revision"]
+    r15 = record_cycle(
+        &ws15,
+        json!({"id": cid_ok, "hypothesis": "H", "evidence_requirements": [{"id": "v-req", "kind": "validation"}]}),
+        r15,
+        "c-ok",
+    )?["revision"]
         .as_u64()
         .ok_or("rev")?;
+    let val_art = ResearchStore::open(&ws15, false)?
+        .build_artifact_store()
+        .put_bytes(br#"{"passed":true}"#, "application/json")?;
     r15 = record_execution_result(
         &ws15,
-        json!({"id": "er-pos-ok", "cycle_id": cid_ok, "status": "completed", "exit_code": 0, "ok": true, "origin": {"kind": "imported"}}),
+        json!({
+            "id": "er-pos-ok",
+            "cycle_id": cid_ok,
+            "status": "completed",
+            "exit_code": 0,
+            "ok": true,
+            "origin": {"kind": "imported"},
+            "outputs": [{"id": "val-out", "requirement_id": "v-req", "artifact": val_art}]
+        }),
         r15,
         "er-pos-ok",
     )?["revision"]
@@ -1981,7 +2014,19 @@ async fn round7_p1_4_p1_5_unified_managed_readiness_and_negative_assessment_resu
             "disposition": "supported",
             "execution_ids": ["er-pos-ok"],
             "result": {"ok": true, "passed": true, "status": "completed"},
-            "validity_checks": [{"name": "c1", "status": "passed", "passed": true}]
+            "validity_checks": [{
+                "name": "c1",
+                "requirement_id": "v-req",
+                "status": "passed",
+                "passed": true,
+                "evidence": [{
+                    "kind": "result",
+                    "execution_id": "er-pos-ok",
+                    "output_id": "val-out",
+                    "artifact": val_art,
+                    "locator": {"kind": "json", "pointer": "/passed", "value": true}
+                }]
+            }]
         }),
         r15,
         "ass-pos-ok",

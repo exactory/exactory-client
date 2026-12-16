@@ -2506,7 +2506,10 @@ fn read_and_validate_fulltext_file(
         )?;
         bytes
     } else {
-        read_regular_file_capped(path, MAX_FULLTEXT_IMPORT_BYTES)?
+        let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+        let resolved =
+            crate::store::reject_sealed_path_with_base(None, &cwd, path, "fulltext import")?;
+        read_regular_file_capped(&resolved, MAX_FULLTEXT_IMPORT_BYTES)?
     };
     let is_pdf = raw_bytes.starts_with(b"%PDF-");
     let (media_type, utf8_text_bytes, source_encoding) = match expected_media_type {

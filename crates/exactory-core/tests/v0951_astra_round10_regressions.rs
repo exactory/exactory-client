@@ -15,10 +15,12 @@ use exactory_core::execution::{
     serve_colab_once,
 };
 use exactory_core::fs_atomic::compute_sha256_hex;
+use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, StepVerifyKind, execute_search_command, verify_attack_step,
-    verify_attack_step_with_lake_program,
+    STEP_VERIFIER_STANDING_PRODUCTION, STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest,
+    StepVerifyKind, execute_search_command, verify_attack_step,
+    verify_attack_step_with_simulated_lake,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -213,16 +215,18 @@ struct AttestedReviewSpec<'a> {
     contract_digest: &'a str,
 }
 
-fn write_receipt_step_evidence(
+fn write_receipt_step_evidence_with_registration(
     attack_root: &Path,
     slug: &str,
     step_name: &str,
     kind: &str,
     status: &str,
+    register_verifier_record: bool,
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let res = if kind == "lean" {
+    let execution_id = format!("test-exec-{slug}-{step_name}");
+    let (res, receipt_body, receipt_sha) = if kind == "lean" {
         let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r10\n";
         let axioms_out_bytes =
             b"'Main.theorem_r10' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
@@ -236,6 +240,8 @@ fn write_receipt_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
             "step": step_name,
             "kind": "lean",
             "status": status,
@@ -256,10 +262,12 @@ fn write_receipt_step_evidence(
             step_dir.join("verification-receipt.json"),
             serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
         )?;
-        json!({
+        let res = json!({
             "step": step_name,
             "kind": "lean",
             "status": status,
+            "execution_id": execution_id,
+            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
             "log_sha256": log_sha,
             "exit_code": 0,
             "checker_input_sha256": axioms_sha,
@@ -270,7 +278,8 @@ fn write_receipt_step_evidence(
             "axioms": ["propext", "Classical.choice", "Quot.sound"],
             "verification_receipt": receipt_body,
             "receipt_sha256": receipt_sha
-        })
+        });
+        (res, receipt_body, receipt_sha)
     } else {
         let check_bytes = b"#!/bin/sh\necho 'certificate ok'\n";
         let log_bytes = format!("{kind} step ({status})\n").into_bytes();
@@ -281,6 +290,8 @@ fn write_receipt_step_evidence(
         let receipt_body = json!({
             "schema_version": 1,
             "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
             "step": step_name,
             "kind": kind,
             "status": status,
@@ -296,20 +307,79 @@ fn write_receipt_step_evidence(
             step_dir.join("verification-receipt.json"),
             serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
         )?;
-        json!({
+        let res = json!({
             "step": step_name,
             "kind": kind,
             "status": status,
+            "execution_id": execution_id,
+            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
             "log_sha256": log_sha,
             "exit_code": 0,
             "checker_input_sha256": check_sha,
             "verification_receipt": receipt_body,
             "receipt_sha256": receipt_sha
-        })
+        });
+        (res, receipt_body, receipt_sha)
     };
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let res_sha = compute_sha256_hex(&res_bytes);
+    if register_verifier_record {
+        let registry_dir = attack_root.join(".search").join("verified-steps");
+        fs::create_dir_all(&registry_dir)?;
+        let mut reg = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "execution_id": execution_id,
+            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
+            "slug": slug,
+            "step": step_name,
+            "kind": kind,
+            "status": status,
+            "exit_code": 0,
+            "result_sha256": res_sha,
+            "receipt_sha256": receipt_sha,
+            "log_sha256": receipt_body["log_sha256"],
+            "checker_input": receipt_body["checker_input"],
+            "checker_input_sha256": receipt_body["checker_input_sha256"],
+            "command": receipt_body["command"],
+            "toolchain": receipt_body["toolchain"],
+        });
+        if kind == "lean"
+            && let Some(obj) = reg.as_object_mut()
+        {
+            obj.insert(
+                "axioms_check_sha256".into(),
+                receipt_body["axioms_check_sha256"].clone(),
+            );
+            obj.insert(
+                "axioms_output_sha256".into(),
+                receipt_body["axioms_output_sha256"].clone(),
+            );
+            obj.insert(
+                "checked_declarations".into(),
+                receipt_body["checked_declarations"].clone(),
+            );
+            obj.insert("axioms".into(), receipt_body["axioms"].clone());
+            obj.insert(
+                "axiom_check_status".into(),
+                receipt_body["axiom_check_status"].clone(),
+            );
+        }
+        let reg_bytes = serde_json::to_vec(&reg)?;
+        fs::write(registry_dir.join(format!("{receipt_sha}.json")), reg_bytes)?;
+    }
+    Ok(res_sha)
+}
+
+fn write_receipt_step_evidence(
+    attack_root: &Path,
+    slug: &str,
+    step_name: &str,
+    kind: &str,
+    status: &str,
+) -> Result<String, Box<dyn Error>> {
+    write_receipt_step_evidence_with_registration(attack_root, slug, step_name, kind, status, true)
 }
 
 fn record_attested_review(
@@ -668,7 +738,29 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_lake, fs::Permissions::from_mode(0o755))?;
     }
-    let lean_res = verify_attack_step_with_lake_program(
+    // (c1) Direct GuardAttackFiles assertions on verification-receipt.json, axioms-check.stdout,
+    //      and the verifier registry under .search/verified-steps/.
+    for protected_rel in [
+        "n-root/deterministic/step-lean-prod/verification-receipt.json",
+        "n-root/deterministic/step-lean-prod/axioms-check.stdout",
+        ".search/verified-steps/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    ] {
+        let protected_abs = attack_root.join(protected_rel);
+        let dec = evaluate_pre_tool_gate(
+            &attack_root,
+            &ToolAction::WriteFile {
+                path: protected_abs,
+            },
+        );
+        assert!(
+            matches!(dec, GateDecision::Deny { .. }),
+            "GuardAttackFiles must block direct writes to '{protected_rel}', got: {dec:?}"
+        );
+    }
+
+    // (c2) Simulated Lake verifier stamps verifier_standing=simulated_non_production and is refused
+    //      for production lean-kernel acceptance!
+    let lean_sim_res = verify_attack_step_with_simulated_lake(
         &attack_root,
         "n-root",
         "step-lean-prod",
@@ -676,16 +768,81 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         &fake_lake.to_string_lossy(),
     )
     .await?;
-    assert_eq!(lean_res["status"], json!("pass"));
-    assert_eq!(lean_res["axiom_check_status"], json!("passed_standard"));
+    assert_eq!(lean_sim_res["status"], json!("pass"));
+    assert_eq!(lean_sim_res["axiom_check_status"], json!("passed_standard"));
     assert_eq!(
-        lean_res["verification_receipt"]["toolchain"]["lean_toolchain"],
+        lean_sim_res["verifier_standing"],
+        json!(STEP_VERIFIER_STANDING_SIMULATED)
+    );
+    assert_eq!(
+        lean_sim_res["verification_receipt"]["toolchain"]["lean_toolchain"],
         json!("leanprover/lean4:v4.14.0")
     );
     assert!(lean_step_dir.join("verification-receipt.json").is_file());
     assert!(lean_step_dir.join("axioms-check.stdout").is_file());
 
-    let lean_result_sha = compute_sha256_hex(&fs::read(lean_step_dir.join("result.json"))?);
+    let lean_sim_result_sha = compute_sha256_hex(&fs::read(lean_step_dir.join("result.json"))?);
+    let ck_sim = run(
+        "checkpoint",
+        Some(&nid),
+        json!({
+            "kind": "proof",
+            "standard": "lean-kernel",
+            "obligation_id": "obligation-000001",
+            "claim": claim_root.clone(),
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [lean_sim_result_sha]
+        }),
+        rev,
+        "ck-sim",
+    )?;
+    rev = ck_sim["revision"].as_u64().ok_or("rev")?;
+    let ck_sim_id = ck_sim["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("cid")?
+        .to_string();
+    let _ = record_attested_review(
+        &attack_root,
+        &ws,
+        &mut ws_rev,
+        &mut rev,
+        &AttestedReviewSpec {
+            asg_id: "asg-sim",
+            run_id: "run-sim",
+            review_role: "result",
+            target_id: &ck_sim_id,
+            contract_digest: &cdig,
+        },
+    )?;
+    let sim_acc_err = run(
+        "accept",
+        Some(&ck_sim_id),
+        json!({"outcome": "proof", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+        rev,
+        "acc-sim",
+    )
+    .err()
+    .ok_or("simulated Lake verifier must be refused for production lean-kernel acceptance")?;
+    assert!(
+        sim_acc_err
+            .to_string()
+            .contains("evidence_verifier_non_production"),
+        "expected evidence_verifier_non_production, got: {sim_acc_err}"
+    );
+
+    // (c3) Registered production-standing Lean evidence succeeds through accept + delivery + formally_checked,
+    //      and independent post-receipt mutations of axioms-check.stdout and axioms-check.lean both fail!
+    let prod_step_dir = attack_root
+        .join("n-root")
+        .join("deterministic")
+        .join("step-lean-registered");
+    let lean_prod_sha = write_receipt_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-lean-registered",
+        "lean",
+        "pass",
+    )?;
     let ck_prod = run(
         "checkpoint",
         Some(&nid),
@@ -695,7 +852,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "origin": {"kind": "journal_move", "move": 1},
-            "evidence_digests": [lean_result_sha]
+            "evidence_digests": [lean_prod_sha]
         }),
         rev,
         "ck-prod",
@@ -738,10 +895,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         rev,
         "del-prod",
     )?;
-    assert_eq!(
-        delivered["result"]["summary"]["acceptances"][0]["verified_step_evidence"]["entries"][0]["receipt_sha256"],
-        lean_res["receipt_sha256"]
-    );
+    let prod_rev = delivered["revision"].as_u64().ok_or("rev")?;
     let store = ResearchStore::open(&ws, false)?;
     let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
@@ -756,24 +910,39 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
     }]);
     validate_auxiliary_claims(&aux_formal, &snap, &artifacts)?;
 
-    // (d) Negative: tampering axioms-check.lean after acceptance must break subsequent delivery!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            lean_step_dir.join("axioms-check.lean"),
-            fs::Permissions::from_mode(0o644),
-        )?;
-    }
+    // (d1) Independent post-receipt mutation of axioms-check.stdout must break live delivery!
+    let orig_stdout = fs::read(prod_step_dir.join("axioms-check.stdout"))?;
     fs::write(
-        lean_step_dir.join("axioms-check.lean"),
+        prod_step_dir.join("axioms-check.stdout"),
+        b"'Main.theorem_r10' depends on axioms: [sorryAx]\n",
+    )?;
+    let del_stdout_err = run(
+        "deliver-attempt",
+        None,
+        json!({"workspace": ws.to_string_lossy()}),
+        prod_rev,
+        "del-prod-tampered-stdout",
+    )
+    .err()
+    .ok_or("tampered axioms-check.stdout must fail live delivery")?;
+    assert!(
+        del_stdout_err
+            .to_string()
+            .contains("evidence_axioms_output_hash_mismatch"),
+        "expected evidence_axioms_output_hash_mismatch, got: {del_stdout_err}"
+    );
+    fs::write(prod_step_dir.join("axioms-check.stdout"), orig_stdout)?;
+
+    // (d2) Independent post-receipt mutation of axioms-check.lean must break live delivery!
+    fs::write(
+        prod_step_dir.join("axioms-check.lean"),
         b"import Main\n#print axioms Main.tampered\n",
     )?;
     let del_err = run(
         "deliver-attempt",
         None,
         json!({"workspace": ws.to_string_lossy()}),
-        delivered["revision"].as_u64().ok_or("rev")?,
+        prod_rev,
         "del-prod-tampered",
     )
     .err()
@@ -1871,7 +2040,8 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
         .get_record("review_assignment", "asg-ck")
         .ok_or("asg-ck")?;
     let pkt_ref: ArtifactRef = serde_json::from_value(asg_rec["packet"].clone())?;
-    let mut pkt_json: Value = serde_json::from_slice(&artifacts.read_verified(&pkt_ref)?)?;
+    let orig_pkt_json: Value = serde_json::from_slice(&artifacts.read_verified(&pkt_ref)?)?;
+    let mut pkt_json = orig_pkt_json.clone();
     pkt_json["review_subject"]["subject_envelope"]["contract_digest"] = json!("b".repeat(64));
     let forged_pkt_ref = artifacts.put_bytes(
         encode_canonical_json(&pkt_json)?.as_bytes(),
@@ -1893,6 +2063,32 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
             .to_string()
             .contains("native_review_attestation_invalid"),
         "expected native_review_attestation_invalid, got: {err_env}"
+    );
+
+    // (a2) Replacing assignment.packet with a valid CAS artifact mutating ONLY subject_envelope.packet_sha256
+    // (while keeping checkpoint_sha256 intact) must also fail!
+    let mut pkt_bad_pkt_sha = orig_pkt_json;
+    pkt_bad_pkt_sha["review_subject"]["subject_envelope"]["packet_sha256"] = json!("d".repeat(64));
+    let forged_pkt_sha_ref = artifacts.put_bytes(
+        encode_canonical_json(&pkt_bad_pkt_sha)?.as_bytes(),
+        "application/json",
+    )?;
+    let mut snap_bad_pkt_sha = snap_clean.clone();
+    if let Some(rec) = snap_bad_pkt_sha
+        .records
+        .get_mut("review_assignment")
+        .and_then(|m| m.get_mut("asg-ck"))
+    {
+        rec.value["packet"] = serde_json::to_value(&forged_pkt_sha_ref)?;
+    }
+    let err_pkt_sha = validate_auxiliary_claims(&aux, &snap_bad_pkt_sha, &artifacts)
+        .err()
+        .ok_or("packet_sha256-only mutation in subject_envelope must invalidate standing")?;
+    assert!(
+        err_pkt_sha
+            .to_string()
+            .contains("native_review_attestation_invalid"),
+        "expected native_review_attestation_invalid, got: {err_pkt_sha}"
     );
 
     // (b) Tampering attestation_output_digest on delivered acceptance must fail!
@@ -2543,8 +2739,47 @@ async fn round10_p1_6_p1_7_p1_8_p2_3_p2_4_sealed_reads_membership_colab_probe_an
         assert!(scan_stale.executed.is_none());
         assert!(!job_dir.join("STARTED-nonce_stale_1234").exists());
 
-        // (b) Pre-existing `_work/{job_id}/{nonce}` with valid worker + GO must fail with
-        //     `colab_workspace_exists` BEFORE creating `STARTED-{nonce}`!
+        // (a2) Empty admission_id in job.json must NOT execute even with matching GO and worker!
+        let empty_adm_dir = sync_root.join("jobs/job-empty-adm");
+        fs::create_dir_all(&empty_adm_dir)?;
+        fs::write(empty_adm_dir.join("run.py"), script_bytes)?;
+        let empty_adm_doc = json!({
+            "schema_version": 2,
+            "job_id": "job-empty-adm",
+            "admission_id": "   ",
+            "config_sha256": config_sha,
+            "config": config
+        });
+        let empty_adm_sha = compute_canonical_digest(&empty_adm_doc)?;
+        fs::write(
+            empty_adm_dir.join("job.json"),
+            encode_canonical_json(&empty_adm_doc)?,
+        )?;
+        fs::write(empty_adm_dir.join("READY"), format!("{empty_adm_sha}\n"))?;
+        let empty_adm_worker = json!({
+            "worker_nonce": "nonce_empty_adm_1",
+            "runtime": {"kind": "test"},
+            "job_sha256": empty_adm_sha
+        });
+        fs::write(
+            empty_adm_dir.join("PROCESSED"),
+            encode_canonical_json(&empty_adm_worker)?,
+        )?;
+        fs::write(
+            empty_adm_dir.join("GO-nonce_empty_adm_1"),
+            encode_canonical_json(&json!({
+                "admission_id": "",
+                "job_sha256": empty_adm_sha,
+                "worker": empty_adm_worker
+            }))?,
+        )?;
+        let scan_empty = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+        assert!(scan_empty.executed.is_none());
+        assert!(!empty_adm_dir.join("STARTED-nonce_empty_adm_1").exists());
+        fs::remove_dir_all(&empty_adm_dir)?;
+
+        // (b) Pre-existing `_work/{job_id}/{nonce}` without STARTED must be isolated as an
+        //     `orphaned_reservation` in skipped_errors BEFORE creating `STARTED-{nonce}`!
         let valid_worker = json!({
             "worker_nonce": "nonce_valid_5678",
             "runtime": {"kind": "test"},
@@ -2563,13 +2798,18 @@ async fn round10_p1_6_p1_7_p1_8_p2_3_p2_4_sealed_reads_membership_colab_probe_an
             }))?,
         )?;
         fs::create_dir_all(sync_root.join("_work/job-r10/nonce_valid_5678"))?;
-        let err_ws = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES)
-            .await
-            .err()
-            .ok_or("pre-existing exclusive colab work directory must fail")?;
+        let scan_orphan = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+        assert!(scan_orphan.executed.is_none());
         assert!(
-            err_ws.to_string().contains("colab_workspace_exists"),
-            "expected colab_workspace_exists, got: {err_ws}"
+            scan_orphan.skipped_errors.iter().any(|e| {
+                e["job_id"] == json!("job-r10")
+                    && e["classification"] == json!("orphaned_reservation")
+                    && e["error"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("colab_workspace_orphaned_reservation"))
+            }),
+            "expected orphaned_reservation skipped_error, got: {:?}",
+            scan_orphan.skipped_errors
         );
         assert!(
             !job_dir.join("STARTED-nonce_valid_5678").exists(),

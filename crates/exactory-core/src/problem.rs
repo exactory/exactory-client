@@ -2394,6 +2394,65 @@ fn validate_unresolved_outcomes(outcomes: &Map<String, Value>) -> CoreResult<()>
     Ok(())
 }
 
+fn extract_assumption_ids_set(raw: Option<&Value>, label: &str) -> CoreResult<BTreeSet<String>> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(BTreeSet::new());
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        CoreError::Validation(format!("{label} must be an array of non-empty strings"))
+    })?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!("{label} must contain only non-empty strings"))
+            })?;
+        set.insert(s.to_string());
+    }
+    Ok(set)
+}
+
+fn resolve_native_root_assumption_ids(native: &Value) -> CoreResult<BTreeSet<String>> {
+    let mut assumptions = extract_assumption_ids_set(
+        native.pointer("/contract/original_claim/assumption_ids"),
+        "native_attempt.contract.original_claim.assumption_ids",
+    )?;
+    assumptions.extend(extract_assumption_ids_set(
+        native.pointer("/contract/assumption_ids"),
+        "native_attempt.contract.assumption_ids",
+    )?);
+    let root_ob_id = native
+        .pointer("/contract/root_obligation")
+        .and_then(Value::as_str)
+        .unwrap_or("obligation-000001");
+    if let Some(obligations) = native.get("obligations").and_then(Value::as_array) {
+        for ob in obligations {
+            if ob.get("id").and_then(Value::as_str) == Some(root_ob_id) {
+                assumptions.extend(extract_assumption_ids_set(
+                    ob.pointer("/claim/assumption_ids"),
+                    "native_attempt.obligations[root].claim.assumption_ids",
+                )?);
+            }
+        }
+    }
+    Ok(assumptions)
+}
+
+fn is_native_attempt_resolved_for_statement(native: &Value, stmt: &Value) -> CoreResult<bool> {
+    if !is_native_attempt_resolved(native) {
+        return Ok(false);
+    }
+    let native_assumptions = resolve_native_root_assumption_ids(native)?;
+    let parent_assumptions = extract_assumption_ids_set(
+        stmt.get("assumption_ids"),
+        "problem_statement.assumption_ids",
+    )?;
+    Ok(native_assumptions.is_subset(&parent_assumptions))
+}
+
 pub fn record_problem_attempt(
     workspace: &Path,
     payload: Value,
@@ -2536,7 +2595,22 @@ pub fn record_problem_attempt(
                 "problem_attempt_statement_mismatch: native attempt statement differs from current statement".into(),
             ));
         }
-        if resolved != is_native_attempt_resolved(native) {
+        let native_assumptions = resolve_native_root_assumption_ids(native)?;
+        let parent_assumptions = extract_assumption_ids_set(
+            current.get("assumption_ids"),
+            "problem_statement.assumption_ids",
+        )?;
+        let extra_assumptions: Vec<String> = native_assumptions
+            .difference(&parent_assumptions)
+            .cloned()
+            .collect();
+        if resolved && !extra_assumptions.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "problem_attempt_assumption_mismatch: conditional native root proof requires assumptions {extra_assumptions:?} absent from parent problem_statement"
+            )));
+        }
+        let effective_resolved = is_native_attempt_resolved(native) && extra_assumptions.is_empty();
+        if resolved != effective_resolved {
             return Err(CoreError::Validation(
                 "problem_attempt_outcome_mismatch: outcomes.resolved differs from delivered native attempt state".into(),
             ));
@@ -4263,7 +4337,10 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
                     attempt_ok = false;
                     continue;
                 }
-                if is_native_attempt_resolved(latest_native) {
+                if let Some(current_stmt_rec) = stmt.as_ref()
+                    && is_native_attempt_resolved_for_statement(latest_native, current_stmt_rec)
+                        .unwrap_or(false)
+                {
                     any_resolved = true;
                 }
             } else if a["outcomes"].get("resolved").and_then(Value::as_bool) == Some(true) {
