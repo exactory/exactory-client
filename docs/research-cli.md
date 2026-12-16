@@ -4072,8 +4072,8 @@ integer exit status or `null`. `exit_status` is an integer code, `timed_out`,
 `failed`, or `output_bound`. `duration_s` is finite and nonnegative. `stdout`,
 `stderr`, and `outputs` hold pinned artifact descriptors (or `null` / partial
 entries if storage failed, alongside `capture_failure`, `diagnostics`,
-`diagnostic`, and `terminal_error`). `--observation TEXT` overrides the factual
-default observation text.
+`diagnostic`, and `terminal_error`). `--observation TEXT` records caller-supplied
+observation text and defaults to an empty string (`""`).
 
 Each invocation acquires an exclusive per-probe lock under
 `.exactory/probe-locks/ID.lock`, checks existing terminal `probe` records and

@@ -2528,6 +2528,8 @@ fn validate_native_lean_acceptance_formal_targets(
     native: &Value,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<()> {
+    let is_v2_summary = crate::math_search::is_v2_delivered_native_summary(native);
+
     let acceptances = native
         .get("acceptances")
         .and_then(Value::as_array)
@@ -2644,22 +2646,27 @@ fn validate_native_lean_acceptance_formal_targets(
         }
         let expected_route_premises: Option<Vec<ExpectedReductionPremise>> = if acc_outcome
             == "reduction"
-            && let Some(rid) = acc
-                .get("route_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && !routes.is_empty()
         {
-            let route_rec = routes
-                .iter()
-                .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(rid))
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
-                    ))
-                })?;
-            let prem_ids = route_rec
+            if is_v2_summary {
+                let rid = acc
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} v2 reduction acceptance is missing route_id"
+                        ))
+                    })?;
+                let route_rec = routes
+                    .iter()
+                    .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(rid))
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
+                        ))
+                    })?;
+                let prem_ids = route_rec
                     .get("premises")
                     .and_then(Value::as_array)
                     .filter(|arr| !arr.is_empty())
@@ -2668,9 +2675,9 @@ fn validate_native_lean_acceptance_formal_targets(
                             "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
                         ))
                     })?;
-            let mut expected_list = Vec::with_capacity(prem_ids.len());
-            for (pidx, pid_val) in prem_ids.iter().enumerate() {
-                let pid = pid_val
+                let mut expected_list = Vec::with_capacity(prem_ids.len());
+                for (pidx, pid_val) in prem_ids.iter().enumerate() {
+                    let pid = pid_val
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -2679,7 +2686,7 @@ fn validate_native_lean_acceptance_formal_targets(
                                 "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
                             ))
                         })?;
-                let pob = obligations
+                    let pob = obligations
                         .iter()
                         .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))
                         .ok_or_else(|| {
@@ -2687,12 +2694,12 @@ fn validate_native_lean_acceptance_formal_targets(
                                 "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
                             ))
                         })?;
-                let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+                    let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
                         CoreError::Validation(format!(
                             "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
                         ))
                     })?;
-                let pstmt = pclaim
+                    let pstmt = pclaim
                         .get("statement")
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -2702,17 +2709,89 @@ fn validate_native_lean_acceptance_formal_targets(
                                 "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
                             ))
                         })?;
-                let passumps = parse_strict_claim_assumptions_set(
-                    pclaim,
-                    &format!("{field} route '{rid}' premise '{pid}'.claim"),
-                )?;
-                expected_list.push(ExpectedReductionPremise {
-                    obligation_id: pid.to_string(),
-                    claim_statement: pstmt.to_string(),
-                    assumption_ids: passumps,
-                });
+                    let passumps = parse_strict_claim_assumptions_set(
+                        pclaim,
+                        &format!("{field} route '{rid}' premise '{pid}'.claim"),
+                    )?;
+                    expected_list.push(ExpectedReductionPremise {
+                        obligation_id: pid.to_string(),
+                        claim_statement: pstmt.to_string(),
+                        assumption_ids: passumps,
+                    });
+                }
+                Some(expected_list)
+            } else if let Some(rid) = acc
+                .get("route_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !routes.is_empty()
+            {
+                let route_rec = routes
+                    .iter()
+                    .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(rid))
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
+                        ))
+                    })?;
+                let prem_ids = route_rec
+                    .get("premises")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
+                        ))
+                    })?;
+                let mut expected_list = Vec::with_capacity(prem_ids.len());
+                for (pidx, pid_val) in prem_ids.iter().enumerate() {
+                    let pid = pid_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
+                            ))
+                        })?;
+                    let pob = obligations
+                        .iter()
+                        .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
+                            ))
+                        })?;
+                    let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
+                        ))
+                    })?;
+                    let pstmt = pclaim
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
+                            ))
+                        })?;
+                    let passumps = parse_strict_claim_assumptions_set(
+                        pclaim,
+                        &format!("{field} route '{rid}' premise '{pid}'.claim"),
+                    )?;
+                    expected_list.push(ExpectedReductionPremise {
+                        obligation_id: pid.to_string(),
+                        claim_statement: pstmt.to_string(),
+                        assumption_ids: passumps,
+                    });
+                }
+                Some(expected_list)
+            } else {
+                None
             }
-            Some(expected_list)
         } else {
             None
         };
@@ -2741,6 +2820,10 @@ fn validate_native_lean_acceptance_formal_targets(
             )?;
         }
     }
+    // P0-2: Independently validate the composed root witness (direct proof, route/reduction
+    // derivation, transitive dependencies, assumption containment, Lean semantic edge agreement,
+    // and exact match against exported root_resolution_eligible/outcome/witness_kind/ids).
+    let _ = crate::math_search::validate_delivered_native_root_witness(native)?;
     Ok(())
 }
 

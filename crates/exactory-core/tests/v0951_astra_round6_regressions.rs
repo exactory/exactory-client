@@ -722,6 +722,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         .ok_or("axiom_check_status")?
         .to_string();
     let auth_formal_target = auth_res_doc["formal_target"].clone();
+    let auth_formal_semantics = auth_res_doc["formal_semantics"].clone();
     let unrelated_stmt = "∀ n : Nat, n ≥ 2 → n + 0 = n";
     let unrelated_claim_val = json!({"statement": unrelated_stmt, "assumption_ids": []});
     let (unrel_res_sha, _) = write_step_evidence(
@@ -745,6 +746,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         .ok_or("axiom_check_status")?
         .to_string();
     let unrel_formal_target = unrel_res_doc["formal_target"].clone();
+    let unrel_formal_semantics = unrel_res_doc["formal_semantics"].clone();
     let mut unrel_step_rec: Value = serde_json::from_slice(&fs::read(
         auth_att_dir
             .join(".search/verified-steps")
@@ -819,6 +821,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "outcome": "proof",
                     "claim": unrelated_stmt,
                     "formal_target": unrel_formal_target,
+                    "formal_semantics": unrel_formal_semantics,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": unrel_axiom_status,
@@ -840,6 +843,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "standard": "lean-kernel",
                     "outcome": "counterexample",
                     "claim": target_stmt,
+                    "formal_semantics": auth_formal_semantics.clone(),
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": auth_axiom_status,
@@ -861,6 +865,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "standard": "lean-kernel",
                     "outcome": "reduction",
                     "claim": target_stmt,
+                    "formal_semantics": auth_formal_semantics.clone(),
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": auth_axiom_status,
@@ -887,6 +892,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "standard": "lean-kernel",
                     "outcome": "proof",
                     "claim": target_stmt,
+                    "formal_semantics": auth_formal_semantics.clone(),
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": auth_axiom_status,
@@ -914,6 +920,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "outcome": "proof",
                     "claim": target_stmt,
                     "formal_target": auth_formal_target,
+                    "formal_semantics": auth_formal_semantics,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": auth_axiom_status,
@@ -3155,17 +3162,84 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
         "bad assessments and mismatched execution_observation must grant zero readiness: {gate_before}"
     );
 
-    // Now seed a complete 4-way managed execution (admission + execution + observation + cycle).
+    // Now seed a complete authenticated managed v2 execution (binding + admission + prelaunch +
+    // CAS terminal_receipt + CAS log_artifact + execution + observation + cycle).
+    let artifacts = store.build_artifact_store();
+    let good_log_ref = artifacts.put_bytes(b"managed run ok\n", "text/plain")?;
+    let mut good_binding = json!({
+        "admission_id": "adm-good",
+        "cycle_id": "c1",
+        "backend": "local",
+        "script": "run.py",
+        "layout_version": 2,
+        "outputs": [],
+        "declared_outputs": []
+    });
+    let good_binding_digest = compute_canonical_digest(&good_binding)?;
+    if let Some(m) = good_binding.as_object_mut() {
+        m.insert("id".into(), json!("adm-good"));
+        m.insert("binding_digest".into(), json!(good_binding_digest));
+    }
+    let good_log_ref_val = serde_json::to_value(&good_log_ref)?;
+    let good_obs_summary = json!({
+        "cycle_id": "c1",
+        "admission_id": "adm-good",
+        "execution_id": "launched-good",
+        "generation_id": "gen-good-1",
+        "log_artifact": good_log_ref_val,
+        "missing_outputs": [],
+        "stream_drain_incomplete": false,
+        "ok": true
+    });
+    let good_summary_sha = compute_canonical_digest(&good_obs_summary)?;
+    let good_receipt_doc = json!({
+        "schema_version": 1,
+        "binding_digest": good_binding_digest,
+        "admission_id": "adm-good",
+        "cycle_id": "c1",
+        "run_id": "run-good-1",
+        "generation_id": "gen-good-1",
+        "status": "completed",
+        "exit_code": 0,
+        "missing_outputs": [],
+        "stream_drain_incomplete": false,
+        "summary_sha256": good_summary_sha,
+        "log_artifact": good_log_ref_val,
+        "outputs": {}
+    });
+    let good_receipt_ref =
+        artifacts.put_bytes(&serde_json::to_vec(&good_receipt_doc)?, "application/json")?;
+    let good_receipt_ref_val = serde_json::to_value(&good_receipt_ref)?;
     rev = store.mutate(
         "test.seed_good_managed_exec",
         json!({}),
         rev,
         "seed-m-good",
         |tx| {
+            tx.put_record("execution_binding", "adm-good", good_binding.clone())?;
             tx.put_record(
                 "execution_admission",
                 "adm-good",
-                json!({"id": "adm-good", "cycle_id": "c1"}),
+                json!({
+                    "id": "adm-good",
+                    "admission_id": "adm-good",
+                    "cycle_id": "c1",
+                    "binding_digest": good_binding_digest
+                }),
+            )?;
+            tx.put_record(
+                "execution_prelaunch",
+                "adm-good",
+                json!({
+                    "id": "adm-good",
+                    "admission_id": "adm-good",
+                    "cycle_id": "c1",
+                    "run_id": "run-good-1",
+                    "generation_id": "gen-good-1",
+                    "binding_digest": good_binding_digest,
+                    "protocol_version": 2,
+                    "terminal_receipt": good_receipt_ref_val.clone()
+                }),
             )?;
             tx.put_record(
                 "execution",
@@ -3174,7 +3248,16 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
                     "id": "launched-good",
                     "admission_id": "adm-good",
                     "cycle_id": "c1",
-                    "status": "completed"
+                    "run_id": "run-good-1",
+                    "generation_id": "gen-good-1",
+                    "status": "completed",
+                    "protocol_version": 2,
+                    "log_artifact": good_log_ref_val.clone(),
+                    "outputs": {},
+                    "terminal": {
+                        "binding_digest": good_binding_digest,
+                        "receipt_artifact": good_receipt_ref_val.clone()
+                    }
                 }),
             )?;
             tx.put_record(
@@ -3184,7 +3267,8 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
                     "id": "adm-good",
                     "admission_id": "adm-good",
                     "execution_id": "launched-good",
-                    "summary": {"cycle_id": "c1", "admission_id": "adm-good", "ok": true}
+                    "generation_id": "gen-good-1",
+                    "summary": good_obs_summary
                 }),
             )?;
             Ok(json!({}))

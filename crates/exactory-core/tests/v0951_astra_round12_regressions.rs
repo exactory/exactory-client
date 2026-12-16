@@ -1275,13 +1275,18 @@ fn round12_p1_1_counterexample_assumptions_both_directions_and_proof_contrast() 
                 "proof_status": proof_status,
                 "execution_status": "resolved",
                 "root_resolution_eligible": true,
-                "root_resolution_outcome": outcome
+                "root_resolution_outcome": outcome,
+                "root_witness_kind": if outcome == "proof" { "direct_proof" } else { "direct_counterexample" },
+                "root_witness_acceptance_ids": ["acc-1"],
+                "root_witness_route_ids": []
             },
             "obligations": [{
                 "id": "obligation-000001",
                 "status": "accepted",
+                "proof_policy": "reviewed",
                 "claim": {"statement": stmt, "assumption_ids": native_assumptions}
             }],
+            "routes": [],
             "acceptances": [{
                 "id": "acc-1",
                 "obligation_id": "obligation-000001",
@@ -1289,6 +1294,7 @@ fn round12_p1_1_counterexample_assumptions_both_directions_and_proof_contrast() 
                 "outcome": outcome,
                 "standard": "reviewed",
                 "witness_eligible": true,
+                "dependency_ids": [],
                 "claim": {"statement": stmt, "assumption_ids": native_assumptions}
             }]
         });

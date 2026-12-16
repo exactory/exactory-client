@@ -29,7 +29,7 @@ use crate::review::{
     IndependenceStanding, IsolationAssuranceTier, assess_assignment_state, assess_route_state,
     is_context_evidence_verified, resolve_model_lineage, validate_authoring_provenance,
 };
-use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
+use crate::sources::{find_scholarly_source_by_prefix, match_exact_evidence_version_id};
 use crate::store::{
     ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
     validate_sha256_hex,
@@ -313,9 +313,12 @@ fn is_usable_fulltext_capture(record: &Value) -> bool {
             || record.get("original").is_some_and(|v| !v.is_null()))
 }
 
-fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
+fn matches_exact_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
     let trimmed_candidate = candidate.trim();
     let trimmed_version = version_id.trim();
+    if trimmed_candidate.is_empty() || trimmed_version.is_empty() {
+        return false;
+    }
     if trimmed_candidate == trimmed_version {
         return true;
     }
@@ -323,7 +326,7 @@ fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
         find_scholarly_source_by_prefix(trimmed_candidate),
         find_scholarly_source_by_prefix(trimmed_version),
     ) && cand_spec.source_id == target_spec.source_id
-        && match_versioned_work_id(cand_spec, trimmed_candidate, trimmed_version)
+        && match_exact_evidence_version_id(cand_spec, trimmed_candidate, trimmed_version)
     {
         return true;
     }
@@ -332,28 +335,39 @@ fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
 }
 
 fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
+    if let Some(rec_ver) = record
+        .get("version_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return matches_exact_identifier_or_doi(rec_ver, version_id);
+    }
     record
         .get("requested_identifier")
         .and_then(Value::as_str)
-        .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
-        || record
-            .get("version_id")
-            .and_then(Value::as_str)
-            .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|cand| matches_exact_identifier_or_doi(cand, version_id))
 }
 
 fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool {
     if snap
         .get_record("fulltext_capture", version_id)
-        .is_some_and(is_usable_fulltext_capture)
+        .is_some_and(|rec| {
+            is_usable_fulltext_capture(rec)
+                && (rec.get("version_id").is_none() || matches_capture_version_id(rec, version_id))
+        })
     {
         return true;
     }
     if let Some(captures) = snap.records.get("fulltext_capture")
         && captures.iter().any(|(key, stored)| {
             is_usable_fulltext_capture(&stored.value)
-                && (matches_identifier_or_doi(key, version_id)
-                    || matches_capture_version_id(&stored.value, version_id))
+                && (matches_capture_version_id(&stored.value, version_id)
+                    || (stored.value.get("version_id").is_none()
+                        && stored.value.get("requested_identifier").is_none()
+                        && matches_exact_identifier_or_doi(key, version_id)))
         })
     {
         return true;
@@ -372,15 +386,23 @@ fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool
         snap.records.get("fulltext_capture"),
     ) {
         return works.iter().any(|(work_id, stored)| {
-            (matches_identifier_or_doi(work_id, version_id)
-                || stored
-                    .value
-                    .get("version_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|cand| matches_identifier_or_doi(cand, version_id)))
-                && captures
-                    .get(work_id)
-                    .is_some_and(|cap| is_usable_fulltext_capture(&cap.value))
+            let work_matches = if let Some(wvid) = stored
+                .value
+                .get("version_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                matches_exact_identifier_or_doi(wvid, version_id)
+            } else {
+                matches_exact_identifier_or_doi(work_id, version_id)
+            };
+            work_matches
+                && captures.get(work_id).is_some_and(|cap| {
+                    is_usable_fulltext_capture(&cap.value)
+                        && (cap.value.get("version_id").is_none()
+                            || matches_capture_version_id(&cap.value, version_id))
+                })
         });
     }
     false
@@ -1354,9 +1376,13 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
             .and_then(|sem| {
                 validate_formal_semantics_value(sem, exp_lean_sha, Some(exp_prem_count)).ok()
             })
-            .is_some_and(|valid_step_sem| match entry.get("formal_semantics") {
-                Some(acc_sem) if !acc_sem.is_null() => *acc_sem == valid_step_sem,
-                _ => true,
+            .is_some_and(|valid_step_sem| {
+                // P0-2: Acceptance-level formal_semantics is mandatory on every authenticated Lean
+                // acceptance and must match the verified step record exactly.
+                entry
+                    .get("formal_semantics")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|acc_sem| *acc_sem == valid_step_sem)
             });
         if !step_ft_matches || !decl_present || !step_sem_ok {
             saw_formal_target_mismatch = true;
@@ -4310,7 +4336,12 @@ mod tests {
         );
     }
 
-    fn make_attested_acceptance(id: &str, result_sha: &str, receipt_sha: &str) -> Value {
+    fn make_attested_acceptance(
+        id: &str,
+        result_sha: &str,
+        receipt_sha: &str,
+        formal_semantics: &Value,
+    ) -> Value {
         json!({
             "id": id,
             "status": "accepted",
@@ -4328,6 +4359,7 @@ mod tests {
                 "claim_statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
                 "assumption_ids": []
             },
+            "formal_semantics": formal_semantics,
             "verified_step_evidence": {
                 "schema_version": 1,
                 "entries": [{
@@ -4509,7 +4541,7 @@ mod tests {
                 "isolation_assurance_tier": "observed_runtime_rollout",
                 "independence_standing": "cross_family_attested",
                 "axiom_check_status": "passed_zero_axioms",
-                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha)]
+                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
             }),
         );
         insert_snapshot_record(
@@ -4557,7 +4589,7 @@ mod tests {
                 "independence_standing": "cross_family_attested",
                 "axiom_check_status": "passed_standard",
                 "acceptances": [
-                    make_attested_acceptance("acc-lean", &res_sha, &receipt_sha),
+                    make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"]),
                     {
                         "id": "acc-informal",
                         "status": "accepted",
@@ -4628,7 +4660,7 @@ mod tests {
                 "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
                 "isolation_assurance_tier": "bogus_tier",
-                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha)]
+                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
             }),
         );
         assert!(
@@ -4658,7 +4690,7 @@ mod tests {
             json!({
                 "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
-                "acceptances": [make_attested_acceptance("acc-old-only", &res_sha, &receipt_sha)]
+                "acceptances": [make_attested_acceptance("acc-old-only", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
             }),
         );
         let old_attempt_err = validate_auxiliary_claims_in_verifier_dir(
@@ -4686,7 +4718,7 @@ mod tests {
             json!({
                 "attack_root": "/tmp/attack-b",
                 "objective_id": "obj-b",
-                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha)]
+                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
             }),
         );
         assert!(

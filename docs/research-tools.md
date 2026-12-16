@@ -27,7 +27,7 @@ with actual evidence before recording a call.
 | Read | Exact works and versions, abstract or full-text depth, required units and supplements; acquisition and reading allowance. State the number of abstract-only and full readings. | `acquire`, `fulltext`, `fulltext-start`, `fulltext-resume`, `fulltext-status`, `visual`, `bundle`, `read`, `read-batch`, `require-fulltext`, `availability`, `defer-source`, `resume-source`. | Original bytes and extraction provenance, `source_bundle` unit and bibliography inventories, `reading` inspections and notes, `fulltext_requirement` dependencies, availability and source-deferral history. A capture establishes acquisition; a reading establishes only its inspected coverage. An unavailable unit remains a gap. |
 | Expand | Exact roots, references or citing works, number of levels and reading depth at each level; request, byte and reading allowance. | `roots`, `expand`, `acquire`, `import-response`, `search`, and the reading commands. | `literature_scope` selects exact roots and collections. Captured bibliography occurrences and provider responses preserve the source network and identity conflicts. `expand` acquires an unresolved identifier. The caller repeats expansion for the stated levels and records citing-work captures through search. Direction and levels are caller instructions, not additional `expand` flags. |
 | Ideate | Question, candidate count, credible alternatives, evidence, distinguishing tests, failure signals and resource demand. In a problem record: the question of the call with its places, the move, the inputs, and the amounts of forms, nearest alternatives, expected relations and compared pairs. For an import: the source record, its revision and the candidates that are taken up. | In a study: `intent`, `strategy`, `research-lead`, `work-item`. In a problem record: `forming`, `form-outcome`, `forming-import`. | `research_intent`, `strategy_dossier`, `research_lead` and `research_work_item` retain proposed questions, comparisons, provenance, dispositions, actual execution status and dependencies. Candidate count is the caller's requested depth. Committing a direction uses the orchestration's decision gate. `forming_call` retains the question, the move, the inputs, the amounts as the performer reports them, every form that the call produced, the probes that it used, the stopping reason, the performer and the measured usage. `form_outcome` retains how one form, one expected relation or one planned check ended, with its evidence. `problem_forming_import` retains a verified snapshot of the forming history of another problem record, and lists each record of it with its origin, its original id, its date and its standing. See [Forming calls and outcomes](#forming-calls-and-outcomes). |
-| Probe | Exact question, Python program, pinned inputs, timeout and experiment allowance; for a run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`. | `probe_intent` pins the program and inputs and reserves time; `probe_launch` retains the frozen local launch; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A disclosed run adds `program_run` to the intent and the outcome; without a read output its files and streams are sealed unread. See the two-phase contract below. |
+| Probe | Exact question, script, pinned inputs, timeout, optional observation text; for a preplan run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`. | `probe_intent` pins the program, inputs, and request identity; `probe_launch` retains the frozen local launch; `probe_artifact` pins captured artifacts; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A preplan probe adds `cycle_id`, `program_path`, and `read_outputs`; without a read output its files and streams are sealed unread. See the probe contract below. |
 | Run | Current admitted prospective plan, pinned program and inputs, exact runtime, outputs, validation and resource reservation. In a problem record, optionally the test declaration of the plan: the alternative with the outcome that it excludes, the account of prior knowledge and the search for the outcome in print. | `cycle`, `admit`, `bind-run`, `exactory-lab run`, `reconcile-run`, `assess`, `checkpoint`. | `cycle_plan`, `execution_admission`, binding and execution observations, `cycle_assessment` and checkpoints preserve authority, original outcomes, sealed outputs, actual usage, validity, scope, failures and next questions. Acceptance of a result uses the orchestration's gate. A plan with a test declaration keeps the declaration, frozen before the execution. See [Run](#run). |
 | Synthesis notes | Exact supporting sources, field and applicability, claim scope, rationale, innovation cases and context; reading and analysis allowance. Innovation calls state candidate and case counts. | `standards`, `rationale`, `innovation`, `context`. | Selected immutable `synthesis` sections bind their own evidence and assessments. Innovation retains the effective candidate and case amounts. Notes inform claims; the direction gate checks the standards it needs. |
 | Challenges ahead | Ultimate and nearer goals, advance criteria, exact full-read evidence and reason for a changed direction; source and analysis allowance. | `grand-challenge`. | `grand_challenge` and its current selection retain goals, criteria and evidence for the study. This study record is distinct from a challenge posted on exactory. It belongs to ai-science's direction minimum. |
@@ -53,7 +53,8 @@ and stream limit, and commits `probe_artifact` and `probe` on completion.
 
 ```sh
 exactory-lab probe --id finite-example-001 --question "Does this finite example satisfy the proposed bound?" \
-  --script experiment/check.py --input experiment/data.json --output-dir results --timeout 30
+  --script experiment/check.py --input experiment/data.json --output-dir results --timeout 30 \
+  --observation "The checked example satisfied the bound."
 ```
 
 Repeat `--input` for further files. The launcher resolves the script
@@ -82,7 +83,7 @@ the following shapes:
   "request_identity": {
     "id": "finite-example-001",
     "question": "Does this finite example satisfy the proposed bound?",
-    "observation": null,
+    "observation": "The checked example satisfied the bound.",
     "output_dir": "results",
     "timeout_seconds": 30.0,
     "stream_limit_bytes": 33554432,
@@ -133,7 +134,26 @@ the following shapes:
   "diagnostics": [],
   "diagnostic": null,
   "terminal_error": null,
-  "request_identity": {}
+  "request_identity": {
+    "id": "finite-example-001",
+    "question": "Does this finite example satisfy the proposed bound?",
+    "observation": "The checked example satisfied the bound.",
+    "output_dir": "results",
+    "timeout_seconds": 30.0,
+    "stream_limit_bytes": 33554432,
+    "interpreter": "python3",
+    "cycle_id": null,
+    "program_path": null,
+    "read_outputs": [],
+    "script_original_path": "experiment/check.py",
+    "script_name": "check.py",
+    "script_sha256": "PROGRAM_SHA256",
+    "inputs": [{
+      "original_path": "experiment/data.json",
+      "staged_name": "data.json",
+      "sha256": "INPUT_SHA256"
+    }]
+  }
 }
 ```
 

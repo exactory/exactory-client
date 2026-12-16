@@ -584,25 +584,6 @@ fn is_usable_fulltext_capture(record: &Value) -> bool {
             || record.get("original").is_some_and(|v| !v.is_null()))
 }
 
-fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
-    let trimmed_candidate = candidate.trim();
-    let trimmed_version = version_id.trim();
-    if trimmed_candidate == trimmed_version {
-        return true;
-    }
-    if let (Some((cand_spec, _)), Some((target_spec, _))) = (
-        sources::find_scholarly_source_by_prefix(trimmed_candidate),
-        sources::find_scholarly_source_by_prefix(trimmed_version),
-    ) && cand_spec.source_id == target_spec.source_id
-        && sources::match_versioned_work_id(cand_spec, trimmed_candidate, trimmed_version)
-    {
-        return true;
-    }
-    let target_doi = crate::acquisition::extract_normalized_doi(trimmed_version);
-    target_doi.is_some()
-        && crate::acquisition::extract_normalized_doi(trimmed_candidate) == target_doi
-}
-
 fn matches_exact_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
     let trimmed_candidate = candidate.trim();
     let trimmed_version = version_id.trim();
@@ -642,48 +623,53 @@ fn matches_exact_evidence_version_id(record: &Value, version_id: &str) -> bool {
         .is_some_and(|cand| matches_exact_identifier_or_doi(cand, version_id))
 }
 
-fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
-    record
-        .get("requested_identifier")
-        .and_then(Value::as_str)
-        .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
-        || record
-            .get("version_id")
-            .and_then(Value::as_str)
-            .is_some_and(|cand| matches_identifier_or_doi(cand, version_id))
-}
-
 fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -> bool {
+    // P1-6: Full-text capture admission enforces exact revision preservation so a captured v1
+    // document cannot satisfy the full-text prerequisite for a v2 reading.
     if tx
         .get_record("fulltext_capture", version_id)
-        .is_some_and(is_usable_fulltext_capture)
+        .is_some_and(|rec| {
+            is_usable_fulltext_capture(rec)
+                && (rec.get("version_id").is_none()
+                    || matches_exact_evidence_version_id(rec, version_id))
+        })
     {
         return true;
     }
     let captures = tx.list_kind("fulltext_capture");
     if captures.iter().any(|(key, rec)| {
         is_usable_fulltext_capture(rec)
-            && (matches_identifier_or_doi(key, version_id)
-                || matches_capture_version_id(rec, version_id))
+            && (matches_exact_evidence_version_id(rec, version_id)
+                || (rec.get("version_id").is_none()
+                    && rec.get("requested_identifier").is_none()
+                    && matches_exact_identifier_or_doi(key, version_id)))
     }) {
         return true;
     }
     if tx.list_kind("source").values().any(|rec| {
         rec.get("provider").and_then(Value::as_str) == Some("fulltext")
             && is_usable_fulltext_capture(rec)
-            && matches_capture_version_id(rec, version_id)
+            && matches_exact_evidence_version_id(rec, version_id)
     }) {
         return true;
     }
     tx.list_kind("work").iter().any(|(work_id, work)| {
-        (matches_identifier_or_doi(work_id, version_id)
-            || work
-                .get("version_id")
-                .and_then(Value::as_str)
-                .is_some_and(|cand| matches_identifier_or_doi(cand, version_id)))
-            && captures
-                .get(work_id)
-                .is_some_and(is_usable_fulltext_capture)
+        let work_matches = if let Some(wvid) = work
+            .get("version_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            matches_exact_identifier_or_doi(wvid, version_id)
+        } else {
+            matches_exact_identifier_or_doi(work_id, version_id)
+        };
+        work_matches
+            && captures.get(work_id).is_some_and(|cap| {
+                is_usable_fulltext_capture(cap)
+                    && (cap.get("version_id").is_none()
+                        || matches_exact_evidence_version_id(cap, version_id))
+            })
     })
 }
 
@@ -728,11 +714,16 @@ fn validate_reading_inspections_binding(
     let mut linked_source_ids: BTreeSet<String> = BTreeSet::new();
     let mut linked_sha256s: BTreeSet<String> = BTreeSet::new();
     for (work_id, work) in tx.list_kind("work") {
-        let matches_work = matches_identifier_or_doi(&work_id, version_id)
-            || work
-                .get("version_id")
-                .and_then(Value::as_str)
-                .is_some_and(|cand| matches_identifier_or_doi(cand, version_id));
+        let matches_work = if let Some(wvid) = work
+            .get("version_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            matches_exact_identifier_or_doi(wvid, version_id)
+        } else {
+            matches_exact_identifier_or_doi(&work_id, version_id)
+        };
         if matches_work {
             linked_ids.push(work_id);
             if let Some(wvid) = work.get("version_id").and_then(Value::as_str) {
@@ -747,13 +738,15 @@ fn validate_reading_inspections_binding(
     let matches_any_linked_id = |candidate: &str| {
         linked_ids
             .iter()
-            .any(|expected| matches_identifier_or_doi(candidate, expected))
+            .any(|expected| matches_exact_identifier_or_doi(candidate, expected))
     };
     for (key, capture) in tx.list_kind("fulltext_capture") {
-        if matches_any_linked_id(&key)
-            || linked_ids
-                .iter()
-                .any(|expected| matches_capture_version_id(&capture, expected))
+        if linked_ids
+            .iter()
+            .any(|expected| matches_exact_evidence_version_id(&capture, expected))
+            || (capture.get("version_id").is_none()
+                && capture.get("requested_identifier").is_none()
+                && matches_any_linked_id(&key))
         {
             if let Some(sid) = capture.get("id").and_then(Value::as_str) {
                 linked_source_ids.insert(sid.to_string());
@@ -763,13 +756,9 @@ fn validate_reading_inspections_binding(
     }
     for (sid, src) in tx.list_kind("source") {
         let matches_src = linked_source_ids.contains(&sid)
-            || src
-                .get("requested_identifier")
-                .and_then(Value::as_str)
-                .is_some_and(&matches_any_linked_id)
             || linked_ids
                 .iter()
-                .any(|expected| matches_capture_version_id(&src, expected));
+                .any(|expected| matches_exact_evidence_version_id(&src, expected));
         if matches_src {
             linked_source_ids.insert(sid);
             collect_artifact_sha256s_for_record(&src, &mut linked_sha256s);
@@ -3231,9 +3220,16 @@ fn is_managed_execution_observation_successful<'a>(
     if has_unverified_historical_recovery_standing(exec_rec) {
         return false;
     }
-    if lookup_record("execution_binding", obs_adm).is_some()
-        && !verify_managed_v2_execution_against_terminal_receipt(exec_rec, artifacts, lookup_record)
-    {
+    // P1-4, P1-5: Require authenticated binding and CAS terminal_receipt verification
+    // unconditionally for EVERY managed execution observation (never skipping on missing
+    // execution_binding or forged imported-origin markers), and authenticate obs.summary against
+    // terminal_receipt.summary_sha256.
+    if !verify_managed_v2_execution_against_terminal_receipt(
+        exec_rec,
+        Some(obs),
+        artifacts,
+        lookup_record,
+    ) {
         return false;
     }
     exec_rec
@@ -3579,20 +3575,67 @@ fn parse_pinned_requirement_id_list(obj: &Value, field: &str) -> Option<BTreeSet
     Some(set)
 }
 
+fn is_strict_semver_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
+fn is_strict_semver_alnum_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 pub(crate) fn is_historical_v1_runtime_version(ver: &str) -> bool {
     let trimmed = ver.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return false;
     }
-    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    // P2-1: Parse strict 3-component SemVer (major.minor.patch with optional valid -prerelease
+    // and +build), rejecting extra numeric components such as "0.95.0.1".
+    let (without_build, build_opt) = match trimmed.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (trimmed, None),
+    };
+    if let Some(build) = build_opt
+        && (build.is_empty() || !build.split('.').all(is_strict_semver_alnum_ident))
+    {
+        return false;
+    }
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (without_build, None),
+    };
+    if let Some(pre) = pre_opt {
+        if pre.is_empty() {
+            return false;
+        }
+        for ident in pre.split('.') {
+            if !is_strict_semver_alnum_ident(ident) {
+                return false;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) && !is_strict_semver_numeric_ident(ident) {
+                return false;
+            }
+        }
+    }
     let mut parts = core.split('.');
-    let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+    let Some(major_s) = parts.next().filter(|s| is_strict_semver_numeric_ident(s)) else {
         return false;
     };
-    let Some(minor) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+    let Some(minor_s) = parts.next().filter(|s| is_strict_semver_numeric_ident(s)) else {
         return false;
     };
-    let Some(patch) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+    let Some(patch_s) = parts.next().filter(|s| is_strict_semver_numeric_ident(s)) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let Ok(major) = major_s.parse::<u64>() else {
+        return false;
+    };
+    let Ok(minor) = minor_s.parse::<u64>() else {
+        return false;
+    };
+    let Ok(patch) = patch_s.parse::<u64>() else {
         return false;
     };
     (major, minor, patch) < (0, 95, 1)
@@ -3627,10 +3670,9 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
         return None;
     }
     let binding_digest = crate::execution::verify_execution_binding_digest(binding).ok()?;
-    let admission = lookup_record("execution_admission", adm_id);
-    if let Some(adm_rec) = admission
-        && adm_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str())
-    {
+    // P1-3, P1-4: Require execution_admission unconditionally and verify its binding_digest.
+    let adm_rec = lookup_record("execution_admission", adm_id)?;
+    if adm_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str()) {
         return None;
     }
     let prelaunch = lookup_record("execution_prelaunch", adm_id);
@@ -3671,7 +3713,11 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
     let has_historical_runtime = exec_rec
         .pointer("/terminal/runtime/version")
         .and_then(Value::as_str)
-        .is_some_and(is_historical_v1_runtime_version);
+        .is_some_and(is_historical_v1_runtime_version)
+        && exec_rec
+            .pointer("/terminal/runtime/kind")
+            .and_then(Value::as_str)
+            .is_none_or(|k| k == "exactory-rust");
     let is_positive_historical_v1 = prelaunch.is_some()
         && has_historical_runtime
         && !has_v2_prelaunch_marker
@@ -3680,8 +3726,8 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
     let is_v2 = !is_positive_historical_v1;
 
     if is_v2 {
-        // P1-6: Managed v2 executions MUST carry a present, matching terminal.binding_digest
-        // and consistent execution identity fields (never skipping missing fields).
+        // P1-4, P1-5: Managed v2 executions MUST carry a present, matching terminal.binding_digest
+        // and complete non-empty execution identity fields (cycle_id, run_id, generation_id).
         if exec_rec
             .pointer("/terminal/binding_digest")
             .and_then(Value::as_str)
@@ -3700,15 +3746,16 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
             .and_then(Value::as_str)
             .map(str::trim)
             != Some(exec_cycle)
-        {
-            return None;
-        }
-        if let Some(pre_cycle) = pre_rec
-            .get("cycle_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && pre_cycle != exec_cycle
+            || adm_rec
+                .get("cycle_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(exec_cycle)
+            || pre_rec
+                .get("cycle_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(exec_cycle)
         {
             return None;
         }
@@ -3720,18 +3767,17 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
         if pre_rec.get("run_id").and_then(Value::as_str).map(str::trim) != Some(exec_run_id) {
             return None;
         }
-        if let Some(pre_gen) = pre_rec
+        let pre_gen = pre_rec
             .get("generation_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Some(exec_gen) = exec_rec
-                .get("generation_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && exec_gen != pre_gen
-        {
+            .filter(|s| !s.is_empty())?;
+        let exec_gen = exec_rec
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if exec_gen != pre_gen {
             return None;
         }
     } else if let Some(term_dig) = exec_rec
@@ -3751,15 +3797,15 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
 }
 
 /// Resolves and authenticates the prelaunch-pinned CAS `terminal_receipt` for a managed v2
-/// execution (P1-6), verifying binding digest, execution identity fields, and terminal completion.
+/// execution (P1-4, P1-5), strictly classifying managed `"execution"` records versus imported
+/// `"execution_result"` records by authoritative record kind rather than mutable origin fields.
 fn load_authenticated_managed_v2_terminal_receipt<'a>(
     exec_rec: &Value,
+    is_imported_result_kind: bool,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Result<Option<Value>, ()> {
-    let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
-        || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
-    if is_imported {
+    if is_imported_result_kind {
         return Ok(None);
     }
     let auth =
@@ -3811,6 +3857,12 @@ fn load_authenticated_managed_v2_terminal_receipt<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(())?;
+    let expected_gen = prelaunch
+        .get("generation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(())?;
     if receipt_doc.get("binding_digest").and_then(Value::as_str)
         != Some(auth.binding_digest.as_str())
         || receipt_doc
@@ -3829,6 +3881,11 @@ fn load_authenticated_managed_v2_terminal_receipt<'a>(
             .map(str::trim)
             != Some(exec_run_id)
         || receipt_doc
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_gen)
+        || receipt_doc
             .get("status")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -3837,17 +3894,18 @@ fn load_authenticated_managed_v2_terminal_receipt<'a>(
     {
         return Err(());
     }
-    if let Some(expected_gen) = prelaunch
-        .get("generation_id")
-        .or_else(|| exec_rec.get("generation_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && receipt_doc
-            .get("generation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some(expected_gen)
+    // P1-5: Require clean missing_outputs and complete stream drainage on completed v2 receipts.
+    let receipt_missing = receipt_doc
+        .get("missing_outputs")
+        .and_then(Value::as_array)
+        .ok_or(())?;
+    if !receipt_missing.is_empty() {
+        return Err(());
+    }
+    if receipt_doc
+        .get("stream_drain_incomplete")
+        .and_then(Value::as_bool)
+        == Some(true)
     {
         return Err(());
     }
@@ -3860,6 +3918,7 @@ fn verify_output_descriptor_against_terminal_receipt(
     output_aref: &ArtifactRef,
     declared_path: Option<&str>,
     authoritative_req_id: Option<&str>,
+    artifacts: &ArtifactStore,
 ) -> bool {
     let Some(receipt_outputs) = receipt_doc.get("outputs").and_then(Value::as_object) else {
         return false;
@@ -3897,39 +3956,106 @@ fn verify_output_descriptor_against_terminal_receipt(
     else {
         return false;
     };
-    seal_files.iter().any(|entry| {
+    let seal_ok = seal_files.iter().any(|entry| {
         entry.get("path").and_then(Value::as_str) == Some(expected_seal_path.as_str())
             && entry.get("sha256").and_then(Value::as_str) == Some(output_aref.sha256.as_str())
             && entry.get("size").and_then(Value::as_u64) == Some(output_aref.size)
-    })
+    });
+    seal_ok && artifacts.verify_any(output_aref).is_ok()
 }
 
-/// Verifies that every stored output and log artifact on a managed v2 `execution` record agrees
-/// identically with its prelaunch-pinned CAS `terminal_receipt` (P1-6).
+/// Verifies that a managed v2 `execution` record (and its live `execution_observation`, when
+/// provided) agrees identically with its prelaunch-pinned CAS `terminal_receipt`, including
+/// `summary_sha256`, `generation_id`, mandatory verified `log_artifact`, outputs, and CAS bytes
+/// (P1-4, P1-5).
 fn verify_managed_v2_execution_against_terminal_receipt<'a>(
     exec_rec: &Value,
+    obs_rec: Option<&Value>,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     let Ok(receipt_opt) =
-        load_authenticated_managed_v2_terminal_receipt(exec_rec, artifacts, lookup_record)
+        load_authenticated_managed_v2_terminal_receipt(exec_rec, false, artifacts, lookup_record)
     else {
         return false;
     };
     let Some(receipt_doc) = receipt_opt else {
         return true;
     };
-    if let Some(exec_log_val) = exec_rec.get("log_artifact").filter(|v| !v.is_null()) {
-        let Ok(exec_log) = serde_json::from_value::<ArtifactRef>(exec_log_val.clone()) else {
+    // P1-5: Require complete, matching, CAS-verified log_artifact on every managed v2 execution.
+    let Some(exec_log_val) = exec_rec.get("log_artifact").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let Ok(exec_log) = serde_json::from_value::<ArtifactRef>(exec_log_val.clone()) else {
+        return false;
+    };
+    let Some(rec_log) = receipt_doc
+        .get("log_artifact")
+        .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
+    else {
+        return false;
+    };
+    if exec_log != rec_log || artifacts.verify_any(&rec_log).is_err() {
+        return false;
+    }
+    // P1-5: Authenticate the live execution_observation summary against terminal_receipt.summary_sha256
+    // and enforce mandatory generation_id, log_artifact, missing_outputs, and drain consistency.
+    if let Some(obs) = obs_rec {
+        let Some(expected_summary_sha) = receipt_doc
+            .get("summary_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| crate::store::validate_sha256_hex(s).is_ok())
+        else {
             return false;
         };
-        let Some(rec_log) = receipt_doc
+        let Some(obs_summary) = obs.get("summary").filter(|v| v.is_object()) else {
+            return false;
+        };
+        let Ok(live_summary_sha) = crate::store::compute_canonical_digest(obs_summary) else {
+            return false;
+        };
+        if live_summary_sha != expected_summary_sha {
+            return false;
+        }
+        let Some(receipt_gen) = receipt_doc
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if obs
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(receipt_gen)
+            || obs_summary
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(receipt_gen)
+        {
+            return false;
+        }
+        let Some(summary_log) = obs_summary
             .get("log_artifact")
             .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
         else {
             return false;
         };
-        if exec_log != rec_log {
+        if summary_log != rec_log {
+            return false;
+        }
+        if obs_summary
+            .get("missing_outputs")
+            .and_then(Value::as_array)
+            .is_none_or(|arr| !arr.is_empty())
+            || obs_summary
+                .get("stream_drain_incomplete")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
             return false;
         }
     }
@@ -3963,6 +4089,7 @@ fn verify_managed_v2_execution_against_terminal_receipt<'a>(
                         &aref,
                         decl_path.as_deref(),
                         req_id.as_deref(),
+                        artifacts,
                     )
                 {
                     return false;
@@ -4164,7 +4291,7 @@ fn resolve_local_or_probe_artifact<'a>(
     None
 }
 
-fn resolve_cited_execution_record<'a>(
+fn resolve_cited_managed_execution_record<'a>(
     eid: &str,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<&'a Value> {
@@ -4183,7 +4310,7 @@ fn resolve_cited_execution_record<'a>(
         }
         return Some(obs_rec);
     }
-    lookup_record("execution_result", eid)
+    None
 }
 
 enum BindingOutputRequirementLookup {
@@ -4345,12 +4472,16 @@ fn parse_execution_output_descriptor(
 
 fn collect_execution_recorded_outputs<'a>(
     exec_rec: &Value,
+    is_imported_result_kind: bool,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Vec<(String, ArtifactRef, Option<String>, bool)> {
-    let Ok(v2_receipt_opt) =
-        load_authenticated_managed_v2_terminal_receipt(exec_rec, artifacts, lookup_record)
-    else {
+    let Ok(v2_receipt_opt) = load_authenticated_managed_v2_terminal_receipt(
+        exec_rec,
+        is_imported_result_kind,
+        artifacts,
+        lookup_record,
+    ) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -4372,6 +4503,7 @@ fn collect_execution_recorded_outputs<'a>(
                             &aref,
                             decl_path.as_deref(),
                             req_id.as_deref(),
+                            artifacts,
                         )
                     {
                         continue;
@@ -4415,6 +4547,7 @@ fn collect_execution_recorded_outputs<'a>(
                             &aref,
                             decl_path.as_deref(),
                             req_id.as_deref(),
+                            artifacts,
                         )
                     {
                         continue;
@@ -4430,6 +4563,7 @@ fn collect_execution_recorded_outputs<'a>(
 
 fn resolve_execution_log_artifact<'a>(
     exec_rec: &Value,
+    is_imported_result_kind: bool,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<ArtifactRef> {
@@ -4437,15 +4571,23 @@ fn resolve_execution_log_artifact<'a>(
         .get("log_artifact")
         .or_else(|| exec_rec.pointer("/summary/log_artifact"))
         .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
-    if let Ok(Some(receipt_doc)) =
-        load_authenticated_managed_v2_terminal_receipt(exec_rec, artifacts, lookup_record)
-    {
-        let receipt_log = receipt_doc
-            .get("log_artifact")
-            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
-        if receipt_log != aref {
-            return None;
+    // P1-4: Propagate every receipt-loading failure instead of falling through on Err(()).
+    match load_authenticated_managed_v2_terminal_receipt(
+        exec_rec,
+        is_imported_result_kind,
+        artifacts,
+        lookup_record,
+    ) {
+        Ok(Some(receipt_doc)) => {
+            let receipt_log = receipt_doc
+                .get("log_artifact")
+                .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
+            if receipt_log != aref || artifacts.verify_any(&receipt_log).is_err() {
+                return None;
+            }
         }
+        Ok(None) => {}
+        Err(()) => return None,
     }
     Some(aref)
 }
@@ -4494,9 +4636,13 @@ pub fn run_command_with_bounded_stdout_deadline(
     let mut stdout_pipe = child.stdout.take()?;
     #[cfg(unix)]
     {
-        if let Ok(flags) = rustix::fs::fcntl_getfl(&stdout_pipe)
-            && rustix::fs::fcntl_setfl(&stdout_pipe, flags | rustix::fs::OFlags::NONBLOCK).is_err()
-        {
+        // P2-2: Fail closed on EITHER fcntl_getfl or fcntl_setfl error so the stdout reader
+        // can never silently remain in blocking mode.
+        let Ok(flags) = rustix::fs::fcntl_getfl(&stdout_pipe) else {
+            kill_child_process_group_and_reap(&mut child);
+            return None;
+        };
+        if rustix::fs::fcntl_setfl(&stdout_pipe, flags | rustix::fs::OFlags::NONBLOCK).is_err() {
             kill_child_process_group_and_reap(&mut child);
             return None;
         }
@@ -4542,32 +4688,40 @@ pub fn run_command_with_bounded_stdout_deadline(
         let _ = tx.send(ok.then_some(out));
     });
 
+    let abort_and_cleanup = |stop_flag: &AtomicBool,
+                             child_proc: &mut std::process::Child,
+                             handle: std::thread::JoinHandle<()>| {
+        stop_flag.store(true, Ordering::Release);
+        kill_child_process_group_and_reap(child_proc);
+        let _ = handle.join();
+    };
+
     let mut reader_result: Option<Vec<u8>> = None;
     let status = loop {
-        // P2-2: Monitor reader completion and overflow concurrently with child status so stdout
-        // overflow kills the child process group immediately instead of waiting out the deadline.
+        // P2-2: Monitor reader completion and overflow concurrently with child status and route
+        // EVERY error/abort exit (including try_wait failures) through coordinated cleanup.
         if reader_result.is_none() {
             match rx.try_recv() {
                 Ok(Some(bytes)) => {
                     reader_result = Some(bytes);
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                    stop_reader.store(true, Ordering::Release);
-                    kill_child_process_group_and_reap(&mut child);
-                    let _ = reader_handle.join();
+                    abort_and_cleanup(&stop_reader, &mut child, reader_handle);
                     return None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        match child.try_wait().ok()? {
-            Some(st) => break st,
-            None => {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Err(_) => {
+                abort_and_cleanup(&stop_reader, &mut child, reader_handle);
+                return None;
+            }
+            Ok(None) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    stop_reader.store(true, Ordering::Release);
-                    kill_child_process_group_and_reap(&mut child);
-                    let _ = reader_handle.join();
+                    abort_and_cleanup(&stop_reader, &mut child, reader_handle);
                     return None;
                 }
                 if reader_result.is_none() {
@@ -4576,9 +4730,7 @@ pub fn run_command_with_bounded_stdout_deadline(
                             reader_result = Some(bytes);
                         }
                         Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            stop_reader.store(true, Ordering::Release);
-                            kill_child_process_group_and_reap(&mut child);
-                            let _ = reader_handle.join();
+                            abort_and_cleanup(&stop_reader, &mut child, reader_handle);
                             return None;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -4601,9 +4753,7 @@ pub fn run_command_with_bounded_stdout_deadline(
             Some((status, stdout_bytes))
         }
         Ok(None) | Err(_) => {
-            stop_reader.store(true, Ordering::Release);
-            kill_child_process_group_and_reap(&mut child);
-            let _ = reader_handle.join();
+            abort_and_cleanup(&stop_reader, &mut child, reader_handle);
             None
         }
     }
@@ -5039,17 +5189,27 @@ fn validate_structured_evidence_item<'a>(
 
     let is_result_evidence = declared_kind == Some(StructuredEvidenceKind::Result);
     let mut has_verified_binding = false;
-    let mut resolved_exec: Option<&'a Value> = None;
+    let mut resolved_exec: Option<(&'a Value, bool)> = None;
 
     if let Some(exec_val) = item_obj.get("execution_id") {
         let eid = exec_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
         match classify_cited_execution(expected_cycle_id, eid, artifacts, lookup_record) {
-            CitedExecutionStanding::ManagedSuccess | CitedExecutionStanding::ImportedSuccess => {
+            CitedExecutionStanding::ManagedSuccess => {
                 if !declared_exec_ids.is_empty() && !declared_exec_ids.contains(eid) {
                     return None;
                 }
-                resolved_exec = resolve_cited_execution_record(eid, lookup_record);
-                resolved_exec?;
+                let rec = resolve_cited_managed_execution_record(eid, lookup_record)?;
+                resolved_exec = Some((rec, false));
+                if !is_result_evidence {
+                    has_verified_binding = true;
+                }
+            }
+            CitedExecutionStanding::ImportedSuccess => {
+                if !declared_exec_ids.is_empty() && !declared_exec_ids.contains(eid) {
+                    return None;
+                }
+                let rec = lookup_record("execution_result", eid)?;
+                resolved_exec = Some((rec, true));
                 if !is_result_evidence {
                     has_verified_binding = true;
                 }
@@ -5065,9 +5225,13 @@ fn validate_structured_evidence_item<'a>(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        let exec_rec = resolved_exec?;
-        let recorded_outputs =
-            collect_execution_recorded_outputs(exec_rec, artifacts, lookup_record);
+        let (exec_rec, is_imported_kind) = resolved_exec?;
+        let recorded_outputs = collect_execution_recorded_outputs(
+            exec_rec,
+            is_imported_kind,
+            artifacts,
+            lookup_record,
+        );
         let (out_key, out_aref, req_id, req_contradicted) =
             recorded_outputs.into_iter().find(|(k, _, _, _)| k == oid)?;
         if crate::store::validate_sha256_hex(&out_aref.sha256).is_err()
@@ -5214,10 +5378,15 @@ fn validate_structured_evidence_item<'a>(
             }
         }
         bound_execution_output = Some(out);
-    } else if let Some(exec_rec) = resolved_exec {
-        let recorded_outputs =
-            collect_execution_recorded_outputs(exec_rec, artifacts, lookup_record);
-        let log_aref = resolve_execution_log_artifact(exec_rec, artifacts, lookup_record);
+    } else if let Some((exec_rec, is_imported_kind)) = resolved_exec {
+        let recorded_outputs = collect_execution_recorded_outputs(
+            exec_rec,
+            is_imported_kind,
+            artifacts,
+            lookup_record,
+        );
+        let log_aref =
+            resolve_execution_log_artifact(exec_rec, is_imported_kind, artifacts, lookup_record);
         if let Some((exp_aref, exp_bytes)) = explicit_artifact_ref.as_ref() {
             if let Some((out_key, out_aref, req_id, req_contradicted)) = recorded_outputs
                 .iter()
@@ -6691,4 +6860,45 @@ pub fn render_output_views(workspace: &Path) -> CoreResult<Value> {
     write_atomic_bytes(&manifest_path, encoded.as_bytes(), false)?;
 
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod round17_unit_tests {
+    use super::is_historical_v1_runtime_version;
+
+    #[test]
+    fn historical_v1_runtime_version_requires_strict_semver() {
+        for valid in [
+            "0.95.0",
+            "0.95.0-alpha.11",
+            "0.95.0+build.1",
+            "0.94.9",
+            "0.0.1",
+        ] {
+            assert!(
+                is_historical_v1_runtime_version(valid),
+                "expected historical strict SemVer '{valid}' to match"
+            );
+        }
+        for invalid in [
+            "0.95.1",
+            "0.95.1-alpha.1",
+            "0.96.0",
+            "1.0.0",
+            "0.95.0.1",
+            "0.95",
+            "0.95.0-",
+            "0.95.0+",
+            "00.95.0",
+            "0.095.0",
+            "v0.95.0",
+            "0.95.0-alpha..1",
+            "",
+        ] {
+            assert!(
+                !is_historical_v1_runtime_version(invalid),
+                "expected '{invalid}' NOT to qualify as historical v1 runtime version"
+            );
+        }
+    }
 }

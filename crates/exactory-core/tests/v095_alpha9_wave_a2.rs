@@ -557,17 +557,46 @@ fn import_fulltext_and_capture_matching_support_hexagon_version_aliases_and_reje
         .as_u64()
         .ok_or("missing import revision")?;
 
+    // P1-6: Unversioned and cross-revision aliases must NOT match a versioned fulltext capture.
+    for (bad_id, bad_ver) in [
+        ("read-hex-unversioned", "hexagon:2612.01095"),
+        ("read-hex-v2", "hexagon:2612.01095v2"),
+    ] {
+        let rev_mismatch_err = record_reading(
+            ws.path(),
+            json!({
+                "id": bad_id,
+                "version_id": bad_ver,
+                "depth": "fulltext",
+                "note": "Checked main theorem and proof steps.",
+                "notes": build_seven_notes()
+            }),
+            rev_after_import,
+            &format!("req-{bad_id}"),
+        )
+        .err()
+        .ok_or_else(|| format!("expected {bad_ver} not to match hexagon:2612.01095v1 capture"))?;
+        assert!(matches!(rev_mismatch_err, CoreError::Validation(_)));
+        assert!(
+            rev_mismatch_err
+                .to_string()
+                .contains("fulltext_capture_missing"),
+            "{bad_ver}: expected fulltext_capture_missing, got: {rev_mismatch_err}"
+        );
+    }
+
+    // Exact version_id match succeeds.
     let reading = record_reading(
         ws.path(),
         json!({
-            "id": "read-hex-alias",
-            "version_id": "hexagon:2612.01095",
+            "id": "read-hex-exact",
+            "version_id": "hexagon:2612.01095v1",
             "depth": "fulltext",
             "note": "Checked main theorem and proof steps.",
             "notes": build_seven_notes()
         }),
         rev_after_import,
-        "req-read-hex-alias",
+        "req-read-hex-exact",
     )?;
     let rev_after_reading = reading["revision"]
         .as_u64()

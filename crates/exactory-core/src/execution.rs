@@ -64,21 +64,11 @@ const fn resolve_platform_launch_supervision() -> &'static str {
 fn kill_process_group(pgid: u32) {
     #[cfg(unix)]
     {
-        if pgid == 0 {
-            return;
-        }
-        let target = format!("-{pgid}");
-        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-            if let Ok(status) = std::process::Command::new(kill_bin)
-                .args(["-KILL", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                && status.success()
-            {
-                return;
-            }
+        if let Ok(raw_pid) = i32::try_from(pgid)
+            && raw_pid > 0
+            && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
     #[cfg(not(unix))]
@@ -215,26 +205,18 @@ fn is_process_pid_alive(pid: u32) -> CoreResult<bool> {
     }
     #[cfg(unix)]
     {
-        let out = std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                CoreError::Validation(format!(
-                    "execution_liveness_check_failed: failed to probe child pid {pid}: {e}"
-                ))
-            })?;
-        if out.status.success() {
-            return Ok(true);
-        }
-        let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        if stderr_lower.contains("no such process") || stderr_lower.contains("esrch") {
+        let Ok(raw_pid) = i32::try_from(pid) else {
             return Ok(false);
+        };
+        let Some(rustix_pid) = rustix::process::Pid::from_raw(raw_pid) else {
+            return Ok(false);
+        };
+        match rustix::process::test_kill_process(rustix_pid) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            // EPERM or any other errno: fail closed as potentially alive.
+            Err(_) => Ok(true),
         }
-        // Operation not permitted (EPERM) or unknown status: fail closed as potentially alive.
-        Ok(true)
     }
     #[cfg(not(unix))]
     {
@@ -2216,14 +2198,17 @@ fn verify_pumped_log_file_integrity(
     Ok(())
 }
 
-fn capture_and_seal_outputs(
-    run_root: &Path,
+struct ColabExpectedInventory {
+    all_paths: BTreeSet<String>,
+    required_paths: BTreeSet<String>,
+}
+
+fn build_colab_expected_inventory_from_parts(
     stem: &str,
     declared_outputs: &[String],
     output_specs: &[DeclaredOutputSpec],
     metric_output: Option<&str>,
-    pumped_streams: Option<(&StreamCaptureEvidence, &StreamCaptureEvidence)>,
-) -> CoreResult<CapturedOutputSeal> {
+) -> CoreResult<ColabExpectedInventory> {
     let optional_paths: BTreeSet<String> = output_specs
         .iter()
         .filter(|spec| spec.optional)
@@ -2237,21 +2222,23 @@ fn capture_and_seal_outputs(
             }
         })
         .collect();
-    let mut rel_paths = BTreeSet::new();
+    let mut all_paths = BTreeSet::new();
     let mut required_paths = BTreeSet::new();
-    rel_paths.insert("stdout".to_string());
-    rel_paths.insert("stderr".to_string());
-    rel_paths.insert(format!("work/results/{stem}.json"));
+    all_paths.insert("stdout".to_string());
+    all_paths.insert("stderr".to_string());
+    required_paths.insert("stdout".to_string());
+    required_paths.insert("stderr".to_string());
+    all_paths.insert(format!("work/results/{stem}.json"));
     for item in declared_outputs {
         if item == "stdout" || item == "stderr" {
-            rel_paths.insert(item.clone());
+            all_paths.insert(item.clone());
             if !optional_paths.contains(item) {
                 required_paths.insert(item.clone());
             }
         } else {
             let norm = normalize_safe_rel_path("declared_output", item, false)?;
             let rel = format!("work/{norm}");
-            rel_paths.insert(rel.clone());
+            all_paths.insert(rel.clone());
             if !optional_paths.contains(&rel) {
                 required_paths.insert(rel);
             }
@@ -2261,9 +2248,115 @@ fn capture_and_seal_outputs(
         validate_not_reserved_staging_dir("metric_output", metric_rel)?;
         let norm = normalize_safe_rel_path("metric_output", metric_rel, false)?;
         let rel = format!("work/{norm}");
-        rel_paths.insert(rel.clone());
+        all_paths.insert(rel.clone());
         required_paths.insert(rel);
     }
+    Ok(ColabExpectedInventory {
+        all_paths,
+        required_paths,
+    })
+}
+
+fn parse_colab_config_expected_inventory(config: &Value) -> CoreResult<ColabExpectedInventory> {
+    let script_raw = config
+        .get("script")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CoreError::Validation("colab config missing script".into()))?;
+    let script_rel = normalize_safe_rel_path("config.script", script_raw, false)?;
+    let stem = Path::new(&script_rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("run")
+        .to_string();
+    let raw_declared_outputs: Option<Vec<String>> = match config.get("declared_outputs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => Some(
+            arr.iter()
+                .map(|v| {
+                    v.as_str().map(str::to_string).ok_or_else(|| {
+                        CoreError::Validation(
+                            "colab config declared_outputs entries must be strings".into(),
+                        )
+                    })
+                })
+                .collect::<CoreResult<Vec<String>>>()?,
+        ),
+        Some(_) => {
+            return Err(CoreError::Validation(
+                "colab config declared_outputs must be an array".into(),
+            ));
+        }
+    };
+    let raw_outputs: Option<Vec<RunOutputEntry>> = match config.get("outputs") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value(val.clone())
+                .map_err(|e| CoreError::Validation(format!("colab config outputs invalid: {e}")))?,
+        ),
+    };
+    let (declared_outputs, output_specs) =
+        normalize_run_outputs(raw_declared_outputs.as_deref(), raw_outputs.as_deref())?;
+    let metric_output = match config.get("metric_output").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let raw = val.as_str().ok_or_else(|| {
+                CoreError::Validation("colab config metric_output must be a string".into())
+            })?;
+            Some(normalize_safe_rel_path("config.metric_output", raw, false)?)
+        }
+        None => None,
+    };
+    build_colab_expected_inventory_from_parts(
+        &stem,
+        &declared_outputs,
+        &output_specs,
+        metric_output.as_deref(),
+    )
+}
+
+fn derive_colab_terminal_status(outcome_status: &str, missing_outputs: &[String]) -> &'static str {
+    match outcome_status {
+        "timed_out" => "timed_out",
+        "partial" => "partial",
+        "completed" if missing_outputs.is_empty() => "completed",
+        _ => "failed",
+    }
+}
+
+fn validate_colab_terminal_status(
+    term_status: &str,
+    term_exit_code: Option<i64>,
+    missing_output_paths: &[String],
+) -> bool {
+    match term_status {
+        "completed" => term_exit_code == Some(0) && missing_output_paths.is_empty(),
+        "failed" => {
+            matches!(term_exit_code, Some(c) if c != 0)
+                || term_exit_code.is_none()
+                || (term_exit_code == Some(0) && !missing_output_paths.is_empty())
+        }
+        "timed_out" => term_exit_code.is_none() || matches!(term_exit_code, Some(c) if c != 0),
+        "partial" => true,
+        _ => false,
+    }
+}
+
+fn capture_and_seal_outputs(
+    run_root: &Path,
+    stem: &str,
+    declared_outputs: &[String],
+    output_specs: &[DeclaredOutputSpec],
+    metric_output: Option<&str>,
+    pumped_streams: Option<(&StreamCaptureEvidence, &StreamCaptureEvidence)>,
+) -> CoreResult<CapturedOutputSeal> {
+    let inventory = build_colab_expected_inventory_from_parts(
+        stem,
+        declared_outputs,
+        output_specs,
+        metric_output,
+    )?;
+    let rel_paths = inventory.all_paths;
+    let required_paths = inventory.required_paths;
 
     let mut sealed_files = Vec::new();
     let mut captured_bytes = BTreeMap::new();
@@ -5955,39 +6048,83 @@ pub async fn run_admitted_experiment(
                 options.admission_id
             )));
         }
-        if let Some(existing_adm) = tx.get_record("execution_admission", &options.admission_id) {
-            if let Some(adm_digest) = existing_adm.get("binding_digest").and_then(Value::as_str)
-                && adm_digest != binding_digest
-            {
-                return Err(CoreError::Validation(format!(
-                    "admission_binding_mismatch: execution_admission binding_digest for '{}' changed before launch claim",
+        // P1-3: Require the corresponding execution_admission unconditionally before creating an
+        // execution claim, including exact id, admission_id, cycle_id, and binding_digest equality.
+        let existing_adm = tx
+            .get_record("execution_admission", &options.admission_id)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "admission_missing: execution_admission for '{}' is missing before launch claim",
                     options.admission_id
-                )));
-            }
-            let tx_plans = tx.list_kind("cycle_plan");
-            let live_input_digests: BTreeMap<String, String> = binding
-                .inputs
-                .iter()
-                .zip(verified_inputs.iter())
-                .map(|(norm_in, (_, bytes))| (norm_in.clone(), compute_sha256_hex(bytes)))
-                .collect();
-            let _ = verify_binding_against_admission(
-                &BindingVerificationContext {
-                    workspace,
-                    admission_id: &options.admission_id,
-                    cycle_id: &binding.cycle_id,
-                    script_rel: &script_rel,
-                    backend,
-                    program_sha256: &live_program_sha,
-                    seed: options.seed,
-                    interpreter: Some(interpreter.as_str()),
-                    extra_args: Some(bound_args.as_slice()),
-                    bound_input_digests: Some(&live_input_digests),
-                },
-                existing_adm,
-                &tx_plans,
-            )?;
+                ))
+            })?;
+        if existing_adm
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(options.admission_id.as_str())
+            || existing_adm
+                .get("admission_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(options.admission_id.as_str())
+        {
+            return Err(CoreError::Validation(format!(
+                "admission_identity_mismatch: execution_admission for '{}' has mismatched id/admission_id",
+                options.admission_id
+            )));
         }
+        if existing_adm
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(binding.cycle_id.as_str())
+        {
+            return Err(CoreError::Validation(format!(
+                "admission_cycle_mismatch: execution_admission cycle_id for '{}' disagrees with binding cycle_id '{}'",
+                options.admission_id, binding.cycle_id
+            )));
+        }
+        let adm_digest = existing_adm
+            .get("binding_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "admission_binding_mismatch: execution_admission for '{}' is missing binding_digest",
+                    options.admission_id
+                ))
+            })?;
+        if adm_digest != binding_digest {
+            return Err(CoreError::Validation(format!(
+                "admission_binding_mismatch: execution_admission binding_digest for '{}' disagrees with binding before launch claim",
+                options.admission_id
+            )));
+        }
+        let tx_plans = tx.list_kind("cycle_plan");
+        let live_input_digests: BTreeMap<String, String> = binding
+            .inputs
+            .iter()
+            .zip(verified_inputs.iter())
+            .map(|(norm_in, (_, bytes))| (norm_in.clone(), compute_sha256_hex(bytes)))
+            .collect();
+        let _ = verify_binding_against_admission(
+            &BindingVerificationContext {
+                workspace,
+                admission_id: &options.admission_id,
+                cycle_id: &binding.cycle_id,
+                script_rel: &script_rel,
+                backend,
+                program_sha256: &live_program_sha,
+                seed: options.seed,
+                interpreter: Some(interpreter.as_str()),
+                extra_args: Some(bound_args.as_slice()),
+                bound_input_digests: Some(&live_input_digests),
+            },
+            existing_adm,
+            &tx_plans,
+        )?;
         if tx
             .get_record("execution_observation", &options.admission_id)
             .is_some()
@@ -6035,19 +6172,13 @@ pub async fn run_admitted_experiment(
         // P1-3: Pin the governing prospective cycle_plan (id, digest, and requirements) inside
         // the serialized prelaunch transaction so retrospective plans added after execution cannot
         // grant managed validation credit.
-        let tx_plans = tx.list_kind("cycle_plan");
         let tx_cycle = tx.get_record("cycle", &binding.cycle_id);
-        let governing_plan =
-            if let Some(adm_rec) = tx.get_record("execution_admission", &options.admission_id) {
-                resolve_committed_cycle_plan(
-                    &tx_plans,
-                    adm_rec,
-                    &binding.cycle_id,
-                    &options.admission_id,
-                )?
-            } else {
-                None
-            };
+        let governing_plan = resolve_committed_cycle_plan(
+            &tx_plans,
+            existing_adm,
+            &binding.cycle_id,
+            &options.admission_id,
+        )?;
         let (prospective_plan_id, prospective_plan_digest, prospective_plan_val) =
             match governing_plan {
                 Some((pid, pval)) => {
@@ -8232,8 +8363,11 @@ async fn execute_released_colab_job(
         }
     }
 
+    // P1-7: Derive terminal status through the shared Colab status rule so missing mandatory
+    // outputs publish a durable failed terminal outcome that rescans cleanly without operator recovery.
+    let colab_terminal_status = derive_colab_terminal_status(&outcome.status, &missing_outputs);
     let mut terminal_doc = json!({
-        "status": outcome.status,
+        "status": colab_terminal_status,
         "exit_code": outcome.exit_code,
         "duration_s": outcome.duration_s,
         "config_sha256": ctx.config_sha,
@@ -8453,13 +8587,23 @@ fn verify_colab_done_marker(
             "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has invalid terminal duration_s, config_sha256, or backend"
         )));
     }
+    // P2-1: Corroborate genuine historical < 0.95.1 Colab manifests against BOTH terminal.runtime
+    // AND the verified worker record (exact historical kind "exactory-rust" and strict SemVer < 0.95.1).
+    let is_historical_colab_runtime = |rt: &Value| -> bool {
+        rt.get("kind").and_then(Value::as_str) == Some("exactory-rust")
+            && rt
+                .get("version")
+                .and_then(Value::as_str)
+                .is_some_and(crate::research::is_historical_v1_runtime_version)
+    };
     let is_legacy_v0950_manifest = manifest_doc.get("missing_outputs").is_none()
         && terminal.get("missing_outputs").is_none()
         && terminal
             .get("runtime")
-            .and_then(|r| r.get("version"))
-            .and_then(Value::as_str)
-            .is_some_and(crate::research::is_historical_v1_runtime_version);
+            .is_some_and(is_historical_colab_runtime)
+        && worker
+            .get("runtime")
+            .is_some_and(is_historical_colab_runtime);
     let missing_output_paths: Vec<String> = if is_legacy_v0950_manifest {
         Vec::new()
     } else {
@@ -8482,6 +8626,7 @@ fn verify_colab_done_marker(
             )));
         }
         let mut parsed = Vec::with_capacity(manifest_missing.len());
+        let mut seen_missing = BTreeSet::new();
         for (idx, item) in manifest_missing.iter().enumerate() {
             let s = item
                 .as_str()
@@ -8492,21 +8637,27 @@ fn verify_colab_done_marker(
                         "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' missing_outputs[{idx}] must be a non-empty string"
                     ))
                 })?;
-            parsed.push(s.to_string());
+            let norm_m = normalize_safe_rel_path("colab missing_outputs", s, false).map_err(|err| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' missing_outputs[{idx}] invalid path: {err}"
+                ))
+            })?;
+            if norm_m != s {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' missing_outputs[{idx}] must use canonical path '{norm_m}'"
+                )));
+            }
+            if !seen_missing.insert(norm_m.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has duplicate missing_outputs path '{norm_m}'"
+                )));
+            }
+            parsed.push(norm_m);
         }
         parsed
     };
-    let status_exit_consistent = match term_status {
-        "completed" => term_exit_code == Some(0) && missing_output_paths.is_empty(),
-        "failed" => {
-            matches!(term_exit_code, Some(c) if c != 0)
-                || term_exit_code.is_none()
-                || !missing_output_paths.is_empty()
-        }
-        "timed_out" => term_exit_code.is_none() || matches!(term_exit_code, Some(c) if c != 0),
-        "partial" => true,
-        _ => false,
-    };
+    let status_exit_consistent =
+        validate_colab_terminal_status(term_status, term_exit_code, &missing_output_paths);
     if !status_exit_consistent {
         return Err(CoreError::Validation(format!(
             "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has inconsistent status '{term_status}' with exit_code {term_exit_code:?} and missing_outputs {missing_output_paths:?}"
@@ -8552,6 +8703,11 @@ fn verify_colab_done_marker(
                     "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] invalid path: {err}"
                 ))
             })?;
+        if norm_rel != raw_rel {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] must use canonical path '{norm_rel}'"
+            )));
+        }
         let expected_sha = entry_obj
             .get("sha256")
             .and_then(Value::as_str)
@@ -8596,44 +8752,46 @@ fn verify_colab_done_marker(
             )));
         }
     }
-    // Verify mandatory outputs declared in config.json are accounted for in sealed files or missing_outputs.
-    if !is_legacy_v0950_manifest && let Some(cfg) = config_doc {
-        let mut required_outputs: Vec<String> = Vec::new();
-        if let Some(specs) = cfg.get("outputs").and_then(Value::as_array) {
-            for spec in specs {
-                if spec.get("optional").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                if let Some(p) = spec
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && let Ok(norm) = normalize_safe_rel_path("colab config output", p, false)
-                {
-                    required_outputs.push(norm);
-                }
+    // P1-8: Reuse the exact shared expected-inventory builder (normalize_run_outputs + stdout +
+    // stderr + explicit metric_output) to require exact canonical paths, mandatory coverage,
+    // and strict disjointness between sealed files and missing_outputs.
+    if !is_legacy_v0950_manifest {
+        let Some(cfg) = config_doc else {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: colab job '{job_id}' lacks verified config.json for inventory check"
+            )));
+        };
+        let inventory = parse_colab_config_expected_inventory(cfg).map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: colab job '{job_id}' config.json inventory invalid: {err}"
+            ))
+        })?;
+        let missing_set: BTreeSet<&str> = missing_output_paths.iter().map(String::as_str).collect();
+        for missing_path in &missing_output_paths {
+            if verified_file_paths.contains(missing_path) {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' lists '{missing_path}' as both sealed and missing"
+                )));
             }
-        } else if let Some(decls) = cfg.get("declared_outputs").and_then(Value::as_array) {
-            for decl in decls {
-                if let Some(p) = decl.as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && let Ok(norm) = normalize_safe_rel_path("colab config output", p, false)
-                {
-                    required_outputs.push(norm);
-                }
+            if !inventory.required_paths.contains(missing_path) {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' lists unexpected path '{missing_path}' in missing_outputs"
+                )));
             }
         }
-        for req_path in required_outputs {
-            let work_prefixed = format!("work/{req_path}");
-            let is_sealed = verified_file_paths.contains(&req_path)
-                || verified_file_paths.contains(&work_prefixed);
-            let is_missing = missing_output_paths.iter().any(|m| {
-                let norm_m = m.trim().trim_start_matches("./");
-                norm_m == req_path || norm_m == work_prefixed
-            });
+        for sealed_path in &verified_file_paths {
+            if !inventory.all_paths.contains(sealed_path) {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' contains unexpected sealed path '{sealed_path}'"
+                )));
+            }
+        }
+        for req_path in &inventory.required_paths {
+            let is_sealed = verified_file_paths.contains(req_path);
+            let is_missing = missing_set.contains(req_path.as_str());
             if !is_sealed && !is_missing {
                 return Err(CoreError::Validation(format!(
-                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' omits mandatory declared output '{req_path}' from both sealed files and missing_outputs"
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' omits required output '{req_path}' from both sealed files and missing_outputs"
                 )));
             }
         }

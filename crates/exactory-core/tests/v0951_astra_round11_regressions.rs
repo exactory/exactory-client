@@ -1180,15 +1180,30 @@ fn round11_p1_1_conditional_native_root_cannot_resolve_unconditional_parent() ->
             "execution_status": "resolved",
             "openness": {"status": "recorded", "outcome": "supported_open", "statement_digest": stmt_dig},
             "closure_digest": null,
-            "root_resolution_eligible": true
+            "root_resolution_eligible": true,
+            "root_resolution_outcome": "proof",
+            "root_witness_kind": "direct_proof",
+            "root_witness_acceptance_ids": ["acceptance-000001"],
+            "root_witness_route_ids": []
         },
         "obligations": [{
             "id": "obligation-000001",
             "status": "accepted",
+            "proof_policy": "reviewed",
             "claim": {"statement": stmt, "assumption_ids": ["A1"]}
         }],
+        "routes": [],
         "checkpoints": [],
-        "acceptances": [],
+        "acceptances": [{
+            "id": "acceptance-000001",
+            "obligation_id": "obligation-000001",
+            "status": "accepted",
+            "outcome": "proof",
+            "standard": "reviewed",
+            "witness_eligible": true,
+            "dependency_ids": [],
+            "claim": {"statement": stmt, "assumption_ids": ["A1"]}
+        }],
         "retreats": [],
         "failed_strategies": [],
         "nodes": []

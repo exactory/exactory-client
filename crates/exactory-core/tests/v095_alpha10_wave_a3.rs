@@ -1142,6 +1142,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "independence_standing": "cross_family_attested",
                         "axiom_check_status": att_ax,
                         "formal_target": alpha10_ft,
+                        "formal_semantics": att_res_doc["formal_semantics"],
                         "verified_step_evidence": {
                             "schema_version": 1,
                             "entries": [{

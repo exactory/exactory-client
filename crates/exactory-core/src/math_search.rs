@@ -3156,11 +3156,11 @@ fn collect_confined_lean_source_digests(canon_step: &Path) -> CoreResult<BTreeMa
                 continue;
             };
             if meta.file_type().is_symlink() {
-                if matches!(name, ".lake" | "build" | ".git") {
+                if name == ".git" {
                     continue;
                 }
                 return Err(CoreError::Validation(format!(
-                    "evidence_path_escape: lean step contains symlinked source entry '{name}'"
+                    "evidence_path_escape: lean step contains symlinked entry '{name}'"
                 )));
             }
             let rel_path = if rel_prefix.is_empty() {
@@ -5388,6 +5388,74 @@ pub(crate) fn validate_formal_semantics_value(
             "evidence_formal_semantics_mismatch: formal_semantics.lean_program_sha256 '{lean_sha}' disagrees with toolchain '{exp_lean}'"
         )));
     }
+    let dep_env_dig = obj
+        .get("dependency_environment_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: formal_semantics missing dependency_environment_digest"
+                    .into(),
+            )
+        })?;
+    validate_sha256_hex(dep_env_dig)?;
+    let proj_mods_arr = obj
+        .get("project_modules")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: formal_semantics missing project_modules array"
+                    .into(),
+            )
+        })?;
+    let mut seen_mods = BTreeSet::new();
+    let mut norm_proj_mods: Vec<(String, String)> = Vec::with_capacity(proj_mods_arr.len());
+    for (idx, item) in proj_mods_arr.iter().enumerate() {
+        let Some(mobj) = item.as_object() else {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: formal_semantics.project_modules[{idx}] must be an object"
+            )));
+        };
+        let mod_name = mobj
+            .get("module")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_semantics_invalid: formal_semantics.project_modules[{idx}] missing module name"
+                ))
+            })?;
+        let mod_sha = mobj
+            .get("olean_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_semantics_invalid: formal_semantics.project_modules[{idx}] missing olean_sha256"
+                ))
+            })?;
+        validate_sha256_hex(mod_sha)?;
+        if !seen_mods.insert(mod_name.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: duplicate project module '{mod_name}' in formal_semantics"
+            )));
+        }
+        norm_proj_mods.push((mod_name.to_string(), mod_sha.to_string()));
+    }
+    norm_proj_mods.sort_by(|a, b| a.0.cmp(&b.0));
+    let project_modules_json: Vec<Value> = norm_proj_mods
+        .into_iter()
+        .map(|(m, sha)| json!({ "module": m, "olean_sha256": sha }))
+        .collect();
+    let sysroot_module_count = obj
+        .get("sysroot_module_count")
+        .and_then(Value::as_u64)
+        .filter(|&c| c >= 1)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: formal_semantics.sysroot_module_count must be an integer >= 1"
+                    .into(),
+            )
+        })?;
     let concl_dig = obj
         .get("conclusion_semantic_digest")
         .and_then(Value::as_str)
@@ -5428,6 +5496,9 @@ pub(crate) fn validate_formal_semantics_value(
     Ok(json!({
         "schema_version": 1,
         "lean_program_sha256": lean_sha,
+        "dependency_environment_digest": dep_env_dig,
+        "project_modules": project_modules_json,
+        "sysroot_module_count": sysroot_module_count,
         "conclusion_semantic_digest": concl_dig,
         "premise_semantic_digests": prem_digs,
     }))
@@ -5686,11 +5757,18 @@ enum MathReviewProvenance {
     LocalUnattested,
 }
 
-fn classify_review_provenance(
+fn classify_review_provenance_inner(
     review: &Value,
+    parent_record: Option<&Value>,
     has_resolver: bool,
+    is_persisted_record: bool,
 ) -> CoreResult<MathReviewProvenance> {
-    if review.get("standing").and_then(Value::as_str) == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW)
+    let review_standing = review.get("standing").and_then(Value::as_str);
+    let parent_standing = parent_record
+        .and_then(|p| p.get("standing"))
+        .and_then(Value::as_str);
+    if review_standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW)
+        || parent_standing == Some(STANDING_ISOLATED_SAME_FAMILY_REVIEW)
     {
         return Ok(MathReviewProvenance::IsolatedSameFamily);
     }
@@ -5708,11 +5786,49 @@ fn classify_review_provenance(
     if att_id.starts_with(ISOLATED_SAME_FAMILY_ATTESTATION_PREFIX_STR) {
         return Ok(MathReviewProvenance::IsolatedSameFamily);
     }
-    if has_resolver {
+    let has_non_empty = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let has_persisted_verified_fields = has_non_empty(review, "attestation_invocation_id")
+        || has_non_empty(review, "attestation_output_digest")
+        || has_non_empty(review, "isolation_assurance_tier")
+        || parent_record.is_some_and(|p| {
+            has_non_empty(p, "attestation_invocation_id")
+                || has_non_empty(p, "attestation_output_digest")
+                || has_non_empty(p, "isolation_assurance_tier")
+                || has_non_empty(p, "formal_correspondence_attestation_digest")
+        });
+    let is_explicitly_local = review_standing == Some(STANDING_LOCAL_UNATTESTED_REVIEW)
+        || parent_standing == Some(STANDING_LOCAL_UNATTESTED_REVIEW);
+    let has_assignment_ref = att_id.starts_with(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR);
+    // P1-2: Persisted reviews carrying verified attestation metadata or an assignment reference
+    // without local_unattested_review standing remain VerifiedAssignment even if the parent
+    // research store is unavailable, so completion fails closed with attestation_store_missing.
+    if has_persisted_verified_fields
+        || (is_persisted_record && !is_explicitly_local && has_assignment_ref)
+        || has_resolver
+    {
         Ok(MathReviewProvenance::VerifiedAssignment)
     } else {
         Ok(MathReviewProvenance::LocalUnattested)
     }
+}
+
+fn classify_review_provenance(
+    review: &Value,
+    has_resolver: bool,
+) -> CoreResult<MathReviewProvenance> {
+    classify_review_provenance_inner(review, None, has_resolver, false)
+}
+
+fn classify_persisted_review_provenance(
+    review: &Value,
+    parent_record: Option<&Value>,
+    has_resolver: bool,
+) -> CoreResult<MathReviewProvenance> {
+    classify_review_provenance_inner(review, parent_record, has_resolver, true)
 }
 
 fn reject_reserved_external_spec_fields(spec: &Value, command: &str) -> CoreResult<()> {
@@ -6477,180 +6593,1223 @@ pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Val
     true
 }
 
-#[must_use]
-pub fn resolve_native_attempt_resolution_outcome(native: &Value) -> Option<&'static str> {
-    if !is_native_attempt_resolved(native) {
-        return None;
-    }
-    if let Some(raw_outcome) = native
-        .pointer("/state/root_resolution_outcome")
-        .filter(|v| !v.is_null())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredNativeRootWitness {
+    pub is_v2: bool,
+    pub resolved: bool,
+    pub outcome: Option<&'static str>,
+    pub witness_kind: Option<&'static str>,
+    pub witness_acceptance_ids: Vec<String>,
+    pub witness_route_ids: Vec<String>,
+}
+
+pub(crate) fn is_v2_delivered_native_summary(native: &Value) -> bool {
+    if native.pointer("/state/root_resolution_eligible").is_some()
+        || native.pointer("/state/root_resolution_outcome").is_some()
+        || native
+            .pointer("/state/root_witness_acceptance_ids")
+            .is_some()
+        || native.pointer("/state/root_witness_kind").is_some()
+        || native.pointer("/state/root_witness_route_ids").is_some()
+        || native.get("routes").is_some()
     {
-        return match raw_outcome.as_str().map(str::trim) {
-            Some("proof") => Some("proof"),
-            Some("counterexample") => Some("counterexample"),
+        return true;
+    }
+    native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .is_some_and(|accs| {
+            accs.iter().any(|a| {
+                a.get("witness_eligible").is_some()
+                    || a.get("formal_semantics").is_some()
+                    || a.get("dependency_ids").is_some()
+                    || a.get("route_id").is_some()
+                    || a.get("formal_target").is_some()
+                    || a.get("formal_correspondence_standing").is_some()
+            })
+        })
+}
+
+fn parse_delivered_claim_assumptions_strict(
+    claim_obj: &Value,
+    label: &str,
+) -> CoreResult<BTreeSet<String>> {
+    match claim_obj.get("assumption_ids") {
+        None => Ok(BTreeSet::new()),
+        Some(Value::Array(items)) => {
+            let mut set = BTreeSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_witness_invalid: {label}.assumption_ids[{idx}] must be a non-empty string"
+                        ))
+                    })?;
+                set.insert(s.to_string());
+            }
+            Ok(set)
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "native_attempt_witness_invalid: {label}.assumption_ids must be an array of non-empty strings"
+        ))),
+    }
+}
+
+struct DeliveredGraph<'a> {
+    native: &'a Value,
+    default_policy: &'a str,
+    obligations: BTreeMap<String, (&'a Value, BTreeSet<String>, String)>,
+    checkpoints: BTreeMap<String, &'a Value>,
+    acceptances: BTreeMap<String, &'a Value>,
+    routes: BTreeMap<String, &'a Value>,
+}
+
+#[derive(Clone)]
+struct DeliveredPositiveWitness {
+    acceptance_ids: BTreeSet<String>,
+    route_ids: BTreeSet<String>,
+}
+
+fn is_delivered_acceptance_individually_valid(graph: &DeliveredGraph<'_>, acc: &Value) -> bool {
+    if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+        return false;
+    }
+    if acc.get("witness_eligible").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if !is_native_acceptance_eligible_for_credit(graph.native, acc) {
+        return false;
+    }
+    if let Some(cid) = acc.get("checkpoint_id").and_then(Value::as_str)
+        && let Some(ckpt) = graph.checkpoints.get(cid)
+    {
+        let expected_ckpt_kind = match acc.get("outcome").and_then(Value::as_str) {
+            Some("reduction") => Some("reduction"),
+            Some("proof" | "counterexample") => Some("proof"),
             _ => None,
         };
+        if let Some(exp_kind) = expected_ckpt_kind
+            && ckpt.get("kind").and_then(Value::as_str) != Some(exp_kind)
+        {
+            return false;
+        }
     }
+    let standard = acc
+        .get("standard")
+        .and_then(Value::as_str)
+        .unwrap_or("reviewed");
+    if standard == "lean-kernel" {
+        let corr = acc
+            .get("formal_correspondence_standing")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                acc.pointer("/formal_target/correspondence_standing")
+                    .and_then(Value::as_str)
+            });
+        if !matches!(
+            corr,
+            Some(FORMAL_CORRESPONDENCE_DIRECT | FORMAL_CORRESPONDENCE_REVIEW_ATTESTED)
+        ) {
+            return false;
+        }
+        let Some(ft) = acc.get("formal_target").filter(|v| v.is_object()) else {
+            return false;
+        };
+        let exp_prems = ft
+            .get("premise_targets")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let Some(sem) = acc.get("formal_semantics").filter(|v| v.is_object()) else {
+            return false;
+        };
+        if validate_formal_semantics_value(sem, None, Some(exp_prems)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn delivered_acceptance_matches_lean_semantics(
+    acc: &Value,
+    req_sem: Option<&RequiredLeanSemantics>,
+) -> bool {
+    let Some(req) = req_sem else {
+        return true;
+    };
+    if acc.get("standard").and_then(Value::as_str) != Some("lean-kernel") {
+        return false;
+    }
+    let Some(prop) = acc
+        .pointer("/formal_target/proposition")
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if collapse_whitespace_str(prop) != req.proposition_norm {
+        return false;
+    }
+    let exp_prems = acc
+        .pointer("/formal_target/premise_targets")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let Some(sem) = acc.get("formal_semantics").filter(|v| v.is_object()) else {
+        return false;
+    };
+    let Ok(valid_sem) = validate_formal_semantics_value(sem, None, Some(exp_prems)) else {
+        return false;
+    };
+    valid_sem.get("lean_program_sha256").and_then(Value::as_str)
+        == Some(req.lean_program_sha256.as_str())
+        && valid_sem
+            .get("conclusion_semantic_digest")
+            .and_then(Value::as_str)
+            == Some(req.conclusion_semantic_digest.as_str())
+}
+
+struct DeliveredSearchCtx<'a> {
+    graph: &'a DeliveredGraph<'a>,
+    disproved_obs: &'a BTreeSet<String>,
+    conflicted_obs: &'a BTreeSet<String>,
+    allowed_acc_ids: Option<&'a BTreeSet<String>>,
+}
+
+fn collect_delivered_acceptance_dep_closure(
+    ctx: &DeliveredSearchCtx<'_>,
+    acc_id: &str,
+    required_policy: &str,
+    forbid_disproved: bool,
+    visiting: &mut BTreeSet<String>,
+    out_acc_ids: &mut BTreeSet<String>,
+) -> bool {
+    if let Some(allowed) = ctx.allowed_acc_ids
+        && !allowed.contains(acc_id)
+    {
+        return false;
+    }
+    if !visiting.insert(acc_id.to_string()) {
+        return false;
+    }
+    let ok = (|| {
+        let Some(acc) = ctx.graph.acceptances.get(acc_id) else {
+            return false;
+        };
+        if !is_delivered_acceptance_individually_valid(ctx.graph, acc) {
+            return false;
+        }
+        let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
+            return false;
+        };
+        if ctx.conflicted_obs.contains(ob_id) {
+            return false;
+        }
+        if forbid_disproved && ctx.disproved_obs.contains(ob_id) {
+            return false;
+        }
+        let Some((_, ob_assumps, local_pol)) = ctx.graph.obligations.get(ob_id) else {
+            return false;
+        };
+        let acc_std = acc
+            .get("standard")
+            .and_then(Value::as_str)
+            .unwrap_or("reviewed");
+        let eff_policy = select_stricter_proof_policy(
+            select_stricter_proof_policy(required_policy, local_pol),
+            acc_std,
+        );
+        if !acceptance_satisfies_policy(acc, eff_policy) {
+            return false;
+        }
+        out_acc_ids.insert(acc_id.to_string());
+        if let Some(dep_arr) = acc.get("dependency_ids").and_then(Value::as_array) {
+            for dep_val in dep_arr {
+                let Some(dep_id) = dep_val.as_str() else {
+                    return false;
+                };
+                let Some(dep_acc) = ctx.graph.acceptances.get(dep_id) else {
+                    return false;
+                };
+                let Some(dep_ob_id) = dep_acc.get("obligation_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some((_, dep_assumps, _)) = ctx.graph.obligations.get(dep_ob_id) else {
+                    return false;
+                };
+                if !dep_assumps.is_subset(ob_assumps) {
+                    return false;
+                }
+                if !collect_delivered_acceptance_dep_closure(
+                    ctx,
+                    dep_id,
+                    eff_policy,
+                    true,
+                    visiting,
+                    out_acc_ids,
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
+    })();
+    visiting.remove(acc_id);
+    ok
+}
+
+fn extract_delivered_lean_reduction_bindings(
+    graph: &DeliveredGraph<'_>,
+    red_acc: &Value,
+    route_premises: &[String],
+) -> Option<BTreeMap<String, RequiredLeanSemantics>> {
+    if red_acc.get("standard").and_then(Value::as_str) != Some("lean-kernel") {
+        return None;
+    }
+    let ft = red_acc.get("formal_target").filter(|v| v.is_object())?;
+    let prem_targets = ft.get("premise_targets").and_then(Value::as_array)?;
+    if prem_targets.len() != route_premises.len() || prem_targets.is_empty() {
+        return None;
+    }
+    let sem = red_acc.get("formal_semantics").filter(|v| v.is_object())?;
+    let valid_sem = validate_formal_semantics_value(sem, None, Some(prem_targets.len())).ok()?;
+    let lean_sha = valid_sem
+        .get("lean_program_sha256")
+        .and_then(Value::as_str)?;
+    let prem_digs = valid_sem
+        .get("premise_semantic_digests")
+        .and_then(Value::as_array)?;
+    if prem_digs.len() != route_premises.len() {
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    for (idx, expected_prem_ob) in route_premises.iter().enumerate() {
+        let pt = prem_targets.get(idx)?;
+        let pt_ob = pt
+            .get("obligation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)?;
+        if pt_ob != expected_prem_ob.as_str() {
+            return None;
+        }
+        let prop = pt
+            .get("proposition")
+            .and_then(Value::as_str)
+            .map(str::trim)?;
+        if prop.is_empty() {
+            return None;
+        }
+        let dig = prem_digs.get(idx)?.as_str()?;
+        let (ob_rec, ob_assumps, _) = graph.obligations.get(expected_prem_ob)?;
+        let ob_stmt = ob_rec
+            .pointer("/claim/statement")
+            .and_then(Value::as_str)
+            .map(str::trim)?;
+        let pt_stmt = pt
+            .get("claim_statement")
+            .and_then(Value::as_str)
+            .map(str::trim)?;
+        if pt_stmt != ob_stmt {
+            return None;
+        }
+        let pt_assumps = parse_delivered_claim_assumptions_strict(pt, "premise_target").ok()?;
+        if pt_assumps != *ob_assumps {
+            return None;
+        }
+        map.insert(
+            expected_prem_ob.clone(),
+            RequiredLeanSemantics {
+                proposition_norm: collapse_whitespace_str(prop),
+                lean_program_sha256: lean_sha.to_string(),
+                conclusion_semantic_digest: dig.to_string(),
+            },
+        );
+    }
+    Some(map)
+}
+
+fn solve_delivered_positive_witnesses(
+    ctx: &DeliveredSearchCtx<'_>,
+    ob_id: &str,
+    required_policy: &str,
+    required_lean_sem: Option<&RequiredLeanSemantics>,
+    allow_direct: bool,
+    allow_routes: bool,
+    visiting_obs: &mut BTreeSet<String>,
+) -> Vec<DeliveredPositiveWitness> {
+    if ctx.conflicted_obs.contains(ob_id) || ctx.disproved_obs.contains(ob_id) {
+        return Vec::new();
+    }
+    let Some((_, concl_assumps, local_pol)) = ctx.graph.obligations.get(ob_id) else {
+        return Vec::new();
+    };
+    if !visiting_obs.insert(ob_id.to_string()) {
+        return Vec::new();
+    }
+    let effective_policy = select_stricter_proof_policy(required_policy, local_pol);
+    let mut results: Vec<DeliveredPositiveWitness> = Vec::new();
+
+    if allow_direct {
+        for (aid, acc) in &ctx.graph.acceptances {
+            if acc.get("obligation_id").and_then(Value::as_str) != Some(ob_id)
+                || acc.get("outcome").and_then(Value::as_str) != Some("proof")
+            {
+                continue;
+            }
+            if !delivered_acceptance_matches_lean_semantics(acc, required_lean_sem) {
+                continue;
+            }
+            let mut dep_visiting = BTreeSet::new();
+            let mut closure = BTreeSet::new();
+            if collect_delivered_acceptance_dep_closure(
+                ctx,
+                aid,
+                effective_policy,
+                true,
+                &mut dep_visiting,
+                &mut closure,
+            ) {
+                results.push(DeliveredPositiveWitness {
+                    acceptance_ids: closure,
+                    route_ids: BTreeSet::new(),
+                });
+            }
+        }
+    }
+
+    if allow_routes {
+        for (rid, route) in &ctx.graph.routes {
+            if route.get("conclusion").and_then(Value::as_str) != Some(ob_id)
+                || !is_route_established(route)
+            {
+                continue;
+            }
+            let Some(prem_arr) = route.get("premises").and_then(Value::as_array) else {
+                continue;
+            };
+            if prem_arr.is_empty() {
+                continue;
+            }
+            let mut prem_ids = Vec::with_capacity(prem_arr.len());
+            let mut prems_ok = true;
+            for pv in prem_arr {
+                let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    prems_ok = false;
+                    break;
+                };
+                let Some((_, prem_assumps, _)) = ctx.graph.obligations.get(pid) else {
+                    prems_ok = false;
+                    break;
+                };
+                if !prem_assumps.is_subset(concl_assumps) {
+                    prems_ok = false;
+                    break;
+                }
+                prem_ids.push(pid.to_string());
+            }
+            if !prems_ok {
+                continue;
+            }
+            let Some(est) = route.get("establishment").and_then(Value::as_object) else {
+                continue;
+            };
+            let est_kind = est.get("kind").and_then(Value::as_str).unwrap_or("");
+            let mut base_accs = BTreeSet::new();
+            let (route_eff_policy, lean_prem_map) = match est_kind {
+                "reduction_acceptance" => {
+                    let Some(red_aid) = est
+                        .get("acceptance_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Some(red_acc) = ctx.graph.acceptances.get(red_aid) else {
+                        continue;
+                    };
+                    if red_acc.get("obligation_id").and_then(Value::as_str) != Some(ob_id)
+                        || red_acc.get("outcome").and_then(Value::as_str) != Some("reduction")
+                        || red_acc.get("route_id").and_then(Value::as_str) != Some(rid.as_str())
+                    {
+                        continue;
+                    }
+                    if !delivered_acceptance_matches_lean_semantics(red_acc, required_lean_sem) {
+                        continue;
+                    }
+                    let red_std = red_acc
+                        .get("standard")
+                        .and_then(Value::as_str)
+                        .unwrap_or("reviewed");
+                    let r_eff = select_stricter_proof_policy(effective_policy, red_std);
+                    let mut dep_visiting = BTreeSet::new();
+                    if !collect_delivered_acceptance_dep_closure(
+                        ctx,
+                        red_aid,
+                        r_eff,
+                        true,
+                        &mut dep_visiting,
+                        &mut base_accs,
+                    ) {
+                        continue;
+                    }
+                    let lmap = if r_eff == "lean-kernel" {
+                        let Some(m) = extract_delivered_lean_reduction_bindings(
+                            ctx.graph, red_acc, &prem_ids,
+                        ) else {
+                            continue;
+                        };
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    (r_eff, lmap)
+                }
+                "route_review" => {
+                    if effective_policy == "lean-kernel" || required_lean_sem.is_some() {
+                        continue;
+                    }
+                    if est
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        continue;
+                    }
+                    if effective_policy == "certificate"
+                        && est.get("classification").and_then(Value::as_str) != Some("analytical")
+                    {
+                        continue;
+                    }
+                    (effective_policy, None)
+                }
+                _ => continue,
+            };
+
+            let mut combined: Vec<DeliveredPositiveWitness> = vec![DeliveredPositiveWitness {
+                acceptance_ids: base_accs,
+                route_ids: {
+                    let mut s = BTreeSet::new();
+                    s.insert(rid.clone());
+                    s
+                },
+            }];
+            for pid in &prem_ids {
+                let prem_req = lean_prem_map.as_ref().and_then(|m| m.get(pid));
+                if lean_prem_map.is_some() && prem_req.is_none() {
+                    combined.clear();
+                    break;
+                }
+                let sub = solve_delivered_positive_witnesses(
+                    ctx,
+                    pid,
+                    route_eff_policy,
+                    prem_req,
+                    true,
+                    true,
+                    visiting_obs,
+                );
+                if sub.is_empty() {
+                    combined.clear();
+                    break;
+                }
+                let mut next = Vec::new();
+                for base in &combined {
+                    for sw in &sub {
+                        let mut merged_accs = base.acceptance_ids.clone();
+                        merged_accs.extend(sw.acceptance_ids.iter().cloned());
+                        let mut merged_routes = base.route_ids.clone();
+                        merged_routes.extend(sw.route_ids.iter().cloned());
+                        next.push(DeliveredPositiveWitness {
+                            acceptance_ids: merged_accs,
+                            route_ids: merged_routes,
+                        });
+                        if next.len() >= 64 {
+                            break;
+                        }
+                    }
+                    if next.len() >= 64 {
+                        break;
+                    }
+                }
+                combined = next;
+                if combined.is_empty() {
+                    break;
+                }
+            }
+            results.extend(combined);
+        }
+    }
+
+    visiting_obs.remove(ob_id);
+    results
+}
+
+/// Independently validates the composed root witness of a delivered `native_attempt` summary
+/// (P0-2): positively separates genuine historical v1 summaries from current v2 summaries,
+/// reconstructs root support (direct proof, route/reduction proof, or counterexample),
+/// enforces transitive dependency closure, assumption containment, and Lean reduction semantic
+/// edge equality, and requires exact equality with exported witness metadata.
+pub fn validate_delivered_native_root_witness(
+    native: &Value,
+) -> CoreResult<DeliveredNativeRootWitness> {
     let proof_status = native
         .get("state")
         .and_then(|s| s.get("proof_status"))
         .and_then(Value::as_str);
-    if proof_status == Some("disproved") {
-        return Some("counterexample");
-    }
-    if proof_status == Some("proved") {
-        return Some("proof");
-    }
     let root_ob = native
         .get("contract")
         .and_then(|c| c.get("root_obligation"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("obligation-000001");
-    let root_acceptances: Vec<&Value> = native
+
+    if !is_v2_delivered_native_summary(native) {
+        if proof_status == Some("invalidated") {
+            return Ok(DeliveredNativeRootWitness {
+                is_v2: false,
+                resolved: false,
+                outcome: None,
+                witness_kind: None,
+                witness_acceptance_ids: Vec::new(),
+                witness_route_ids: Vec::new(),
+            });
+        }
+        let (_, conflicted_obs) = collect_native_attempt_conflict_sets(native);
+        if conflicted_obs.contains(root_ob) {
+            return Ok(DeliveredNativeRootWitness {
+                is_v2: false,
+                resolved: false,
+                outcome: None,
+                witness_kind: None,
+                witness_acceptance_ids: Vec::new(),
+                witness_route_ids: Vec::new(),
+            });
+        }
+        let root_acceptances: Vec<&Value> = native
+            .get("acceptances")
+            .and_then(Value::as_array)
+            .map(|accs| {
+                accs.iter()
+                    .filter(|a| {
+                        a.get("status").and_then(Value::as_str) == Some("accepted")
+                            && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("proof" | "counterexample")
+                            )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let resolved = matches!(proof_status, Some("proved" | "disproved"))
+            || root_acceptances
+                .iter()
+                .any(|a| is_native_acceptance_eligible_for_credit(native, a))
+            || (root_acceptances.is_empty()
+                && native
+                    .get("obligations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|obs| {
+                        obs.iter().any(|o| {
+                            o.get("id").and_then(Value::as_str) == Some(root_ob)
+                                && o.get("status").and_then(Value::as_str) == Some("accepted")
+                        })
+                    }));
+        let outcome = if !resolved {
+            None
+        } else if proof_status == Some("disproved")
+            || root_acceptances.iter().any(|a| {
+                a.get("outcome").and_then(Value::as_str) == Some("counterexample")
+                    && is_native_acceptance_eligible_for_credit(native, a)
+            })
+        {
+            Some("counterexample")
+        } else {
+            Some("proof")
+        };
+        return Ok(DeliveredNativeRootWitness {
+            is_v2: false,
+            resolved,
+            outcome,
+            witness_kind: None,
+            witness_acceptance_ids: Vec::new(),
+            witness_route_ids: Vec::new(),
+        });
+    }
+
+    // Current v2 summary: require complete typed witness metadata and reconstruct composition.
+    let state_obj = native
+        .get("state")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_witness_invalid: v2 native_attempt missing state object".into(),
+            )
+        })?;
+    let exported_eligible = state_obj
+        .get("root_resolution_eligible")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_witness_invalid: v2 native_attempt.state.root_resolution_eligible must be a boolean"
+                    .into(),
+            )
+        })?;
+    let exported_outcome: Option<&'static str> = match state_obj.get("root_resolution_outcome") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("proof") => Some("proof"),
+            Some("counterexample") => Some("counterexample"),
+            _ => {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_invalid: v2 native_attempt.state.root_resolution_outcome must be 'proof', 'counterexample', or null"
+                        .into(),
+                ));
+            }
+        },
+    };
+    let exported_witness_kind: Option<&'static str> = match state_obj.get("root_witness_kind") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("direct_proof") => Some("direct_proof"),
+            Some("reduction_proof") => Some("reduction_proof"),
+            Some("direct_counterexample") => Some("direct_counterexample"),
+            _ => {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_invalid: v2 native_attempt.state.root_witness_kind must be 'direct_proof', 'reduction_proof', 'direct_counterexample', or null"
+                        .into(),
+                ));
+            }
+        },
+    };
+    let exported_witness_ids: Vec<String> = match state_obj.get("root_witness_acceptance_ids") {
+        Some(Value::Array(arr)) => {
+            let mut ids = Vec::with_capacity(arr.len());
+            let mut seen = BTreeSet::new();
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_witness_invalid: state.root_witness_acceptance_ids[{idx}] must be a non-empty string"
+                        ))
+                    })?;
+                if !seen.insert(s.to_string()) {
+                    return Err(CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: duplicate acceptance id '{s}' in state.root_witness_acceptance_ids"
+                    )));
+                }
+                ids.push(s.to_string());
+            }
+            ids
+        }
+        None if !exported_eligible => Vec::new(),
+        _ => {
+            return Err(CoreError::Validation(
+                "native_attempt_witness_invalid: v2 native_attempt.state.root_witness_acceptance_ids must be an array of non-empty strings"
+                    .into(),
+            ));
+        }
+    };
+    let exported_route_ids_opt: Option<BTreeSet<String>> = match state_obj
+        .get("root_witness_route_ids")
+    {
+        None => None,
+        Some(Value::Array(arr)) => {
+            let mut set = BTreeSet::new();
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_attempt_witness_invalid: state.root_witness_route_ids[{idx}] must be a non-empty string"
+                            ))
+                        })?;
+                set.insert(s.to_string());
+            }
+            Some(set)
+        }
+        Some(_) => {
+            return Err(CoreError::Validation(
+                    "native_attempt_witness_invalid: state.root_witness_route_ids must be an array of non-empty strings"
+                        .into(),
+                ));
+        }
+    };
+
+    let default_policy = native
+        .pointer("/contract/proof_policy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("reviewed");
+    let obligations_arr = native
+        .get("obligations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_witness_invalid: v2 native_attempt missing obligations array"
+                    .into(),
+            )
+        })?;
+    let mut obligations_map: BTreeMap<String, (&Value, BTreeSet<String>, String)> = BTreeMap::new();
+    for (idx, ob) in obligations_arr.iter().enumerate() {
+        let oid = ob
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: obligations[{idx}] missing id"
+                ))
+            })?;
+        let claim = ob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_witness_invalid: obligations[{idx}] ('{oid}') missing claim"
+            ))
+        })?;
+        let assumps = parse_delivered_claim_assumptions_strict(
+            claim,
+            &format!("obligations[{idx}] ('{oid}').claim"),
+        )?;
+        let ob_pol = ob
+            .get("proof_policy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_policy)
+            .to_string();
+        if obligations_map
+            .insert(oid.to_string(), (ob, assumps, ob_pol))
+            .is_some()
+        {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_witness_invalid: duplicate obligation id '{oid}'"
+            )));
+        }
+    }
+    if !obligations_map.contains_key(root_ob) {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_witness_invalid: root obligation '{root_ob}' is missing from obligations"
+        )));
+    }
+
+    let mut checkpoints_map = BTreeMap::new();
+    if let Some(ckpts) = native.get("checkpoints").and_then(Value::as_array) {
+        for c in ckpts {
+            if let Some(cid) = c.get("id").and_then(Value::as_str).map(str::trim)
+                && !cid.is_empty()
+            {
+                checkpoints_map.insert(cid.to_string(), c);
+            }
+        }
+    }
+
+    let acceptances_arr = native
         .get("acceptances")
         .and_then(Value::as_array)
-        .map(|accs| {
-            accs.iter()
-                .filter(|a| {
-                    a.get("status").and_then(Value::as_str) == Some("accepted")
-                        && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
-                        && is_native_acceptance_eligible_for_credit(native, a)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if root_acceptances
-        .iter()
-        .any(|a| a.get("outcome").and_then(Value::as_str) == Some("counterexample"))
-    {
-        return Some("counterexample");
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_witness_invalid: v2 native_attempt missing acceptances array"
+                    .into(),
+            )
+        })?;
+    let mut acceptances_map = BTreeMap::new();
+    for (idx, acc) in acceptances_arr.iter().enumerate() {
+        let aid = acc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: acceptances[{idx}] missing id"
+                ))
+            })?;
+        if acceptances_map.insert(aid.to_string(), acc).is_some() {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_witness_invalid: duplicate acceptance id '{aid}'"
+            )));
+        }
     }
-    if root_acceptances
-        .iter()
-        .any(|a| a.get("outcome").and_then(Value::as_str) == Some("proof"))
-    {
-        return Some("proof");
+
+    let mut routes_map = BTreeMap::new();
+    if let Some(routes_val) = native.get("routes") {
+        let routes_arr = routes_val.as_array().ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_witness_invalid: v2 native_attempt.routes must be an array".into(),
+            )
+        })?;
+        for (idx, r) in routes_arr.iter().enumerate() {
+            let rid = r
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: routes[{idx}] missing id"
+                    ))
+                })?;
+            if routes_map.insert(rid.to_string(), r).is_some() {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: duplicate route id '{rid}'"
+                )));
+            }
+        }
     }
-    // Legacy v1 route-derived root obligation resolution is always a proof.
-    Some("proof")
+
+    // Validate reduction acceptances always reference a real route in native.routes.
+    for (aid, acc) in &acceptances_map {
+        if acc.get("status").and_then(Value::as_str) == Some("accepted")
+            && acc.get("outcome").and_then(Value::as_str) == Some("reduction")
+        {
+            let rid = acc
+                .get("route_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_invalid: accepted reduction '{aid}' is missing route_id"
+                    ))
+                })?;
+            let route = routes_map.get(rid).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: accepted reduction '{aid}' references missing route '{rid}'"
+                ))
+            })?;
+            if route
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != acc
+                    .get("obligation_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_witness_invalid: reduction '{aid}' obligation disagrees with route '{rid}' conclusion"
+                )));
+            }
+        }
+    }
+
+    let graph = DeliveredGraph {
+        native,
+        default_policy,
+        obligations: obligations_map,
+        checkpoints: checkpoints_map,
+        acceptances: acceptances_map,
+        routes: routes_map,
+    };
+
+    // Fixed-point dependency-valid conflict and witness resolution on the delivered graph.
+    let mut conflicted_obs: BTreeSet<String> = BTreeSet::new();
+    let mut disproved_obs: BTreeSet<String> = BTreeSet::new();
+    let max_iters = graph.obligations.len().saturating_add(2);
+    for _ in 0..max_iters {
+        let dis_ctx = DeliveredSearchCtx {
+            graph: &graph,
+            disproved_obs: &disproved_obs,
+            conflicted_obs: &conflicted_obs,
+            allowed_acc_ids: None,
+        };
+        let mut next_disproved = BTreeSet::new();
+        for (aid, acc) in &graph.acceptances {
+            if acc.get("outcome").and_then(Value::as_str) != Some("counterexample") {
+                continue;
+            }
+            let Some(oid) = acc.get("obligation_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((_, _, local_pol)) = graph.obligations.get(oid) else {
+                continue;
+            };
+            let mut dep_visiting = BTreeSet::new();
+            let mut closure = BTreeSet::new();
+            if collect_delivered_acceptance_dep_closure(
+                &dis_ctx,
+                aid,
+                local_pol,
+                false,
+                &mut dep_visiting,
+                &mut closure,
+            ) {
+                next_disproved.insert(oid.to_string());
+            }
+        }
+        let mut next_conflicted = conflicted_obs.clone();
+        let empty_disproved = BTreeSet::new();
+        for oid in &next_disproved {
+            let Some((_, _, local_pol)) = graph.obligations.get(oid) else {
+                continue;
+            };
+            let conf_ctx = DeliveredSearchCtx {
+                graph: &graph,
+                disproved_obs: &empty_disproved,
+                conflicted_obs: &next_conflicted,
+                allowed_acc_ids: None,
+            };
+            let mut visiting_obs = BTreeSet::new();
+            let pos = solve_delivered_positive_witnesses(
+                &conf_ctx,
+                oid,
+                local_pol,
+                None,
+                true,
+                true,
+                &mut visiting_obs,
+            );
+            if !pos.is_empty() {
+                next_conflicted.insert(oid.clone());
+            }
+        }
+        if next_disproved == disproved_obs && next_conflicted == conflicted_obs {
+            break;
+        }
+        disproved_obs = next_disproved;
+        conflicted_obs = next_conflicted;
+    }
+
+    let root_policy = graph
+        .obligations
+        .get(root_ob)
+        .map(|(_, _, p)| p.as_str())
+        .unwrap_or(graph.default_policy);
+    let full_ctx = DeliveredSearchCtx {
+        graph: &graph,
+        disproved_obs: &disproved_obs,
+        conflicted_obs: &conflicted_obs,
+        allowed_acc_ids: None,
+    };
+    let mut visiting_obs = BTreeSet::new();
+    let all_root_proofs = if proof_status == Some("invalidated") {
+        Vec::new()
+    } else {
+        solve_delivered_positive_witnesses(
+            &full_ctx,
+            root_ob,
+            root_policy,
+            None,
+            true,
+            true,
+            &mut visiting_obs,
+        )
+    };
+    let all_root_counterexamples: Vec<BTreeSet<String>> =
+        if proof_status == Some("invalidated") || conflicted_obs.contains(root_ob) {
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            for (aid, acc) in &graph.acceptances {
+                if acc.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
+                    || acc.get("outcome").and_then(Value::as_str) != Some("counterexample")
+                {
+                    continue;
+                }
+                let mut dep_visiting = BTreeSet::new();
+                let mut closure = BTreeSet::new();
+                if collect_delivered_acceptance_dep_closure(
+                    &full_ctx,
+                    aid,
+                    root_policy,
+                    false,
+                    &mut dep_visiting,
+                    &mut closure,
+                ) {
+                    out.push(closure);
+                }
+            }
+            out
+        };
+
+    let derived_outcome: Option<&'static str> =
+        if proof_status == Some("invalidated") || conflicted_obs.contains(root_ob) {
+            None
+        } else if !all_root_proofs.is_empty() {
+            Some("proof")
+        } else if !all_root_counterexamples.is_empty() {
+            Some("counterexample")
+        } else {
+            None
+        };
+
+    if !exported_eligible {
+        if derived_outcome.is_some() {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_witness_mismatch: summary reports root_resolution_eligible=false despite valid composed root witness ({derived_outcome:?})"
+            )));
+        }
+        if exported_outcome.is_some()
+            || exported_witness_kind.is_some()
+            || !exported_witness_ids.is_empty()
+            || exported_route_ids_opt
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CoreError::Validation(
+                "native_attempt_witness_mismatch: unresolved v2 summary must not carry non-empty root_resolution_outcome or root witness ids"
+                    .into(),
+            ));
+        }
+        return Ok(DeliveredNativeRootWitness {
+            is_v2: true,
+            resolved: false,
+            outcome: None,
+            witness_kind: None,
+            witness_acceptance_ids: Vec::new(),
+            witness_route_ids: Vec::new(),
+        });
+    }
+
+    let Some(expected_outcome) = derived_outcome else {
+        return Err(CoreError::Validation(
+            "native_attempt_witness_mismatch: summary claims root_resolution_eligible=true but no valid composed root witness exists"
+                .into(),
+        ));
+    };
+    if exported_outcome != Some(expected_outcome) {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_witness_mismatch: exported root_resolution_outcome {exported_outcome:?} disagrees with independently derived outcome '{expected_outcome}'"
+        )));
+    }
+    let Some(expected_kind) = exported_witness_kind else {
+        return Err(CoreError::Validation(
+            "native_attempt_witness_invalid: resolved v2 summary is missing state.root_witness_kind"
+                .into(),
+        ));
+    };
+    if exported_witness_ids.is_empty() {
+        return Err(CoreError::Validation(
+            "native_attempt_witness_invalid: resolved v2 summary has empty state.root_witness_acceptance_ids"
+                .into(),
+        ));
+    }
+    let exported_acc_set: BTreeSet<String> = exported_witness_ids.iter().cloned().collect();
+    let restricted_ctx = DeliveredSearchCtx {
+        graph: &graph,
+        disproved_obs: &disproved_obs,
+        conflicted_obs: &conflicted_obs,
+        allowed_acc_ids: Some(&exported_acc_set),
+    };
+    let matched_route_ids: Vec<String> = match (expected_outcome, expected_kind) {
+        ("proof", "direct_proof") => {
+            let mut visiting = BTreeSet::new();
+            let direct = solve_delivered_positive_witnesses(
+                &restricted_ctx,
+                root_ob,
+                root_policy,
+                None,
+                true,
+                false,
+                &mut visiting,
+            );
+            let matched = direct
+                .into_iter()
+                .find(|w| w.acceptance_ids == exported_acc_set && w.route_ids.is_empty());
+            if matched.is_none() {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_mismatch: exported direct_proof root_witness_acceptance_ids does not form an exact valid direct root proof"
+                        .into(),
+                ));
+            }
+            if exported_route_ids_opt
+                .as_ref()
+                .is_some_and(|r| !r.is_empty())
+            {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_mismatch: direct_proof summary must not list non-empty root_witness_route_ids"
+                        .into(),
+                ));
+            }
+            Vec::new()
+        }
+        ("proof", "reduction_proof") => {
+            let mut visiting = BTreeSet::new();
+            let routed = solve_delivered_positive_witnesses(
+                &restricted_ctx,
+                root_ob,
+                root_policy,
+                None,
+                false,
+                true,
+                &mut visiting,
+            );
+            let matched = routed.into_iter().find(|w| {
+                w.acceptance_ids == exported_acc_set
+                    && !w.route_ids.is_empty()
+                    && exported_route_ids_opt
+                        .as_ref()
+                        .is_none_or(|exp_r| *exp_r == w.route_ids)
+            });
+            let Some(found) = matched else {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_mismatch: exported reduction_proof root_witness_acceptance_ids does not compose into a valid root reduction proof with matching semantics and routes"
+                        .into(),
+                ));
+            };
+            found.route_ids.into_iter().collect()
+        }
+        ("counterexample", "direct_counterexample") => {
+            let matched = all_root_counterexamples.contains(&exported_acc_set);
+            if !matched {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_mismatch: exported direct_counterexample root_witness_acceptance_ids does not form an exact valid root counterexample"
+                        .into(),
+                ));
+            }
+            if exported_route_ids_opt
+                .as_ref()
+                .is_some_and(|r| !r.is_empty())
+            {
+                return Err(CoreError::Validation(
+                    "native_attempt_witness_mismatch: direct_counterexample summary must not list non-empty root_witness_route_ids"
+                        .into(),
+                ));
+            }
+            Vec::new()
+        }
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_witness_mismatch: root_witness_kind '{expected_kind}' is incompatible with derived outcome '{expected_outcome}'"
+            )));
+        }
+    };
+
+    Ok(DeliveredNativeRootWitness {
+        is_v2: true,
+        resolved: true,
+        outcome: Some(expected_outcome),
+        witness_kind: Some(expected_kind),
+        witness_acceptance_ids: exported_witness_ids,
+        witness_route_ids: matched_route_ids,
+    })
+}
+
+#[must_use]
+pub fn resolve_native_attempt_resolution_outcome(native: &Value) -> Option<&'static str> {
+    validate_delivered_native_root_witness(native)
+        .ok()
+        .filter(|w| w.resolved)
+        .and_then(|w| w.outcome)
 }
 
 #[must_use]
 pub fn is_native_attempt_resolved(native: &Value) -> bool {
-    let proof_status = native
-        .get("state")
-        .and_then(|s| s.get("proof_status"))
-        .and_then(Value::as_str);
-    if proof_status == Some("invalidated") {
-        return false;
-    }
-    let root_ob = native
-        .get("contract")
-        .and_then(|c| c.get("root_obligation"))
-        .and_then(Value::as_str)
-        .unwrap_or("obligation-000001");
-    let (_, conflicted_obs) = collect_native_attempt_conflict_sets(native);
-    if conflicted_obs.contains(root_ob) {
-        return false;
-    }
-    // Honor authoritative controller root_resolution_eligible when present on v2 deliveries (P0-1, P0-2, P1-2).
-    // When state.root_witness_acceptance_ids is exported, validate EVERY acceptance in that exact selected
-    // root witness instead of letting unrelated pending direct root acceptances suppress a valid route proof.
-    if let Some(elig_val) = native
-        .pointer("/state/root_resolution_eligible")
-        .filter(|v| !v.is_null())
-    {
-        if elig_val.as_bool() != Some(true) {
-            return false;
-        }
-        let all_accs = native
-            .get("acceptances")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if let Some(witness_ids_val) = native.pointer("/state/root_witness_acceptance_ids") {
-            let Some(witness_ids) = witness_ids_val.as_array() else {
-                return false;
-            };
-            if witness_ids.is_empty() {
-                return false;
-            }
-            for id_val in witness_ids {
-                let Some(aid) = id_val.as_str().filter(|s| !s.trim().is_empty()) else {
-                    return false;
-                };
-                let Some(acc) = all_accs
-                    .iter()
-                    .find(|a| a.get("id").and_then(Value::as_str) == Some(aid))
-                else {
-                    return false;
-                };
-                if !is_native_acceptance_eligible_for_credit(native, acc) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        // Fallback for summaries without explicit root_witness_acceptance_ids: accept if any
-        // direct root proof/counterexample OR root reduction acceptance is eligible for credit.
-        let root_candidates: Vec<&Value> = all_accs
-            .iter()
-            .filter(|a| {
-                a.get("status").and_then(Value::as_str) == Some("accepted")
-                    && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
-                    && matches!(
-                        a.get("outcome").and_then(Value::as_str),
-                        Some("proof" | "counterexample" | "reduction")
-                    )
-            })
-            .collect();
-        if !root_candidates.is_empty()
-            && !root_candidates
-                .iter()
-                .any(|a| is_native_acceptance_eligible_for_credit(native, a))
-        {
-            return false;
-        }
-        return true;
-    }
-    if matches!(proof_status, Some("proved" | "disproved")) {
-        return true;
-    }
-    let root_acceptances: Vec<&Value> = native
-        .get("acceptances")
-        .and_then(Value::as_array)
-        .map(|accs| {
-            accs.iter()
-                .filter(|a| {
-                    a.get("status").and_then(Value::as_str) == Some("accepted")
-                        && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
-                        && matches!(
-                            a.get("outcome").and_then(Value::as_str),
-                            Some("proof" | "counterexample")
-                        )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if root_acceptances
-        .iter()
-        .any(|a| is_native_acceptance_eligible_for_credit(native, a))
-    {
-        return true;
-    }
-    // Legacy v1 summaries without direct root acceptances (route-derived resolution):
-    // accept root obligation status "accepted" only when no ineligible direct root acceptance exists.
-    root_acceptances.is_empty()
-        && native
-            .get("obligations")
-            .and_then(Value::as_array)
-            .is_some_and(|obs| {
-                obs.iter().any(|o| {
-                    o.get("id").and_then(Value::as_str) == Some(root_ob)
-                        && o.get("status").and_then(Value::as_str) == Some("accepted")
-                })
-            })
+    validate_delivered_native_root_witness(native)
+        .map(|w| w.resolved)
+        .unwrap_or(false)
 }
 
 fn normalize_and_validate_scope(scope: &Value, allow_bounded: bool) -> CoreResult<Value> {
@@ -8231,9 +9390,35 @@ fn evaluate_sandbox_probe_token(out: &StepProcessOutput, expected_token: &str) -
     is_clean_zero_exit(out) && String::from_utf8_lossy(&out.stdout).trim() == expected_token
 }
 
+fn extract_sandbox_denial_reason(detail: &str, probed_path: &str) -> Option<String> {
+    let mut non_empty_lines = detail.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first_line = non_empty_lines.next()?;
+    // Reject multi-line diagnostic noise or shell trace output.
+    if non_empty_lines.next().is_some() {
+        return None;
+    }
+    let reason_slice = if !probed_path.is_empty()
+        && let Some(pos) = first_line.rfind(probed_path)
+    {
+        let after = &first_line[pos + probed_path.len()..];
+        let trimmed = after.trim_start();
+        trimmed.strip_prefix(':').unwrap_or(trimmed).trim()
+    } else {
+        first_line
+            .rsplit_once(": ")
+            .map(|(_, r)| r.trim())
+            .unwrap_or(first_line)
+    };
+    if reason_slice.is_empty() {
+        return None;
+    }
+    Some(reason_slice.to_ascii_lowercase())
+}
+
 fn evaluate_sandbox_denial_probe(
     out: &StepProcessOutput,
     expected_prefix: &str,
+    probed_path: &str,
     allowed_err_tokens: &[&str],
 ) -> bool {
     if !is_clean_zero_exit(out) {
@@ -8244,18 +9429,22 @@ fn evaluate_sandbox_denial_probe(
     let Some(detail) = trimmed.strip_prefix(expected_prefix) else {
         return false;
     };
-    let lower = detail.to_ascii_lowercase();
-    if lower.is_empty()
-        || lower.contains("not found")
-        || lower.contains("syntax error")
-        || lower.contains("infra_")
-        || lower.contains("allowed")
+    // P2-3: Extract strictly the trailing OS error reason independent of the probed pathname so
+    // legitimate paths containing words like "allowed" or "permission denied" never skew checks.
+    let Some(reason_lower) = extract_sandbox_denial_reason(detail, probed_path) else {
+        return false;
+    };
+    if reason_lower.contains("not found")
+        || reason_lower.contains("syntax error")
+        || reason_lower.contains("infra_")
+        || reason_lower.contains("allowed")
     {
         return false;
     }
-    allowed_err_tokens
-        .iter()
-        .any(|tok| lower.contains(&tok.to_ascii_lowercase()))
+    allowed_err_tokens.iter().any(|tok| {
+        reason_lower == tok.to_ascii_lowercase()
+            || reason_lower.starts_with(&tok.to_ascii_lowercase())
+    })
 }
 
 const LEAN_KERNEL_SEMANTICS_INSPECTOR_SRC: &str = r#"import Lean
@@ -8429,24 +9618,34 @@ def main (args : List String) : IO Unit := do
   let premCount := args[2]!.toNat!
   let sysroot := System.FilePath.mk args[3]!
   let oleanDir := System.FilePath.mk args[4]!
-  let nonce := args[5]!
-  let extraDirs := (args.drop 6).map System.FilePath.mk
+  let depEnvDir := System.FilePath.mk args[5]!
+  let nonce := args[6]!
   let sysrootReal ← IO.FS.realPath sysroot
   let sysrootLib := sysrootReal / "lib" / "lean"
-  let sysrootPrefix := sysrootLib.toString ++ System.FilePath.pathSeparator.toString
-  initSearchPath sysroot
-  let curPath ← searchPathRef.get
-  searchPathRef.set (oleanDir :: (extraDirs ++ curPath))
+  let oleanReal ← IO.FS.realPath oleanDir
+  let depEnvReal ← IO.FS.realPath depEnvDir
+  let sep := System.FilePath.pathSeparator.toString
+  let sysrootPrefix := sysrootLib.toString ++ sep
+  let oleanPrefix := oleanReal.toString ++ sep
+  let depEnvPrefix := depEnvReal.toString ++ sep
+  searchPathRef.set [oleanReal, depEnvReal, sysrootLib]
   let env ← importModules #[{ module := modName }] {}
   let mut sysrootMods : NameSet := {}
+  let mut importedMods : Array String := #[]
   for mName in env.header.moduleNames do
-    try
-      let oleanPath ← findOLean mName
-      let realOlean ← IO.FS.realPath oleanPath
-      if realOlean.toString.startsWith sysrootPrefix then
-        sysrootMods := sysrootMods.insert mName
-    catch _ =>
-      pure ()
+    let oleanPath ← findOLean mName
+    let realOlean ← IO.FS.realPath oleanPath
+    let rs := realOlean.toString
+    if mName == modName && rs.startsWith oleanPrefix then
+      importedMods := importedMods.push s!"target:{mName}"
+    else if rs.startsWith depEnvPrefix then
+      importedMods := importedMods.push s!"project:{mName}"
+    else if rs.startsWith sysrootPrefix then
+      sysrootMods := sysrootMods.insert mName
+      importedMods := importedMods.push s!"sysroot:{mName}"
+    else
+      throw <| IO.userError s!"untrusted module location for {mName}: {rs}"
+  let sortedMods := (importedMods.qsort (· < ·)).toList
   match env.find? declName with
   | none => throw <| IO.userError s!"missing decl {declName}"
   | some (.thmInfo v) =>
@@ -8465,6 +9664,7 @@ def main (args : List String) : IO Unit := do
       | .error err => throw <| IO.userError err
       | .ok conclTxt =>
         IO.println s!"===EXACTORY_KERNEL_SEMANTICS_BEGIN:{nonce}==="
+        IO.println s!"===IMPORTED_MODULES==={",".intercalate sortedMods}"
         IO.println s!"===AXIOMS==={",".intercalate axNames}"
         for (pt, idx) in premTexts.toList.zipIdx do
           IO.println s!"===PREMISE_{idx}_BEGIN==="
@@ -8478,6 +9678,380 @@ def main (args : List String) : IO Unit := do
     throw <| IO.userError s!"target declaration {declName} is not a theorem"
 "#;
 
+struct LeanSnapshotModuleEntry {
+    rel_olean_path: PathBuf,
+    olean_sha256: String,
+    file_identity: (u64, u64),
+}
+
+struct LeanDependencySnapshot {
+    guard: OwnedImmutableTempDirGuard,
+    modules: BTreeMap<String, LeanSnapshotModuleEntry>,
+}
+
+fn make_tree_writable_recursive(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_dir() {
+                    make_tree_writable_recursive(&p);
+                } else {
+                    #[cfg(unix)]
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+}
+
+fn freeze_tree_readonly_recursive(dir: &Path) -> CoreResult<()> {
+    let entries = fs::read_dir(dir).map_err(|e| CoreError::format_io(dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| CoreError::format_io(dir, e))?;
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).map_err(|e| CoreError::format_io(&p, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Validation(format!(
+                "evidence_path_escape: unexpected symlink '{}' inside verifier immutable snapshot",
+                p.display()
+            )));
+        }
+        if meta.file_type().is_dir() {
+            freeze_tree_readonly_recursive(&p)?;
+        } else {
+            #[cfg(unix)]
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o400))
+                .map_err(|e| CoreError::format_io(&p, e))?;
+        }
+    }
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500))
+        .map_err(|e| CoreError::format_io(dir, e))?;
+    Ok(())
+}
+
+fn resolve_module_rel_olean_path(mod_name: &str) -> CoreResult<PathBuf> {
+    let trimmed = mod_name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_formal_semantics_invalid: empty Lean module name".into(),
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_formal_semantics_invalid: empty Lean module name".into(),
+        ));
+    }
+    let mut rel = PathBuf::new();
+    for (idx, seg) in parts.iter().enumerate() {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.contains('\0')
+        {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: unsafe Lean module segment in '{trimmed}'"
+            )));
+        }
+        if idx + 1 == parts.len() {
+            rel.push(format!("{seg}.olean"));
+        } else {
+            rel.push(seg);
+        }
+    }
+    Ok(rel)
+}
+
+fn collect_confined_lean_lib_dirs(step_dir: &Path) -> CoreResult<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
+
+    let mut try_push_pkg_root = |pkg_root: &Path| -> CoreResult<()> {
+        for (preferred, fallback) in [
+            (".lake/build/lib/lean", ".lake/build/lib"),
+            ("build/lib/lean", "build/lib"),
+        ] {
+            let pref_path = pkg_root.join(preferred);
+            let chosen = if let Ok(m) = fs::symlink_metadata(&pref_path) {
+                if m.file_type().is_symlink() {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_path_escape: symlinked Lean build lib dir '{}'",
+                        pref_path.display()
+                    )));
+                }
+                if m.is_dir() { Some(pref_path) } else { None }
+            } else {
+                let fb_path = pkg_root.join(fallback);
+                if let Ok(m) = fs::symlink_metadata(&fb_path) {
+                    if m.file_type().is_symlink() {
+                        return Err(CoreError::Validation(format!(
+                            "evidence_path_escape: symlinked Lean build lib dir '{}'",
+                            fb_path.display()
+                        )));
+                    }
+                    if m.is_dir() { Some(fb_path) } else { None }
+                } else {
+                    None
+                }
+            };
+            if let Some(cand) = chosen {
+                let canon = fs::canonicalize(&cand).map_err(|e| CoreError::format_io(&cand, e))?;
+                if !canon.starts_with(step_dir) {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_path_escape: Lean build lib dir '{}' escapes step directory",
+                        cand.display()
+                    )));
+                }
+                if seen_canon.insert(canon.clone()) {
+                    out.push(canon);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    try_push_pkg_root(step_dir)?;
+
+    // Scan `.lake/packages/*` (Lake-managed dependencies inside step_dir).
+    let lake_pkgs = step_dir.join(".lake").join("packages");
+    if let Ok(meta) = fs::symlink_metadata(&lake_pkgs) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Validation(
+                "evidence_path_escape: symlinked .lake/packages directory".into(),
+            ));
+        }
+        if meta.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&lake_pkgs)
+                .map_err(|e| CoreError::format_io(&lake_pkgs, e))?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            entries.sort();
+            for pkg in entries {
+                let pmeta =
+                    fs::symlink_metadata(&pkg).map_err(|e| CoreError::format_io(&pkg, e))?;
+                let canon_pkg =
+                    fs::canonicalize(&pkg).map_err(|e| CoreError::format_io(&pkg, e))?;
+                if !canon_pkg.starts_with(step_dir) {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_path_escape: Lean package '{}' escapes step directory",
+                        pkg.display()
+                    )));
+                }
+                if pmeta.is_dir() || canon_pkg.is_dir() {
+                    try_push_pkg_root(&canon_pkg)?;
+                }
+            }
+        }
+    }
+
+    // Also scan confined local sub-packages inside step_dir up to depth 3 (e.g. packages/SharedPkg).
+    fn scan_local_packages(
+        cur: &Path,
+        depth: usize,
+        out_roots: &mut Vec<PathBuf>,
+    ) -> CoreResult<()> {
+        if depth == 0 {
+            return Ok(());
+        }
+        let mut entries: Vec<_> = fs::read_dir(cur)
+            .map_err(|e| CoreError::format_io(cur, e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::format_io(cur, e))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if matches!(name, ".lake" | "build" | ".git" | ".search" | "target") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&p).map_err(|e| CoreError::format_io(&p, e))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if p.join(".lake").is_dir() || p.join("build").is_dir() {
+                out_roots.push(p.clone());
+            }
+            scan_local_packages(&p, depth - 1, out_roots)?;
+        }
+        Ok(())
+    }
+
+    let mut local_pkg_roots = Vec::new();
+    scan_local_packages(step_dir, 3, &mut local_pkg_roots)?;
+    for lroot in local_pkg_roots {
+        try_push_pkg_root(&lroot)?;
+    }
+
+    out.sort();
+    Ok(out)
+}
+
+fn snapshot_confined_lean_dependency_env(
+    step_dir: &Path,
+    sysroot_lib: &Path,
+) -> CoreResult<LeanDependencySnapshot> {
+    let lib_dirs = collect_confined_lean_lib_dirs(step_dir)?;
+    let guard = create_exclusive_immutable_temp_dir("exactory-verify-env-")?;
+    let mut modules: BTreeMap<String, LeanSnapshotModuleEntry> = BTreeMap::new();
+    let mut seen_rel_files: BTreeSet<PathBuf> = BTreeSet::new();
+
+    fn copy_lib_tree(
+        cur: &Path,
+        rel_segments: &mut Vec<String>,
+        dest_root: &Path,
+        sysroot_lib: &Path,
+        seen_rel_files: &mut BTreeSet<PathBuf>,
+        modules: &mut BTreeMap<String, LeanSnapshotModuleEntry>,
+    ) -> CoreResult<()> {
+        let mut entries: Vec<_> = fs::read_dir(cur)
+            .map_err(|e| CoreError::format_io(cur, e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::format_io(cur, e))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p).map_err(|e| CoreError::format_io(&p, e))?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Validation(format!(
+                    "evidence_path_escape: compiled Lean artifact '{}' is a symlink",
+                    p.display()
+                )));
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if meta.is_dir() {
+                rel_segments.push(name.to_string());
+                copy_lib_tree(
+                    &p,
+                    rel_segments,
+                    dest_root,
+                    sysroot_lib,
+                    seen_rel_files,
+                    modules,
+                )?;
+                rel_segments.pop();
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let is_olean_primary = name.ends_with(".olean");
+            let is_olean_companion = name.ends_with(".olean.server")
+                || name.ends_with(".olean.private")
+                || name.ends_with(".ir")
+                || name.ends_with(".ir.sig");
+            if !is_olean_primary && !is_olean_companion {
+                continue;
+            }
+            let mut rel_path = PathBuf::new();
+            for seg in rel_segments.iter() {
+                rel_path.push(seg);
+            }
+            rel_path.push(name);
+            if !seen_rel_files.insert(rel_path.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_lean_dependency_ambiguous: duplicate compiled Lean artifact '{}' across library search paths",
+                    rel_path.display()
+                )));
+            }
+            if sysroot_lib.join(&rel_path).exists() {
+                return Err(CoreError::Validation(format!(
+                    "evidence_lean_dependency_ambiguous: project compiled artifact '{}' shadows Lean sysroot module",
+                    rel_path.display()
+                )));
+            }
+            let dest_path = dest_root.join(&rel_path);
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
+            }
+            let bytes = read_regular_file(&p)?;
+            fs::write(&dest_path, &bytes).map_err(|e| CoreError::format_io(&dest_path, e))?;
+            if is_olean_primary {
+                let stem = name.strip_suffix(".olean").unwrap_or(name);
+                let mut mod_parts = rel_segments.clone();
+                mod_parts.push(stem.to_string());
+                let mod_name = mod_parts.join(".");
+                let dest_meta = fs::symlink_metadata(&dest_path)
+                    .map_err(|e| CoreError::format_io(&dest_path, e))?;
+                #[cfg(unix)]
+                let file_identity = (dest_meta.dev(), dest_meta.ino());
+                #[cfg(not(unix))]
+                let file_identity = (0u64, 0u64);
+                let sha = compute_sha256_hex(&bytes);
+                if modules
+                    .insert(
+                        mod_name.clone(),
+                        LeanSnapshotModuleEntry {
+                            rel_olean_path: rel_path,
+                            olean_sha256: sha,
+                            file_identity,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_lean_dependency_ambiguous: duplicate Lean module '{mod_name}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for lib_dir in &lib_dirs {
+        let mut rel_segments = Vec::new();
+        copy_lib_tree(
+            lib_dir,
+            &mut rel_segments,
+            &guard.0,
+            sysroot_lib,
+            &mut seen_rel_files,
+            &mut modules,
+        )?;
+    }
+    freeze_tree_readonly_recursive(&guard.0)?;
+    Ok(LeanDependencySnapshot { guard, modules })
+}
+
+fn verify_lean_dependency_snapshot_intact(snapshot: &LeanDependencySnapshot) -> CoreResult<()> {
+    for (mod_name, entry) in &snapshot.modules {
+        let full = snapshot.guard.0.join(&entry.rel_olean_path);
+        let meta = fs::symlink_metadata(&full).map_err(|e| CoreError::format_io(&full, e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(CoreError::Validation(format!(
+                "evidence_toctou_mismatch: immutable Lean module '{mod_name}' was replaced with a non-regular entry"
+            )));
+        }
+        #[cfg(unix)]
+        if (meta.dev(), meta.ino()) != entry.file_identity {
+            return Err(CoreError::Validation(format!(
+                "evidence_toctou_mismatch: immutable Lean module '{mod_name}' inode changed during verification"
+            )));
+        }
+        let bytes = read_regular_file(&full)?;
+        if compute_sha256_hex(&bytes) != entry.olean_sha256 {
+            return Err(CoreError::Validation(format!(
+                "evidence_toctou_mismatch: immutable Lean module '{mod_name}' bytes changed during verification"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn compute_lean_kernel_semantic_digest(lean_program_sha256: &str, canonical_text: &str) -> String {
     let mut payload = Vec::with_capacity(34 + lean_program_sha256.len() + 1 + canonical_text.len());
     payload.extend_from_slice(b"exactory-lean-kernel-semantics-v1\0");
@@ -8487,14 +10061,45 @@ fn compute_lean_kernel_semantic_digest(lean_program_sha256: &str, canonical_text
     compute_sha256_hex(&payload)
 }
 
+fn compute_lean_dependency_environment_digest(
+    lean_program_sha256: &str,
+    entries: &[(String, String, String)],
+) -> String {
+    let mut sorted: Vec<String> = entries
+        .iter()
+        .map(|(scope, mod_name, sha)| format!("{scope}:{mod_name}:{sha}"))
+        .collect();
+    sorted.sort();
+    let joined = sorted.join("\n");
+    let mut payload = Vec::with_capacity(28 + lean_program_sha256.len() + 1 + joined.len());
+    payload.extend_from_slice(b"exactory-lean-dep-env-v1\0");
+    payload.extend_from_slice(lean_program_sha256.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(joined.as_bytes());
+    compute_sha256_hex(&payload)
+}
+
+struct LeanSemanticsParseContext<'a> {
+    lean_program_sha256: &'a str,
+    target_decl: &'a str,
+    expected_premises: usize,
+    expected_nonce: &'a str,
+    dep_snapshot: &'a LeanDependencySnapshot,
+    sysroot_lib: &'a Path,
+}
+
 fn parse_lean_kernel_semantics_output(
     stdout: &str,
-    lean_program_sha256: &str,
-    expected_premises: usize,
-    expected_nonce: &str,
+    ctx: &LeanSemanticsParseContext<'_>,
 ) -> CoreResult<(Value, Vec<String>)> {
-    let begin_marker = format!("===EXACTORY_KERNEL_SEMANTICS_BEGIN:{expected_nonce}===\n");
-    let end_marker = format!("\n===EXACTORY_KERNEL_SEMANTICS_END:{expected_nonce}===");
+    let begin_marker = format!(
+        "===EXACTORY_KERNEL_SEMANTICS_BEGIN:{}===\n",
+        ctx.expected_nonce
+    );
+    let end_marker = format!(
+        "\n===EXACTORY_KERNEL_SEMANTICS_END:{}===",
+        ctx.expected_nonce
+    );
     let start_idx = stdout.find(&begin_marker).ok_or_else(|| {
         CoreError::Validation(
             "evidence_formal_semantics_invalid: missing kernel semantics begin marker".into(),
@@ -8508,6 +10113,97 @@ fn parse_lean_kernel_semantics_output(
     })?;
     let block = &after_begin[..end_idx];
     let mut lines = block.lines();
+    let mods_line = lines.next().ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_formal_semantics_invalid: missing imported modules line".into(),
+        )
+    })?;
+    let mods_raw = mods_line
+        .strip_prefix("===IMPORTED_MODULES===")
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: malformed imported modules line".into(),
+            )
+        })?;
+    let mut saw_target = false;
+    let mut dep_env_entries: Vec<(String, String, String)> = Vec::new();
+    let mut project_modules_json: Vec<Value> = Vec::new();
+    let mut sysroot_module_count: u64 = 0;
+    let mut seen_imported = BTreeSet::new();
+    for token in mods_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((scope, mod_name)) = token.split_once(':') else {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: malformed imported module entry '{token}'"
+            )));
+        };
+        if !seen_imported.insert(token.to_string()) {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: duplicate imported module entry '{token}'"
+            )));
+        }
+        match scope {
+            "target" => {
+                if mod_name != ctx.target_decl || saw_target {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_formal_semantics_invalid: unexpected target module '{mod_name}'"
+                    )));
+                }
+                saw_target = true;
+            }
+            "project" => {
+                let entry = ctx.dep_snapshot.modules.get(mod_name).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_lean_dependency_drift: imported project module '{mod_name}' absent from immutable dependency snapshot"
+                    ))
+                })?;
+                let full_path = ctx.dep_snapshot.guard.0.join(&entry.rel_olean_path);
+                let live_bytes = read_regular_file(&full_path)?;
+                let live_sha = compute_sha256_hex(&live_bytes);
+                if live_sha != entry.olean_sha256 {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_toctou_mismatch: project module '{mod_name}' digest drifted in immutable snapshot"
+                    )));
+                }
+                project_modules_json.push(json!({
+                    "module": mod_name,
+                    "olean_sha256": live_sha,
+                }));
+                dep_env_entries.push(("project".to_string(), mod_name.to_string(), live_sha));
+            }
+            "sysroot" => {
+                let rel_olean = resolve_module_rel_olean_path(mod_name)?;
+                let full_path = ctx.sysroot_lib.join(&rel_olean);
+                let canon_full = fs::canonicalize(&full_path).map_err(|_| {
+                    CoreError::Validation(format!(
+                        "evidence_lean_dependency_drift: imported sysroot module '{mod_name}' missing under Lean sysroot"
+                    ))
+                })?;
+                if !canon_full.starts_with(ctx.sysroot_lib) {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_path_escape: imported sysroot module '{mod_name}' escapes Lean sysroot"
+                    )));
+                }
+                let bytes = read_regular_file(&canon_full)?;
+                let sha = compute_sha256_hex(&bytes);
+                sysroot_module_count = sysroot_module_count.saturating_add(1);
+                dep_env_entries.push(("sysroot".to_string(), mod_name.to_string(), sha));
+            }
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_semantics_invalid: unsupported imported module scope '{scope}'"
+                )));
+            }
+        }
+    }
+    if !saw_target || sysroot_module_count == 0 {
+        return Err(CoreError::Validation(
+            "evidence_formal_semantics_invalid: imported module list missing target or sysroot modules"
+                .into(),
+        ));
+    }
+    let dep_env_digest =
+        compute_lean_dependency_environment_digest(ctx.lean_program_sha256, &dep_env_entries);
+
     let ax_line = lines.next().ok_or_else(|| {
         CoreError::Validation("evidence_formal_semantics_invalid: missing axioms line".into())
     })?;
@@ -8521,15 +10217,17 @@ fn parse_lean_kernel_semantics_output(
         .map(str::to_string)
         .collect();
     let mut rest = block
-        .strip_prefix(ax_line)
+        .strip_prefix(mods_line)
+        .and_then(|s| s.strip_prefix('\n'))
+        .and_then(|s| s.strip_prefix(ax_line))
         .and_then(|s| s.strip_prefix('\n'))
         .ok_or_else(|| {
             CoreError::Validation(
                 "evidence_formal_semantics_invalid: truncated kernel semantics block".into(),
             )
         })?;
-    let mut premise_digests = Vec::with_capacity(expected_premises);
-    for idx in 0..expected_premises {
+    let mut premise_digests = Vec::with_capacity(ctx.expected_premises);
+    for idx in 0..ctx.expected_premises {
         let p_begin = format!("===PREMISE_{idx}_BEGIN===\n");
         let p_end = format!("\n===PREMISE_{idx}_END===\n");
         let after_p_begin = rest.strip_prefix(&p_begin).ok_or_else(|| {
@@ -8549,7 +10247,7 @@ fn parse_lean_kernel_semantics_output(
             )));
         }
         premise_digests.push(compute_lean_kernel_semantic_digest(
-            lean_program_sha256,
+            ctx.lean_program_sha256,
             prem_body,
         ));
         rest = &after_p_begin[p_end_pos + p_end.len()..];
@@ -8579,16 +10277,19 @@ fn parse_lean_kernel_semantics_output(
                 .into(),
         ));
     }
-    let concl_digest = compute_lean_kernel_semantic_digest(lean_program_sha256, concl_body);
+    let concl_digest = compute_lean_kernel_semantic_digest(ctx.lean_program_sha256, concl_body);
     let sem_val = validate_formal_semantics_value(
         &json!({
             "schema_version": 1,
-            "lean_program_sha256": lean_program_sha256,
+            "lean_program_sha256": ctx.lean_program_sha256,
+            "dependency_environment_digest": dep_env_digest,
+            "project_modules": project_modules_json,
+            "sysroot_module_count": sysroot_module_count,
             "conclusion_semantic_digest": concl_digest,
             "premise_semantic_digests": premise_digests,
         }),
-        Some(lean_program_sha256),
-        Some(expected_premises),
+        Some(ctx.lean_program_sha256),
+        Some(ctx.expected_premises),
     )?;
     Ok((sem_val, axioms))
 }
@@ -8597,15 +10298,7 @@ struct OwnedImmutableTempDirGuard(PathBuf);
 
 impl Drop for OwnedImmutableTempDirGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
-            if let Ok(entries) = fs::read_dir(&self.0) {
-                for entry in entries.flatten() {
-                    let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
+        make_tree_writable_recursive(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -8729,6 +10422,17 @@ async fn run_sanitized_step_with_path_and_sandbox(
     override_path: Option<&str>,
     sandbox: Option<&VerifierSandbox>,
 ) -> CoreResult<StepProcessOutput> {
+    run_sanitized_step_with_env_and_sandbox(program, args, dir, override_path, None, sandbox).await
+}
+
+async fn run_sanitized_step_with_env_and_sandbox(
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+    override_path: Option<&str>,
+    extra_env: Option<&[(&str, &str)]>,
+    sandbox: Option<&VerifierSandbox>,
+) -> CoreResult<StepProcessOutput> {
     let mut cmd = if let Some(sb) = sandbox {
         #[cfg(target_os = "macos")]
         {
@@ -8819,6 +10523,11 @@ async fn run_sanitized_step_with_path_and_sandbox(
     }
     if let Some(safe_path) = override_path {
         cmd.env("PATH", safe_path);
+    }
+    if let Some(vars) = extra_env {
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
     }
     let mut child = cmd
         .spawn()
@@ -9106,7 +10815,12 @@ async fn probe_and_build_verifier_sandbox(
             return Ok(None);
         }
     };
-    if !evaluate_sandbox_denial_probe(&sentinel_read, "READ_DENIED:", read_denial_err_tokens) {
+    if !evaluate_sandbox_denial_probe(
+        &sentinel_read,
+        "READ_DENIED:",
+        &sentinel_secret_str,
+        read_denial_err_tokens,
+    ) {
         let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     }
@@ -9133,7 +10847,12 @@ async fn probe_and_build_verifier_sandbox(
                 return Ok(None);
             }
         };
-        if !evaluate_sandbox_denial_probe(&key_read, "READ_DENIED:", read_denial_err_tokens) {
+        if !evaluate_sandbox_denial_probe(
+            &key_read,
+            "READ_DENIED:",
+            &key_path_str,
+            read_denial_err_tokens,
+        ) {
             let _ = fs::remove_file(&immutable_read_probe);
             return Ok(None);
         }
@@ -9166,8 +10885,12 @@ async fn probe_and_build_verifier_sandbox(
                 return Ok(None);
             }
         };
-        if !evaluate_sandbox_denial_probe(&ver_write, "WRITE_DENIED:", write_denial_err_tokens)
-            || fs::symlink_metadata(&verifier_write_probe).is_ok()
+        if !evaluate_sandbox_denial_probe(
+            &ver_write,
+            "WRITE_DENIED:",
+            &verifier_write_str,
+            write_denial_err_tokens,
+        ) || fs::symlink_metadata(&verifier_write_probe).is_ok()
         {
             let _ = fs::remove_file(&verifier_write_probe);
             let _ = fs::remove_file(&immutable_read_probe);
@@ -9199,8 +10922,12 @@ async fn probe_and_build_verifier_sandbox(
             return Ok(None);
         }
     };
-    if !evaluate_sandbox_denial_probe(&outside_write, "WRITE_DENIED:", write_denial_err_tokens)
-        || fs::symlink_metadata(&outside_write_target).is_ok()
+    if !evaluate_sandbox_denial_probe(
+        &outside_write,
+        "WRITE_DENIED:",
+        &outside_write_str,
+        write_denial_err_tokens,
+    ) || fs::symlink_metadata(&outside_write_target).is_ok()
     {
         let _ = fs::remove_file(&outside_write_target);
         let _ = fs::remove_file(&immutable_read_probe);
@@ -9232,8 +10959,12 @@ async fn probe_and_build_verifier_sandbox(
         }
     };
     let _ = fs::remove_file(&immutable_read_probe);
-    if !evaluate_sandbox_denial_probe(&immutable_probe, "IMMUTABLE_OK:", write_denial_err_tokens)
-        || fs::symlink_metadata(&immutable_write_probe).is_ok()
+    if !evaluate_sandbox_denial_probe(
+        &immutable_probe,
+        "IMMUTABLE_OK:",
+        &immutable_write_str,
+        write_denial_err_tokens,
+    ) || fs::symlink_metadata(&immutable_write_probe).is_ok()
     {
         let _ = fs::remove_file(&immutable_write_probe);
         return Ok(None);
@@ -10184,9 +11915,70 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             } else {
                 verify_immutable_target_and_toolchain()?;
                 let immutable_root_str = immutable_input_guard.0.display().to_string();
-                let olean_out_path_opt = if let (Some(_), Some(sb)) =
+                let mut prod_dep_snapshot_opt: Option<(
+                    LeanDependencySnapshot,
+                    PathBuf,
+                    PathBuf,
+                    String,
+                )> = None;
+                let olean_out_path_opt = if let (Some(lean_prog), Some(sb)) =
                     (lean_prog_opt.as_deref(), sandbox.as_ref())
                 {
+                    let mut sysroot_path = Path::new(lean_prog)
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "verifier_toolchain_untrusted: cannot derive Lean sysroot from '{lean_prog}'"
+                            ))
+                        })?;
+                    if !sysroot_path.join("lib").join("lean").is_dir() {
+                        let prefix_out = run_sanitized_step_with_path_and_sandbox(
+                            lean_prog,
+                            &["--print-prefix"],
+                            &immutable_input_guard.0,
+                            safe_path_opt.as_deref(),
+                            sandbox.as_ref(),
+                        )
+                        .await?;
+                        let prefix_str = String::from_utf8_lossy(&prefix_out.stdout)
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !is_clean_zero_exit(&prefix_out) || prefix_str.is_empty() {
+                            return Err(CoreError::Validation(format!(
+                                "verifier_toolchain_untrusted: failed to resolve Lean sysroot prefix from '{lean_prog}'"
+                            )));
+                        }
+                        sysroot_path = PathBuf::from(prefix_str);
+                    }
+                    let sysroot_lib =
+                        fs::canonicalize(sysroot_path.join("lib").join("lean")).map_err(|e| {
+                            CoreError::Validation(format!(
+                                "verifier_toolchain_untrusted: cannot canonicalize Lean sysroot lib/lean: {e}"
+                            ))
+                        })?;
+                    // P0-1: Snapshot ALL confined compiled `.olean*` dependencies into ONE
+                    // verifier-owned immutable directory BEFORE target compilation, kernel
+                    // semantic inspection, or axioms checking; invoke `<lean_canon>` DIRECTLY
+                    // against that single snapshot (never `lake env`).
+                    let dep_snapshot = snapshot_confined_lean_dependency_env(&dir, &sysroot_lib)?;
+                    let lean_path_os = std::env::join_paths([&dep_snapshot.guard.0, &sysroot_lib])
+                        .map_err(|e| {
+                            CoreError::Validation(format!(
+                                "verifier_toolchain_untrusted: failed to assemble LEAN_PATH: {e}"
+                            ))
+                        })?;
+                    let lean_path_str = lean_path_os.into_string().map_err(|_| {
+                        CoreError::Validation(
+                            "verifier_toolchain_untrusted: non-UTF-8 LEAN_PATH".into(),
+                        )
+                    })?;
+                    prod_dep_snapshot_opt =
+                        Some((dep_snapshot, sysroot_path, sysroot_lib, lean_path_str));
                     let olean_tmp_dir = sb.private_tmp_dir.join(format!("olean-{check_salt:016x}"));
                     fs::create_dir(&olean_tmp_dir)
                         .map_err(|e| CoreError::format_io(&olean_tmp_dir, e))?;
@@ -10194,21 +11986,28 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 } else {
                     None
                 };
-                let target_out = if let Some(ref olean_out_path) = olean_out_path_opt {
+                let target_out = if let (
+                    Some(olean_out_path),
+                    Some(lean_prog),
+                    Some((_, _, _, lean_path_str)),
+                ) = (
+                    olean_out_path_opt.as_ref(),
+                    lean_prog_opt.as_deref(),
+                    prod_dep_snapshot_opt.as_ref(),
+                ) {
                     let olean_out_str = olean_out_path.display().to_string();
-                    run_sanitized_step_with_path_and_sandbox(
-                        &exec_prog,
+                    run_sanitized_step_with_env_and_sandbox(
+                        lean_prog,
                         &[
-                            "env",
-                            lean_cmd_arg,
                             "-R",
                             &immutable_root_str,
                             "-o",
                             &olean_out_str,
                             &target_check_path_str,
                         ],
-                        &dir,
+                        &immutable_input_guard.0,
                         safe_path_opt.as_deref(),
+                        Some(&[("LEAN_PATH", lean_path_str.as_str())]),
                         sandbox.as_ref(),
                     )
                     .await?
@@ -10241,16 +12040,22 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 let mut kernel_axioms_extra_disallowed = false;
 
                 // P0-1: In production Lean runs, inspect the compiled `.olean` directly via
-                // pure-data `Lean.importModules` (never importing untrusted user syntax/macros)
-                // to extract kernel-elaborated Expr + transitive ConstantInfo semantic digests
-                // and independently verify kernel axioms.
+                // pure-data `Lean.importModules` against the exact same verifier-owned immutable
+                // dependency snapshot (`dep_snapshot`) used during target compilation.
                 if target_check_ok
-                    && let (Some(olean_out_path), Some(lean_prog), Some(lean_sha)) = (
+                    && let (
+                        Some(olean_out_path),
+                        Some(lean_prog),
+                        Some(lean_sha),
+                        Some((dep_snapshot, sysroot_path, sysroot_lib, lean_path_str)),
+                    ) = (
                         olean_out_path_opt.as_ref(),
                         lean_prog_opt.as_deref(),
                         lean_prog_sha_opt.as_deref(),
+                        prod_dep_snapshot_opt.as_ref(),
                     )
                 {
+                    verify_lean_dependency_snapshot_intact(dep_snapshot)?;
                     let olean_bytes = read_regular_file(olean_out_path)?;
                     let olean_immutable_guard =
                         create_exclusive_immutable_temp_dir("exactory-verify-olean-")?;
@@ -10259,49 +12064,21 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         .join(format!("{target_check_decl}.olean"));
                     fs::write(&olean_imm_file, &olean_bytes)
                         .map_err(|e| CoreError::format_io(&olean_imm_file, e))?;
-                    #[cfg(unix)]
-                    {
-                        fs::set_permissions(&olean_imm_file, fs::Permissions::from_mode(0o400))
-                            .map_err(|e| CoreError::format_io(&olean_imm_file, e))?;
-                        fs::set_permissions(
-                            &olean_immutable_guard.0,
-                            fs::Permissions::from_mode(0o500),
-                        )
-                        .map_err(|e| CoreError::format_io(&olean_immutable_guard.0, e))?;
-                    }
-                    let mut sysroot_path = Path::new(lean_prog)
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(Path::to_path_buf)
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "verifier_toolchain_untrusted: cannot derive Lean sysroot from '{lean_prog}'"
-                            ))
-                        })?;
-                    if !sysroot_path.join("lib").join("lean").is_dir() {
-                        let prefix_out = run_sanitized_step_with_path_and_sandbox(
-                            lean_prog,
-                            &["--print-prefix"],
-                            &olean_immutable_guard.0,
-                            safe_path_opt.as_deref(),
-                            sandbox.as_ref(),
-                        )
-                        .await?;
-                        let prefix_str = String::from_utf8_lossy(&prefix_out.stdout)
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if !is_clean_zero_exit(&prefix_out) || prefix_str.is_empty() {
-                            return Err(CoreError::Validation(format!(
-                                "verifier_toolchain_untrusted: failed to resolve Lean sysroot prefix from '{lean_prog}'"
-                            )));
+                    for ext in ["olean.server", "olean.private"] {
+                        let comp_src = olean_out_path.with_extension(ext);
+                        if comp_src.is_file() {
+                            let comp_bytes = read_regular_file(&comp_src)?;
+                            let comp_dst = olean_immutable_guard
+                                .0
+                                .join(format!("{target_check_decl}.{ext}"));
+                            fs::write(&comp_dst, &comp_bytes)
+                                .map_err(|e| CoreError::format_io(&comp_dst, e))?;
                         }
-                        sysroot_path = PathBuf::from(prefix_str);
                     }
+                    freeze_tree_readonly_recursive(&olean_immutable_guard.0)?;
                     let sysroot_str = sysroot_path.display().to_string();
                     let olean_imm_dir_str = olean_immutable_guard.0.display().to_string();
+                    let dep_env_dir_str = dep_snapshot.guard.0.display().to_string();
                     let prem_count_str = expected_premise_count.to_string();
                     let inspect_nonce_val = RandomState::new().hash_one((
                         std::process::id(),
@@ -10310,56 +12087,10 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                             .map_or(0, |d| d.as_nanos()),
                         &target_check_decl,
                         &olean_imm_dir_str,
+                        &dep_env_dir_str,
                     ));
                     let inspect_nonce = format!("{inspect_nonce_val:016x}");
-                    let mut extra_lib_dirs: Vec<String> = Vec::new();
-                    for rel_lib in [
-                        ".lake/build/lib/lean",
-                        ".lake/build/lib",
-                        "build/lib/lean",
-                        "build/lib",
-                    ] {
-                        let cand = dir.join(rel_lib);
-                        if cand.is_dir()
-                            && let Ok(canon) = fs::canonicalize(&cand)
-                            && canon.starts_with(&dir)
-                        {
-                            let s = canon.display().to_string();
-                            if !extra_lib_dirs.contains(&s) {
-                                extra_lib_dirs.push(s);
-                            }
-                        }
-                    }
-                    let packages_dir = dir.join(".lake").join("packages");
-                    if packages_dir.is_dir()
-                        && let Ok(entries) = fs::read_dir(&packages_dir)
-                    {
-                        let mut pkg_paths: Vec<PathBuf> =
-                            entries.flatten().map(|e| e.path()).collect();
-                        pkg_paths.sort();
-                        for pkg_path in pkg_paths {
-                            for rel_lib in [
-                                ".lake/build/lib/lean",
-                                ".lake/build/lib",
-                                "build/lib/lean",
-                                "build/lib",
-                            ] {
-                                let cand = pkg_path.join(rel_lib);
-                                if cand.is_dir()
-                                    && let Ok(canon) = fs::canonicalize(&cand)
-                                    && canon.starts_with(&dir)
-                                {
-                                    let s = canon.display().to_string();
-                                    if !extra_lib_dirs.contains(&s) {
-                                        extra_lib_dirs.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Run the trusted canonical `lean` binary DIRECTLY (never `lake env`, never
-                    // evaluating untrusted `lakefile.lean`) from the read-only `.olean` directory.
-                    let mut inspect_args: Vec<&str> = vec![
+                    let inspect_args: Vec<&str> = vec![
                         "--run",
                         &kernel_inspect_path_str,
                         &target_check_decl,
@@ -10367,16 +12098,15 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         &prem_count_str,
                         &sysroot_str,
                         &olean_imm_dir_str,
+                        &dep_env_dir_str,
                         &inspect_nonce,
                     ];
-                    for lib_dir in &extra_lib_dirs {
-                        inspect_args.push(lib_dir.as_str());
-                    }
-                    let inspect_out = run_sanitized_step_with_path_and_sandbox(
+                    let inspect_out = run_sanitized_step_with_env_and_sandbox(
                         lean_prog,
                         &inspect_args,
                         &olean_immutable_guard.0,
                         safe_path_opt.as_deref(),
+                        Some(&[("LEAN_PATH", lean_path_str.as_str())]),
                         sandbox.as_ref(),
                     )
                     .await?;
@@ -10392,12 +12122,15 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         target_check_ok = false;
                     } else {
                         let inspect_stdout = String::from_utf8_lossy(&inspect_out.stdout);
-                        match parse_lean_kernel_semantics_output(
-                            &inspect_stdout,
-                            lean_sha,
-                            expected_premise_count,
-                            &inspect_nonce,
-                        ) {
+                        let parse_ctx = LeanSemanticsParseContext {
+                            lean_program_sha256: lean_sha,
+                            target_decl: &target_check_decl,
+                            expected_premises: expected_premise_count,
+                            expected_nonce: &inspect_nonce,
+                            dep_snapshot,
+                            sysroot_lib,
+                        };
+                        match parse_lean_kernel_semantics_output(&inspect_stdout, &parse_ctx) {
                             Ok((sem_val, kernel_axioms)) => {
                                 let allowed_std = ["propext", "Classical.choice", "Quot.sound"];
                                 if kernel_axioms
@@ -10415,14 +12148,31 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     }
                 }
 
-                let ax_out = run_sanitized_step_with_path_and_sandbox(
-                    &exec_prog,
-                    &["env", lean_cmd_arg, LEAN_AXIOMS_CHECK_FILE_NAME],
-                    &dir,
-                    safe_path_opt.as_deref(),
-                    sandbox.as_ref(),
-                )
-                .await?;
+                let ax_out = if let (Some(lean_prog), Some((_, _, _, lean_path_str))) =
+                    (lean_prog_opt.as_deref(), prod_dep_snapshot_opt.as_ref())
+                {
+                    run_sanitized_step_with_env_and_sandbox(
+                        lean_prog,
+                        &[LEAN_AXIOMS_CHECK_FILE_NAME],
+                        &dir,
+                        safe_path_opt.as_deref(),
+                        Some(&[("LEAN_PATH", lean_path_str.as_str())]),
+                        sandbox.as_ref(),
+                    )
+                    .await?
+                } else {
+                    run_sanitized_step_with_path_and_sandbox(
+                        &exec_prog,
+                        &["env", lean_cmd_arg, LEAN_AXIOMS_CHECK_FILE_NAME],
+                        &dir,
+                        safe_path_opt.as_deref(),
+                        sandbox.as_ref(),
+                    )
+                    .await?
+                };
+                if let Some((ref dep_snapshot, _, _, _)) = prod_dep_snapshot_opt {
+                    verify_lean_dependency_snapshot_intact(dep_snapshot)?;
+                }
                 verify_immutable_target_and_toolchain()?;
                 let post_axioms_bytes =
                     read_confined_regular_file(&dir, &axioms_path, LEAN_AXIOMS_CHECK_FILE_NAME)?;
@@ -11979,7 +13729,6 @@ fn compute_obligation_witnesses_with_mode(
 ) -> CoreResult<ObligationWitnessTable> {
     let mut direct_proofs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut direct_disproofs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut disproved_obs: BTreeSet<String> = BTreeSet::new();
     for (aid, acc) in &state.acceptances {
         if acc.get("status").and_then(Value::as_str) != Some("accepted") {
             continue;
@@ -11994,7 +13743,7 @@ fn compute_obligation_witnesses_with_mode(
             .and_then(|c| c.get("kind"))
             .and_then(Value::as_str);
         // P0-2: Only witness-eligible acceptances with settled correspondence standing may
-        // populate direct_proofs, direct_disproofs, or disproved_obs.
+        // populate direct_proofs or direct_disproofs.
         if !is_acceptance_eligible_for_witness(state, acc, mode)? {
             continue;
         }
@@ -12008,7 +13757,6 @@ fn compute_obligation_witnesses_with_mode(
             (Some("counterexample"), Some("proof")) => {
                 let local_policy = resolve_obligation_policy(state, oid);
                 if acceptance_satisfies_policy(acc, local_policy) {
-                    disproved_obs.insert(oid.to_string());
                     direct_disproofs
                         .entry(oid.to_string())
                         .or_default()
@@ -12031,9 +13779,78 @@ fn compute_obligation_witnesses_with_mode(
         }
     }
 
+    // P1-1: Derive disproved obligations, positive support, and conflicts from the SAME
+    // dependency-valid witness computation via fixed-point iteration so dependency-invalid
+    // proofs or counterexamples never manufacture spurious conflicts.
+    let mut disproved_obs: BTreeSet<String> = BTreeSet::new();
+    let mut conflicted_obs: BTreeSet<String> = BTreeSet::new();
+    let max_iters = state.obligations.len().saturating_add(2);
+    for _ in 0..max_iters {
+        let mut excluded_for_deps = disproved_obs.clone();
+        excluded_for_deps.extend(conflicted_obs.iter().cloned());
+
+        let mut next_disproved: BTreeSet<String> = BTreeSet::new();
+        for (oid, acc_ids) in &direct_disproofs {
+            let local_policy = resolve_obligation_policy(state, oid);
+            let mut dep_excluded = excluded_for_deps.clone();
+            // A counterexample on `oid` itself is permitted to have `oid` in `disproved_obs`,
+            // while its explicit prerequisites (other obligations) must not be disproved/conflicted.
+            dep_excluded.remove(oid);
+            let mut has_valid_ce = false;
+            for aid in acc_ids {
+                let Some(acc) = state.acceptances.get(aid) else {
+                    continue;
+                };
+                let eff_pol = resolve_effective_acceptance_policy(state, acc, local_policy);
+                let mut seed = BTreeMap::new();
+                seed.insert(aid.clone(), eff_pol.to_string());
+                if collect_valid_acceptance_dependencies(state, &seed, None, &dep_excluded, mode)?
+                    .is_some()
+                {
+                    has_valid_ce = true;
+                    break;
+                }
+            }
+            if has_valid_ce {
+                next_disproved.insert(oid.clone());
+            }
+        }
+
+        let mut next_conflicted: BTreeSet<String> = BTreeSet::new();
+        for oid in &next_disproved {
+            let local_policy = resolve_obligation_policy(state, oid);
+            let mut dep_excluded = next_disproved.clone();
+            dep_excluded.extend(conflicted_obs.iter().cloned());
+            // Allow solving positive witnesses for `oid` itself (to detect direct or route conflict)
+            // while excluding all other disproved or conflicted obligations from dependencies/premises.
+            dep_excluded.remove(oid);
+            let mut check_ctx = WitnessSolverContext {
+                direct_proofs: &direct_proofs,
+                disproved_obs: &dep_excluded,
+                valid_routes_by_concl: &valid_routes_by_concl,
+                mode,
+                visiting: BTreeSet::new(),
+                memo: BTreeMap::new(),
+            };
+            let has_valid_pos =
+                solve_positive_obligation_witness(state, oid, local_policy, None, &mut check_ctx)?
+                    .is_some();
+            if has_valid_pos {
+                next_conflicted.insert(oid.clone());
+            }
+        }
+        if next_disproved == disproved_obs && next_conflicted == conflicted_obs {
+            break;
+        }
+        disproved_obs = next_disproved;
+        conflicted_obs = next_conflicted;
+    }
+
+    let mut blocked_positive_obs = disproved_obs.clone();
+    blocked_positive_obs.extend(conflicted_obs.iter().cloned());
     let mut solver_ctx = WitnessSolverContext {
         direct_proofs: &direct_proofs,
-        disproved_obs: &disproved_obs,
+        disproved_obs: &blocked_positive_obs,
         valid_routes_by_concl: &valid_routes_by_concl,
         mode,
         visiting: BTreeSet::new(),
@@ -12049,63 +13866,8 @@ fn compute_obligation_witnesses_with_mode(
         }
     }
 
-    // Detect conflicted obligations (direct proof or policy-compliant route proof from non-conflicted premises AND counterexample).
     let mut raw_proved_obs: BTreeSet<String> = proved_witnesses.keys().cloned().collect();
-    let mut conflicted_obs = BTreeSet::new();
-    for oid in &disproved_obs {
-        let local_policy = resolve_obligation_policy(state, oid);
-        let has_direct_proof = direct_proofs.get(oid).is_some_and(|accs| {
-            accs.iter().any(|aid| {
-                state
-                    .acceptances
-                    .get(aid)
-                    .is_some_and(|acc| acceptance_satisfies_policy(acc, local_policy))
-            })
-        });
-        let has_route_proof = valid_routes_by_concl.get(oid).is_some_and(|routes| {
-            routes.iter().any(|(premises, auth)| {
-                let route_effective_policy =
-                    resolve_route_effective_policy(state, auth, local_policy);
-                if !route_authorization_satisfies_policy(state, auth, route_effective_policy)
-                    || !route_premises_respect_assumptions(state, oid, premises).unwrap_or(false)
-                {
-                    return false;
-                }
-                let lean_binding = if route_effective_policy == "lean-kernel" {
-                    let Some(lb) = extract_validated_lean_reduction_binding(state, oid, auth)
-                    else {
-                        return false;
-                    };
-                    Some(lb)
-                } else {
-                    None
-                };
-                premises.iter().all(|p| {
-                    let prem_req_sem = match lean_binding.as_ref() {
-                        Some(lb) => match lb.premise_bindings_by_ob.get(p) {
-                            Some(req_sem) => Some(req_sem),
-                            None => return false,
-                        },
-                        None => None,
-                    };
-                    solve_positive_obligation_witness(
-                        state,
-                        p,
-                        route_effective_policy,
-                        prem_req_sem,
-                        &mut solver_ctx,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some()
-                })
-            })
-        });
-        if has_direct_proof || has_route_proof {
-            raw_proved_obs.insert(oid.clone());
-            conflicted_obs.insert(oid.clone());
-        }
-    }
+    raw_proved_obs.extend(conflicted_obs.iter().cloned());
 
     Ok(ObligationWitnessTable {
         proved_witnesses,
@@ -12146,7 +13908,13 @@ fn compute_root_proof_witness_with_mode(
     }
     if table.disproved_obs.contains(root_id) {
         let root_policy = resolve_obligation_policy(state, root_id);
-        let mut seed_policies = BTreeMap::new();
+        let mut dep_excluded = table.disproved_obs.clone();
+        dep_excluded.extend(table.conflicted_obs.iter().cloned());
+        dep_excluded.remove(root_id);
+        // P1-1: Evaluate each candidate root counterexample acceptance independently (strictest
+        // standard first, then deterministic ID order) so one dependency-invalid counterexample
+        // never suppresses an independent valid counterexample.
+        let mut candidates: Vec<(u8, String, &Value)> = Vec::new();
         for (aid, acc) in &state.acceptances {
             let ckpt_kind = acc
                 .get("checkpoint_id")
@@ -12158,30 +13926,38 @@ fn compute_root_proof_witness_with_mode(
                 && acc.get("outcome").and_then(Value::as_str) == Some("counterexample")
                 && ckpt_kind == Some("proof")
                 && is_acceptance_eligible_for_witness(state, acc, mode)?
+                && acceptance_satisfies_policy(acc, root_policy)
             {
-                seed_policies.insert(aid.clone(), root_policy.to_string());
+                let rank = match acc.get("standard").and_then(Value::as_str) {
+                    Some("lean-kernel") => 0,
+                    Some("certificate") => 1,
+                    _ => 2,
+                };
+                candidates.push((rank, aid.clone(), acc));
             }
         }
-        if seed_policies.is_empty() {
-            return Ok(None);
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, aid, acc) in candidates {
+            let eff_pol = resolve_effective_acceptance_policy(state, acc, root_policy);
+            let mut seed_policies = BTreeMap::new();
+            seed_policies.insert(aid, eff_pol.to_string());
+            if let Some(expanded_policies) = collect_valid_acceptance_dependencies(
+                state,
+                &seed_policies,
+                None,
+                &dep_excluded,
+                mode,
+            )? {
+                return Ok(Some(RootProofWitness {
+                    outcome: "counterexample",
+                    acceptance_ids: expanded_policies.keys().cloned().collect(),
+                    acceptance_policies: expanded_policies,
+                    route_ids: Vec::new(),
+                    route_authorizations: Vec::new(),
+                }));
+            }
         }
-        let Some(expanded_policies) = collect_valid_acceptance_dependencies(
-            state,
-            &seed_policies,
-            None,
-            &table.disproved_obs,
-            mode,
-        )?
-        else {
-            return Ok(None);
-        };
-        return Ok(Some(RootProofWitness {
-            outcome: "counterexample",
-            acceptance_ids: expanded_policies.keys().cloned().collect(),
-            acceptance_policies: expanded_policies,
-            route_ids: Vec::new(),
-            route_authorizations: Vec::new(),
-        }));
+        return Ok(None);
     }
     Ok(None)
 }
@@ -15102,7 +16878,21 @@ fn build_attempt_summary_with_root_str(
     let obligations: Vec<Value> = state
         .obligations
         .values()
-        .map(|o| json!({"id": o["id"], "status": o["status"], "claim": o["claim"]}))
+        .map(|o| {
+            let mut ob_map = Map::new();
+            ob_map.insert("id".into(), o["id"].clone());
+            ob_map.insert("status".into(), o["status"].clone());
+            ob_map.insert("claim".into(), o["claim"].clone());
+            if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
+                && let Some(oid) = o.get("id").and_then(Value::as_str)
+            {
+                ob_map.insert(
+                    "proof_policy".into(),
+                    Value::String(resolve_obligation_policy(state, oid).to_string()),
+                );
+            }
+            Value::Object(ob_map)
+        })
         .collect();
     let checkpoints: Vec<Value> = state
         .checkpoints
@@ -15133,22 +16923,29 @@ fn build_attempt_summary_with_root_str(
         let root_resolution_eligible = state.proof_status != "invalidated"
             && !table.conflicted_obs.contains("obligation-000001")
             && selected_root_witness.is_some();
-        let (root_resolution_outcome, root_witness_acceptance_ids, root_witness_kind) =
-            if root_resolution_eligible && let Some(w) = selected_root_witness {
-                let mut acc_ids = w.acceptance_ids.clone();
-                acc_ids.sort();
-                acc_ids.dedup();
-                let kind = if w.outcome == "counterexample" {
-                    "direct_counterexample"
-                } else if !w.route_ids.is_empty() {
-                    "reduction_proof"
-                } else {
-                    "direct_proof"
-                };
-                (Some(w.outcome), acc_ids, Some(kind))
+        let (
+            root_resolution_outcome,
+            root_witness_acceptance_ids,
+            root_witness_kind,
+            root_witness_route_ids,
+        ) = if root_resolution_eligible && let Some(w) = selected_root_witness {
+            let mut acc_ids = w.acceptance_ids.clone();
+            acc_ids.sort();
+            acc_ids.dedup();
+            let mut r_ids = w.route_ids.clone();
+            r_ids.sort();
+            r_ids.dedup();
+            let kind = if w.outcome == "counterexample" {
+                "direct_counterexample"
+            } else if !r_ids.is_empty() {
+                "reduction_proof"
             } else {
-                (None, Vec::new(), None)
+                "direct_proof"
             };
+            (Some(w.outcome), acc_ids, Some(kind), r_ids)
+        } else {
+            (None, Vec::new(), None, Vec::new())
+        };
         Some((
             witness_mode,
             table,
@@ -15156,6 +16953,7 @@ fn build_attempt_summary_with_root_str(
             root_resolution_outcome,
             root_witness_acceptance_ids,
             root_witness_kind,
+            root_witness_route_ids,
         ))
     } else {
         None
@@ -15196,7 +16994,7 @@ fn build_attempt_summary_with_root_str(
                 entry.insert(opt_key.to_string(), val.clone());
             }
         }
-        if let Some((witness_mode, ref table, _, _, _, _)) = v2_eligibility {
+        if let Some((witness_mode, ref table, _, _, _, _, _)) = v2_eligibility {
             if let Some(out_dig) = a.get("attestation_output_digest").filter(|v| !v.is_null()) {
                 entry.insert("attestation_output_digest".into(), out_dig.clone());
             }
@@ -15259,6 +17057,7 @@ fn build_attempt_summary_with_root_str(
         root_resolution_outcome,
         root_witness_acceptance_ids,
         root_witness_kind,
+        root_witness_route_ids,
     )) = v2_eligibility
     {
         state_map.insert(
@@ -15276,6 +17075,10 @@ fn build_attempt_summary_with_root_str(
         state_map.insert(
             "root_witness_kind".into(),
             root_witness_kind.map_or(Value::Null, |k| Value::String(k.to_string())),
+        );
+        state_map.insert(
+            "root_witness_route_ids".into(),
+            json!(root_witness_route_ids),
         );
     }
     let mut summary = json!({
@@ -15300,19 +17103,28 @@ fn build_attempt_summary_with_root_str(
         },
     });
     if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
-        && !state.routes.is_empty()
         && let Some(m) = summary.as_object_mut()
     {
         let routes_vec: Vec<Value> = state
             .routes
             .values()
             .map(|r| {
+                let mut est = r.get("establishment").cloned().unwrap_or(Value::Null);
+                if est.get("kind").and_then(Value::as_str) == Some("route_review")
+                    && est.get("classification").is_none()
+                    && let Some(rev_id) = est.get("review_id").and_then(Value::as_str)
+                    && let Some(rv) = state.reviews.get(rev_id)
+                    && let Some(cls) = rv.get("classification").and_then(Value::as_str)
+                    && let Some(est_obj) = est.as_object_mut()
+                {
+                    est_obj.insert("classification".into(), Value::String(cls.to_string()));
+                }
                 json!({
                     "id": r["id"],
                     "conclusion": r["conclusion"],
                     "premises": r["premises"],
                     "status": r["status"],
-                    "establishment": r.get("establishment").cloned().unwrap_or(Value::Null),
+                    "establishment": est,
                 })
             })
             .collect();
@@ -18028,7 +19840,7 @@ fn prepare_accept_admission(
         admission.insert("formal_semantics".into(), sem_val);
     }
     let mut resolved_formal_target = expected_formal_target;
-    let provenance = classify_review_provenance(review, resolver.is_some())?;
+    let provenance = classify_persisted_review_provenance(review, None, resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {
             let verified_iso = verify_isolated_same_family_review_evidence(
@@ -18040,69 +19852,72 @@ fn prepare_accept_admission(
             insert_isolated_same_family_admission_fields(&mut admission, verified_iso);
         }
         MathReviewProvenance::VerifiedAssignment => {
-            if let Some(active_resolver) = resolver {
-                let (reviewer_id, attestation_id) =
-                    extract_reviewer_credentials(review, &format!("checkpoint '{ckpt_id}'"))?;
-                let lookup = AttestationLookup {
-                    attestation_id,
-                    reviewer_id,
-                    role: "result",
-                    target_id: ckpt_id,
-                    objective_id: state.objective_id.as_str(),
-                    checkpoint_sha256: &checkpoint_sha256,
-                    packet_sha256: &checkpoint_sha256,
-                    contract_digest: state.contract_digest.as_str(),
-                    require_strict_envelope: true,
-                };
-                let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
-                verify_review_against_attestation_output(
-                    review,
-                    &verified_att,
-                    &lookup,
-                    &format!("checkpoint '{ckpt_id}'"),
-                )?;
-                // P1-2: Promote requires_correspondence_review -> natural_language_review_attested
-                // ONLY when a verified referee explicitly approves formal-to-natural-language
-                // correspondence for the exact formal_target_digest and assumption_ids.
-                if let Some(ref mut ft) = resolved_formal_target
-                    && ft.get("correspondence_standing").and_then(Value::as_str)
-                        == Some(FORMAL_CORRESPONDENCE_REQUIRES_REVIEW)
-                    && let Some(ref fc) = verified_att.output_formal_correspondence
+            let Some(active_resolver) = resolver else {
+                return Err(CoreError::Validation(format!(
+                    "attestation_store_missing: checkpoint '{ckpt_id}' review references a verified review-assignment attestation but no parent research store was resolved"
+                )));
+            };
+            let (reviewer_id, attestation_id) =
+                extract_reviewer_credentials(review, &format!("checkpoint '{ckpt_id}'"))?;
+            let lookup = AttestationLookup {
+                attestation_id,
+                reviewer_id,
+                role: "result",
+                target_id: ckpt_id,
+                objective_id: state.objective_id.as_str(),
+                checkpoint_sha256: &checkpoint_sha256,
+                packet_sha256: &checkpoint_sha256,
+                contract_digest: state.contract_digest.as_str(),
+                require_strict_envelope: true,
+            };
+            let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
+            verify_review_against_attestation_output(
+                review,
+                &verified_att,
+                &lookup,
+                &format!("checkpoint '{ckpt_id}'"),
+            )?;
+            // P1-2: Promote requires_correspondence_review -> natural_language_review_attested
+            // ONLY when a verified referee explicitly approves formal-to-natural-language
+            // correspondence for the exact formal_target_digest and assumption_ids.
+            if let Some(ref mut ft) = resolved_formal_target
+                && ft.get("correspondence_standing").and_then(Value::as_str)
+                    == Some(FORMAL_CORRESPONDENCE_REQUIRES_REVIEW)
+                && let Some(ref fc) = verified_att.output_formal_correspondence
+            {
+                let expected_dig = ft
+                    .get("formal_target_digest")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let expected_assumps: Vec<String> = ft
+                    .get("assumption_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if fc.approved
+                    && fc.formal_target_digest == expected_dig
+                    && fc.assumption_ids == expected_assumps
                 {
-                    let expected_dig = ft
-                        .get("formal_target_digest")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let expected_assumps: Vec<String> = ft
-                        .get("assumption_ids")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if fc.approved
-                        && fc.formal_target_digest == expected_dig
-                        && fc.assumption_ids == expected_assumps
-                    {
-                        if let Some(ft_obj) = ft.as_object_mut() {
-                            ft_obj.insert(
-                                "correspondence_standing".into(),
-                                Value::String(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED.to_string()),
-                            );
-                        }
-                        if let Some(ref out_dig) = verified_att.output_digest {
-                            admission.insert(
-                                "formal_correspondence_attestation_digest".into(),
-                                Value::String(out_dig.clone()),
-                            );
-                        }
+                    if let Some(ft_obj) = ft.as_object_mut() {
+                        ft_obj.insert(
+                            "correspondence_standing".into(),
+                            Value::String(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED.to_string()),
+                        );
+                    }
+                    if let Some(ref out_dig) = verified_att.output_digest {
+                        admission.insert(
+                            "formal_correspondence_attestation_digest".into(),
+                            Value::String(out_dig.clone()),
+                        );
                     }
                 }
-                insert_verified_attestation_fields(&mut admission, &verified_att);
             }
+            insert_verified_attestation_fields(&mut admission, &verified_att);
         }
         MathReviewProvenance::LocalUnattested => {
             admission.insert(
@@ -18138,7 +19953,7 @@ fn revalidate_review_dependency(
     dep: &ReviewDependencyRef<'_>,
     resolver: Option<&dyn AttestationResolver>,
 ) -> CoreResult<()> {
-    let provenance = classify_review_provenance(dep.review, resolver.is_some())?;
+    let provenance = classify_persisted_review_provenance(dep.review, None, resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {
             let _ = verify_isolated_same_family_review_evidence(
@@ -18150,25 +19965,27 @@ fn revalidate_review_dependency(
             Ok(())
         }
         MathReviewProvenance::VerifiedAssignment => {
-            if let Some(active_resolver) = resolver {
-                let (reviewer_id, attestation_id) =
-                    extract_reviewer_credentials(dep.review, dep.label)?;
-                let lookup = AttestationLookup {
-                    attestation_id,
-                    reviewer_id,
-                    role: dep.role,
-                    target_id: dep.target_id,
-                    objective_id: state.objective_id.as_str(),
-                    checkpoint_sha256: dep.checkpoint_sha256,
-                    packet_sha256: dep.packet_sha256,
-                    contract_digest: state.contract_digest.as_str(),
-                    require_strict_envelope: true,
-                };
-                let verified = active_resolver.resolve_review_attestation(&lookup)?;
-                verify_review_against_attestation_output(
-                    dep.review, &verified, &lookup, dep.label,
-                )?;
-            }
+            let Some(active_resolver) = resolver else {
+                return Err(CoreError::Validation(format!(
+                    "attestation_store_missing: {} references a verified review-assignment attestation but no parent research store was resolved",
+                    dep.label
+                )));
+            };
+            let (reviewer_id, attestation_id) =
+                extract_reviewer_credentials(dep.review, dep.label)?;
+            let lookup = AttestationLookup {
+                attestation_id,
+                reviewer_id,
+                role: dep.role,
+                target_id: dep.target_id,
+                objective_id: state.objective_id.as_str(),
+                checkpoint_sha256: dep.checkpoint_sha256,
+                packet_sha256: dep.packet_sha256,
+                contract_digest: state.contract_digest.as_str(),
+                require_strict_envelope: true,
+            };
+            let verified = active_resolver.resolve_review_attestation(&lookup)?;
+            verify_review_against_attestation_output(dep.review, &verified, &lookup, dep.label)?;
             Ok(())
         }
         MathReviewProvenance::LocalUnattested => Ok(()),
@@ -18247,7 +20064,8 @@ fn prepare_complete_admission(
             .copied()
             .unwrap_or(1)
             >= SEARCH_EVENT_POLICY_VERSION_V2;
-        let provenance = classify_review_provenance(acc_review, resolver.is_some())?;
+        let provenance =
+            classify_persisted_review_provenance(acc_review, Some(acc), resolver.is_some())?;
         match provenance {
             MathReviewProvenance::IsolatedSameFamily => {
                 let _ = verify_isolated_same_family_review_evidence(
@@ -18258,30 +20076,31 @@ fn prepare_complete_admission(
                 )?;
             }
             MathReviewProvenance::VerifiedAssignment => {
-                if let Some(active_resolver) = resolver {
-                    let (reviewer_id, attestation_id) =
-                        extract_reviewer_credentials(acc_review, &acc_label)?;
-                    let lookup = AttestationLookup {
-                        attestation_id,
-                        reviewer_id,
-                        role: "result",
-                        target_id: ckpt_id,
-                        objective_id: state.objective_id.as_str(),
-                        checkpoint_sha256: &ckpt_sha,
-                        packet_sha256: &ckpt_sha,
-                        contract_digest: state.contract_digest.as_str(),
-                        require_strict_envelope: true,
-                    };
-                    let verified = active_resolver.resolve_review_attestation(&lookup)?;
-                    verify_review_against_attestation_output(
-                        acc_review, &verified, &lookup, &acc_label,
-                    )?;
-                    // P1-1: Revalidate persisted invocation/output digest AND promoted formal
-                    // correspondence approval identically to delivery and audit.
-                    verify_persisted_acceptance_attestation_details(
-                        acc_id, acc, &verified, is_v2_acc,
-                    )?;
-                }
+                let Some(active_resolver) = resolver else {
+                    return Err(CoreError::Validation(format!(
+                        "attestation_store_missing: {acc_label} references a verified review-assignment attestation but no parent research store was resolved"
+                    )));
+                };
+                let (reviewer_id, attestation_id) =
+                    extract_reviewer_credentials(acc_review, &acc_label)?;
+                let lookup = AttestationLookup {
+                    attestation_id,
+                    reviewer_id,
+                    role: "result",
+                    target_id: ckpt_id,
+                    objective_id: state.objective_id.as_str(),
+                    checkpoint_sha256: &ckpt_sha,
+                    packet_sha256: &ckpt_sha,
+                    contract_digest: state.contract_digest.as_str(),
+                    require_strict_envelope: true,
+                };
+                let verified = active_resolver.resolve_review_attestation(&lookup)?;
+                verify_review_against_attestation_output(
+                    acc_review, &verified, &lookup, &acc_label,
+                )?;
+                // P1-1: Revalidate persisted invocation/output digest AND promoted formal
+                // correspondence approval identically to delivery and audit.
+                verify_persisted_acceptance_attestation_details(acc_id, acc, &verified, is_v2_acc)?;
             }
             MathReviewProvenance::LocalUnattested => {}
         }
@@ -18374,7 +20193,7 @@ fn prepare_complete_admission(
             "closure_review_stale: objective closure review '{selected_rev_id}' predates the current proof witness (reviewed packet {reviewed_cls_pkt:?} != current '{cls_pkt_sha}'); record a fresh objective review before completing"
         )));
     }
-    let provenance = classify_review_provenance(review, resolver.is_some())?;
+    let provenance = classify_persisted_review_provenance(review, None, resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {
             let verified_iso = verify_isolated_same_family_review_evidence(
@@ -18386,29 +20205,27 @@ fn prepare_complete_admission(
             insert_isolated_same_family_admission_fields(&mut admission, verified_iso);
         }
         MathReviewProvenance::VerifiedAssignment => {
-            if let Some(active_resolver) = resolver {
-                let (reviewer_id, attestation_id) =
-                    extract_reviewer_credentials(review, "closure")?;
-                let lookup = AttestationLookup {
-                    attestation_id,
-                    reviewer_id,
-                    role: "result",
-                    target_id: state.objective_id.as_str(),
-                    objective_id: state.objective_id.as_str(),
-                    checkpoint_sha256: "",
-                    packet_sha256: &cls_pkt_sha,
-                    contract_digest: state.contract_digest.as_str(),
-                    require_strict_envelope: true,
-                };
-                let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
-                verify_review_against_attestation_output(
-                    review,
-                    &verified_att,
-                    &lookup,
-                    "closure",
-                )?;
-                insert_verified_attestation_fields(&mut admission, &verified_att);
-            }
+            let Some(active_resolver) = resolver else {
+                return Err(CoreError::Validation(
+                    "attestation_store_missing: objective closure review references a verified review-assignment attestation but no parent research store was resolved"
+                        .into(),
+                ));
+            };
+            let (reviewer_id, attestation_id) = extract_reviewer_credentials(review, "closure")?;
+            let lookup = AttestationLookup {
+                attestation_id,
+                reviewer_id,
+                role: "result",
+                target_id: state.objective_id.as_str(),
+                objective_id: state.objective_id.as_str(),
+                checkpoint_sha256: "",
+                packet_sha256: &cls_pkt_sha,
+                contract_digest: state.contract_digest.as_str(),
+                require_strict_envelope: true,
+            };
+            let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
+            verify_review_against_attestation_output(review, &verified_att, &lookup, "closure")?;
+            insert_verified_attestation_fields(&mut admission, &verified_att);
         }
         MathReviewProvenance::LocalUnattested => {
             admission.insert(
@@ -20541,6 +22358,7 @@ mod tests {
                 false
             ),
             "READ_DENIED:",
+            "/path/secret",
             mac_read
         ));
         assert!(evaluate_sandbox_denial_probe(
@@ -20552,6 +22370,7 @@ mod tests {
                 false
             ),
             "READ_DENIED:",
+            "/path/secret",
             linux_read
         ));
         assert!(evaluate_sandbox_denial_probe(
@@ -20563,7 +22382,34 @@ mod tests {
                 false
             ),
             "WRITE_DENIED:",
+            "/ro/file",
             write_toks
+        ));
+        // P2-3: Valid path containing "allowed" MUST still pass when OS reason is Operation not permitted!
+        assert!(evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"READ_DENIED:/bin/sh: /tmp/allowed-dir/secret: Operation not permitted\n",
+                false
+            ),
+            "READ_DENIED:",
+            "/tmp/allowed-dir/secret",
+            mac_read
+        ));
+        // P2-3: Adversarial path containing "permission denied" MUST fail when actual OS reason is ENOENT on macOS!
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"READ_DENIED:/bin/sh: /tmp/permission denied/secret: No such file or directory\n",
+                false
+            ),
+            "READ_DENIED:",
+            "/tmp/permission denied/secret",
+            mac_read
         ));
         // Wrong error class on macOS (e.g. ENOENT instead of EPERM/EACCES) MUST fail!
         assert!(!evaluate_sandbox_denial_probe(
@@ -20575,6 +22421,7 @@ mod tests {
                 false
             ),
             "READ_DENIED:",
+            "/missing",
             mac_read
         ));
         // Inner helper execution failure ("command not found", syntax error, infra control) MUST fail!
@@ -20587,21 +22434,25 @@ mod tests {
                 false
             ),
             "READ_DENIED:",
+            "/path/secret",
             linux_read
         ));
         assert!(!evaluate_sandbox_denial_probe(
             &mk(2, false, false, b"INFRA_CTRL_FAILED", false),
             "READ_DENIED:",
+            "/path/secret",
             mac_read
         ));
         assert!(!evaluate_sandbox_denial_probe(
             &mk(0, false, false, b"READ_ALLOWED", false),
             "READ_DENIED:",
+            "/path/secret",
             mac_read
         ));
         assert!(!evaluate_sandbox_denial_probe(
             &mk(0, false, false, b"READ_DENIED:", false),
             "READ_DENIED:",
+            "/path/secret",
             mac_read
         ));
         assert!(!evaluate_sandbox_denial_probe(
@@ -20613,7 +22464,62 @@ mod tests {
                 false
             ),
             "READ_DENIED:",
+            "/path/secret",
             mac_read
         ));
+    }
+
+    #[test]
+    fn lean_dependency_snapshot_rejects_duplicate_modules_and_sysroot_shadowing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempfile::tempdir()?;
+        let step_dir = td.path().join("step");
+        let sysroot_lib = td.path().join("sysroot_lib");
+        let main_lib = step_dir.join(".lake/build/lib/lean");
+        let pkg_lib = step_dir.join(".lake/packages/depA/.lake/build/lib/lean");
+        fs::create_dir_all(&main_lib)?;
+        fs::create_dir_all(&pkg_lib)?;
+        fs::create_dir_all(sysroot_lib.join("Init"))?;
+        let step_dir = fs::canonicalize(&step_dir)?;
+        let sysroot_lib = fs::canonicalize(&sysroot_lib)?;
+        let main_lib = step_dir.join(".lake/build/lib/lean");
+        let pkg_lib = step_dir.join(".lake/packages/depA/.lake/build/lib/lean");
+
+        // Positive: distinct modules in main and sub-package succeed and freeze read-only.
+        fs::write(main_lib.join("Main.olean"), b"main-olean-bytes")?;
+        fs::write(pkg_lib.join("Helper.olean"), b"helper-olean-bytes")?;
+        fs::write(sysroot_lib.join("Init/Prelude.olean"), b"prelude-bytes")?;
+        let ok_snap = snapshot_confined_lean_dependency_env(&step_dir, &sysroot_lib)?;
+        assert!(ok_snap.modules.contains_key("Main"));
+        assert!(ok_snap.modules.contains_key("Helper"));
+        assert_eq!(ok_snap.modules.len(), 2);
+        drop(ok_snap);
+
+        // Negative 1: duplicate module across two confined lib roots fails closed!
+        fs::write(main_lib.join("Helper.olean"), b"forged-helper-bytes")?;
+        let dup_err = snapshot_confined_lean_dependency_env(&step_dir, &sysroot_lib)
+            .err()
+            .ok_or("duplicate module across search paths must fail closed")?;
+        assert!(
+            dup_err
+                .to_string()
+                .contains("evidence_lean_dependency_ambiguous"),
+            "expected evidence_lean_dependency_ambiguous for duplicate module, got: {dup_err}"
+        );
+        fs::remove_file(main_lib.join("Helper.olean"))?;
+
+        // Negative 2: project module shadowing sysroot Init.Prelude fails closed!
+        fs::create_dir_all(main_lib.join("Init"))?;
+        fs::write(main_lib.join("Init/Prelude.olean"), b"shadowed-prelude")?;
+        let shadow_err = snapshot_confined_lean_dependency_env(&step_dir, &sysroot_lib)
+            .err()
+            .ok_or("sysroot module shadowing must fail closed")?;
+        assert!(
+            shadow_err
+                .to_string()
+                .contains("evidence_lean_dependency_ambiguous"),
+            "expected evidence_lean_dependency_ambiguous for sysroot shadowing, got: {shadow_err}"
+        );
+        Ok(())
     }
 }

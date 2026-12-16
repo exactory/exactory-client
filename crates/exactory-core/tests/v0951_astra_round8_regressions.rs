@@ -198,6 +198,7 @@ struct AuthenticatedLeanStepRecord {
     receipt_sha: String,
     axiom_status: String,
     formal_target: Value,
+    formal_semantics: Value,
     step_record: Value,
 }
 
@@ -234,6 +235,7 @@ fn build_authenticated_lean_step_record(
         .ok_or("axiom_check_status")?
         .to_string();
     let formal_target = res_doc["formal_target"].clone();
+    let formal_semantics = res_doc["formal_semantics"].clone();
     let mut step_rec: Value = serde_json::from_slice(&fs::read(
         att_dir
             .join(".search/verified-steps")
@@ -249,6 +251,7 @@ fn build_authenticated_lean_step_record(
         receipt_sha,
         axiom_status,
         formal_target,
+        formal_semantics,
         step_record: step_rec,
     })
 }
@@ -1082,11 +1085,29 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
                 "execution_status": if proof_status == "open" { "active" } else { "resolved" },
                 "openness": {"status": "recorded", "outcome": "supported_open", "statement_digest": stmt_digest},
                 "closure_digest": null,
-                "root_resolution_eligible": root_eligible
+                "root_resolution_eligible": root_eligible,
+                "root_resolution_outcome": if root_eligible { json!("proof") } else { Value::Null },
+                "root_witness_kind": if root_eligible { json!("direct_proof") } else { Value::Null },
+                "root_witness_acceptance_ids": if root_eligible { json!(["acceptance-000001"]) } else { json!([]) },
+                "root_witness_route_ids": []
             },
-            "obligations": [{"id": "obligation-000001", "status": if root_eligible { "accepted" } else { "open" }, "claim": {"statement": stmt}}],
+            "obligations": [{"id": "obligation-000001", "status": if root_eligible { "accepted" } else { "open" }, "proof_policy": "reviewed", "claim": {"statement": stmt, "assumption_ids": []}}],
+            "routes": [],
             "checkpoints": [],
-            "acceptances": [],
+            "acceptances": if root_eligible {
+                json!([{
+                    "id": "acceptance-000001",
+                    "obligation_id": "obligation-000001",
+                    "status": "accepted",
+                    "outcome": "proof",
+                    "standard": "reviewed",
+                    "witness_eligible": true,
+                    "dependency_ids": [],
+                    "claim": {"statement": stmt, "assumption_ids": []}
+                }])
+            } else {
+                json!([])
+            },
             "retreats": [],
             "failed_strategies": [],
             "nodes": [],
@@ -1248,6 +1269,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     let aux_rcpt = aux_step.receipt_sha;
     let aux_ax = aux_step.axiom_status;
     let aux_ft = aux_step.formal_target;
+    let aux_fs = aux_step.formal_semantics;
     let aux_step_rec = aux_step.step_record;
     let aux_ptr_key = compute_canonical_digest(&json!({
         "attack_root": aux_attack_root,
@@ -1271,6 +1293,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
             "outcome": "proof",
             "claim": {"statement": aux_stmt},
             "formal_target": aux_ft,
+            "formal_semantics": aux_fs,
             "axiom_check_status": aux_ax,
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
@@ -1467,6 +1490,7 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
             "outcome": "proof",
             "claim": {"statement": claim_stmt},
             "formal_target": step.formal_target,
+            "formal_semantics": step.formal_semantics,
             "axiom_check_status": step.axiom_status,
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
@@ -3339,6 +3363,23 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
             manifest["terminal"]["missing_outputs"],
             json!(["work/results/required.json"]),
             "Colab terminal must preserve mandatory missing_outputs"
+        );
+        assert_eq!(
+            manifest["terminal"]["status"],
+            json!("failed"),
+            "P1-7: Colab job missing mandatory output on exit 0 must publish failed terminal status"
+        );
+        assert_eq!(manifest["terminal"]["exit_code"], json!(0));
+        // P1-7: Subsequent clean rescan must accept the durable failed DONE manifest with zero errors!
+        let rescan2 = serve_colab_once(sync2.path(), DEFAULT_STREAM_LIMIT_BYTES).await?;
+        assert!(
+            rescan2.executed.is_none(),
+            "completed failed Colab job must not be re-executed on rescan"
+        );
+        assert!(
+            rescan2.skipped_errors.is_empty(),
+            "P1-7: clean rescan of Colab failed terminal manifest must produce zero operator_recovery_required errors: {:?}",
+            rescan2.skipped_errors
         );
     }
     Ok(())

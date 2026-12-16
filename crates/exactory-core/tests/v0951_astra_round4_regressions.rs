@@ -3775,7 +3775,15 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
         st.remove("root_resolution_eligible");
         st.remove("root_resolution_outcome");
         st.remove("root_witness_acceptance_ids");
+        st.remove("root_witness_route_ids");
         st.remove("root_witness_kind");
+    }
+    if let Some(obs) = stripped_v2["obligations"].as_array_mut() {
+        for ob in obs {
+            if let Some(m) = ob.as_object_mut() {
+                m.remove("proof_policy");
+            }
+        }
     }
     if let Some(accs) = stripped_v2["acceptances"].as_array_mut() {
         for acc in accs {
