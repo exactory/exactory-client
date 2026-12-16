@@ -357,6 +357,8 @@ pub struct VerifiedReviewAttestation {
     pub output_formal_correspondence: Option<FormalCorrespondenceApproval>,
     #[serde(default)]
     pub output_is_structured_json: bool,
+    #[serde(default)]
+    pub authenticated_native_packet: Option<Value>,
 }
 
 pub trait AttestationResolver: Send + Sync {
@@ -576,7 +578,7 @@ fn write_canonical_file(path: &Path, value: &Value, is_writable: bool) -> CoreRe
     Ok(compute_sha256_hex(encoded.as_bytes()))
 }
 
-fn acquire_lock_file(lock_path: &Path) -> CoreResult<File> {
+fn acquire_lock_file(lock_path: &Path) -> CoreResult<crate::store::FileLockGuard> {
     if let Some(parent) = lock_path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -589,7 +591,7 @@ fn acquire_lock_file(lock_path: &Path) -> CoreResult<File> {
         .map_err(|e| CoreError::format_io(lock_path, e))?;
     file.lock()
         .map_err(|e| CoreError::format_io(lock_path, e))?;
-    Ok(file)
+    Ok(crate::store::FileLockGuard::from_locked_file(file))
 }
 
 #[must_use]
@@ -1777,6 +1779,13 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
         false,
         true,
     );
+    let authenticated_native_packet = packet_json.as_ref().and_then(|parsed_packet| {
+        parsed_packet
+            .pointer("/review_subject/native_packet")
+            .or_else(|| parsed_packet.get("native_packet"))
+            .filter(|v| v.is_object())
+            .cloned()
+    });
     Ok(VerifiedReviewAttestation {
         assignment_id: assignment_id.to_string(),
         invocation_id,
@@ -1794,6 +1803,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
         output_classification: parsed_output.output_classification,
         output_formal_correspondence: parsed_output.output_formal_correspondence,
         output_is_structured_json: parsed_output.output_is_structured_json,
+        authenticated_native_packet,
     })
 }
 
@@ -3136,12 +3146,19 @@ fn read_and_parse_step_formal_target(
     Ok((canonical_ft, ft_sha))
 }
 
-fn collect_confined_lean_source_digests(canon_step: &Path) -> CoreResult<BTreeMap<String, String>> {
+/// Shared confined Lean source inventory used identically by clean build staging and live
+/// source-drift verification (P1-1, P1-8). Includes root and locally materialized dependency
+/// sources/configs (including `.lake/packages/**` and local sub-packages) while excluding all
+/// generated build outputs (`.lake/build/`, `build/`, precompiled artifacts) and refusing any
+/// symlink inside the step tree.
+fn collect_confined_lean_source_entries(
+    canon_step: &Path,
+) -> CoreResult<BTreeMap<String, PathBuf>> {
     fn walk_dir(
         canon_step: &Path,
         current_dir: &Path,
         rel_prefix: &str,
-        out: &mut BTreeMap<String, String>,
+        out: &mut BTreeMap<String, PathBuf>,
     ) -> CoreResult<()> {
         let mut entries: Vec<_> = fs::read_dir(current_dir)
             .map_err(|e| CoreError::format_io(current_dir, e))?
@@ -3169,23 +3186,64 @@ fn collect_confined_lean_source_digests(canon_step: &Path) -> CoreResult<BTreeMa
                 format!("{rel_prefix}/{name}")
             };
             if meta.is_dir() {
-                if rel_prefix.is_empty() && matches!(name, ".lake" | "build" | ".git") {
+                if matches!(name, "build" | ".git" | ".search" | "target") {
                     continue;
+                }
+                if name == ".lake" {
+                    if rel_prefix.is_empty() {
+                        for lake_entry in
+                            fs::read_dir(&path).map_err(|e| CoreError::format_io(&path, e))?
+                        {
+                            let lake_entry =
+                                lake_entry.map_err(|e| CoreError::format_io(&path, e))?;
+                            let lpath = lake_entry.path();
+                            let lmeta = fs::symlink_metadata(&lpath)
+                                .map_err(|e| CoreError::format_io(&lpath, e))?;
+                            if lmeta.file_type().is_symlink() {
+                                return Err(CoreError::Validation(format!(
+                                    "evidence_path_escape: lean step contains symlinked '.lake/{}'",
+                                    lake_entry.file_name().to_string_lossy()
+                                )));
+                            }
+                        }
+                        let pkgs_dir = path.join("packages");
+                        if let Ok(pmeta) = fs::symlink_metadata(&pkgs_dir)
+                            && pmeta.is_dir()
+                        {
+                            let canon_pkgs = fs::canonicalize(&pkgs_dir)
+                                .map_err(|e| CoreError::format_io(&pkgs_dir, e))?;
+                            if !canon_pkgs.starts_with(canon_step) {
+                                return Err(CoreError::Validation(
+                                    "evidence_path_escape: '.lake/packages' escapes step directory"
+                                        .into(),
+                                ));
+                            }
+                            walk_dir(canon_step, &pkgs_dir, ".lake/packages", out)?;
+                        }
+                    }
+                    continue;
+                }
+                let canon_dir =
+                    fs::canonicalize(&path).map_err(|e| CoreError::format_io(&path, e))?;
+                if !canon_dir.starts_with(canon_step) {
+                    return Err(CoreError::Validation(format!(
+                        "evidence_path_escape: Lean directory '{rel_path}' escapes step directory"
+                    )));
                 }
                 walk_dir(canon_step, &path, &rel_path, out)?;
                 continue;
             }
-            if !meta.is_file() {
+            if !meta.is_file() || is_precompiled_lean_artifact_file(name) {
                 continue;
             }
             if rel_prefix.is_empty()
-                && matches!(
+                && (matches!(
                     name,
                     "inspection.log"
                         | "result.json"
                         | STEP_VERIFICATION_RECEIPT_FILE_NAME
                         | LEAN_AXIOMS_OUTPUT_FILE_NAME
-                )
+                ) || name.starts_with("exactory_target_check_"))
             {
                 continue;
             }
@@ -3201,13 +3259,22 @@ fn collect_confined_lean_source_digests(canon_step: &Path) -> CoreResult<BTreeMa
             if !is_tracked {
                 continue;
             }
-            let bytes = read_confined_regular_file(canon_step, &path, &rel_path)?;
-            out.insert(rel_path, compute_sha256_hex(&bytes));
+            out.insert(rel_path, path);
         }
         Ok(())
     }
+    let mut files = BTreeMap::new();
+    walk_dir(canon_step, canon_step, "", &mut files)?;
+    Ok(files)
+}
+
+fn collect_confined_lean_source_digests(canon_step: &Path) -> CoreResult<BTreeMap<String, String>> {
+    let entries = collect_confined_lean_source_entries(canon_step)?;
     let mut digests = BTreeMap::new();
-    walk_dir(canon_step, canon_step, "", &mut digests)?;
+    for (rel_path, path) in entries {
+        let bytes = read_confined_regular_file(canon_step, &path, &rel_path)?;
+        digests.insert(rel_path, compute_sha256_hex(&bytes));
+    }
     if digests.is_empty() {
         return Err(CoreError::Validation(
             "evidence_lean_sources_missing: lean step contains no tracked Lean source files".into(),
@@ -6078,6 +6145,126 @@ fn compute_closure_candidate_packet(state: &ControllerState) -> CoreResult<Value
     }))
 }
 
+/// Canonical immutable route review packet builder shared by controller review-packet
+/// generation and parent-store live route-review subject authentication (P0-1).
+pub(crate) fn build_canonical_route_review_packet_and_digest<F>(
+    objective_id: &str,
+    contract_digest: &str,
+    route_id: &str,
+    route: &Value,
+    resolve_claim_identity: F,
+) -> CoreResult<(String, Value)>
+where
+    F: Fn(&str) -> CoreResult<Option<String>>,
+{
+    let conclusion_id = route
+        .get("conclusion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let conclusion_claim_identity = resolve_claim_identity(conclusion_id)?;
+    let premise_ids: Vec<&str> = route
+        .get("premises")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut premise_claims = Vec::with_capacity(premise_ids.len());
+    for pid in &premise_ids {
+        let cid = resolve_claim_identity(pid)?;
+        premise_claims.push(json!({
+            "obligation_id": pid,
+            "claim_identity": cid,
+        }));
+    }
+    // Explicit immutable projection: include typed route classification and exclude lifecycle fields (P1-1, P1-6).
+    let mut immutable_route_map = Map::new();
+    immutable_route_map.insert("id".into(), route.get("id").cloned().unwrap_or(Value::Null));
+    immutable_route_map.insert(
+        "conclusion".into(),
+        Value::String(conclusion_id.to_string()),
+    );
+    immutable_route_map.insert(
+        "conclusion_claim_identity".into(),
+        json!(conclusion_claim_identity),
+    );
+    immutable_route_map.insert("premises".into(), json!(premise_ids));
+    immutable_route_map.insert("premise_claims".into(), json!(premise_claims));
+    if let Some(cls) = route
+        .get("classification")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        immutable_route_map.insert("classification".into(), Value::String(cls.to_string()));
+    }
+    let immutable_route = Value::Object(immutable_route_map);
+    let packet = json!({
+        "objective_id": objective_id,
+        "contract_digest": contract_digest,
+        "target_id": route_id,
+        "route": immutable_route,
+    });
+    let digest = compute_canonical_digest(&packet)?;
+    Ok((digest, packet))
+}
+
+/// Canonical digest over the immutable mathematical fields of a delivered acceptance projection,
+/// binding `native_attempt.acceptances[i]` to its immutable `native_acceptance_review` link (P0-1).
+pub(crate) fn compute_delivered_acceptance_canonical_digest(acc: &Value) -> CoreResult<String> {
+    let mut proj = Map::new();
+    for key in [
+        "id",
+        "checkpoint_id",
+        "obligation_id",
+        "outcome",
+        "classification",
+        "standard",
+        "status",
+        "claims_openness",
+        "evidence_digests",
+        "dependency_ids",
+        "route_id",
+        "claim_identity",
+        "checkpoint_sha256",
+        "result_candidate_digest",
+        "acceptance_policy_version",
+        "formal_target",
+        "formal_semantics",
+        "formal_correspondence_standing",
+        "formal_correspondence_attestation_digest",
+        "review_id",
+        "review_assignment_id",
+        "attestation_invocation_id",
+        "attestation_output_digest",
+    ] {
+        if let Some(val) = acc.get(key)
+            && !val.is_null()
+        {
+            proj.insert(key.to_string(), val.clone());
+        }
+    }
+    compute_canonical_digest(&Value::Object(proj))
+}
+
+/// Canonical digest over the immutable mathematical fields of a delivered route projection,
+/// binding `native_attempt.routes[i]` to its immutable `native_route_review` link (P0-1).
+pub(crate) fn compute_delivered_route_canonical_digest(route: &Value) -> CoreResult<String> {
+    let mut proj = Map::new();
+    for key in [
+        "id",
+        "conclusion",
+        "premises",
+        "classification",
+        "establishment",
+    ] {
+        if let Some(val) = route.get(key)
+            && !val.is_null()
+        {
+            proj.insert(key.to_string(), val.clone());
+        }
+    }
+    compute_canonical_digest(&Value::Object(proj))
+}
+
 fn compute_target_review_packet_and_digest(
     state: &ControllerState,
     target_id: Option<&str>,
@@ -6111,65 +6298,20 @@ fn compute_target_review_packet_and_digest(
         }
         Some(tid) if state.routes.contains_key(tid) => {
             let route = &state.routes[tid];
-            let conclusion_id = route
-                .get("conclusion")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let conclusion_claim_identity = state
-                .obligations
-                .get(conclusion_id)
-                .and_then(|o| o.get("claim"))
-                .map(compute_claim_identity)
-                .transpose()?;
-            let premise_ids: Vec<&str> = route
-                .get("premises")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let mut premise_claims = Vec::with_capacity(premise_ids.len());
-            for pid in &premise_ids {
-                let cid = state
-                    .obligations
-                    .get(*pid)
-                    .and_then(|o| o.get("claim"))
-                    .map(compute_claim_identity)
-                    .transpose()?;
-                premise_claims.push(json!({
-                    "obligation_id": pid,
-                    "claim_identity": cid,
-                }));
-            }
-            // Explicit immutable projection: include typed route classification and exclude lifecycle fields (P1-1, P1-6).
-            let mut immutable_route_map = Map::new();
-            immutable_route_map
-                .insert("id".into(), route.get("id").cloned().unwrap_or(Value::Null));
-            immutable_route_map.insert(
-                "conclusion".into(),
-                Value::String(conclusion_id.to_string()),
-            );
-            immutable_route_map.insert(
-                "conclusion_claim_identity".into(),
-                json!(conclusion_claim_identity),
-            );
-            immutable_route_map.insert("premises".into(), json!(premise_ids));
-            immutable_route_map.insert("premise_claims".into(), json!(premise_claims));
-            if let Some(cls) = route
-                .get("classification")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                immutable_route_map.insert("classification".into(), Value::String(cls.to_string()));
-            }
-            let immutable_route = Value::Object(immutable_route_map);
-            let packet = json!({
-                "objective_id": state.objective_id,
-                "contract_digest": state.contract_digest,
-                "target_id": tid,
-                "route": immutable_route,
-            });
-            let digest = compute_canonical_digest(&packet)?;
-            Ok((digest, packet))
+            build_canonical_route_review_packet_and_digest(
+                &state.objective_id,
+                &state.contract_digest,
+                tid,
+                route,
+                |oid| {
+                    state
+                        .obligations
+                        .get(oid)
+                        .and_then(|o| o.get("claim"))
+                        .map(compute_claim_identity)
+                        .transpose()
+                },
+            )
         }
         Some(tid) if state.nodes.contains_key(tid) => {
             let node = &state.nodes[tid];
@@ -6505,62 +6647,127 @@ fn collect_native_attempt_conflict_sets(native: &Value) -> (BTreeSet<String>, BT
     (disproved_obs, conflicted_obs)
 }
 
-#[must_use]
-pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Value) -> bool {
-    if acceptance
-        .get("status")
+/// Validates that `acceptance_id` inside a delivered `native_attempt` summary is eligible for
+/// parent-store credit (foothold, obstruction, or auxiliary claim support) and returns the full
+/// transitive contributing acceptance closure with effective proof policies (P1-2, P1-7).
+///
+/// For v2 summaries, routes through the single strict well-founded dependency closure validator
+/// (`is_delivered_acceptance_individually_valid`, assumption containment, policy inheritance,
+/// iterative acyclicity, and shared aggregate work budget).
+pub(crate) fn validate_delivered_native_acceptance_credit_closure_in_snapshot(
+    native: &Value,
+    acceptance_id: &str,
+    snap_opt: Option<&crate::store::StoreSnapshot>,
+) -> CoreResult<BTreeMap<String, String>> {
+    let acc_id = acceptance_id.trim();
+    if acc_id.is_empty() {
+        return Err(CoreError::Validation(
+            "native_acceptance_ineligible: empty acceptance_id".into(),
+        ));
+    }
+    let root_ob = native
+        .pointer("/contract/root_obligation")
         .and_then(Value::as_str)
         .map(str::trim)
-        != Some("accepted")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("obligation-000001");
+    let use_strict_v2_path = if snap_opt.is_some() {
+        classify_delivered_native_summary_policy(native, snap_opt)? == DeliveredSummaryPolicy::V2
+    } else if native.get("summary_policy_version").is_some()
+        || (native.get("contract").is_some() && has_any_v2_delivered_summary_fields(native))
     {
-        return false;
-    }
-    if let Some(flag_val) = acceptance.get("witness_eligible").filter(|v| !v.is_null())
-        && flag_val.as_bool() != Some(true)
-    {
-        return false;
-    }
-    if !is_acceptance_formal_correspondence_settled(acceptance, "reviewed") {
-        return false;
-    }
-    let is_v2_summary = native
-        .get("summary_policy_version")
-        .and_then(Value::as_u64)
-        .is_some_and(|v| v >= SUMMARY_POLICY_VERSION_V2);
-    let (excluded_positive_obs, conflicted_obs) = if is_v2_summary {
-        let root_ob = native
-            .pointer("/contract/root_obligation")
+        classify_delivered_native_summary_policy(native, None)? == DeliveredSummaryPolicy::V2
+    } else {
+        false
+    };
+
+    if use_strict_v2_path {
+        let state_obj = native.get("state").and_then(Value::as_object);
+        let witness_mode_str = state_obj
+            .and_then(|s| s.get("witness_mode"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("obligation-000001");
-        let Ok(graph) = parse_delivered_v2_graph(native, root_ob, true) else {
-            return false;
-        };
-        let Ok(wf) = solve_delivered_well_founded_sets(&graph) else {
-            return false;
-        };
-        (wf.excluded_positive_obs, wf.conflicted_obs)
-    } else {
-        collect_native_attempt_conflict_sets(native)
-    };
-    let outcome = acceptance
-        .get("outcome")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let self_oid = acceptance
-        .get("obligation_id")
-        .and_then(Value::as_str)
-        .map(str::trim);
-    if let Some(oid) = self_oid {
-        if conflicted_obs.contains(oid) {
-            return false;
+            .unwrap_or("strict_v2");
+        let mut require_strict_v2 = witness_mode_str != "historical_v1_closure";
+        if !require_strict_v2
+            && state_obj
+                .and_then(|s| s.get("closure_digest"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            require_strict_v2 = true;
         }
-        if outcome == "proof" && excluded_positive_obs.contains(oid) {
-            return false;
+        let graph = parse_delivered_v2_graph(native, root_ob, require_strict_v2)?;
+        let Some(acc) = graph.acceptances.get(acc_id).copied() else {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' not found in native_attempt"
+            )));
+        };
+        if let Some(flag_val) = acc.get("witness_eligible").filter(|v| !v.is_null())
+            && flag_val.as_bool() != Some(true)
+        {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' has witness_eligible=false"
+            )));
         }
+        let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
+        let wf = solve_delivered_well_founded_sets(&graph, &mut budget)?;
+        let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' missing obligation_id"
+            )));
+        };
+        let Some(ob_entry) = graph.obligations.get(ob_id) else {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' references unknown obligation '{ob_id}'"
+            )));
+        };
+        let outcome = acc
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if wf.conflicted_obs.contains(ob_id) {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' belongs to conflicted obligation '{ob_id}'"
+            )));
+        }
+        if matches!(outcome, "proof" | "reduction") && wf.excluded_positive_obs.contains(ob_id) {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: positive acceptance '{acc_id}' belongs to disproved/excluded obligation '{ob_id}'"
+            )));
+        }
+        let acc_std = acc
+            .get("standard")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_acceptance_ineligible: acceptance '{acc_id}' missing standard"
+                ))
+            })
+            .and_then(|s| parse_strict_proof_policy(s, "acceptance.standard"))?;
+        let eff_seed_pol = select_stricter_proof_policy(ob_entry.policy, acc_std);
+        let ctx = DeliveredSearchCtx {
+            graph: &graph,
+            excluded_obs: &wf.excluded_positive_obs,
+            allowed_acc_ids: None,
+            allowed_route_ids: None,
+        };
+        let mut seed = BTreeMap::new();
+        seed.insert(acc_id.to_string(), eff_seed_pol);
+        let closure =
+            collect_delivered_acceptance_dep_closure(&ctx, &seed, &mut budget)?.ok_or_else(
+                || {
+                    CoreError::Validation(format!(
+                        "native_acceptance_ineligible: acceptance '{acc_id}' or one of its dependencies failed strict checkpoint/policy/assumption/correspondence validation"
+                    ))
+                },
+            )?;
+        return Ok(closure);
     }
+
+    // Historical v1 / minimal legacy fallback using iterative bounded traversal.
     let acc_by_id: BTreeMap<&str, &Value> = native
         .get("acceptances")
         .and_then(Value::as_array)
@@ -6576,115 +6783,195 @@ pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Val
                 .collect()
         })
         .unwrap_or_default();
-    let self_id = acceptance
-        .get("id")
+    let Some(acceptance) = acc_by_id.get(acc_id).copied() else {
+        return Err(CoreError::Validation(format!(
+            "native_acceptance_ineligible: acceptance '{acc_id}' not found in native_attempt"
+        )));
+    };
+    if acceptance
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some("accepted")
+    {
+        return Err(CoreError::Validation(format!(
+            "native_acceptance_ineligible: acceptance '{acc_id}' is not accepted"
+        )));
+    }
+    if let Some(flag_val) = acceptance.get("witness_eligible").filter(|v| !v.is_null())
+        && flag_val.as_bool() != Some(true)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_acceptance_ineligible: acceptance '{acc_id}' has witness_eligible=false"
+        )));
+    }
+    if !is_acceptance_formal_correspondence_settled(acceptance, "reviewed") {
+        return Err(CoreError::Validation(format!(
+            "native_acceptance_ineligible: acceptance '{acc_id}' has unsettled formal correspondence"
+        )));
+    }
+    let (excluded_positive_obs, conflicted_obs) = collect_native_attempt_conflict_sets(native);
+    let outcome = acceptance
+        .get("outcome")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    fn visit_native_dependency(
-        dep_id: &str,
-        forbidden_self_oid: Option<&str>,
-        acc_by_id: &BTreeMap<&str, &Value>,
-        excluded_positive_obs: &BTreeSet<String>,
-        conflicted_obs: &BTreeSet<String>,
-        visiting: &mut BTreeSet<String>,
-        visited: &mut BTreeSet<String>,
-    ) -> bool {
-        if visiting.contains(dep_id) {
-            return false;
+    let self_oid = acceptance
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if let Some(oid) = self_oid {
+        if conflicted_obs.contains(oid) {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' obligation '{oid}' is conflicted"
+            )));
         }
-        if visited.contains(dep_id) {
-            return true;
+        if matches!(outcome, "proof" | "reduction") && excluded_positive_obs.contains(oid) {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: acceptance '{acc_id}' obligation '{oid}' is disproved"
+            )));
         }
-        let Some(dep) = acc_by_id.get(dep_id).copied() else {
-            return false;
-        };
-        if dep.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted")
-            || dep.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof")
-        {
-            return false;
-        }
-        if let Some(flag_val) = dep.get("witness_eligible").filter(|v| !v.is_null())
-            && flag_val.as_bool() != Some(true)
-        {
-            return false;
-        }
-        if !is_acceptance_formal_correspondence_settled(dep, "reviewed") {
-            return false;
-        }
-        if let Some(dep_oid) = dep
-            .get("obligation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            && (conflicted_obs.contains(dep_oid)
-                || excluded_positive_obs.contains(dep_oid)
-                || forbidden_self_oid == Some(dep_oid))
-        {
-            return false;
-        }
-        visiting.insert(dep_id.to_string());
-        if let Some(raw_deps) = dep.get("dependency_ids").filter(|v| !v.is_null()) {
-            let Some(arr) = raw_deps.as_array() else {
-                return false;
-            };
-            for item in arr {
-                let Some(next_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    return false;
-                };
-                if !visit_native_dependency(
-                    next_id,
-                    forbidden_self_oid,
-                    acc_by_id,
-                    excluded_positive_obs,
-                    conflicted_obs,
-                    visiting,
-                    visited,
-                ) {
-                    return false;
-                }
-            }
-        }
-        visiting.remove(dep_id);
-        visited.insert(dep_id.to_string());
-        true
     }
-
     let forbidden_self_oid = if outcome == "counterexample" {
         self_oid
     } else {
         None
     };
-    let mut visiting: BTreeSet<String> = BTreeSet::new();
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    if !self_id.is_empty() {
-        visiting.insert(self_id.to_string());
-    }
-    if let Some(raw_deps) = acceptance.get("dependency_ids").filter(|v| !v.is_null()) {
-        let Some(arr) = raw_deps.as_array() else {
-            return false;
+    let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
+    let mut color: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<(String, bool)> = vec![(acc_id.to_string(), false)];
+    let mut closure: BTreeMap<String, String> = BTreeMap::new();
+    while let Some((cur_id, exiting)) = stack.pop() {
+        budget.charge(1, "native_attempt_witness_resource_limit")?;
+        if exiting {
+            color.insert(cur_id, 2);
+            continue;
+        }
+        match color.get(&cur_id).copied() {
+            Some(1) => {
+                return Err(CoreError::Validation(format!(
+                    "native_acceptance_ineligible: dependency cycle involving '{cur_id}'"
+                )));
+            }
+            Some(2) => continue,
+            _ => {}
+        }
+        let Some(cur_acc) = acc_by_id.get(cur_id.as_str()).copied() else {
+            return Err(CoreError::Validation(format!(
+                "native_acceptance_ineligible: missing dependency acceptance '{cur_id}'"
+            )));
         };
-        for item in arr {
-            let Some(dep_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
+        let is_seed = cur_id == acc_id;
+        if !is_seed {
+            if cur_acc.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted")
+                || cur_acc
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some("proof")
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_acceptance_ineligible: dependency '{cur_id}' is not an accepted proof"
+                )));
+            }
+            if let Some(flag_val) = cur_acc.get("witness_eligible").filter(|v| !v.is_null())
+                && flag_val.as_bool() != Some(true)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_acceptance_ineligible: dependency '{cur_id}' has witness_eligible=false"
+                )));
+            }
+            if !is_acceptance_formal_correspondence_settled(cur_acc, "reviewed") {
+                return Err(CoreError::Validation(format!(
+                    "native_acceptance_ineligible: dependency '{cur_id}' has unsettled correspondence"
+                )));
+            }
+            if let Some(dep_oid) = cur_acc
+                .get("obligation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && (conflicted_obs.contains(dep_oid)
+                    || excluded_positive_obs.contains(dep_oid)
+                    || forbidden_self_oid == Some(dep_oid))
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_acceptance_ineligible: dependency '{cur_id}' obligation '{dep_oid}' is disproved/conflicted"
+                )));
+            }
+        }
+        let std_name = cur_acc
+            .get("standard")
+            .and_then(Value::as_str)
+            .map(canonicalize_proof_policy)
+            .unwrap_or("reviewed");
+        closure.insert(cur_id.clone(), std_name.to_string());
+        color.insert(cur_id.clone(), 1);
+        stack.push((cur_id.clone(), true));
+        if let Some(raw_deps) = cur_acc.get("dependency_ids").filter(|v| !v.is_null()) {
+            let Some(arr) = raw_deps.as_array() else {
+                return Err(CoreError::Validation(format!(
+                    "native_acceptance_ineligible: acceptance '{cur_id}' dependency_ids must be an array"
+                )));
             };
-            if !visit_native_dependency(
-                dep_id,
-                forbidden_self_oid,
-                &acc_by_id,
-                &excluded_positive_obs,
-                &conflicted_obs,
-                &mut visiting,
-                &mut visited,
-            ) {
-                return false;
+            for item in arr.iter().rev() {
+                budget.charge(1, "native_attempt_witness_resource_limit")?;
+                let Some(next_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(CoreError::Validation(format!(
+                        "native_acceptance_ineligible: invalid dependency_id entry on '{cur_id}'"
+                    )));
+                };
+                if color.get(next_id).copied() == Some(1) {
+                    return Err(CoreError::Validation(format!(
+                        "native_acceptance_ineligible: dependency cycle involving '{next_id}'"
+                    )));
+                }
+                if color.get(next_id).copied() != Some(2) {
+                    stack.push((next_id.to_string(), false));
+                }
             }
         }
     }
-    true
+    Ok(closure)
+}
+
+#[must_use]
+pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Value) -> bool {
+    let Some(acc_id) = acceptance
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    validate_delivered_native_acceptance_credit_closure_in_snapshot(native, acc_id, None).is_ok()
 }
 
 const SUMMARY_POLICY_VERSION_V2: u64 = 2;
 const MAX_WITNESS_WORK_UNITS: usize = 100_000;
+const MAX_WITNESS_ROUTE_DEPTH: usize = 256;
+
+struct WitnessWorkBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl WitnessWorkBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, units: usize, err_prefix: &str) -> CoreResult<()> {
+        self.used = self.used.saturating_add(units);
+        if self.used > self.limit {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}: witness validation exceeded {} work units",
+                self.limit
+            )));
+        }
+        Ok(())
+    }
+}
 
 fn parse_strict_proof_policy(raw: &str, label: &str) -> CoreResult<&'static str> {
     match raw.trim() {
@@ -6972,10 +7259,87 @@ struct DeliveredObligationEntry<'a> {
 struct DeliveredGraph<'a> {
     default_policy: &'static str,
     require_strict_v2: bool,
+    allow_historical_v1_acceptances: bool,
     obligations: BTreeMap<String, DeliveredObligationEntry<'a>>,
     checkpoints: BTreeMap<String, &'a Value>,
     acceptances: BTreeMap<String, &'a Value>,
     routes: BTreeMap<String, &'a Value>,
+    proof_acceptances_by_ob: BTreeMap<String, Vec<String>>,
+    counterexample_acceptances_by_ob: BTreeMap<String, Vec<String>>,
+    routes_by_conclusion: BTreeMap<String, Vec<String>>,
+}
+
+struct DeliveredCandidateIndices {
+    proof_acceptances_by_ob: BTreeMap<String, Vec<String>>,
+    counterexample_acceptances_by_ob: BTreeMap<String, Vec<String>>,
+    routes_by_conclusion: BTreeMap<String, Vec<String>>,
+}
+
+fn index_delivered_graph_candidates(
+    acceptances: &BTreeMap<String, &Value>,
+    routes: &BTreeMap<String, &Value>,
+) -> DeliveredCandidateIndices {
+    let mut proofs_by_ob: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cex_by_ob: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (aid, acc) in acceptances {
+        let Some(oid) = acc.get("obligation_id").and_then(Value::as_str) else {
+            continue;
+        };
+        match acc.get("outcome").and_then(Value::as_str) {
+            Some("proof") => proofs_by_ob
+                .entry(oid.to_string())
+                .or_default()
+                .push(aid.clone()),
+            Some("counterexample") => cex_by_ob
+                .entry(oid.to_string())
+                .or_default()
+                .push(aid.clone()),
+            _ => {}
+        }
+    }
+    let rank_acc = |aid: &str| {
+        let acc = acceptances.get(aid).copied();
+        let std_name = acc
+            .and_then(|v| v.get("standard"))
+            .and_then(Value::as_str)
+            .unwrap_or("reviewed");
+        let corr_rank = match acc.and_then(|v| {
+            v.pointer("/formal_target/correspondence_standing")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    v.get("formal_correspondence_standing")
+                        .and_then(Value::as_str)
+                })
+        }) {
+            Some(FORMAL_CORRESPONDENCE_DIRECT) => 2u8,
+            Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) => 1u8,
+            _ => 0u8,
+        };
+        (resolve_proof_policy_rank(std_name), corr_rank)
+    };
+    for ids in proofs_by_ob.values_mut() {
+        ids.sort_by(|a, b| rank_acc(b).cmp(&rank_acc(a)).then_with(|| a.cmp(b)));
+    }
+    for ids in cex_by_ob.values_mut() {
+        ids.sort_by(|a, b| rank_acc(b).cmp(&rank_acc(a)).then_with(|| a.cmp(b)));
+    }
+    let mut routes_by_concl: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rid, route) in routes {
+        if let Some(concl) = route.get("conclusion").and_then(Value::as_str) {
+            routes_by_concl
+                .entry(concl.to_string())
+                .or_default()
+                .push(rid.clone());
+        }
+    }
+    for rids in routes_by_concl.values_mut() {
+        rids.sort();
+    }
+    DeliveredCandidateIndices {
+        proof_acceptances_by_ob: proofs_by_ob,
+        counterexample_acceptances_by_ob: cex_by_ob,
+        routes_by_conclusion: routes_by_concl,
+    }
 }
 
 #[derive(Clone)]
@@ -7084,6 +7448,16 @@ fn is_delivered_acceptance_individually_valid(graph: &DeliveredGraph<'_>, acc: &
     else {
         return false;
     };
+    let acc_policy_ver = acc.get("acceptance_policy_version").and_then(Value::as_u64);
+    if graph.require_strict_v2
+        && !graph.allow_historical_v1_acceptances
+        && acc_policy_ver == Some(1)
+    {
+        return false;
+    }
+    let acc_is_historical_v1 = graph.allow_historical_v1_acceptances && acc_policy_ver == Some(1);
+    let require_candidate_binding = (graph.require_strict_v2 && !acc_is_historical_v1)
+        || ckpt.get("result_candidate").is_some();
     if graph.require_strict_v2 {
         let Some(ckpt_sha) = ckpt
             .get("checkpoint_sha256")
@@ -7104,6 +7478,8 @@ fn is_delivered_acceptance_individually_valid(graph: &DeliveredGraph<'_>, acc: &
         if ckpt_sha != acc_ckpt_sha {
             return false;
         }
+    }
+    if require_candidate_binding {
         let Some(cand) = ckpt.get("result_candidate").and_then(Value::as_object) else {
             return false;
         };
@@ -7273,64 +7649,85 @@ struct DeliveredSearchCtx<'a> {
     allowed_route_ids: Option<&'a BTreeSet<String>>,
 }
 
-struct DeliveredSolverMemo {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositiveWitnessSources {
+    Any,
+    DirectOnly,
+    RoutesOnly,
+}
+
+struct DeliveredSolverMemo<'a> {
     visiting: BTreeSet<(String, String, Option<RequiredLeanSemantics>)>,
     memo:
         BTreeMap<(String, String, Option<RequiredLeanSemantics>), Option<DeliveredPositiveWitness>>,
-    work_units: usize,
+    budget: &'a mut WitnessWorkBudget,
 }
 
-impl DeliveredSolverMemo {
-    fn new() -> Self {
+impl<'a> DeliveredSolverMemo<'a> {
+    fn new(budget: &'a mut WitnessWorkBudget) -> Self {
         Self {
             visiting: BTreeSet::new(),
             memo: BTreeMap::new(),
-            work_units: 0,
+            budget,
         }
     }
 }
 
+/// Iterative 3-color DFS acyclicity check over delivered explicit dependencies with shared budget (P1-7).
 fn check_delivered_dep_subgraph_acyclic(
     graph: &DeliveredGraph<'_>,
     seed_ids: &BTreeMap<String, &'static str>,
-) -> bool {
-    fn dfs(graph: &DeliveredGraph<'_>, cur: &str, color: &mut BTreeMap<String, u8>) -> bool {
-        match color.get(cur).copied() {
-            Some(1) => return false,
-            Some(2) => return true,
-            _ => {}
+    budget: &mut WitnessWorkBudget,
+) -> CoreResult<bool> {
+    let mut color: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    for seed_id in seed_ids.keys() {
+        if color.get(seed_id).copied() == Some(2) {
+            continue;
         }
-        color.insert(cur.to_string(), 1);
-        if let Some(acc) = graph.acceptances.get(cur)
-            && let Some(dep_arr) = acc.get("dependency_ids").and_then(Value::as_array)
-        {
-            for dv in dep_arr {
-                let Some(dep_id) = dv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    return false;
-                };
-                if !dfs(graph, dep_id, color) {
-                    return false;
+        stack.push((seed_id.clone(), false));
+        while let Some((cur, exiting)) = stack.pop() {
+            budget.charge(1, "native_attempt_witness_resource_limit")?;
+            if exiting {
+                color.insert(cur, 2);
+                continue;
+            }
+            match color.get(&cur).copied() {
+                Some(1) => return Ok(false),
+                Some(2) => continue,
+                _ => {}
+            }
+            color.insert(cur.clone(), 1);
+            stack.push((cur.clone(), true));
+            if let Some(acc) = graph.acceptances.get(&cur)
+                && let Some(dep_arr) = acc.get("dependency_ids").and_then(Value::as_array)
+            {
+                for dv in dep_arr.iter().rev() {
+                    budget.charge(1, "native_attempt_witness_resource_limit")?;
+                    let Some(dep_id) = dv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Ok(false);
+                    };
+                    match color.get(dep_id).copied() {
+                        Some(1) => return Ok(false),
+                        Some(2) => continue,
+                        _ => stack.push((dep_id.to_string(), false)),
+                    }
                 }
             }
         }
-        color.insert(cur.to_string(), 2);
-        true
     }
-    let mut color: BTreeMap<String, u8> = BTreeMap::new();
-    for seed_id in seed_ids.keys() {
-        if !dfs(graph, seed_id, &mut color) {
-            return false;
-        }
-    }
-    true
+    Ok(true)
 }
 
 fn collect_delivered_acceptance_dep_closure(
     ctx: &DeliveredSearchCtx<'_>,
     seed_policies: &BTreeMap<String, &'static str>,
-) -> Option<BTreeMap<String, String>> {
-    if seed_policies.is_empty() || !check_delivered_dep_subgraph_acyclic(ctx.graph, seed_policies) {
-        return None;
+    budget: &mut WitnessWorkBudget,
+) -> CoreResult<Option<BTreeMap<String, String>>> {
+    if seed_policies.is_empty()
+        || !check_delivered_dep_subgraph_acyclic(ctx.graph, seed_policies, budget)?
+    {
+        return Ok(None);
     }
     let mut seed_ce_obs: BTreeSet<&str> = BTreeSet::new();
     for sid in seed_policies.keys() {
@@ -7347,32 +7744,42 @@ fn collect_delivered_acceptance_dep_closure(
         queue.push_back((aid.clone(), *pol));
     }
     while let Some((cur, incoming_policy)) = queue.pop_front() {
+        budget.charge(1, "native_attempt_witness_resource_limit")?;
         if let Some(allowed) = ctx.allowed_acc_ids
             && !allowed.contains(&cur)
         {
-            return None;
+            return Ok(None);
         }
-        let acc = ctx.graph.acceptances.get(&cur).copied()?;
+        let Some(acc) = ctx.graph.acceptances.get(&cur).copied() else {
+            return Ok(None);
+        };
         if !is_delivered_acceptance_individually_valid(ctx.graph, acc) {
-            return None;
+            return Ok(None);
         }
         let is_seed = seed_policies.contains_key(&cur);
         let outcome = acc.get("outcome").and_then(Value::as_str).unwrap_or("");
         if !is_seed && outcome != "proof" {
-            return None;
+            return Ok(None);
         }
-        let ob_id = acc.get("obligation_id").and_then(Value::as_str)?;
-        let ob_entry = ctx.graph.obligations.get(ob_id)?;
+        let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let Some(ob_entry) = ctx.graph.obligations.get(ob_id) else {
+            return Ok(None);
+        };
         if (!is_seed || outcome != "counterexample") && ctx.excluded_obs.contains(ob_id) {
-            return None;
+            return Ok(None);
         }
         if !is_seed && seed_ce_obs.contains(ob_id) {
-            return None;
+            return Ok(None);
         }
-        let acc_std = acc
+        let Some(acc_std) = acc
             .get("standard")
             .and_then(Value::as_str)
-            .and_then(|s| parse_strict_proof_policy(s, "acceptance.standard").ok())?;
+            .and_then(|s| parse_strict_proof_policy(s, "acceptance.standard").ok())
+        else {
+            return Ok(None);
+        };
         let eff_policy = select_stricter_proof_policy(
             select_stricter_proof_policy(incoming_policy, ob_entry.policy),
             acc_std,
@@ -7383,21 +7790,32 @@ fn collect_delivered_acceptance_dep_closure(
             continue;
         }
         if !acceptance_satisfies_policy(acc, eff_policy) {
-            return None;
+            return Ok(None);
         }
         let mut deps = Vec::new();
         if let Some(raw_deps) = acc.get("dependency_ids").filter(|v| !v.is_null()) {
-            let dep_arr = raw_deps.as_array()?;
+            let Some(dep_arr) = raw_deps.as_array() else {
+                return Ok(None);
+            };
             for dep_val in dep_arr {
-                let dep_id = dep_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+                budget.charge(1, "native_attempt_witness_resource_limit")?;
+                let Some(dep_id) = dep_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
                 if dep_id == cur {
-                    return None;
+                    return Ok(None);
                 }
-                let dep_acc = ctx.graph.acceptances.get(dep_id).copied()?;
-                let dep_ob_id = dep_acc.get("obligation_id").and_then(Value::as_str)?;
-                let dep_ob = ctx.graph.obligations.get(dep_ob_id)?;
+                let Some(dep_acc) = ctx.graph.acceptances.get(dep_id).copied() else {
+                    return Ok(None);
+                };
+                let Some(dep_ob_id) = dep_acc.get("obligation_id").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                let Some(dep_ob) = ctx.graph.obligations.get(dep_ob_id) else {
+                    return Ok(None);
+                };
                 if !dep_ob.assumptions.is_subset(&ob_entry.assumptions) {
-                    return None;
+                    return Ok(None);
                 }
                 deps.push(dep_id.to_string());
             }
@@ -7407,12 +7825,12 @@ fn collect_delivered_acceptance_dep_closure(
             queue.push_back((dep_id, eff_policy));
         }
     }
-    Some(
+    Ok(Some(
         best_policy
             .into_iter()
             .map(|(k, v)| (k, v.to_string()))
             .collect(),
-    )
+    ))
 }
 
 fn extract_delivered_lean_reduction_bindings(
@@ -7486,22 +7904,23 @@ fn extract_delivered_lean_reduction_bindings(
     Some(map)
 }
 
-/// Memoized, cycle-safe, bounded positive witness solver over the delivered graph (P1-6).
+/// Memoized, cycle-safe, pre-indexed, bounded positive witness solver over the delivered graph (P1-6, P1-7).
 /// Returns `(Option<DeliveredPositiveWitness>, hit_cycle)`. Never performs Cartesian product
-/// enumeration or silent truncation; fails closed on exceeding `MAX_WITNESS_WORK_UNITS`.
+/// enumeration or silent truncation; fails closed on exceeding shared `WitnessWorkBudget` or route depth.
 fn solve_delivered_positive_witness(
     ctx: &DeliveredSearchCtx<'_>,
     ob_id: &str,
     required_policy: &'static str,
     required_lean_sem: Option<&RequiredLeanSemantics>,
-    allow_direct: bool,
-    allow_routes: bool,
-    memo: &mut DeliveredSolverMemo,
+    sources: PositiveWitnessSources,
+    depth: usize,
+    memo: &mut DeliveredSolverMemo<'_>,
 ) -> CoreResult<(Option<DeliveredPositiveWitness>, bool)> {
-    memo.work_units = memo.work_units.saturating_add(1);
-    if memo.work_units > MAX_WITNESS_WORK_UNITS {
+    memo.budget
+        .charge(1, "native_attempt_witness_resource_limit")?;
+    if depth > MAX_WITNESS_ROUTE_DEPTH {
         return Err(CoreError::Validation(format!(
-            "native_attempt_witness_resource_limit: delivered witness reconstruction exceeded {MAX_WITNESS_WORK_UNITS} work units"
+            "native_attempt_witness_resource_limit: delivered witness route depth exceeded {MAX_WITNESS_ROUTE_DEPTH}"
         )));
     }
     if ctx.excluded_obs.contains(ob_id) {
@@ -7511,7 +7930,15 @@ fn solve_delivered_positive_witness(
         return Ok((None, false));
     };
     let effective_policy = select_stricter_proof_policy(required_policy, ob_entry.policy);
-    let can_cache = allow_direct && allow_routes;
+    let allow_direct = matches!(
+        sources,
+        PositiveWitnessSources::Any | PositiveWitnessSources::DirectOnly
+    );
+    let allow_routes = matches!(
+        sources,
+        PositiveWitnessSources::Any | PositiveWitnessSources::RoutesOnly
+    );
+    let can_cache = sources == PositiveWitnessSources::Any;
     let memo_key = (
         ob_id.to_string(),
         effective_policy.to_string(),
@@ -7527,46 +7954,26 @@ fn solve_delivered_positive_witness(
     let mut result: Option<DeliveredPositiveWitness> = None;
     let mut hit_cycle = false;
 
-    if allow_direct {
-        let mut direct_candidates: Vec<(&String, &Value)> = ctx
-            .graph
-            .acceptances
-            .iter()
-            .filter(|(aid, acc)| {
-                ctx.allowed_acc_ids.is_none_or(|a| a.contains(*aid))
-                    && acc.get("obligation_id").and_then(Value::as_str) == Some(ob_id)
-                    && acc.get("outcome").and_then(Value::as_str) == Some("proof")
-            })
-            .map(|(aid, acc)| (aid, *acc))
-            .collect();
-        direct_candidates.sort_by(|(a_id, a_val), (b_id, b_val)| {
-            let rank = |acc: &Value| {
-                let std_name = acc
-                    .get("standard")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reviewed");
-                let corr_rank = match acc
-                    .pointer("/formal_target/correspondence_standing")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        acc.get("formal_correspondence_standing")
-                            .and_then(Value::as_str)
-                    }) {
-                    Some(FORMAL_CORRESPONDENCE_DIRECT) => 2u8,
-                    Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) => 1u8,
-                    _ => 0u8,
-                };
-                (resolve_proof_policy_rank(std_name), corr_rank)
+    if allow_direct && let Some(direct_ids) = ctx.graph.proof_acceptances_by_ob.get(ob_id) {
+        for aid in direct_ids {
+            memo.budget
+                .charge(1, "native_attempt_witness_resource_limit")?;
+            if let Some(allowed) = ctx.allowed_acc_ids
+                && !allowed.contains(aid)
+            {
+                continue;
+            }
+            let Some(acc) = ctx.graph.acceptances.get(aid).copied() else {
+                continue;
             };
-            rank(b_val).cmp(&rank(a_val)).then_with(|| a_id.cmp(b_id))
-        });
-        for (aid, acc) in direct_candidates {
             if !delivered_acceptance_matches_lean_semantics(acc, required_lean_sem) {
                 continue;
             }
             let mut seed = BTreeMap::new();
             seed.insert(aid.clone(), effective_policy);
-            if let Some(expanded) = collect_delivered_acceptance_dep_closure(ctx, &seed) {
+            if let Some(expanded) =
+                collect_delivered_acceptance_dep_closure(ctx, &seed, memo.budget)?
+            {
                 let acc_ids: BTreeSet<String> = expanded.keys().cloned().collect();
                 result = Some(DeliveredPositiveWitness {
                     acceptance_ids: acc_ids,
@@ -7579,13 +7986,21 @@ fn solve_delivered_positive_witness(
         }
     }
 
-    if result.is_none() && allow_routes {
-        for (rid, route) in &ctx.graph.routes {
+    if result.is_none()
+        && allow_routes
+        && let Some(route_ids) = ctx.graph.routes_by_conclusion.get(ob_id)
+    {
+        for rid in route_ids {
+            memo.budget
+                .charge(1, "native_attempt_witness_resource_limit")?;
             if let Some(allowed_r) = ctx.allowed_route_ids
                 && !allowed_r.contains(rid)
             {
                 continue;
             }
+            let Some(route) = ctx.graph.routes.get(rid).copied() else {
+                continue;
+            };
             if route.get("conclusion").and_then(Value::as_str) != Some(ob_id)
                 || !is_route_established(route)
             {
@@ -7600,6 +8015,8 @@ fn solve_delivered_positive_witness(
             let mut prem_ids = Vec::with_capacity(prem_arr.len());
             let mut prems_ok = true;
             for pv in prem_arr {
+                memo.budget
+                    .charge(1, "native_attempt_witness_resource_limit")?;
                 let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     prems_ok = false;
                     break;
@@ -7658,7 +8075,9 @@ fn solve_delivered_positive_witness(
                     };
                     let r_eff = select_stricter_proof_policy(effective_policy, red_std);
                     base_seeds.insert(red_aid.to_string(), r_eff);
-                    if collect_delivered_acceptance_dep_closure(ctx, &base_seeds).is_none() {
+                    if collect_delivered_acceptance_dep_closure(ctx, &base_seeds, memo.budget)?
+                        .is_none()
+                    {
                         continue;
                     }
                     let lmap = if r_eff == "lean-kernel" || required_lean_sem.is_some() {
@@ -7710,8 +8129,8 @@ fn solve_delivered_positive_witness(
                     pid,
                     route_eff_policy,
                     prem_req,
-                    true,
-                    true,
+                    PositiveWitnessSources::Any,
+                    depth.saturating_add(1),
                     memo,
                 )?;
                 if sub_cycle {
@@ -7741,7 +8160,7 @@ fn solve_delivered_positive_witness(
             }
             if all_ok
                 && let Some(expanded) =
-                    collect_delivered_acceptance_dep_closure(ctx, &combined_seeds)
+                    collect_delivered_acceptance_dep_closure(ctx, &combined_seeds, memo.budget)?
                 && !expanded.is_empty()
             {
                 let acc_ids: BTreeSet<String> = expanded.keys().cloned().collect();
@@ -7777,9 +8196,11 @@ struct DeliveredWellFoundedSets {
 
 fn solve_delivered_well_founded_sets(
     graph: &DeliveredGraph<'_>,
+    budget: &mut WitnessWorkBudget,
 ) -> CoreResult<DeliveredWellFoundedSets> {
     let all_obs: BTreeSet<String> = graph.obligations.keys().cloned().collect();
     let bounds = compute_well_founded_disproof_bounds(&all_obs, |excluded| {
+        budget.charge(1, "native_attempt_witness_resource_limit")?;
         let dis_ctx = DeliveredSearchCtx {
             graph,
             excluded_obs: excluded,
@@ -7787,20 +8208,18 @@ fn solve_delivered_well_founded_sets(
             allowed_route_ids: None,
         };
         let mut next_disproved = BTreeSet::new();
-        for (aid, acc) in &graph.acceptances {
-            if acc.get("outcome").and_then(Value::as_str) != Some("counterexample") {
-                continue;
-            }
-            let Some(oid) = acc.get("obligation_id").and_then(Value::as_str) else {
-                continue;
-            };
+        for (oid, ce_ids) in &graph.counterexample_acceptances_by_ob {
             let Some(ob_entry) = graph.obligations.get(oid) else {
                 continue;
             };
-            let mut seed = BTreeMap::new();
-            seed.insert(aid.clone(), ob_entry.policy);
-            if collect_delivered_acceptance_dep_closure(&dis_ctx, &seed).is_some() {
-                next_disproved.insert(oid.to_string());
+            for aid in ce_ids {
+                budget.charge(1, "native_attempt_witness_resource_limit")?;
+                let mut seed = BTreeMap::new();
+                seed.insert(aid.clone(), ob_entry.policy);
+                if collect_delivered_acceptance_dep_closure(&dis_ctx, &seed, budget)?.is_some() {
+                    next_disproved.insert(oid.clone());
+                    break;
+                }
             }
         }
         Ok(next_disproved)
@@ -7810,11 +8229,15 @@ fn solve_delivered_well_founded_sets(
         .difference(&bounds.definitely_disproved)
         .cloned()
         .collect();
+    // P1-1: Use `U* \ {oid}` when testing whether a definite counterexample on `oid` is opposed
+    // by a valid positive witness, so proofs depending on undefined (`U* \ L*`) obligations never
+    // manufacture a spurious conflict that suppresses an independent definite counterexample.
     for oid in &bounds.definitely_disproved {
+        budget.charge(1, "native_attempt_witness_resource_limit")?;
         let Some(ob_entry) = graph.obligations.get(oid) else {
             continue;
         };
-        let mut pos_excluded = bounds.definitely_disproved.clone();
+        let mut pos_excluded = bounds.possibly_disproved.clone();
         pos_excluded.remove(oid);
         let conf_ctx = DeliveredSearchCtx {
             graph,
@@ -7822,14 +8245,14 @@ fn solve_delivered_well_founded_sets(
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
-        let mut memo = DeliveredSolverMemo::new();
+        let mut memo = DeliveredSolverMemo::new(budget);
         let (pos_opt, _) = solve_delivered_positive_witness(
             &conf_ctx,
             oid,
             ob_entry.policy,
             None,
-            true,
-            true,
+            PositiveWitnessSources::Any,
+            0,
             &mut memo,
         )?;
         if pos_opt.is_some() {
@@ -8080,13 +8503,25 @@ fn parse_delivered_v2_graph<'a>(
         }
     }
 
+    let indices = index_delivered_graph_candidates(&acceptances_map, &routes_map);
+
+    let allow_historical_v1_acceptances = !require_strict_v2
+        || native
+            .pointer("/state/witness_mode")
+            .and_then(Value::as_str)
+            == Some("historical_v1_closure");
+
     Ok(DeliveredGraph {
         default_policy,
         require_strict_v2,
+        allow_historical_v1_acceptances,
         obligations: obligations_map,
         checkpoints: checkpoints_map,
         acceptances: acceptances_map,
         routes: routes_map,
+        proof_acceptances_by_ob: indices.proof_acceptances_by_ob,
+        counterexample_acceptances_by_ob: indices.counterexample_acceptances_by_ob,
+        routes_by_conclusion: indices.routes_by_conclusion,
     })
 }
 
@@ -8202,15 +8637,22 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
                 }
             }
         }
+        let empty_routes = BTreeMap::new();
+        let indices = index_delivered_graph_candidates(&acceptances_map, &empty_routes);
         let graph = DeliveredGraph {
             default_policy,
             require_strict_v2: false,
+            allow_historical_v1_acceptances: true,
             obligations: obligations_map,
             checkpoints: checkpoints_map,
             acceptances: acceptances_map,
-            routes: BTreeMap::new(),
+            routes: empty_routes,
+            proof_acceptances_by_ob: indices.proof_acceptances_by_ob,
+            counterexample_acceptances_by_ob: indices.counterexample_acceptances_by_ob,
+            routes_by_conclusion: indices.routes_by_conclusion,
         };
-        let wf = solve_delivered_well_founded_sets(&graph)?;
+        let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
+        let wf = solve_delivered_well_founded_sets(&graph, &mut budget)?;
         if wf.conflicted_obs.contains(root_ob) {
             return Ok(DeliveredNativeRootWitness {
                 is_v2: false,
@@ -8234,14 +8676,14 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
-        let mut memo = DeliveredSolverMemo::new();
+        let mut memo = DeliveredSolverMemo::new(&mut budget);
         let (proof_opt, _) = solve_delivered_positive_witness(
             &full_ctx,
             root_ob,
             root_policy,
             None,
-            true,
-            false,
+            PositiveWitnessSources::DirectOnly,
+            0,
             &mut memo,
         )?;
         if let Some(pw) = proof_opt {
@@ -8256,16 +8698,15 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
                 witness_route_policies: BTreeMap::new(),
             });
         }
-        if wf.disproved_obs.contains(root_ob) {
-            for (aid, acc) in &graph.acceptances {
-                if acc.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
-                    || acc.get("outcome").and_then(Value::as_str) != Some("counterexample")
-                {
-                    continue;
-                }
+        if wf.disproved_obs.contains(root_ob)
+            && let Some(ce_ids) = graph.counterexample_acceptances_by_ob.get(root_ob)
+        {
+            for aid in ce_ids {
                 let mut seed = BTreeMap::new();
                 seed.insert(aid.clone(), root_policy);
-                if let Some(expanded) = collect_delivered_acceptance_dep_closure(&full_ctx, &seed) {
+                if let Some(expanded) =
+                    collect_delivered_acceptance_dep_closure(&full_ctx, &seed, &mut budget)?
+                {
                     return Ok(DeliveredNativeRootWitness {
                         is_v2: false,
                         resolved: true,
@@ -8452,9 +8893,10 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
     };
 
     let graph = parse_delivered_v2_graph(native, root_ob, require_strict_v2)?;
+    let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
 
-    // Shared well-founded 3-valued conflict and counterexample resolution (P0-1).
-    let wf = solve_delivered_well_founded_sets(&graph)?;
+    // Shared well-founded 3-valued conflict and counterexample resolution with unified budget (P0-1, P1-7).
+    let wf = solve_delivered_well_founded_sets(&graph, &mut budget)?;
 
     let root_policy = graph
         .obligations
@@ -8470,14 +8912,14 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
     let has_any_root_proof = if proof_status == Some("invalidated") {
         false
     } else {
-        let mut memo = DeliveredSolverMemo::new();
+        let mut memo = DeliveredSolverMemo::new(&mut budget);
         solve_delivered_positive_witness(
             &full_ctx,
             root_ob,
             root_policy,
             None,
-            true,
-            true,
+            PositiveWitnessSources::Any,
+            0,
             &mut memo,
         )?
         .0
@@ -8577,14 +9019,14 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
                             .into(),
                     ));
             }
-            let mut memo = DeliveredSolverMemo::new();
+            let mut memo = DeliveredSolverMemo::new(&mut budget);
             let (direct_opt, _) = solve_delivered_positive_witness(
                 &restricted_ctx,
                 root_ob,
                 root_policy,
                 None,
-                true,
-                false,
+                PositiveWitnessSources::DirectOnly,
+                0,
                 &mut memo,
             )?;
             let Some(found) = direct_opt
@@ -8604,14 +9046,14 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
                             .into(),
                     ));
             }
-            let mut memo = DeliveredSolverMemo::new();
+            let mut memo = DeliveredSolverMemo::new(&mut budget);
             let (routed_opt, _) = solve_delivered_positive_witness(
                 &restricted_ctx,
                 root_ob,
                 root_policy,
                 None,
-                false,
-                true,
+                PositiveWitnessSources::RoutesOnly,
+                0,
                 &mut memo,
             )?;
             let Some(found) = routed_opt.filter(|w| {
@@ -8648,7 +9090,7 @@ pub(crate) fn validate_delivered_native_root_witness_in_snapshot(
                 let mut seed = BTreeMap::new();
                 seed.insert(aid.clone(), root_policy);
                 if let Some(expanded) =
-                    collect_delivered_acceptance_dep_closure(&restricted_ctx, &seed)
+                    collect_delivered_acceptance_dep_closure(&restricted_ctx, &seed, &mut budget)?
                     && expanded.keys().cloned().collect::<BTreeSet<_>>() == exported_acc_set
                 {
                     matched_policies = Some(expanded);
@@ -10640,59 +11082,22 @@ fn is_precompiled_lean_artifact_file(file_name: &str) -> bool {
         || file_name.ends_with(".o")
 }
 
-/// Copies ONLY confined source files (and confined package source trees) from `step_dir`
-/// into an exclusive verifier-owned clean build directory, stripping ALL precompiled build
-/// outputs (`build/`, `.lake/build/`, `*.olean*`, `*.ir*`, `*.ilean`, `*.trace`) and refusing
-/// any symlink anywhere in `step_dir` (P1-1).
+/// Copies the exact confined Lean source/config inventory from `collect_confined_lean_source_entries`
+/// into an exclusive verifier-owned clean build directory (excluding all precompiled build outputs
+/// and refusing symlinks anywhere in `step_dir`), keeping staging and live source-drift hashing
+/// strictly aligned (P1-1, P1-8).
 fn stage_clean_lean_build_dir(step_dir: &Path, clean_build_dir: &Path) -> CoreResult<()> {
     fs::create_dir_all(clean_build_dir).map_err(|e| CoreError::format_io(clean_build_dir, e))?;
-    fn copy_sources_recursive(step_root: &Path, cur_src: &Path, cur_dst: &Path) -> CoreResult<()> {
-        let mut entries: Vec<_> = fs::read_dir(cur_src)
-            .map_err(|e| CoreError::format_io(cur_src, e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CoreError::format_io(cur_src, e))?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let src_path = entry.path();
-            let meta =
-                fs::symlink_metadata(&src_path).map_err(|e| CoreError::format_io(&src_path, e))?;
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Validation(format!(
-                    "evidence_path_escape: Lean step contains symlink '{}'",
-                    src_path.display()
-                )));
-            }
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
-            if meta.is_dir() {
-                if matches!(name, "build" | ".git" | ".search" | "target") {
-                    continue;
-                }
-                let canon_dir =
-                    fs::canonicalize(&src_path).map_err(|e| CoreError::format_io(&src_path, e))?;
-                if !canon_dir.starts_with(step_root) {
-                    return Err(CoreError::Validation(format!(
-                        "evidence_path_escape: Lean directory '{}' escapes step directory",
-                        src_path.display()
-                    )));
-                }
-                let dst_sub = cur_dst.join(name);
-                fs::create_dir_all(&dst_sub).map_err(|e| CoreError::format_io(&dst_sub, e))?;
-                copy_sources_recursive(step_root, &src_path, &dst_sub)?;
-            } else if meta.is_file() {
-                if is_precompiled_lean_artifact_file(name) {
-                    continue;
-                }
-                let bytes = read_confined_regular_file(step_root, &src_path, name)?;
-                let dst_file = cur_dst.join(name);
-                fs::write(&dst_file, &bytes).map_err(|e| CoreError::format_io(&dst_file, e))?;
-            }
+    let entries = collect_confined_lean_source_entries(step_dir)?;
+    for (rel_path, src_path) in entries {
+        let bytes = read_confined_regular_file(step_dir, &src_path, &rel_path)?;
+        let dst_file = clean_build_dir.join(&rel_path);
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
         }
-        Ok(())
+        fs::write(&dst_file, &bytes).map_err(|e| CoreError::format_io(&dst_file, e))?;
     }
-    copy_sources_recursive(step_dir, step_dir, clean_build_dir)
+    Ok(())
 }
 
 fn make_tree_writable_recursive(dir: &Path) {
@@ -14547,38 +14952,45 @@ fn route_premises_respect_assumptions(
     Ok(true)
 }
 
+/// Iterative 3-color DFS acyclicity check over controller explicit dependencies with shared budget (P1-7).
 fn check_controller_dep_subgraph_acyclic(
     state: &ControllerState,
     seed_policies: &BTreeMap<String, String>,
+    budget: &mut WitnessWorkBudget,
 ) -> CoreResult<bool> {
-    fn dfs(
-        state: &ControllerState,
-        cur: &str,
-        color: &mut BTreeMap<String, u8>,
-    ) -> CoreResult<bool> {
-        match color.get(cur).copied() {
-            Some(1) => return Ok(false),
-            Some(2) => return Ok(true),
-            _ => {}
+    let mut color: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    for sid in seed_policies.keys() {
+        if color.get(sid).copied() == Some(2) {
+            continue;
         }
-        color.insert(cur.to_string(), 1);
-        if let Some(acc) = state.acceptances.get(cur)
-            && let Some(acc_obj) = acc.as_object()
-        {
-            let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{cur}'"))?;
-            for dep in deps {
-                if !dfs(state, &dep, color)? {
-                    return Ok(false);
+        stack.push((sid.clone(), false));
+        while let Some((cur, exiting)) = stack.pop() {
+            budget.charge(1, "witness_solver_resource_limit")?;
+            if exiting {
+                color.insert(cur, 2);
+                continue;
+            }
+            match color.get(&cur).copied() {
+                Some(1) => return Ok(false),
+                Some(2) => continue,
+                _ => {}
+            }
+            color.insert(cur.clone(), 1);
+            stack.push((cur.clone(), true));
+            if let Some(acc) = state.acceptances.get(&cur)
+                && let Some(acc_obj) = acc.as_object()
+            {
+                let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{cur}'"))?;
+                for dep in deps.into_iter().rev() {
+                    budget.charge(1, "witness_solver_resource_limit")?;
+                    match color.get(&dep).copied() {
+                        Some(1) => return Ok(false),
+                        Some(2) => continue,
+                        _ => stack.push((dep, false)),
+                    }
                 }
             }
-        }
-        color.insert(cur.to_string(), 2);
-        Ok(true)
-    }
-    let mut color: BTreeMap<String, u8> = BTreeMap::new();
-    for sid in seed_policies.keys() {
-        if !dfs(state, sid, &mut color)? {
-            return Ok(false);
         }
     }
     Ok(true)
@@ -14590,13 +15002,14 @@ fn collect_valid_acceptance_dependencies(
     consumer_assumptions_opt: Option<&BTreeSet<String>>,
     disproved_obs: &BTreeSet<String>,
     mode: WitnessEligibilityMode,
+    budget: &mut WitnessWorkBudget,
 ) -> CoreResult<Option<BTreeMap<String, String>>> {
     // Carry (acceptance_id, inherited_policy) through traversal, revisiting whenever any path
     // imposes a stricter proof policy on an explicit dependency (P0-3, P0-B):
     // effective = max(inherited policy, local obligation policy, acceptance standard).
     // Also enforce acyclicity and assumption-context containment along every dependency edge (P0-2):
     // every dependency's obligation assumption_ids must be a subset of its consumer's assumption_ids.
-    if !check_controller_dep_subgraph_acyclic(state, seed_policies)? {
+    if !check_controller_dep_subgraph_acyclic(state, seed_policies, budget)? {
         return Ok(None);
     }
     let mut seed_ce_obs: BTreeSet<&str> = BTreeSet::new();
@@ -14626,6 +15039,7 @@ fn collect_valid_acceptance_dependencies(
         queue.push_back((aid.clone(), canonicalize_proof_policy(pol.as_str())));
     }
     while let Some((cur, incoming_policy)) = queue.pop_front() {
+        budget.charge(1, "witness_solver_resource_limit")?;
         let Some(acc) = state.acceptances.get(&cur) else {
             return Ok(None);
         };
@@ -14655,6 +15069,7 @@ fn collect_valid_acceptance_dependencies(
         })?;
         let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{cur}'"))?;
         for dep in &deps {
+            budget.charge(1, "witness_solver_resource_limit")?;
             if dep == &cur {
                 return Ok(None);
             }
@@ -14705,7 +15120,7 @@ struct WitnessSolverContext<'a> {
     mode: WitnessEligibilityMode,
     visiting: BTreeSet<(String, String, Option<RequiredLeanSemantics>)>,
     memo: BTreeMap<(String, String, Option<RequiredLeanSemantics>), Option<ObligationProofWitness>>,
-    work_units: usize,
+    budget: &'a mut WitnessWorkBudget,
 }
 
 struct LeanReductionFormalBinding {
@@ -14792,12 +15207,13 @@ fn solve_positive_obligation_witness(
     obligation_id: &str,
     required_policy: &str,
     required_lean_semantics: Option<&RequiredLeanSemantics>,
+    depth: usize,
     ctx: &mut WitnessSolverContext<'_>,
 ) -> CoreResult<(Option<ObligationProofWitness>, bool)> {
-    ctx.work_units = ctx.work_units.saturating_add(1);
-    if ctx.work_units > MAX_WITNESS_WORK_UNITS {
+    ctx.budget.charge(1, "witness_solver_resource_limit")?;
+    if depth > MAX_WITNESS_ROUTE_DEPTH {
         return Err(CoreError::Validation(format!(
-            "witness_solver_resource_limit: witness reconstruction exceeded {MAX_WITNESS_WORK_UNITS} work units"
+            "witness_solver_resource_limit: witness route depth exceeded {MAX_WITNESS_ROUTE_DEPTH}"
         )));
     }
     if ctx.disproved_obs.contains(obligation_id) {
@@ -14820,36 +15236,11 @@ fn solve_positive_obligation_witness(
     let mut result: Option<ObligationProofWitness> = None;
     let mut hit_cycle = false;
     if let Some(direct_accs) = ctx.direct_proofs.get(obligation_id) {
-        // Prefer acceptances with the strictest verified standard (lean-kernel > certificate > reviewed)
-        // and strongest formal correspondence standing (direct > review_attested)
-        // so upgrading a premise or adding formal correspondence approval is selected uniformly (P0-A, P1-2).
-        let mut ordered_accs: Vec<&String> = direct_accs.iter().collect();
-        ordered_accs.sort_by(|a, b| {
-            let rank = |aid: &str| {
-                let acc = state.acceptances.get(aid);
-                let std_name = acc
-                    .and_then(|v| v.get("standard"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("reviewed");
-                let corr_rank = match acc.and_then(|v| {
-                    v.pointer("/formal_target/correspondence_standing")
-                        .and_then(Value::as_str)
-                        .or_else(|| {
-                            v.get("formal_correspondence_standing")
-                                .and_then(Value::as_str)
-                        })
-                }) {
-                    Some(FORMAL_CORRESPONDENCE_DIRECT) => 2u8,
-                    Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) => 1u8,
-                    _ => 0u8,
-                };
-                (resolve_proof_policy_rank(std_name), corr_rank)
-            };
-            rank(b.as_str())
-                .cmp(&rank(a.as_str()))
-                .then_with(|| a.cmp(b))
-        });
-        for aid in ordered_accs {
+        // direct_proofs entries are pre-sorted by (policy rank, correspondence rank, id) in
+        // compute_obligation_witnesses_with_mode so upgrading a premise or correspondence approval
+        // is selected uniformly without per-call re-sorting (P0-A, P1-2, P1-7).
+        for aid in direct_accs {
+            ctx.budget.charge(1, "witness_solver_resource_limit")?;
             // P0-1: When discharging a Lean reduction premise, the premise acceptance's verified
             // Lean proposition AND kernel-elaborated semantic fingerprint (same Lean binary +
             // identical kernel Expr & transitive ConstantInfo closure) MUST match the reduction.
@@ -14890,6 +15281,7 @@ fn solve_positive_obligation_witness(
                 None,
                 ctx.disproved_obs,
                 ctx.mode,
+                ctx.budget,
             )? {
                 let acceptance_ids: BTreeSet<String> = expanded_policies.keys().cloned().collect();
                 result = Some(ObligationProofWitness {
@@ -14906,6 +15298,7 @@ fn solve_positive_obligation_witness(
         && let Some(routes) = ctx.valid_routes_by_concl.get(obligation_id)
     {
         for (premises, auth) in routes {
+            ctx.budget.charge(1, "witness_solver_resource_limit")?;
             // Propagate reduction acceptance standard into premises BEFORE solving them (P1-1),
             // require every premise's assumption set to stay contained in the conclusion's (P0-2),
             // and bind Lean reduction premises 1-to-1 to exact kernel semantic digests (P0-1).
@@ -14955,6 +15348,7 @@ fn solve_positive_obligation_witness(
                     p,
                     route_effective_policy,
                     prem_req_sem,
+                    depth.saturating_add(1),
                     ctx,
                 )?;
                 if sub_cycle {
@@ -14989,6 +15383,7 @@ fn solve_positive_obligation_witness(
                     None,
                     ctx.disproved_obs,
                     ctx.mode,
+                    ctx.budget,
                 )? && !expanded_policies.is_empty()
                 {
                     let acceptance_ids: BTreeSet<String> =
@@ -15057,6 +15452,33 @@ fn compute_obligation_witnesses_with_mode(
             _ => {}
         }
     }
+    for ids in direct_proofs.values_mut() {
+        ids.sort_by(|a, b| {
+            let rank = |aid: &str| {
+                let acc = state.acceptances.get(aid);
+                let std_name = acc
+                    .and_then(|v| v.get("standard"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("reviewed");
+                let corr_rank = match acc.and_then(|v| {
+                    v.pointer("/formal_target/correspondence_standing")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            v.get("formal_correspondence_standing")
+                                .and_then(Value::as_str)
+                        })
+                }) {
+                    Some(FORMAL_CORRESPONDENCE_DIRECT) => 2u8,
+                    Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) => 1u8,
+                    _ => 0u8,
+                };
+                (resolve_proof_policy_rank(std_name), corr_rank)
+            };
+            rank(b.as_str())
+                .cmp(&rank(a.as_str()))
+                .then_with(|| a.cmp(b))
+        });
+    }
     let mut valid_routes_by_concl: BTreeMap<String, Vec<(Vec<String>, RouteAuthorization)>> =
         BTreeMap::new();
     for (rid, route) in &state.routes {
@@ -15070,25 +15492,33 @@ fn compute_obligation_witnesses_with_mode(
         }
     }
 
-    // P0-1: Compute canonical well-founded 3-valued disproof bounds `(L*, U*)` via monotone
-    // Van Gelder alternating fixpoint. Unstratified negative cycles `(U* \ L*)` are
-    // conservatively classified as conflicted so neither proofs nor counterexamples can
-    // resolve them, and the outcome never depends on graph size or obligation ordering.
+    // P0-1, P1-7: Compute canonical well-founded 3-valued disproof bounds `(L*, U*)` via monotone
+    // Van Gelder alternating fixpoint under a single shared work budget across the entire table.
+    let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
     let all_obs: BTreeSet<String> = state.obligations.keys().cloned().collect();
     let bounds = compute_well_founded_disproof_bounds(&all_obs, |excluded| {
+        budget.charge(1, "witness_solver_resource_limit")?;
         let mut next_disproved: BTreeSet<String> = BTreeSet::new();
         for (oid, acc_ids) in &direct_disproofs {
             let local_policy = resolve_obligation_policy(state, oid);
             let mut has_valid_ce = false;
             for aid in acc_ids {
+                budget.charge(1, "witness_solver_resource_limit")?;
                 let Some(acc) = state.acceptances.get(aid) else {
                     continue;
                 };
                 let eff_pol = resolve_effective_acceptance_policy(state, acc, local_policy);
                 let mut seed = BTreeMap::new();
                 seed.insert(aid.clone(), eff_pol.to_string());
-                if collect_valid_acceptance_dependencies(state, &seed, None, excluded, mode)?
-                    .is_some()
+                if collect_valid_acceptance_dependencies(
+                    state,
+                    &seed,
+                    None,
+                    excluded,
+                    mode,
+                    &mut budget,
+                )?
+                .is_some()
                 {
                     has_valid_ce = true;
                     break;
@@ -15106,9 +15536,12 @@ fn compute_obligation_witnesses_with_mode(
         .difference(&bounds.definitely_disproved)
         .cloned()
         .collect();
+    // P1-1: Use `U* \ {oid}` when testing whether a definite counterexample on `oid` is opposed
+    // by a valid positive proof so undefined-dependent proofs never suppress definite counterexamples.
     for oid in &bounds.definitely_disproved {
+        budget.charge(1, "witness_solver_resource_limit")?;
         let local_policy = resolve_obligation_policy(state, oid);
-        let mut dep_excluded = bounds.definitely_disproved.clone();
+        let mut dep_excluded = bounds.possibly_disproved.clone();
         dep_excluded.remove(oid);
         let mut check_ctx = WitnessSolverContext {
             direct_proofs: &direct_proofs,
@@ -15117,10 +15550,10 @@ fn compute_obligation_witnesses_with_mode(
             mode,
             visiting: BTreeSet::new(),
             memo: BTreeMap::new(),
-            work_units: 0,
+            budget: &mut budget,
         };
         let (pos_opt, _) =
-            solve_positive_obligation_witness(state, oid, local_policy, None, &mut check_ctx)?;
+            solve_positive_obligation_witness(state, oid, local_policy, None, 0, &mut check_ctx)?;
         if pos_opt.is_some() {
             conflicted_obs.insert(oid.clone());
         }
@@ -15139,13 +15572,13 @@ fn compute_obligation_witnesses_with_mode(
         mode,
         visiting: BTreeSet::new(),
         memo: BTreeMap::new(),
-        work_units: 0,
+        budget: &mut budget,
     };
     let mut proved_witnesses = BTreeMap::new();
     for oid in state.obligations.keys() {
         let local_policy = resolve_obligation_policy(state, oid);
         let (w_opt, _) =
-            solve_positive_obligation_witness(state, oid, local_policy, None, &mut solver_ctx)?;
+            solve_positive_obligation_witness(state, oid, local_policy, None, 0, &mut solver_ctx)?;
         if let Some(w) = w_opt {
             proved_witnesses.insert(oid.clone(), w);
         }
@@ -15221,6 +15654,7 @@ fn compute_root_proof_witness_with_mode(
             }
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut ce_budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
         for (_, aid, acc) in candidates {
             let eff_pol = resolve_effective_acceptance_policy(state, acc, root_policy);
             let mut seed_policies = BTreeMap::new();
@@ -15231,6 +15665,7 @@ fn compute_root_proof_witness_with_mode(
                 None,
                 dep_excluded,
                 mode,
+                &mut ce_budget,
             )? {
                 return Ok(Some(RootProofWitness {
                     outcome: "counterexample",
@@ -15272,7 +15707,7 @@ fn compute_acceptance_witness_eligibility(
     if table.conflicted_obs.contains(ob_id) {
         return Ok(false);
     }
-    if outcome == "proof" && table.disproved_obs.contains(ob_id) {
+    if matches!(outcome, "proof" | "reduction") && table.excluded_positive_obs.contains(ob_id) {
         return Ok(false);
     }
     if matches!(outcome, "proof" | "counterexample" | "reduction") {
@@ -15284,12 +15719,14 @@ fn compute_acceptance_witness_eligibility(
             select_stricter_proof_policy(resolve_obligation_policy(state, ob_id), standard);
         let mut seed = BTreeMap::new();
         seed.insert(acc_id.to_string(), effective_seed.to_string());
+        let mut elig_budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
         return Ok(collect_valid_acceptance_dependencies(
             state,
             &seed,
             None,
             &table.excluded_positive_obs,
             mode,
+            &mut elig_budget,
         )?
         .is_some());
     }
@@ -17140,12 +17577,14 @@ fn apply_operation(
                     .iter()
                     .map(|did| (did.clone(), effective_dep_policy.to_string()))
                     .collect();
+                let mut accept_budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
                 if collect_valid_acceptance_dependencies(
                     state,
                     &dep_seeds,
                     Some(&consumer_assumptions),
                     &table.excluded_positive_obs,
                     WitnessEligibilityMode::StrictV2,
+                    &mut accept_budget,
                 )?
                 .is_none()
                 {
@@ -18351,6 +18790,12 @@ fn build_attempt_summary_with_root_str(
             {
                 entry.insert("checkpoint_sha256".into(), Value::String(ckpt_sha));
             }
+            let acc_policy_ver = state
+                .acceptance_policy_versions
+                .get(aid)
+                .copied()
+                .unwrap_or(1);
+            entry.insert("acceptance_policy_version".into(), json!(acc_policy_ver));
             let mut dep_ids = a
                 .as_object()
                 .and_then(|obj| {
@@ -18517,13 +18962,21 @@ fn build_attempt_summary_with_root_str(
                         est_obj.insert("packet_sha256".into(), Value::String(pkt_sha));
                     }
                 }
-                json!({
-                    "id": r["id"],
-                    "conclusion": r["conclusion"],
-                    "premises": r["premises"],
-                    "status": r["status"],
-                    "establishment": est,
-                })
+                let mut route_obj = Map::new();
+                route_obj.insert("id".into(), r["id"].clone());
+                route_obj.insert("conclusion".into(), r["conclusion"].clone());
+                route_obj.insert("premises".into(), r["premises"].clone());
+                if let Some(cls) = r
+                    .get("classification")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    route_obj.insert("classification".into(), Value::String(cls.to_string()));
+                }
+                route_obj.insert("status".into(), r["status"].clone());
+                route_obj.insert("establishment".into(), est);
+                Value::Object(route_obj)
             })
             .collect();
         m.insert("routes".into(), Value::Array(routes_vec));
@@ -19851,6 +20304,32 @@ fn deliver_attempt_records(
         build_attempt_summary_for_policy(attack_root, state, SEARCH_EVENT_POLICY_VERSION_V2)?;
     apply_attempt_authoring_provenance(&mut summary, state, Some(spec))?;
     let summary_digest = compute_canonical_digest(&summary)?;
+    let delivered_acc_digests: BTreeMap<String, String> = summary
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|acc| {
+                    let aid = acc.get("id").and_then(Value::as_str)?.trim().to_string();
+                    let dig = compute_delivered_acceptance_canonical_digest(acc).ok()?;
+                    Some((aid, dig))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let delivered_route_digests: BTreeMap<String, String> = summary
+        .get("routes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|route| {
+                    let rid = route.get("id").and_then(Value::as_str)?.trim().to_string();
+                    let dig = compute_delivered_route_canonical_digest(route).ok()?;
+                    Some((rid, dig))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let canon_root = fs::canonicalize(attack_root)
         .unwrap_or_else(|_| attack_root.to_path_buf())
         .display()
@@ -19949,12 +20428,12 @@ fn deliver_attempt_records(
                     {
                         let checkpoint_sha256 =
                             resolve_acceptance_checkpoint_digest(state, acc_id, acc)?;
-                        let is_v2_acc = state
+                        let acc_policy_ver = state
                             .acceptance_policy_versions
                             .get(acc_id)
                             .copied()
-                            .unwrap_or(1)
-                            >= SEARCH_EVENT_POLICY_VERSION_V2;
+                            .unwrap_or(1);
+                        let is_v2_acc = acc_policy_ver >= SEARCH_EVENT_POLICY_VERSION_V2;
                         let review_obj = acc.get("review").unwrap_or(&Value::Null);
                         let (reviewer_id, _) = extract_reviewer_credentials(
                             review_obj,
@@ -19982,24 +20461,37 @@ fn deliver_attempt_records(
                             Value::String(state.contract_digest.clone()),
                         );
                         review_meta.insert("strict_envelope".into(), Value::Bool(is_v2_acc));
+                        review_meta
+                            .insert("acceptance_policy_version".into(), json!(acc_policy_ver));
                         review_meta.insert(
                             "summary_policy_version".into(),
                             json!(SUMMARY_POLICY_VERSION_V2),
                         );
+                        let mut acc_link_obj = Map::new();
+                        acc_link_obj
+                            .insert("attack_root".into(), Value::String(canon_root.clone()));
+                        acc_link_obj.insert(
+                            "objective_id".into(),
+                            Value::String(state.objective_id.clone()),
+                        );
+                        acc_link_obj.insert("acceptance_digest".into(), Value::String(acc_dig));
+                        if let Some(deliv_dig) = delivered_acc_digests.get(acc_id) {
+                            acc_link_obj.insert(
+                                "delivered_acceptance_digest".into(),
+                                Value::String(deliv_dig.clone()),
+                            );
+                        }
+                        acc_link_obj.insert("acceptance_id".into(), acc["id"].clone());
+                        acc_link_obj.insert("checkpoint_id".into(), acc["checkpoint_id"].clone());
+                        acc_link_obj
+                            .insert("evidence_digests".into(), acc["evidence_digests"].clone());
+                        acc_link_obj.insert("review".into(), Value::Object(review_meta));
+                        acc_link_obj.insert("provenance".into(), provenance.clone());
                         put_immutable_record(
                             tx,
                             "native_acceptance_review",
                             &link_key,
-                            json!({
-                                "attack_root": canon_root,
-                                "objective_id": state.objective_id,
-                                "acceptance_digest": acc_dig,
-                                "acceptance_id": acc["id"],
-                                "checkpoint_id": acc["checkpoint_id"],
-                                "evidence_digests": acc["evidence_digests"],
-                                "review": Value::Object(review_meta),
-                                "provenance": provenance,
-                            }),
+                            Value::Object(acc_link_obj),
                         )?;
                     }
                 }
@@ -20054,19 +20546,32 @@ fn deliver_attempt_records(
                             "summary_policy_version".into(),
                             json!(SUMMARY_POLICY_VERSION_V2),
                         );
+                        let mut rr_link_obj = Map::new();
+                        rr_link_obj
+                            .insert("attack_root".into(), Value::String(canon_root.clone()));
+                        rr_link_obj.insert(
+                            "objective_id".into(),
+                            Value::String(state.objective_id.clone()),
+                        );
+                        rr_link_obj.insert("route_id".into(), Value::String(route_id.clone()));
+                        rr_link_obj.insert(
+                            "review_id".into(),
+                            Value::String(verified_rr.review_id.clone()),
+                        );
+                        rr_link_obj.insert("route_digest".into(), Value::String(route_dig));
+                        if let Some(deliv_rdig) = delivered_route_digests.get(route_id) {
+                            rr_link_obj.insert(
+                                "delivered_route_digest".into(),
+                                Value::String(deliv_rdig.clone()),
+                            );
+                        }
+                        rr_link_obj.insert("review".into(), Value::Object(rr_meta));
+                        rr_link_obj.insert("provenance".into(), provenance.clone());
                         put_immutable_record(
                             tx,
                             "native_route_review",
                             &route_link_key,
-                            json!({
-                                "attack_root": canon_root,
-                                "objective_id": state.objective_id,
-                                "route_id": route_id,
-                                "review_id": verified_rr.review_id,
-                                "route_digest": route_dig,
-                                "review": Value::Object(rr_meta),
-                                "provenance": provenance,
-                            }),
+                            Value::Object(rr_link_obj),
                         )?;
                     }
                 }

@@ -1214,67 +1214,118 @@ fn round18_p0_2_reviewed_witness_tampering_route_review_auth_and_v1_downgrade_re
         "genuine route_review witness must emit problem_attempt_resolved: {readiness_ok}"
     );
 
-    // Helper: test a single mutation of good_summary (or store lineage) in an isolated workspace clone.
+    // Helper: hydrate a complete, unmodified isolated clone of `ws` (including ALL review lineage
+    // records: review_assignment, review_invocation, review_attempt, review_run, review_route,
+    // review_route_probe, native_acceptance_review, native_route_review, and CAS blobs).
     let orig_snap = store.load_snapshot()?;
     let orig_ptr_key = compute_canonical_digest(&json!({
         "attack_root": good_summary["attack_root"],
         "objective_id": good_summary["objective_id"],
     }))?;
+    let seed_cloned_ws =
+        |mutated: &Value,
+         drop_route_review: bool,
+         drop_acc_review: bool|
+         -> Result<(tempfile::TempDir, std::path::PathBuf, String, u64), Box<dyn Error>> {
+            let m_dig = compute_canonical_digest(mutated)?;
+            let m_td = tempdir()?;
+            let m_ws = m_td.path().join("ws");
+            let _ = init_problem_with_openai_route(&m_ws, stmt_root)?;
+            let src_cas = ws.join("research/sources/objects");
+            let dst_cas = m_ws.join("research/sources/objects");
+            fs::create_dir_all(&dst_cas)?;
+            for entry in fs::read_dir(&src_cas)? {
+                let entry = entry?;
+                if entry.path().is_file() {
+                    fs::copy(entry.path(), dst_cas.join(entry.file_name()))?;
+                }
+            }
+            let m_store = ResearchStore::open(&m_ws, false)?;
+            let m_rev =
+                m_store.mutate_serialized("test.seed_clone", json!({}), "s-clone", |tx, _| {
+                    for kind in [
+                        "review_route",
+                        "review_route_probe",
+                        "review_assignment",
+                        "review_invocation",
+                        "review_attempt",
+                        "review_run",
+                    ] {
+                        for (k, v) in orig_snap.list_kind(kind) {
+                            tx.put_record(kind, &k, v)?;
+                        }
+                    }
+                    if !drop_acc_review {
+                        for (k, v) in orig_snap.list_kind("native_acceptance_review") {
+                            tx.put_record("native_acceptance_review", &k, v)?;
+                        }
+                    }
+                    if !drop_route_review {
+                        for (k, v) in orig_snap.list_kind("native_route_review") {
+                            tx.put_record("native_route_review", &k, v)?;
+                        }
+                    }
+                    tx.put_record("native_attempt", &m_dig, mutated.clone())?;
+                    tx.put_record(
+                        "native_attempt_current",
+                        &orig_ptr_key,
+                        json!({
+                            "attack_root": mutated["attack_root"],
+                            "objective_id": mutated["objective_id"],
+                            "native_attempt_digest": m_dig,
+                            "summary_policy_version": 2,
+                            "recorded_revision": 10
+                        }),
+                    )?;
+                    Ok(json!({}))
+                })?["revision"]
+                    .as_u64()
+                    .ok_or("m_rev")?;
+            Ok((m_td, m_ws, m_dig, m_rev))
+        };
+
+    // P2-1 positive control: the UNMODIFIED cloned fixture MUST pass BOTH record_problem_attempt
+    // AND live assess_problem_post_readiness before we run any individual mutation!
+    {
+        let (_ok_td, ok_ws, ok_dig, ok_rev) = seed_cloned_ws(&good_summary, false, false)?;
+        let _ = record_problem_attempt(
+            &ok_ws,
+            json!({
+                "id": "pa-clone-ok",
+                "statement_id": "stmt-1",
+                "kind": "solver",
+                "solver": {"native_attempt_digest": ok_dig, "applicability": "direct"},
+                "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                "proportion": {"extension_reason": null}
+            }),
+            ok_rev,
+            "pa-clone-ok",
+        )?;
+        let clone_readiness = assess_problem_post_readiness(&ok_ws)?;
+        assert!(
+            clone_readiness["obligations"].as_array().is_some_and(|a| a
+                .iter()
+                .any(|o| o["code"] == json!("problem_attempt_resolved"))),
+            "unmodified clone must resolve cleanly in live readiness: {clone_readiness}"
+        );
+        assert!(
+            !clone_readiness["obligations"].as_array().is_some_and(|a| a
+                .iter()
+                .any(|o| o["code"] == json!("problem_attempt_current_binding_invalid"))),
+            "unmodified clone must not fail binding validity: {clone_readiness}"
+        );
+    }
+
     let test_mutation = |label: &str,
+                         expected_err_substr: &str,
                          mutate_summary: &dyn Fn(&mut Value),
                          drop_route_review: bool,
                          drop_acc_review: bool|
      -> Result<(), Box<dyn Error>> {
         let mut mutated = good_summary.clone();
         mutate_summary(&mut mutated);
-        let m_dig = compute_canonical_digest(&mutated)?;
-        let m_td = tempdir()?;
-        let m_ws = m_td.path().join("ws");
-        let _ = init_problem_with_openai_route(&m_ws, stmt_root)?;
-        // Copy CAS blobs + review records from original workspace.
-        let src_cas = ws.join("research/sources/objects");
-        let dst_cas = m_ws.join("research/sources/objects");
-        fs::create_dir_all(&dst_cas)?;
-        for entry in fs::read_dir(&src_cas)? {
-            let entry = entry?;
-            if entry.path().is_file() {
-                fs::copy(entry.path(), dst_cas.join(entry.file_name()))?;
-            }
-        }
-        let m_store = ResearchStore::open(&m_ws, false)?;
-        let m_rev = m_store.mutate_serialized("test.seed_mut", json!({}), "s-mut", |tx, _| {
-            for kind in ["review_assignment", "review_run"] {
-                for (k, v) in orig_snap.list_kind(kind) {
-                    tx.put_record(kind, &k, v)?;
-                }
-            }
-            if !drop_acc_review {
-                for (k, v) in orig_snap.list_kind("native_acceptance_review") {
-                    tx.put_record("native_acceptance_review", &k, v)?;
-                }
-            }
-            if !drop_route_review {
-                for (k, v) in orig_snap.list_kind("native_route_review") {
-                    tx.put_record("native_route_review", &k, v)?;
-                }
-            }
-            tx.put_record("native_attempt", &m_dig, mutated.clone())?;
-            tx.put_record(
-                "native_attempt_current",
-                &orig_ptr_key,
-                json!({
-                    "attack_root": mutated["attack_root"],
-                    "objective_id": mutated["objective_id"],
-                    "native_attempt_digest": m_dig,
-                    "summary_policy_version": 2,
-                    "recorded_revision": 10
-                }),
-            )?;
-            Ok(json!({}))
-        })?["revision"]
-            .as_u64()
-            .ok_or("m_rev")?;
-
+        let (_m_td, m_ws, m_dig, m_rev) =
+            seed_cloned_ws(&mutated, drop_route_review, drop_acc_review)?;
         let err = record_problem_attempt(
             &m_ws,
             json!({
@@ -1291,86 +1342,142 @@ fn round18_p0_2_reviewed_witness_tampering_route_review_auth_and_v1_downgrade_re
         .err()
         .ok_or_else(|| format!("mutation '{label}' MUST fail"))?;
         assert!(
-            !err.to_string().is_empty(),
-            "mutation '{label}' failed with empty error"
+            err.to_string().contains(expected_err_substr),
+            "mutation '{label}' expected '{expected_err_substr}', got: {err}"
+        );
+        // Also verify live readiness detects the mutated binding when a problem_attempt points to it.
+        let m_store = ResearchStore::open(&m_ws, false)?;
+        let _ = m_store.mutate_serialized("test.seed_pa_mut", json!({}), "s-pa-mut", |tx, _| {
+            tx.put_record(
+                "problem_attempt",
+                "pa-mut",
+                json!({
+                    "id": "pa-mut",
+                    "statement_id": "stmt-1",
+                    "kind": "solver",
+                    "solver": {"native_attempt_digest": m_dig, "applicability": "direct"},
+                    "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []}
+                }),
+            )?;
+            Ok(json!({}))
+        })?;
+        let mut_readiness = assess_problem_post_readiness(&m_ws)?;
+        assert!(
+            mut_readiness["obligations"].as_array().is_some_and(|a| a
+                .iter()
+                .any(|o| o["code"] == json!("problem_attempt_current_binding_invalid"))),
+            "mutation '{label}' must emit problem_attempt_current_binding_invalid in live readiness: {mut_readiness}"
         );
         Ok(())
     };
 
     test_mutation(
         "empty_checkpoints",
+        "native_attempt_witness_mismatch",
         &|s| s["checkpoints"] = json!([]),
         false,
         false,
     )?;
     test_mutation(
         "nonexistent_checkpoint_id",
+        "native_attempt_witness_mismatch",
         &|s| s["acceptances"][0]["checkpoint_id"] = json!("checkpoint-999999"),
         false,
         false,
     )?;
     test_mutation(
         "mismatched_checkpoint_claim_identity",
+        "native_attempt_witness_mismatch",
         &|s| s["checkpoints"][0]["claim_identity"] = json!("0".repeat(64)),
         false,
         false,
     )?;
     test_mutation(
         "contradictory_obligation_policy",
+        "native_attempt_witness_invalid",
         &|s| s["obligations"][0]["proof_policy"] = json!("certificate"),
         false,
         false,
     )?;
-    test_mutation("missing_native_route_review", &|_| {}, true, false)?;
-    test_mutation("missing_native_acceptance_review", &|_| {}, false, true)?;
-    // Downgrade attack: strip summary_policy_version + ALL v2 fields trying to claim v1 credit!
     test_mutation(
-        "strip_v2_downgrade_to_v1",
+        "missing_native_route_review",
+        "native_route_review_link_missing",
+        &|_| {},
+        true,
+        false,
+    )?;
+    test_mutation(
+        "missing_native_acceptance_review",
+        "native_review_link_missing",
+        &|_| {},
+        false,
+        true,
+    )?;
+    // Downgrade attack A: strip summary_policy_version + ALL v2 fields without v1 provenance -> refused as invalid!
+    let strip_all_v2_fields = |s: &mut Value| {
+        if let Some(obj) = s.as_object_mut() {
+            obj.remove("summary_policy_version");
+            obj.remove("routes");
+        }
+        if let Some(st) = s["state"].as_object_mut() {
+            st.remove("witness_mode");
+            st.remove("root_resolution_eligible");
+            st.remove("root_resolution_outcome");
+            st.remove("root_witness_kind");
+            st.remove("root_witness_acceptance_ids");
+            st.remove("root_witness_route_ids");
+        }
+        if let Some(obs) = s["obligations"].as_array_mut() {
+            for ob in obs {
+                if let Some(m) = ob.as_object_mut() {
+                    m.remove("proof_policy");
+                }
+            }
+        }
+        if let Some(cks) = s["checkpoints"].as_array_mut() {
+            for ck in cks {
+                if let Some(m) = ck.as_object_mut() {
+                    m.remove("obligation_id");
+                    m.remove("claim_identity");
+                    m.remove("checkpoint_sha256");
+                    m.remove("result_candidate");
+                    m.remove("result_candidate_digest");
+                    m.remove("route_id");
+                }
+            }
+        }
+        if let Some(accs) = s["acceptances"].as_array_mut() {
+            for acc in accs {
+                if let Some(m) = acc.as_object_mut() {
+                    m.remove("dependency_ids");
+                    m.remove("witness_eligible");
+                    m.remove("claim_identity");
+                    m.remove("checkpoint_sha256");
+                    m.remove("result_candidate_digest");
+                    m.remove("review_id");
+                    m.remove("review_assignment_id");
+                    m.remove("acceptance_policy_version");
+                }
+            }
+        }
+    };
+    test_mutation(
+        "strip_v2_without_v1_provenance",
+        "native_attempt_witness_invalid",
+        &strip_all_v2_fields,
+        false,
+        false,
+    )?;
+    // Downgrade attack B: strip ALL v2 fields AND forge historical v1 provenance -> refused by store downgrade guard!
+    test_mutation(
+        "strip_v2_forging_v1_provenance",
+        "native_attempt_historical_downgrade_refused",
         &|s| {
-            if let Some(obj) = s.as_object_mut() {
-                obj.remove("summary_policy_version");
-                obj.remove("routes");
-            }
-            if let Some(st) = s["state"].as_object_mut() {
-                st.remove("witness_mode");
-                st.remove("root_resolution_eligible");
-                st.remove("root_resolution_outcome");
-                st.remove("root_witness_kind");
-                st.remove("root_witness_acceptance_ids");
-                st.remove("root_witness_route_ids");
-            }
-            if let Some(obs) = s["obligations"].as_array_mut() {
-                for ob in obs {
-                    if let Some(m) = ob.as_object_mut() {
-                        m.remove("proof_policy");
-                    }
-                }
-            }
-            if let Some(cks) = s["checkpoints"].as_array_mut() {
-                for ck in cks {
-                    if let Some(m) = ck.as_object_mut() {
-                        m.remove("obligation_id");
-                        m.remove("claim_identity");
-                        m.remove("checkpoint_sha256");
-                        m.remove("result_candidate");
-                        m.remove("result_candidate_digest");
-                        m.remove("route_id");
-                    }
-                }
-            }
-            if let Some(accs) = s["acceptances"].as_array_mut() {
-                for acc in accs {
-                    if let Some(m) = acc.as_object_mut() {
-                        m.remove("dependency_ids");
-                        m.remove("witness_eligible");
-                        m.remove("claim_identity");
-                        m.remove("checkpoint_sha256");
-                        m.remove("result_candidate_digest");
-                        m.remove("review_id");
-                        m.remove("review_assignment_id");
-                    }
-                }
-            }
+            strip_all_v2_fields(s);
+            s["provenance"] = json!({
+                "actor_id": "search-controller",
+                "delivery_integrity_id": "filesystem-audit:deliver-attempt"
+            });
         },
         false,
         false,
@@ -1935,7 +2042,18 @@ fn round18_p1_5_contradictory_requested_identifier_and_work_linked_source_revisi
                 "original": txt_art
             }),
         )?;
-        // Case B: valid v1 fulltext_capture + work-linked source whose own version_id is v2!
+        // Case B: valid v1 fulltext_capture + bidirectional work/source sharing identical artifact
+        // bytes where source carries an explicit contradicting v2 revision!
+        tx.put_record(
+            "work",
+            "arxiv:2402.99999v1",
+            json!({
+                "id": "arxiv:2402.99999v1",
+                "version_id": "arxiv:2402.99999v1",
+                "source_id": "src-v2-on-v1-work",
+                "text": txt_art
+            }),
+        )?;
         tx.put_record(
             "fulltext_capture",
             "arxiv:2402.99999v1",
@@ -2114,8 +2232,9 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
             let asg_id = format!("asg-{aid}");
             let run_id = format!("run-{aid}");
             let rev_id = format!("rev-{aid}");
-            let pkt_obj = json!({
+            let mut pkt_obj = json!({
                 "id": cid,
+                "obligation_id": ck["obligation_id"],
                 "kind": ck["kind"],
                 "claim": ck["claim"],
                 "objective_id": obj_id,
@@ -2129,6 +2248,9 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
                     "target_id": cid
                 }
             });
+            if let Some(rid) = ck.get("route_id").filter(|v| !v.is_null()) {
+                pkt_obj["route_id"] = rid.clone();
+            }
             let ck_sha = compute_canonical_digest(&pkt_obj)?;
             let out_doc = json!({
                 "decision": "approve",
@@ -2182,6 +2304,49 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
             )?["revision"]
                 .as_u64()
                 .ok_or("rev")?;
+            let mut ck2 = ck.clone();
+            ck2["checkpoint_sha256"] = json!(ck_sha);
+            cks_with_sha.push(ck2);
+            let mut a2 = acc.clone();
+            a2["checkpoint_sha256"] = json!(ck_sha);
+            a2["review_assignment_id"] = json!(asg_id);
+            a2["acceptance_policy_version"] = json!(2);
+            a2["attestation_invocation_id"] = json!(run_id);
+            a2["attestation_output_digest"] = json!(out_ref.sha256);
+            let mut deliv_proj = serde_json::Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+                "dependency_ids",
+                "route_id",
+                "claim_identity",
+                "checkpoint_sha256",
+                "result_candidate_digest",
+                "acceptance_policy_version",
+                "formal_target",
+                "formal_semantics",
+                "formal_correspondence_standing",
+                "formal_correspondence_attestation_digest",
+                "review_id",
+                "review_assignment_id",
+                "attestation_invocation_id",
+                "attestation_output_digest",
+            ] {
+                if let Some(val) = a2.get(key)
+                    && !val.is_null()
+                {
+                    deliv_proj.insert(key.to_string(), val.clone());
+                }
+            }
+            let deliv_acc_dig = compute_canonical_digest(&Value::Object(deliv_proj))?;
+            accs_with_review.push(a2);
             let link_key = compute_canonical_digest(&json!({
                 "attack_root": attack_root,
                 "objective_id": obj_id,
@@ -2194,6 +2359,7 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
                     "objective_id": obj_id,
                     "acceptance_id": aid,
                     "checkpoint_id": cid,
+                    "delivered_acceptance_digest": deliv_acc_dig,
                     "checkpoint_sha256": ck_sha,
                     "review_assignment_id": asg_id,
                     "attestation_invocation_id": run_id,
@@ -2206,17 +2372,12 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
                         "reviewer_id": rev_id,
                         "checkpoint_sha256": ck_sha,
                         "contract_digest": cdig,
-                        "strict_envelope": true
+                        "strict_envelope": true,
+                        "acceptance_policy_version": 2,
+                        "summary_policy_version": 2
                     }
                 }),
             ));
-            let mut ck2 = ck.clone();
-            ck2["checkpoint_sha256"] = json!(ck_sha);
-            cks_with_sha.push(ck2);
-            let mut a2 = acc.clone();
-            a2["checkpoint_sha256"] = json!(ck_sha);
-            a2["review_assignment_id"] = json!(asg_id);
-            accs_with_review.push(a2);
         }
 
         let summary = json!({

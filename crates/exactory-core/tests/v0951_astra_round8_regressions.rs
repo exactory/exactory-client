@@ -1411,37 +1411,97 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         "objective_id": "obj-aux",
         "receipt_sha256": aux_rcpt
     }))?;
+    let aux_claim_obj = json!({
+        "statement": aux_stmt,
+        "quantifiers": ["forall n >= 1"],
+        "assumption_ids": [],
+        "proof_policy": "lean-kernel",
+        "scope": {"kind": "named", "name": "round8_aux"}
+    });
+    let aux_cid = exactory_core::math_search::compute_claim_identity(&aux_claim_obj)?;
+    let aux_cand = json!({
+        "outcome": "proof",
+        "claim_identity": aux_cid,
+        "classification": "analytical",
+        "standard": "lean-kernel",
+        "dependency_ids": [],
+        "formal_target": aux_ft.clone()
+    });
+    let aux_cdig = compute_canonical_digest(&aux_cand)?;
+    let aux_ck_sha = compute_canonical_digest(&json!({"id": "ck-aux-lean", "cdig": aux_cdig}))?;
+    let aux_acceptance = json!({
+        "id": "acc-aux-lean",
+        "obligation_id": "obligation-000001",
+        "checkpoint_id": "ck-aux-lean",
+        "status": "accepted",
+        "standard": "lean-kernel",
+        "classification": "analytical",
+        "outcome": "proof",
+        "witness_eligible": true,
+        "claim": aux_claim_obj,
+        "claim_identity": aux_cid,
+        "checkpoint_sha256": aux_ck_sha,
+        "result_candidate_digest": aux_cdig,
+        "formal_target": aux_ft,
+        "formal_semantics": aux_fs,
+        "axiom_check_status": aux_ax,
+        "isolation_assurance_tier": "observed_runtime_rollout",
+        "independence_standing": "cross_family_attested",
+        "dependency_ids": [],
+        "verified_step_evidence": {
+            "schema_version": 1,
+            "entries": [{
+                "step": "step-aux-lean",
+                "kind": "lean",
+                "status": "pass",
+                "exit_code": 0,
+                "result_sha256": aux_res_sha,
+                "receipt_sha256": aux_rcpt,
+                "axiom_check_status": aux_ax
+            }]
+        }
+    });
     let aux_native = json!({
+        "schema_version": 1,
+        "summary_policy_version": 2,
         "attack_root": aux_attack_root,
         "objective_id": "obj-aux",
+        "contract": {
+            "root_obligation": "obligation-000001",
+            "proof_policy": "lean-kernel",
+            "original_claim": aux_claim_obj
+        },
+        "state": {
+            "proof_status": "open",
+            "execution_status": "active",
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": false,
+            "root_resolution_outcome": null,
+            "root_witness_kind": null,
+            "root_witness_acceptance_ids": [],
+            "root_witness_route_ids": []
+        },
+        "obligations": [{
+            "id": "obligation-000001",
+            "status": "accepted",
+            "proof_policy": "lean-kernel",
+            "claim": aux_claim_obj
+        }],
+        "routes": [],
+        "checkpoints": [{
+            "id": "ck-aux-lean",
+            "obligation_id": "obligation-000001",
+            "kind": "proof",
+            "claim": aux_claim_obj,
+            "claim_identity": aux_cid,
+            "checkpoint_sha256": aux_ck_sha,
+            "result_candidate": aux_cand,
+            "result_candidate_digest": aux_cdig
+        }],
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
         "axiom_check_status": aux_ax,
-        "acceptances": [{
-            "id": "acc-aux-lean",
-            "status": "accepted",
-            "standard": "lean-kernel",
-            "outcome": "proof",
-            "claim": {"statement": aux_stmt},
-            "formal_target": aux_ft,
-            "formal_semantics": aux_fs,
-            "axiom_check_status": aux_ax,
-            "isolation_assurance_tier": "observed_runtime_rollout",
-            "independence_standing": "cross_family_attested",
-            "dependency_ids": [],
-            "verified_step_evidence": {
-                "schema_version": 1,
-                "entries": [{
-                    "step": "step-aux-lean",
-                    "kind": "lean",
-                    "status": "pass",
-                    "exit_code": 0,
-                    "result_sha256": aux_res_sha,
-                    "receipt_sha256": aux_rcpt,
-                    "axiom_check_status": aux_ax
-                }]
-            }
-        }]
+        "acceptances": [aux_acceptance]
     });
     let aux_dig_1 = "a".repeat(64);
     let aux_dig_2 = "b".repeat(64);
@@ -1609,103 +1669,286 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "objective_id": "obj-xf"
     }))?;
 
-    let mk_lean = |id: &str,
-                   claim_stmt: &str,
-                   step_name: &str,
-                   deps: Value,
-                   step: &AuthenticatedLeanStepRecord| {
-        json!({
-            "id": id,
-            "status": "accepted",
-            "standard": "lean-kernel",
+    let mk_v2_lean_bundle = |ob_id: &str,
+                             id: &str,
+                             claim_stmt: &str,
+                             step_name: &str,
+                             deps: Vec<&str>,
+                             step: &AuthenticatedLeanStepRecord|
+     -> Result<(Value, Value, Value), Box<dyn Error>> {
+        let claim = json!({
+            "statement": claim_stmt,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": [],
+            "proof_policy": "lean-kernel",
+            "scope": {"kind": "named", "name": "round8_p0c"}
+        });
+        let cid = exactory_core::math_search::compute_claim_identity(&claim)?;
+        let mut sorted_deps = deps.clone();
+        sorted_deps.sort();
+        let cand = json!({
             "outcome": "proof",
-            "claim": {"statement": claim_stmt},
-            "formal_target": step.formal_target,
-            "formal_semantics": step.formal_semantics,
-            "axiom_check_status": step.axiom_status,
-            "isolation_assurance_tier": "observed_runtime_rollout",
-            "independence_standing": "cross_family_attested",
-            "dependency_ids": deps,
-            "verified_step_evidence": {
-                "schema_version": 1,
-                "entries": [{
-                    "step": step_name,
-                    "kind": "lean",
-                    "status": "pass",
-                    "exit_code": 0,
-                    "result_sha256": step.result_sha,
-                    "receipt_sha256": step.receipt_sha,
-                    "axiom_check_status": step.axiom_status
-                }]
-            }
-        })
+            "claim_identity": cid,
+            "classification": "analytical",
+            "standard": "lean-kernel",
+            "dependency_ids": sorted_deps,
+            "formal_target": step.formal_target.clone()
+        });
+        let cdig = compute_canonical_digest(&cand)?;
+        let ck_id = format!("ck-{id}");
+        let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+        Ok((
+            json!({"id": ob_id, "status": "accepted", "proof_policy": "lean-kernel", "claim": claim}),
+            json!({
+                "id": ck_id,
+                "obligation_id": ob_id,
+                "kind": "proof",
+                "claim": claim,
+                "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate": cand,
+                "result_candidate_digest": cdig
+            }),
+            json!({
+                "id": id,
+                "obligation_id": ob_id,
+                "checkpoint_id": ck_id,
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "classification": "analytical",
+                "outcome": "proof",
+                "witness_eligible": true,
+                "claim": claim,
+                "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate_digest": cdig,
+                "formal_target": step.formal_target,
+                "formal_semantics": step.formal_semantics,
+                "axiom_check_status": step.axiom_status,
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested",
+                "dependency_ids": deps,
+                "verified_step_evidence": {
+                    "schema_version": 1,
+                    "entries": [{
+                        "step": step_name,
+                        "kind": "lean",
+                        "status": "pass",
+                        "exit_code": 0,
+                        "result_sha256": step.result_sha,
+                        "receipt_sha256": step.receipt_sha,
+                        "axiom_check_status": step.axiom_status
+                    }]
+                }
+            }),
+        ))
+    };
+    let mk_v2_reviewed_bundle = |ob_id: &str,
+                                 id: &str,
+                                 claim_stmt: &str,
+                                 deps: Vec<&str>,
+                                 standing: &str|
+     -> Result<(Value, Value, Value), Box<dyn Error>> {
+        let claim = json!({
+            "statement": claim_stmt,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "round8_p0c"}
+        });
+        let cid = exactory_core::math_search::compute_claim_identity(&claim)?;
+        let mut sorted_deps = deps.clone();
+        sorted_deps.sort();
+        let cand = json!({
+            "outcome": "proof",
+            "claim_identity": cid,
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": sorted_deps
+        });
+        let cdig = compute_canonical_digest(&cand)?;
+        let ck_id = format!("ck-{id}");
+        let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+        Ok((
+            json!({"id": ob_id, "status": "accepted", "proof_policy": "reviewed", "claim": claim}),
+            json!({
+                "id": ck_id,
+                "obligation_id": ob_id,
+                "kind": "proof",
+                "claim": claim,
+                "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate": cand,
+                "result_candidate_digest": cdig
+            }),
+            json!({
+                "id": id,
+                "obligation_id": ob_id,
+                "checkpoint_id": ck_id,
+                "status": "accepted",
+                "standard": "reviewed",
+                "classification": "analytical",
+                "outcome": "proof",
+                "witness_eligible": true,
+                "claim": claim,
+                "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate_digest": cdig,
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": standing,
+                "dependency_ids": deps
+            }),
+        ))
     };
 
+    let (m_ob_root, m_ck_root, m_acc_root) = mk_v2_lean_bundle(
+        "obligation-000001",
+        "acc-lean",
+        stmt,
+        "step-lean",
+        vec!["acc-reviewed"],
+        &mixed_step,
+    )?;
+    let (m_ob_rev, m_ck_rev, m_acc_rev) = mk_v2_reviewed_bundle(
+        "obligation-000002",
+        "acc-reviewed",
+        "Helper lemma H.",
+        vec![],
+        "cross_family_attested",
+    )?;
     // Mixed attempt: acc-lean (lean-kernel) depends on acc-reviewed (reviewed-only)!
     let att_mixed = json!({
+        "schema_version": 1,
+        "summary_policy_version": 2,
         "attack_root": mixed_root,
         "objective_id": "obj-mixed",
+        "contract": {
+            "root_obligation": "obligation-000001",
+            "proof_policy": "lean-kernel",
+            "original_claim": m_ob_root["claim"]
+        },
+        "state": {
+            "proof_status": "open",
+            "execution_status": "active",
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": false,
+            "root_resolution_outcome": null,
+            "root_witness_kind": null,
+            "root_witness_acceptance_ids": [],
+            "root_witness_route_ids": []
+        },
+        "obligations": [m_ob_root, m_ob_rev],
+        "routes": [],
+        "checkpoints": [m_ck_rev, m_ck_root],
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
         "axiom_check_status": mixed_step.axiom_status,
-        "acceptances": [
-            {
-                "id": "acc-reviewed",
-                "status": "accepted",
-                "standard": "reviewed",
-                "outcome": "proof",
-                "claim": {"statement": "Helper lemma H."},
-                "isolation_assurance_tier": "observed_runtime_rollout",
-                "independence_standing": "cross_family_attested",
-                "dependency_ids": []
-            },
-            mk_lean("acc-lean", stmt, "step-lean", json!(["acc-reviewed"]), &mixed_step)
-        ]
+        "acceptances": [m_acc_rev, m_acc_root]
     });
 
     // Full Lean dependency diamond: acc-top -> [acc-left, acc-right] -> acc-base.
+    let (d_ob_top, d_ck_top, d_acc_top) = mk_v2_lean_bundle(
+        "obligation-000001",
+        "acc-top",
+        stmt,
+        "step-top",
+        vec!["acc-left", "acc-right"],
+        &diamond_top,
+    )?;
+    let (d_ob_left, d_ck_left, d_acc_left) = mk_v2_lean_bundle(
+        "obligation-000002",
+        "acc-left",
+        "∀ n : Nat, n ≥ 3 → n + 0 = n",
+        "step-left",
+        vec!["acc-base"],
+        &diamond_left,
+    )?;
+    let (d_ob_right, d_ck_right, d_acc_right) = mk_v2_lean_bundle(
+        "obligation-000003",
+        "acc-right",
+        "∀ n : Nat, n ≥ 4 → n + 0 = n",
+        "step-right",
+        vec!["acc-base"],
+        &diamond_right,
+    )?;
+    let (d_ob_base, d_ck_base, d_acc_base) = mk_v2_lean_bundle(
+        "obligation-000004",
+        "acc-base",
+        "∀ n : Nat, n ≥ 2 → n + 0 = n",
+        "step-base",
+        vec![],
+        &diamond_base,
+    )?;
     let att_diamond = json!({
+        "schema_version": 1,
+        "summary_policy_version": 2,
         "attack_root": diamond_root,
         "objective_id": "obj-diamond",
+        "contract": {
+            "root_obligation": "obligation-000001",
+            "proof_policy": "lean-kernel",
+            "original_claim": d_ob_top["claim"]
+        },
+        "state": {
+            "proof_status": "open",
+            "execution_status": "active",
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": false,
+            "root_resolution_outcome": null,
+            "root_witness_kind": null,
+            "root_witness_acceptance_ids": [],
+            "root_witness_route_ids": []
+        },
+        "obligations": [d_ob_top, d_ob_left, d_ob_right, d_ob_base],
+        "routes": [],
+        "checkpoints": [d_ck_base, d_ck_left, d_ck_right, d_ck_top],
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
         "axiom_check_status": diamond_top.axiom_status,
-        "acceptances": [
-            mk_lean("acc-base", "∀ n : Nat, n ≥ 2 → n + 0 = n", "step-base", json!([]), &diamond_base),
-            mk_lean("acc-left", "∀ n : Nat, n ≥ 3 → n + 0 = n", "step-left", json!(["acc-base"]), &diamond_left),
-            mk_lean("acc-right", "∀ n : Nat, n ≥ 4 → n + 0 = n", "step-right", json!(["acc-base"]), &diamond_right),
-            mk_lean("acc-top", stmt, "step-top", json!(["acc-left", "acc-right"]), &diamond_top)
-        ]
+        "acceptances": [d_acc_base, d_acc_left, d_acc_right, d_acc_top]
     });
 
     // Cross-family sibling check: acc-xf-top is cross_family_attested, but depends on a degraded leaf!
+    let (xf_ob_top, xf_ck_top, xf_acc_top) = mk_v2_reviewed_bundle(
+        "obligation-000001",
+        "acc-xf-top",
+        stmt,
+        vec!["acc-xf-leaf"],
+        "cross_family_attested",
+    )?;
+    let (xf_ob_leaf, xf_ck_leaf, xf_acc_leaf) = mk_v2_reviewed_bundle(
+        "obligation-000002",
+        "acc-xf-leaf",
+        "Degraded leaf.",
+        vec![],
+        "single_family_degraded",
+    )?;
     let att_xf = json!({
+        "schema_version": 1,
+        "summary_policy_version": 2,
         "attack_root": "/tmp/att-xf",
         "objective_id": "obj-xf",
+        "contract": {
+            "root_obligation": "obligation-000001",
+            "proof_policy": "reviewed",
+            "original_claim": xf_ob_top["claim"]
+        },
+        "state": {
+            "proof_status": "open",
+            "execution_status": "active",
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": false,
+            "root_resolution_outcome": null,
+            "root_witness_kind": null,
+            "root_witness_acceptance_ids": [],
+            "root_witness_route_ids": []
+        },
+        "obligations": [xf_ob_top, xf_ob_leaf],
+        "routes": [],
+        "checkpoints": [xf_ck_leaf, xf_ck_top],
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
-        "acceptances": [
-            {
-                "id": "acc-xf-leaf",
-                "status": "accepted",
-                "standard": "reviewed",
-                "outcome": "proof",
-                "claim": {"statement": "Degraded leaf."},
-                "isolation_assurance_tier": "observed_runtime_rollout",
-                "independence_standing": "single_family_degraded",
-                "dependency_ids": []
-            },
-            {
-                "id": "acc-xf-top",
-                "status": "accepted",
-                "standard": "reviewed",
-                "outcome": "proof",
-                "claim": {"statement": stmt},
-                "isolation_assurance_tier": "observed_runtime_rollout",
-                "independence_standing": "cross_family_attested",
-                "dependency_ids": ["acc-xf-leaf"]
-            }
-        ]
+        "acceptances": [xf_acc_leaf, xf_acc_top]
     });
 
     let _ = store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
@@ -1823,7 +2066,7 @@ fn round8_p1_b_p1_c_strict_outcomes_and_claim_id_aliases() -> TestResult {
     let td = tempdir()?;
     let ws = td.path().join("ws");
     let stmt = "For every n >= 1, strict parent validation property S(n) holds.";
-    let _init_rev = init_problem_with_openai_route(&ws, stmt)?;
+    let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let store = ResearchStore::open(&ws, false)?;
     let artifacts = store.build_artifact_store();
 
@@ -1831,6 +2074,8 @@ fn round8_p1_b_p1_c_strict_outcomes_and_claim_id_aliases() -> TestResult {
         "attack_root": "/tmp/att-p1b",
         "objective_id": "obj-p1b"
     }))?;
+    let contract_val = build_contract("n-p1b", stmt, "reviewed");
+    let contract_dig = compute_canonical_digest(&contract_val)?;
     let sub_claim = json!({
         "statement": "Sublemma Q.",
         "quantifiers": [],
@@ -1847,15 +2092,121 @@ fn round8_p1_b_p1_c_strict_outcomes_and_claim_id_aliases() -> TestResult {
         "dependency_ids": []
     });
     let sub_cand_dig = compute_canonical_digest(&sub_cand)?;
-    let sub_ck_sha = compute_canonical_digest(
-        &json!({"checkpoint_id": "checkpoint-000002", "cand": sub_cand_dig}),
+    let sub_native_pkt = json!({
+        "id": "checkpoint-000002",
+        "obligation_id": "obligation-000002",
+        "kind": "proof",
+        "claim": sub_claim,
+        "result_candidate": sub_cand
+    });
+    let sub_ck_sha = compute_canonical_digest(&sub_native_pkt)?;
+    let sub_out_doc = json!({
+        "decision": "approve",
+        "objective_id": "obj-p1b",
+        "contract_digest": contract_dig,
+        "target_id": "checkpoint-000002",
+        "packet_sha256": sub_ck_sha,
+        "checkpoint_sha256": sub_ck_sha,
+        "reviewer_id": "rev-p1b-sub",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    });
+    let sub_out_ref = artifacts.put_bytes(
+        encode_canonical_json(&sub_out_doc)?.as_bytes(),
+        "application/json",
     )?;
+    ws_rev = create_review_assignment(
+        &ws,
+        json!({
+            "id": "asg-p1b-sub",
+            "dossier_id": "checkpoint-000002",
+            "role": "result",
+            "route_id": "route-openai",
+            "reviewer_id": "rev-p1b-sub",
+            "author_id": "author-1",
+            "context": {
+                "objective_id": "obj-p1b",
+                "contract_digest": contract_dig,
+                "target_id": "checkpoint-000002",
+                "packet_sha256": sub_ck_sha,
+                "checkpoint_sha256": sub_ck_sha,
+                "native_packet": sub_native_pkt
+            }
+        }),
+        ws_rev,
+        "ca-p1b-sub",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    ws_rev = record_review_run(
+        &ws,
+        json!({
+            "id": "run-p1b-sub",
+            "assignment_id": "asg-p1b-sub",
+            "route_id": "route-openai",
+            "status": "completed",
+            "output": sub_out_ref,
+            "context_evidence": build_verified_context_evidence(),
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"}
+        }),
+        ws_rev,
+        "rr-p1b-sub",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let sub_acc_val = json!({
+        "id": "acc-sub-ok",
+        "obligation_id": "obligation-000002",
+        "checkpoint_id": "checkpoint-000002",
+        "status": "accepted",
+        "outcome": "proof",
+        "classification": "analytical",
+        "standard": "reviewed",
+        "witness_eligible": true,
+        "dependency_ids": [],
+        "claim": sub_claim,
+        "claim_identity": sub_cid,
+        "checkpoint_sha256": sub_ck_sha,
+        "result_candidate_digest": sub_cand_dig,
+        "acceptance_policy_version": 2,
+        "review_assignment_id": "asg-p1b-sub",
+        "attestation_invocation_id": "run-p1b-sub",
+        "attestation_output_digest": sub_out_ref.sha256
+    });
+    let mut sub_acc_proj = serde_json::Map::new();
+    for key in [
+        "id",
+        "checkpoint_id",
+        "obligation_id",
+        "outcome",
+        "classification",
+        "standard",
+        "status",
+        "dependency_ids",
+        "claim_identity",
+        "checkpoint_sha256",
+        "result_candidate_digest",
+        "acceptance_policy_version",
+        "review_assignment_id",
+        "attestation_invocation_id",
+        "attestation_output_digest",
+    ] {
+        if let Some(v) = sub_acc_val.get(key) {
+            sub_acc_proj.insert(key.to_string(), v.clone());
+        }
+    }
+    let sub_deliv_dig = compute_canonical_digest(&Value::Object(sub_acc_proj))?;
+    let sub_link_key = compute_canonical_digest(&json!({
+        "attack_root": "/tmp/att-p1b",
+        "objective_id": "obj-p1b",
+        "acceptance_id": "acc-sub-ok"
+    }))?;
     let att_val = json!({
         "schema_version": 1,
         "summary_policy_version": 2,
         "objective_id": "obj-p1b",
         "attack_root": "/tmp/att-p1b",
-        "contract": build_contract("n-p1b", stmt, "reviewed"),
+        "contract": contract_val,
         "state": {
             "proof_status": "open",
             "execution_status": "active",
@@ -1882,30 +2233,37 @@ fn round8_p1_b_p1_c_strict_outcomes_and_claim_id_aliases() -> TestResult {
             "result_candidate": sub_cand,
             "result_candidate_digest": sub_cand_dig
         }],
-        "acceptances": [
-            {
-                "id": "acc-sub-ok",
-                "obligation_id": "obligation-000002",
-                "checkpoint_id": "checkpoint-000002",
-                "status": "accepted",
-                "outcome": "proof",
-                "classification": "analytical",
-                "standard": "reviewed",
-                "witness_eligible": true,
-                "dependency_ids": [],
-                "claim": sub_claim,
-                "claim_identity": sub_cid,
-                "checkpoint_sha256": sub_ck_sha,
-                "result_candidate_digest": sub_cand_dig
-            }
-        ],
+        "acceptances": [sub_acc_val],
         "retreats": [],
         "failed_strategies": [],
         "nodes": [],
         "totals": {"moves": 1, "runs": 1, "elapsed_seconds": null, "workers": 1, "timeout_seconds": 60, "historical_usage": "known"}
     });
     let dig = compute_canonical_digest(&att_val)?;
+    let _ = ws_rev;
     let mut ws_rev = store.mutate_serialized("test.seed_p1b", json!({}), "seed-p1b", |tx, _| {
+        tx.put_record(
+            "native_acceptance_review",
+            &sub_link_key,
+            json!({
+                "attack_root": "/tmp/att-p1b",
+                "objective_id": "obj-p1b",
+                "acceptance_id": "acc-sub-ok",
+                "checkpoint_id": "checkpoint-000002",
+                "delivered_acceptance_digest": sub_deliv_dig,
+                "review": {
+                    "assignment_id": "asg-p1b-sub",
+                    "invocation_id": "run-p1b-sub",
+                    "output_digest": sub_out_ref.sha256,
+                    "reviewer_id": "rev-p1b-sub",
+                    "checkpoint_sha256": sub_ck_sha,
+                    "contract_digest": contract_dig,
+                    "strict_envelope": true,
+                    "acceptance_policy_version": 2,
+                    "summary_policy_version": 2
+                }
+            }),
+        )?;
         tx.put_record("native_attempt", &dig, att_val)?;
         tx.put_record(
             "native_attempt_current",
@@ -1914,6 +2272,7 @@ fn round8_p1_b_p1_c_strict_outcomes_and_claim_id_aliases() -> TestResult {
                 "attack_root": "/tmp/att-p1b",
                 "objective_id": "obj-p1b",
                 "native_attempt_digest": dig,
+                "summary_policy_version": 2,
                 "recorded_revision": 1
             }),
         )?;

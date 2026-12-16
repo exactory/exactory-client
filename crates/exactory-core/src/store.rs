@@ -399,7 +399,22 @@ pub(crate) fn read_non_sealed_regular_file_capped(
     Ok((resolved, bytes))
 }
 
-pub fn acquire_workspace_init_lock(workspace_root: &Path) -> CoreResult<File> {
+#[derive(Debug)]
+pub struct FileLockGuard(File);
+
+impl FileLockGuard {
+    pub fn from_locked_file(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn acquire_workspace_init_lock(workspace_root: &Path) -> CoreResult<FileLockGuard> {
     let lock_path = workspace_root.join(WORKSPACE_INIT_LOCK_REL);
     if let Some(parent) = lock_path.parent() {
         ensure_private_dir(parent)?;
@@ -413,7 +428,7 @@ pub fn acquire_workspace_init_lock(workspace_root: &Path) -> CoreResult<File> {
         .map_err(|e| CoreError::format_io(&lock_path, e))?;
     file.lock()
         .map_err(|e| CoreError::format_io(&lock_path, e))?;
-    Ok(file)
+    Ok(FileLockGuard::from_locked_file(file))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1232,7 +1247,7 @@ impl ResearchStore {
         ArtifactStore::new(self.root.clone())
     }
 
-    fn acquire_lock(&self) -> CoreResult<File> {
+    fn acquire_lock(&self) -> CoreResult<FileLockGuard> {
         let lock_path = self.root.join(STORE_LOCK_REL);
         if let Some(parent) = lock_path.parent() {
             ensure_private_dir(parent)?;
@@ -1246,7 +1261,7 @@ impl ResearchStore {
             .map_err(|e| CoreError::format_io(&lock_path, e))?;
         file.lock()
             .map_err(|e| CoreError::format_io(&lock_path, e))?;
-        Ok(file)
+        Ok(FileLockGuard::from_locked_file(file))
     }
 
     pub fn load_snapshot(&self) -> CoreResult<StoreSnapshot> {

@@ -806,127 +806,185 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             &unrel_sv_key,
             unrel_step_rec.clone(),
         )?;
+        let mk_v2_lean_attempt = |na_id: &str,
+                                  acc_id: &str,
+                                  outcome: &str,
+                                  ob_stmt: &str,
+                                  acc_claim_val: Value,
+                                  ft_opt: Option<Value>,
+                                  fs_val: Value,
+                                  ax_status: &str,
+                                  step_ev: Value|
+         -> exactory_core::error::CoreResult<Value> {
+            let ob_claim = json!({
+                "statement": ob_stmt,
+                "quantifiers": ["forall n >= 1"],
+                "assumption_ids": [],
+                "proof_policy": "lean-kernel",
+                "scope": {"kind": "named", "name": "round6_p0a"}
+            });
+            let cid = exactory_core::math_search::compute_claim_identity(&ob_claim)?;
+            let ck_kind = if outcome == "reduction" {
+                "reduction"
+            } else {
+                "proof"
+            };
+            let mut cand = json!({
+                "outcome": outcome,
+                "claim_identity": cid,
+                "classification": "analytical",
+                "standard": "lean-kernel",
+                "dependency_ids": []
+            });
+            if let Some(ref ft) = ft_opt {
+                cand["formal_target"] = ft.clone();
+            }
+            let cdig = compute_canonical_digest(&cand)?;
+            let ck_id = format!("ck-{acc_id}");
+            let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+            let mut acc_obj = json!({
+                "id": acc_id,
+                "obligation_id": "obligation-000001",
+                "checkpoint_id": ck_id,
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "classification": "analytical",
+                "outcome": outcome,
+                "witness_eligible": true,
+                "dependency_ids": [],
+                "claim": acc_claim_val,
+                "claim_identity": cid,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate_digest": cdig,
+                "formal_semantics": fs_val,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": ax_status,
+                "verified_step_evidence": step_ev
+            });
+            if let Some(ft) = ft_opt {
+                acc_obj["formal_target"] = ft;
+            }
+            Ok(json!({
+                "id": na_id,
+                "schema_version": 1,
+                "summary_policy_version": 2,
+                "attack_root": auth_canon_root,
+                "objective_id": "obj-r6-p0a",
+                "contract": {
+                    "root_obligation": "obligation-000001",
+                    "proof_policy": "lean-kernel",
+                    "original_claim": ob_claim
+                },
+                "state": {
+                    "proof_status": "open",
+                    "execution_status": "active",
+                    "witness_mode": "strict_v2",
+                    "root_resolution_eligible": false,
+                    "root_resolution_outcome": null,
+                    "root_witness_kind": null,
+                    "root_witness_acceptance_ids": [],
+                    "root_witness_route_ids": []
+                },
+                "obligations": [{
+                    "id": "obligation-000001",
+                    "status": "accepted",
+                    "proof_policy": "lean-kernel",
+                    "claim": ob_claim
+                }],
+                "routes": [],
+                "checkpoints": [{
+                    "id": ck_id,
+                    "obligation_id": "obligation-000001",
+                    "kind": ck_kind,
+                    "claim": ob_claim,
+                    "claim_identity": cid,
+                    "checkpoint_sha256": ck_sha,
+                    "result_candidate": cand,
+                    "result_candidate_digest": cdig
+                }],
+                "acceptances": [acc_obj]
+            }))
+        };
         // Unrelated Lean proof
         tx.put_record(
             "native_attempt",
             "na-unrelated",
-            json!({
-                "id": "na-unrelated",
-                "attack_root": auth_canon_root,
-                "objective_id": "obj-r6-p0a",
-                "acceptances": [{
-                    "id": "acc-unrelated",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "proof",
-                    "claim": unrelated_stmt,
-                    "formal_target": unrel_formal_target,
-                    "formal_semantics": unrel_formal_semantics,
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": unrel_axiom_status,
-                    "verified_step_evidence": unrel_step_ev
-                }]
-            }),
+            mk_v2_lean_attempt(
+                "na-unrelated",
+                "acc-unrelated",
+                "proof",
+                unrelated_stmt,
+                json!(unrelated_stmt),
+                Some(unrel_formal_target),
+                unrel_formal_semantics,
+                &unrel_axiom_status,
+                unrel_step_ev,
+            )?,
         )?;
         // Matching statement but counterexample outcome
         tx.put_record(
             "native_attempt",
             "na-cex",
-            json!({
-                "id": "na-cex",
-                "attack_root": auth_canon_root,
-                "objective_id": "obj-r6-p0a",
-                "acceptances": [{
-                    "id": "acc-cex",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "counterexample",
-                    "claim": target_stmt,
-                    "formal_semantics": auth_formal_semantics.clone(),
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": auth_axiom_status,
-                    "verified_step_evidence": real_step_ev
-                }]
-            }),
+            mk_v2_lean_attempt(
+                "na-cex",
+                "acc-cex",
+                "counterexample",
+                target_stmt,
+                json!(target_stmt),
+                None,
+                auth_formal_semantics.clone(),
+                &auth_axiom_status,
+                real_step_ev.clone(),
+            )?,
         )?;
         // Matching statement but reduction outcome
         tx.put_record(
             "native_attempt",
             "na-red",
-            json!({
-                "id": "na-red",
-                "attack_root": auth_canon_root,
-                "objective_id": "obj-r6-p0a",
-                "acceptances": [{
-                    "id": "acc-red",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "reduction",
-                    "claim": target_stmt,
-                    "formal_semantics": auth_formal_semantics.clone(),
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": auth_axiom_status,
-                    "verified_step_evidence": real_step_ev
-                }]
-            }),
+            mk_v2_lean_attempt(
+                "na-red",
+                "acc-red",
+                "reduction",
+                target_stmt,
+                json!(target_stmt),
+                None,
+                auth_formal_semantics.clone(),
+                &auth_axiom_status,
+                real_step_ev.clone(),
+            )?,
         )?;
         // Contradictory claim between acceptance.claim and obligation.claim
         tx.put_record(
             "native_attempt",
             "na-conflict",
-            json!({
-                "id": "na-conflict",
-                "attack_root": auth_canon_root,
-                "objective_id": "obj-r6-p0a",
-                "obligations": [{
-                    "id": "obligation-000001",
-                    "claim": {"statement": "Different obligation claim."}
-                }],
-                "acceptances": [{
-                    "id": "acc-conflict",
-                    "obligation_id": "obligation-000001",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "proof",
-                    "claim": target_stmt,
-                    "formal_semantics": auth_formal_semantics.clone(),
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": auth_axiom_status,
-                    "verified_step_evidence": real_step_ev
-                }]
-            }),
+            mk_v2_lean_attempt(
+                "na-conflict",
+                "acc-conflict",
+                "proof",
+                "Different obligation claim.",
+                json!(target_stmt),
+                None,
+                auth_formal_semantics.clone(),
+                &auth_axiom_status,
+                real_step_ev.clone(),
+            )?,
         )?;
         // Exact matching Lean proof
         tx.put_record(
             "native_attempt",
             "na-exact",
-            json!({
-                "id": "na-exact",
-                "attack_root": auth_canon_root,
-                "objective_id": "obj-r6-p0a",
-                "obligations": [{
-                    "id": "obligation-000001",
-                    "claim": {"statement": target_stmt}
-                }],
-                "acceptances": [{
-                    "id": "acc-exact",
-                    "obligation_id": "obligation-000001",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "proof",
-                    "claim": target_stmt,
-                    "formal_target": auth_formal_target,
-                    "formal_semantics": auth_formal_semantics,
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": auth_axiom_status,
-                    "verified_step_evidence": real_step_ev
-                }]
-            }),
+            mk_v2_lean_attempt(
+                "na-exact",
+                "acc-exact",
+                "proof",
+                target_stmt,
+                json!(target_stmt),
+                Some(auth_formal_target),
+                auth_formal_semantics,
+                &auth_axiom_status,
+                real_step_ev,
+            )?,
         )?;
         // Seed current subject authoring provenance (anthropic family) + reading/computation for P0-6 / P1-6
         // so the already-verified route-openai acts as a genuine cross-family review route.

@@ -927,8 +927,9 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
                 .contains("evidence_formal_correspondence_unattested"),
             "expected evidence_formal_correspondence_unattested, got: {uncorr_err}"
         );
-        // Even tampering correspondence_standing in the delivered native_attempt snapshot fails live review verification!
+        // (a) Tampering correspondence_standing on delivered native_attempt alone is immediately caught by delivered_acceptance_digest!
         let mut snap_forged_corr = snap_uncorr.clone();
+        let mut forged_acc_clone = Value::Null;
         if let Some(rec) = snap_forged_corr
             .records
             .get_mut("native_attempt")
@@ -938,10 +939,72 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
                 json!(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED);
             rec.value["acceptances"][0]["formal_correspondence_standing"] =
                 json!(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED);
+            forged_acc_clone = rec.value["acceptances"][0].clone();
+        }
+        let forged_proj_err = validate_auxiliary_claims_in_verifier_dir(
+            &uncorr_claim,
+            &snap_forged_corr,
+            &artifacts,
+            Some(&verifier_dir),
+        )
+        .err()
+        .ok_or("tampered correspondence_standing without link update must fail")?;
+        assert!(
+            forged_proj_err
+                .to_string()
+                .contains("native_review_acceptance_digest_mismatch"),
+            "expected native_review_acceptance_digest_mismatch on unsynced tamper, got: {forged_proj_err}"
+        );
+        // (b) Even if the delivery link projection digest were synchronized, live review output STILL rejects forged correspondence!
+        let mut snap_forged_corr_synced = snap_forged_corr;
+        if let Some(links) = snap_forged_corr_synced
+            .records
+            .get_mut("native_acceptance_review")
+        {
+            let mut proj = serde_json::Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+                "dependency_ids",
+                "route_id",
+                "claim_identity",
+                "checkpoint_sha256",
+                "result_candidate_digest",
+                "acceptance_policy_version",
+                "formal_target",
+                "formal_semantics",
+                "formal_correspondence_standing",
+                "formal_correspondence_attestation_digest",
+                "review_id",
+                "review_assignment_id",
+                "attestation_invocation_id",
+                "attestation_output_digest",
+            ] {
+                if let Some(val) = forged_acc_clone.get(key)
+                    && !val.is_null()
+                {
+                    proj.insert(key.to_string(), val.clone());
+                }
+            }
+            let synced_dig = compute_canonical_digest(&Value::Object(proj))?;
+            for rec in links.values_mut() {
+                if rec.value.get("acceptance_id").and_then(Value::as_str)
+                    == Some(acc_uncorr_id.as_str())
+                {
+                    rec.value["delivered_acceptance_digest"] = json!(synced_dig);
+                }
+            }
         }
         let forged_corr_err = validate_auxiliary_claims_in_verifier_dir(
             &uncorr_claim,
-            &snap_forged_corr,
+            &snap_forged_corr_synced,
             &artifacts,
             Some(&verifier_dir),
         )

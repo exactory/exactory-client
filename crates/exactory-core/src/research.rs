@@ -804,6 +804,11 @@ fn validate_reading_inspections_binding(
     // record (version_ids, source_ids, artifact_sha256s). Never allow a work-linked source
     // carrying a disagreeing explicit revision to contribute source IDs or artifact hashes,
     // and require each inspection link's present fields to bind against ONE resolved record.
+    // P1-6: Validate authoritative source records BEFORE exposing any work-derived source_id
+    // or shared artifact digest to inspection binding, so a contradicting explicit revision on a
+    // work-linked source can never be bypassed through work.source_id or shared artifact bytes.
+    let all_sources = tx.list_kind("source");
+    let mut rejected_source_ids: BTreeSet<String> = BTreeSet::new();
     let mut resolved_records: Vec<ResolvedReadingEvidenceRecord> = Vec::new();
     let mut matched_work_links: BTreeMap<String, (Vec<String>, Option<String>)> = BTreeMap::new();
     let mut matched_work_by_source_id: BTreeMap<String, (Vec<String>, Option<String>)> =
@@ -830,19 +835,45 @@ fn validate_reading_inspections_binding(
         }
         let work_doi = extract_work_doi(&work);
         let mut work_sids = BTreeSet::new();
+        let mut work_shas = BTreeSet::new();
+        collect_artifact_sha256s_for_record(&work, &mut work_shas);
         if let Some(sid) = work
             .get("source_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            work_sids.insert(sid.to_string());
-            matched_work_by_source_id
-                .insert(sid.to_string(), (work_vids.clone(), work_doi.clone()));
+            let source_contradicts_version = all_sources.get(sid).is_some_and(|src| {
+                let has_explicit_rev = src.get("version_id").is_some_and(|v| !v.is_null())
+                    || src
+                        .get("requested_identifier")
+                        .is_some_and(|v| !v.is_null());
+                has_explicit_rev
+                    && !work_vids.iter().any(|wv| {
+                        matches_authoritative_record_exact_version_with_doi_bridge(
+                            Some(sid),
+                            src,
+                            wv,
+                            work_doi.as_deref(),
+                        )
+                    })
+            });
+            if source_contradicts_version {
+                rejected_source_ids.insert(sid.to_string());
+                if let Some(src) = all_sources.get(sid) {
+                    let mut bad_shas = BTreeSet::new();
+                    collect_artifact_sha256s_for_record(src, &mut bad_shas);
+                    for bad in bad_shas {
+                        work_shas.remove(&bad);
+                    }
+                }
+            } else {
+                work_sids.insert(sid.to_string());
+                matched_work_by_source_id
+                    .insert(sid.to_string(), (work_vids.clone(), work_doi.clone()));
+            }
         }
         matched_work_links.insert(work_id.clone(), (work_vids.clone(), work_doi));
-        let mut work_shas = BTreeSet::new();
-        collect_artifact_sha256s_for_record(&work, &mut work_shas);
         resolved_records.push(ResolvedReadingEvidenceRecord {
             version_ids: work_vids,
             source_ids: work_sids,
@@ -884,6 +915,7 @@ fn validate_reading_inspections_binding(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && !rejected_source_ids.contains(sid)
         {
             sids.insert(sid.to_string());
         }
@@ -896,14 +928,14 @@ fn validate_reading_inspections_binding(
         });
     }
 
-    for (sid, src) in tx.list_kind("source") {
+    for (sid, src) in all_sources {
         let has_explicit_rev = src.get("version_id").is_some_and(|v| !v.is_null())
             || src
                 .get("requested_identifier")
                 .is_some_and(|v| !v.is_null());
-        let src_vids: Option<Vec<String>> = if let Some((work_vids, work_doi)) =
-            matched_work_by_source_id.get(&sid)
-        {
+        let src_vids: Option<Vec<String>> = if rejected_source_ids.contains(&sid) {
+            None
+        } else if let Some((work_vids, work_doi)) = matched_work_by_source_id.get(&sid) {
             if !has_explicit_rev
                 || work_vids.iter().any(|wv| {
                     matches_authoritative_record_exact_version_with_doi_bridge(
@@ -916,7 +948,7 @@ fn validate_reading_inspections_binding(
             {
                 Some(work_vids.clone())
             } else {
-                // Explicit revision on work-linked source contradicts reading version_id: refuse!
+                rejected_source_ids.insert(sid.clone());
                 None
             }
         } else if matches_authoritative_record_exact_version(Some(sid.as_str()), &src, version_id) {
@@ -931,6 +963,9 @@ fn validate_reading_inspections_binding(
             }
             Some(vids)
         } else {
+            if has_explicit_rev {
+                rejected_source_ids.insert(sid.clone());
+            }
             None
         };
         let Some(vids) = src_vids else {
@@ -983,6 +1018,13 @@ fn validate_reading_inspections_binding(
         {
             return Err(CoreError::Validation(format!(
                 "reading_inspection_mismatch: inspections[{idx}].link.version_id '{v}' does not match reading version_id '{version_id}'"
+            )));
+        }
+        if let Some(s) = link_sid
+            && rejected_source_ids.contains(s)
+        {
+            return Err(CoreError::Validation(format!(
+                "reading_inspection_mismatch: inspections[{idx}].link.source_id '{s}' carries a contradicting explicit revision for reading version_id '{version_id}'"
             )));
         }
         if link_sid.is_none() && link_sha.is_none() {
@@ -3754,6 +3796,61 @@ fn value_declares_requirements(val: &Value) -> bool {
     })
 }
 
+pub(crate) struct ProspectiveRequirementsSnapshot {
+    pub(crate) source: &'static str,
+    pub(crate) validation_ids: Vec<String>,
+    pub(crate) non_validation_ids: Vec<String>,
+    pub(crate) cycle_projection: Option<Value>,
+    pub(crate) cycle_projection_digest: Option<String>,
+}
+
+pub(crate) fn build_cycle_requirements_projection(cycle: Option<&Value>) -> Value {
+    let mut proj = Map::new();
+    if let Some(obj) = cycle.and_then(Value::as_object) {
+        for field in [
+            "evidence_requirements",
+            "requirements",
+            "validation_requirements",
+        ] {
+            if let Some(val) = obj.get(field)
+                && !val.is_null()
+            {
+                proj.insert(field.to_string(), val.clone());
+            }
+        }
+    }
+    Value::Object(proj)
+}
+
+pub(crate) fn compute_prospective_requirements_from_sources(
+    plan: Option<&Value>,
+    cycle: Option<&Value>,
+) -> CoreResult<ProspectiveRequirementsSnapshot> {
+    let mut index = PlannedRequirementsIndex::default();
+    if let Some(plan_val) = plan
+        && value_declares_requirements(plan_val)
+    {
+        collect_requirements_from_value(plan_val, &mut index);
+        return Ok(ProspectiveRequirementsSnapshot {
+            source: "plan",
+            validation_ids: index.validation_ids.into_iter().collect(),
+            non_validation_ids: index.non_validation_ids.into_iter().collect(),
+            cycle_projection: None,
+            cycle_projection_digest: None,
+        });
+    }
+    let proj = build_cycle_requirements_projection(cycle);
+    let dig = crate::store::compute_canonical_digest(&proj)?;
+    collect_requirements_from_value(&proj, &mut index);
+    Ok(ProspectiveRequirementsSnapshot {
+        source: "cycle",
+        validation_ids: index.validation_ids.into_iter().collect(),
+        non_validation_ids: index.non_validation_ids.into_iter().collect(),
+        cycle_projection: Some(proj),
+        cycle_projection_digest: Some(dig),
+    })
+}
+
 pub(crate) fn extract_prospective_plan_requirements(
     plan: Option<&Value>,
     cycle: Option<&Value>,
@@ -3930,17 +4027,15 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
         && !has_v2_binding_marker;
     let is_v2 = !is_positive_historical_v1;
 
-    let identity = crate::execution::validate_managed_admission_binding_identity(
-        adm_id, binding, adm_rec, is_v2,
-    )
-    .ok()?;
-    let pre_run_id = crate::execution::validate_managed_prelaunch_identity(
-        &identity,
+    let (identity, pre_run_id) = crate::execution::validate_managed_recovery_claim_identity(
+        adm_id,
+        Some(binding),
+        Some(adm_rec),
         prelaunch,
-        is_v2,
+        if is_v2 { 2 } else { 1 },
         is_v2.then_some(canonical_exec_id.as_str()),
     )
-    .ok()?;
+    .ok()??;
     if pre_run_id != exec_run_id {
         return None;
     }
@@ -4458,7 +4553,7 @@ fn resolve_planned_requirements_for_execution<'a>(
             {
                 return None;
             }
-            match (p_plan_id, p_plan_dig) {
+            let verified_plan_opt = match (p_plan_id, p_plan_dig) {
                 (Some(pid), Some(expected_digest)) => {
                     let plan_val = plans.get(pid)?;
                     if !crate::execution::cycle_plan_owns_cycle(pid, plan_val, cycle_id, admissions)
@@ -4469,14 +4564,67 @@ fn resolve_planned_requirements_for_execution<'a>(
                     if live_digest != expected_digest {
                         return None;
                     }
+                    Some(plan_val)
                 }
-                (None, None) => {}
+                (None, None) => None,
                 _ => return None,
+            };
+            // P1-5: Re-derive requirement classifications directly from the digest-verified
+            // governing plan or authenticated prospective cycle projection instead of trusting
+            // mutable copied lists.
+            let p_src = parse_opt_pinned_str(prelaunch_rec, "prospective_requirements_source")?;
+            let e_src = parse_opt_pinned_str(exec_rec, "prospective_requirements_source")?;
+            if p_src != e_src {
+                return None;
             }
-            return Some(PlannedRequirementsIndex {
-                validation_ids: p_val_ids,
-                non_validation_ids: p_non_val_ids,
-            });
+            if let Some(plan_val) = verified_plan_opt
+                && value_declares_requirements(plan_val)
+            {
+                if p_src.is_some_and(|s| s != "plan") {
+                    return None;
+                }
+                let mut derived = PlannedRequirementsIndex::default();
+                collect_requirements_from_value(plan_val, &mut derived);
+                if p_val_ids != derived.validation_ids
+                    || p_non_val_ids != derived.non_validation_ids
+                {
+                    return None;
+                }
+                return Some(derived);
+            }
+            if p_src.is_some_and(|s| s != "cycle") {
+                return None;
+            }
+            let p_cyc_dig =
+                parse_opt_pinned_str(prelaunch_rec, "prospective_cycle_requirements_digest")?;
+            let e_cyc_dig =
+                parse_opt_pinned_str(exec_rec, "prospective_cycle_requirements_digest")?;
+            if p_cyc_dig != e_cyc_dig {
+                return None;
+            }
+            let cyc_dig = p_cyc_dig?;
+            let p_cyc_proj = prelaunch_rec
+                .get("prospective_cycle_requirements_projection")
+                .filter(|v| v.is_object())?;
+            let e_cyc_proj = exec_rec
+                .get("prospective_cycle_requirements_projection")
+                .filter(|v| v.is_object())?;
+            let p_proj_dig = crate::store::compute_canonical_digest(p_cyc_proj).ok()?;
+            let e_proj_dig = crate::store::compute_canonical_digest(e_cyc_proj).ok()?;
+            if p_proj_dig != cyc_dig || e_proj_dig != cyc_dig {
+                return None;
+            }
+            let live_cyc_proj = build_cycle_requirements_projection(cycle);
+            let live_cyc_dig = crate::store::compute_canonical_digest(&live_cyc_proj).ok()?;
+            if live_cyc_dig != cyc_dig {
+                return None;
+            }
+            let mut derived = PlannedRequirementsIndex::default();
+            collect_requirements_from_value(p_cyc_proj, &mut derived);
+            if p_val_ids != derived.validation_ids || p_non_val_ids != derived.non_validation_ids {
+                return None;
+            }
+            return Some(derived);
         }
     }
 

@@ -2952,6 +2952,7 @@ async fn round10_p1_6_p1_7_p1_8_p2_3_p2_4_sealed_reads_membership_colab_probe_an
         });
         let binding_dig = compute_canonical_digest(&binding_core)?;
         let mut binding_val = binding_core;
+        binding_val["id"] = json!("adm-colab-hist");
         binding_val["binding_digest"] = json!(binding_dig);
         let inv_id = json!({
             "admission_id": "adm-colab-hist",

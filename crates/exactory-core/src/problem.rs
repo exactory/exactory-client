@@ -20,7 +20,6 @@ use crate::fs_atomic::{
 };
 use crate::math_search::{
     ExpectedReductionPremise, STANDING_LOCAL_UNATTESTED_REVIEW,
-    is_native_acceptance_eligible_for_credit,
     resolve_native_attempt_resolution_outcome_in_snapshot,
 };
 use crate::openness::{
@@ -2891,6 +2890,119 @@ fn validate_native_lean_acceptance_formal_targets(
     Ok(())
 }
 
+fn validate_solver_attempt_outcome_evidence(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native: &Value,
+    outcomes: &Map<String, Value>,
+) -> CoreResult<()> {
+    let acceptances = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let root_ob = native["contract"]
+        .get("root_obligation")
+        .and_then(Value::as_str)
+        .unwrap_or("obligation-000001");
+    validate_unresolved_outcomes(outcomes)?;
+    for (field_name, expect_non_root) in [("footholds", false), ("obstructions", true)] {
+        let items = parse_strict_outcome_array(outcomes, field_name)?;
+        for (idx, item) in items.iter().enumerate() {
+            let item_ctx = format!("solver outcomes.{field_name}[{idx}]");
+            let item_obj = item.as_object().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
+                ))
+            })?;
+            let _ = require_outcome_non_empty_str(item_obj, "claim", &item_ctx)?;
+            if expect_non_root {
+                let _ = require_outcome_non_empty_str(item_obj, "scope", &item_ctx)?;
+            }
+            let ev_obj = item_obj
+                .get("evidence")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx} requires an 'evidence' object"
+                    ))
+                })?;
+            let ev_kind =
+                require_outcome_non_empty_str(ev_obj, "kind", &format!("{item_ctx}.evidence"))?;
+            if ev_kind != "acceptance" {
+                return Err(CoreError::Validation(format!(
+                    "outcomes_invalid: {item_ctx}.evidence.kind must be 'acceptance' for solver attempts (got '{ev_kind}')"
+                )));
+            }
+            if ev_obj.contains_key("reading_id") || ev_obj.contains_key("version_id") {
+                return Err(CoreError::Validation(format!(
+                    "outcomes_invalid: {item_ctx}.evidence for kind 'acceptance' must not include reading fields"
+                )));
+            }
+            let acc_id = require_outcome_non_empty_str(
+                ev_obj,
+                "acceptance_id",
+                &format!("{item_ctx}.evidence"),
+            )?;
+            let matched = acceptances.iter().find(|a| {
+                a.get("id").and_then(Value::as_str) == Some(acc_id)
+                    && a.get("status").and_then(Value::as_str) == Some("accepted")
+                    && if expect_non_root {
+                        a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("obstruction" | "counterexample")
+                            )
+                    } else {
+                        matches!(
+                            a.get("outcome").and_then(Value::as_str),
+                            Some("proof" | "reduction")
+                        )
+                    }
+            });
+            if matched.is_none() {
+                return Err(CoreError::Validation(if expect_non_root {
+                    format!(
+                        "problem_attempt_evidence_missing: obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
+                    )
+                } else {
+                    format!(
+                        "problem_attempt_evidence_missing: foothold acceptance '{acc_id}' must be an accepted proof or reduction"
+                    )
+                }));
+            }
+            let art_store = artifacts.ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_review_artifacts_missing: {item_ctx} requires artifact store for live review lineage authentication"
+                ))
+            })?;
+            crate::problem_v7::authenticate_delivered_native_acceptance_closure(
+                &item_ctx,
+                snap,
+                art_store,
+                native,
+                acc_id,
+                crate::problem_v7::NativeCreditAuthOptions {
+                    require_cross_family: false,
+                    require_link: true,
+                },
+            )
+            .map_err(|e| {
+                CoreError::Validation(if expect_non_root {
+                    format!(
+                        "problem_attempt_evidence_missing: obstruction acceptance '{acc_id}' failed strict validation or review authentication: {e}"
+                    )
+                } else {
+                    format!(
+                        "problem_attempt_evidence_missing: foothold acceptance '{acc_id}' failed strict validation or review authentication: {e}"
+                    )
+                })
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn is_native_attempt_resolved_for_statement(
     snap: &StoreSnapshot,
     native: &Value,
@@ -3087,84 +3199,7 @@ pub fn record_problem_attempt_in_verifier_dir(
                 ));
             }
         }
-        let root_ob = native["contract"]
-            .get("root_obligation")
-            .and_then(Value::as_str)
-            .unwrap_or("obligation-000001");
-        validate_unresolved_outcomes(outcomes)?;
-        for (field_name, expect_non_root) in [("footholds", false), ("obstructions", true)] {
-            let items = parse_strict_outcome_array(outcomes, field_name)?;
-            for (idx, item) in items.iter().enumerate() {
-                let item_ctx = format!("solver outcomes.{field_name}[{idx}]");
-                let item_obj = item.as_object().ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
-                    ))
-                })?;
-                let _ = require_outcome_non_empty_str(item_obj, "claim", &item_ctx)?;
-                if expect_non_root {
-                    let _ = require_outcome_non_empty_str(item_obj, "scope", &item_ctx)?;
-                }
-                let ev_obj = item_obj
-                    .get("evidence")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "outcomes_invalid: {item_ctx} requires an 'evidence' object"
-                        ))
-                    })?;
-                let ev_kind =
-                    require_outcome_non_empty_str(ev_obj, "kind", &format!("{item_ctx}.evidence"))?;
-                if ev_kind != "acceptance" {
-                    return Err(CoreError::Validation(format!(
-                        "outcomes_invalid: {item_ctx}.evidence.kind must be 'acceptance' for solver attempts (got '{ev_kind}')"
-                    )));
-                }
-                if ev_obj.contains_key("reading_id") || ev_obj.contains_key("version_id") {
-                    return Err(CoreError::Validation(format!(
-                        "outcomes_invalid: {item_ctx}.evidence for kind 'acceptance' must not include reading fields"
-                    )));
-                }
-                let acc_id = require_outcome_non_empty_str(
-                    ev_obj,
-                    "acceptance_id",
-                    &format!("{item_ctx}.evidence"),
-                )?;
-                let valid = if expect_non_root {
-                    acceptances.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(acc_id)
-                            && a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("obstruction" | "counterexample")
-                            )
-                            && is_native_acceptance_eligible_for_credit(native, a)
-                    })
-                } else {
-                    acceptances.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(acc_id)
-                            && a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("proof" | "reduction")
-                            )
-                            && is_native_acceptance_eligible_for_credit(native, a)
-                    })
-                };
-                if !valid {
-                    return Err(CoreError::Validation(if expect_non_root {
-                        format!(
-                            "problem_attempt_evidence_missing: obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
-                        )
-                    } else {
-                        format!(
-                            "problem_attempt_evidence_missing: foothold acceptance '{acc_id}' must be an accepted proof or reduction"
-                        )
-                    }));
-                }
-            }
-        }
+        validate_solver_attempt_outcome_evidence(&snap, Some(&artifacts), native, outcomes)?;
         let native_provenance = native
             .get("authoring_provenance")
             .filter(|v| !v.is_null())
@@ -4805,6 +4840,18 @@ fn evaluate_minimum_obligations(
                 let latest_stmt = latest_native
                     .pointer("/contract/original_claim/statement")
                     .and_then(Value::as_str);
+                let outcomes_valid =
+                    a.get("outcomes")
+                        .and_then(Value::as_object)
+                        .is_none_or(|outcomes_obj| {
+                            validate_solver_attempt_outcome_evidence(
+                                snap,
+                                artifacts,
+                                latest_native,
+                                outcomes_obj,
+                            )
+                            .is_ok()
+                        });
                 if latest_stmt != current_stmt_text
                     || validate_native_lean_acceptance_formal_targets(
                         snap,
@@ -4814,6 +4861,7 @@ fn evaluate_minimum_obligations(
                         verifier_dir_opt,
                     )
                     .is_err()
+                    || !outcomes_valid
                 {
                     let mut entry = build_statement_obligation(
                         "problem_attempt_current_binding_invalid",

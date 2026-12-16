@@ -104,7 +104,10 @@ fn generate_launch_generation_id(admission_id: &str) -> String {
     format!("g-{pid:x}-{nanos:x}-{salt:016x}")
 }
 
-fn try_acquire_admission_lock(workspace: &Path, admission_id: &str) -> CoreResult<Option<File>> {
+fn try_acquire_admission_lock(
+    workspace: &Path,
+    admission_id: &str,
+) -> CoreResult<Option<crate::store::FileLockGuard>> {
     let locks_dir = workspace.join(".exactory").join("run-locks");
     ensure_private_dir(&locks_dir)?;
     let key = compute_sha256_hex(admission_id.as_bytes());
@@ -117,7 +120,7 @@ fn try_acquire_admission_lock(workspace: &Path, admission_id: &str) -> CoreResul
         .open(&lock_path)
         .map_err(|e| CoreError::format_io(&lock_path, e))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(crate::store::FileLockGuard::from_locked_file(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => Err(CoreError::format_io(&lock_path, err)),
     }
@@ -126,7 +129,7 @@ fn try_acquire_admission_lock(workspace: &Path, admission_id: &str) -> CoreResul
 fn try_inspect_admission_lock_readonly(
     workspace: &Path,
     admission_id: &str,
-) -> CoreResult<Option<File>> {
+) -> CoreResult<Option<crate::store::FileLockGuard>> {
     let key = compute_sha256_hex(admission_id.as_bytes());
     let lock_path = workspace
         .join(".exactory")
@@ -149,7 +152,7 @@ fn try_inspect_admission_lock_readonly(
         .open(&lock_path)
         .map_err(|e| CoreError::format_io(&lock_path, e))?;
     match file.try_lock_shared() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(crate::store::FileLockGuard::from_locked_file(file))),
         Err(TryLockError::WouldBlock) => Err(CoreError::Validation(format!(
             "execution_in_progress: cannot reconcile admission '{admission_id}' while its worker lock is active"
         ))),
@@ -4339,10 +4342,70 @@ fn verify_and_build_execution_finalization(
             .and_then(Value::as_bool)
             == Some(true)
         {
+            if prelaunch
+                .get("prospective_requirements_source")
+                .and_then(Value::as_str)
+                == Some("cycle")
+            {
+                let proj = prelaunch
+                    .get("prospective_cycle_requirements_projection")
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "prospective_requirements_invalid: prelaunch for '{admission_id}' is missing prospective_cycle_requirements_projection"
+                        ))
+                    })?;
+                let dig = prelaunch
+                    .get("prospective_cycle_requirements_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "prospective_requirements_invalid: prelaunch for '{admission_id}' is missing prospective_cycle_requirements_digest"
+                        ))
+                    })?;
+                let actual_dig = compute_canonical_digest(proj)?;
+                if actual_dig != dig {
+                    return Err(CoreError::Validation(format!(
+                        "prospective_requirements_mismatch: prelaunch cycle projection digest '{actual_dig}' disagrees with '{dig}'"
+                    )));
+                }
+                let (exp_val, exp_non_val) =
+                    crate::research::extract_prospective_plan_requirements(None, Some(proj));
+                let rec_val: Vec<String> = prelaunch
+                    .get("prospective_validation_requirement_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rec_non_val: Vec<String> = prelaunch
+                    .get("prospective_non_validation_requirement_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if rec_val != exp_val || rec_non_val != exp_non_val {
+                    return Err(CoreError::Validation(format!(
+                        "prospective_requirements_mismatch: prelaunch requirement lists for '{admission_id}' disagree with authenticated cycle projection"
+                    )));
+                }
+            }
             obj.insert("prospective_plan_pinned".into(), Value::Bool(true));
             for field in [
                 "prospective_plan_id",
                 "prospective_plan_digest",
+                "prospective_requirements_source",
+                "prospective_cycle_requirements_projection",
+                "prospective_cycle_requirements_digest",
                 "prospective_validation_requirement_ids",
                 "prospective_non_validation_requirement_ids",
             ] {
@@ -4680,6 +4743,14 @@ pub fn preview_reconcile_experiment_run(
                     .into(),
             )
         })?;
+        let _ = validate_managed_recovery_claim_identity(
+            &admission_id,
+            snap.get_record("execution_binding", &admission_id),
+            snap.get_record("execution_admission", &admission_id),
+            existing,
+            protocol_version,
+            None,
+        )?;
         let artifacts = store.build_artifact_store();
         let verified = verify_and_build_execution_finalization(rdir, existing, &artifacts, false)?;
         let mut preview_map = Map::new();
@@ -4768,6 +4839,44 @@ pub(crate) struct ValidatedAdmissionBindingIdentity {
     pub(crate) admission_id: String,
     pub(crate) cycle_id: String,
     pub(crate) binding_digest: String,
+}
+
+/// Shared snapshot/transaction-independent managed claim identity validator (P1-4)
+/// invoked identically across launch, preview reconciliation, mutating reconciliation,
+/// and live readiness.
+pub(crate) fn validate_managed_recovery_claim_identity(
+    admission_id: &str,
+    binding_opt: Option<&Value>,
+    admission_opt: Option<&Value>,
+    prelaunch: &Value,
+    protocol_version: u64,
+    require_completed_exec_id: Option<&str>,
+) -> CoreResult<Option<(ValidatedAdmissionBindingIdentity, String)>> {
+    let is_v2 = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2
+        || binding_opt.is_some_and(|b| b.get("layout_version").is_some())
+        || prelaunch.get("launch_supervision").is_some()
+        || prelaunch.get("prospective_plan_pinned").is_some();
+    match (binding_opt, admission_opt) {
+        (Some(rec_binding), Some(rec_adm)) => {
+            let identity = validate_managed_admission_binding_identity(
+                admission_id,
+                rec_binding,
+                rec_adm,
+                is_v2,
+            )?;
+            let run_id = validate_managed_prelaunch_identity(
+                &identity,
+                prelaunch,
+                is_v2,
+                require_completed_exec_id,
+            )?;
+            Ok(Some((identity, run_id)))
+        }
+        _ if is_v2 => Err(CoreError::Validation(format!(
+            "admission_missing: v2 terminal recovery for '{admission_id}' requires committed execution_binding and execution_admission"
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Shared typed identity validator for `execution_admission` and `execution_binding` (P1-4),
@@ -5094,28 +5203,14 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 })?;
                 // P1-4: Verify committed admission, binding, and prelaunch identity via the
                 // shared typed validator before publishing terminal recovery records.
-                if let (Some(rec_binding), Some(rec_adm)) = (
+                let _ = validate_managed_recovery_claim_identity(
+                    &admission_id,
                     tx.get_record("execution_binding", &admission_id),
                     tx.get_record("execution_admission", &admission_id),
-                ) {
-                    let is_v2_pre = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2;
-                    let identity = validate_managed_admission_binding_identity(
-                        &admission_id,
-                        rec_binding,
-                        rec_adm,
-                        is_v2_pre,
-                    )?;
-                    let _ = validate_managed_prelaunch_identity(
-                        &identity,
-                        &existing,
-                        is_v2_pre,
-                        None,
-                    )?;
-                } else if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
-                    return Err(CoreError::Validation(format!(
-                        "admission_missing: v2 terminal recovery for '{admission_id}' requires committed execution_binding and execution_admission"
-                    )));
-                }
+                    &existing,
+                    protocol_version,
+                    None,
+                )?;
                 // Validate full terminal evidence via the exact same validator used by normal finalization (P0-2, P1-A).
                 // On validation failure, refuse recovery and never mark the claim 'reconciled'.
                 let verified =
@@ -5940,6 +6035,19 @@ pub async fn run_admitted_experiment(
         .get("layout_version")
         .and_then(Value::as_u64)
         .is_some_and(|v| v >= BINDING_LAYOUT_VERSION_V2);
+    if let Some(bid) = binding_val.get("id").filter(|v| !v.is_null()) {
+        if bid.as_str().map(str::trim) != Some(options.admission_id.as_str()) {
+            return Err(CoreError::Validation(format!(
+                "binding_admission_mismatch: execution_binding id does not match '{}'",
+                options.admission_id
+            )));
+        }
+    } else if binding_is_layout_v2 {
+        return Err(CoreError::Validation(format!(
+            "binding_admission_mismatch: v2 execution_binding for '{}' is missing id",
+            options.admission_id
+        )));
+    }
     // Resolve replay identity deterministically from persisted binding before consulting live disk (P1-10).
     let normalized_opt_script = normalize_experiment_script_for_binding(
         workspace,
@@ -6263,7 +6371,7 @@ pub async fn run_admitted_experiment(
             &options.admission_id,
             current_binding,
             existing_adm,
-            false,
+            true,
         )?;
         if identity.binding_digest != binding_digest {
             return Err(CoreError::Validation(format!(
@@ -6362,11 +6470,10 @@ pub async fn run_admitted_experiment(
                 }
                 None => (None, None, None),
             };
-        let (prospective_val_ids, prospective_meas_ids) =
-            crate::research::extract_prospective_plan_requirements(
-                prospective_plan_val.as_ref(),
-                tx_cycle,
-            );
+        let prospective_snapshot = crate::research::compute_prospective_requirements_from_sources(
+            prospective_plan_val.as_ref(),
+            tx_cycle,
+        )?;
         let mut pinned_prelaunch = prelaunch_doc.clone();
         if let Some(obj) = pinned_prelaunch.as_object_mut() {
             obj.insert("prospective_plan_pinned".into(), Value::Bool(true));
@@ -6379,12 +6486,25 @@ pub async fn run_admitted_experiment(
                 prospective_plan_digest.map_or(Value::Null, Value::String),
             );
             obj.insert(
+                "prospective_requirements_source".into(),
+                Value::String(prospective_snapshot.source.to_string()),
+            );
+            if let Some(proj) = prospective_snapshot.cycle_projection {
+                obj.insert("prospective_cycle_requirements_projection".into(), proj);
+            }
+            if let Some(dig) = prospective_snapshot.cycle_projection_digest {
+                obj.insert(
+                    "prospective_cycle_requirements_digest".into(),
+                    Value::String(dig),
+                );
+            }
+            obj.insert(
                 "prospective_validation_requirement_ids".into(),
-                json!(prospective_val_ids),
+                json!(prospective_snapshot.validation_ids),
             );
             obj.insert(
                 "prospective_non_validation_requirement_ids".into(),
-                json!(prospective_meas_ids),
+                json!(prospective_snapshot.non_validation_ids),
             );
         }
         committed_prelaunch_doc = pinned_prelaunch.clone();

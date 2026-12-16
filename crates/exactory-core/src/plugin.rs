@@ -1035,6 +1035,7 @@ fn record_attack_activity(ev: &NormalizedEvent) {
     if dir_handle.lock().is_err() {
         return;
     }
+    let _dir_lock = crate::store::FileLockGuard::from_locked_file(dir_handle);
 
     let log_path = workspace.join(ACTIVITY_LOG_FILE_NAME);
     let existing_lines: Vec<Value> = read_regular_file(&log_path)

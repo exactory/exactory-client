@@ -18,10 +18,13 @@ use crate::math_search::{
     AttestationLookup, AxiomCheckStatus, ExpectedReductionPremise, FORMAL_CORRESPONDENCE_DIRECT,
     FORMAL_CORRESPONDENCE_REQUIRES_REVIEW, FORMAL_CORRESPONDENCE_REVIEW_ATTESTED,
     FormalTargetCheckOptions, STANDING_LOCAL_UNATTESTED_REVIEW, STEP_VERIFIER_STANDING_PRODUCTION,
-    canonicalize_formal_target_with_options, compute_native_step_verification_key,
-    is_native_acceptance_eligible_for_credit, parse_optional_formal_correspondence,
-    resolve_review_attestation_in_snapshot, validate_formal_semantics_value,
-    verify_authenticated_step_verification_record_in_verifier_dir,
+    build_canonical_route_review_packet_and_digest, canonicalize_formal_target_with_options,
+    compute_claim_identity, compute_delivered_acceptance_canonical_digest,
+    compute_delivered_route_canonical_digest, compute_native_step_verification_key,
+    is_v2_delivered_native_summary, parse_optional_formal_correspondence,
+    resolve_review_attestation_in_snapshot,
+    validate_delivered_native_acceptance_credit_closure_in_snapshot,
+    validate_formal_semantics_value, verify_authenticated_step_verification_record_in_verifier_dir,
 };
 use crate::research::{
     matches_authoritative_record_exact_version,
@@ -33,8 +36,8 @@ use crate::review::{
     is_context_evidence_verified, resolve_model_lineage, validate_authoring_provenance,
 };
 use crate::store::{
-    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
-    validate_sha256_hex,
+    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
+    validate_media_type, validate_sha256_hex,
 };
 use crate::validation::{
     DEFAULT_JSON_MAX_DEPTH, POSTED_LINK_MAX_UTF16_LEN, count_utf16_units, is_format_char,
@@ -687,6 +690,425 @@ fn collect_unique_link_str<'a>(
     Ok(values.into_iter().next())
 }
 
+fn collect_unique_link_bool(
+    field_prefix: &str,
+    entity_id: &str,
+    links: &[&Value],
+    pointer: &str,
+    label: &str,
+) -> CoreResult<Option<bool>> {
+    let mut values: BTreeSet<bool> = BTreeSet::new();
+    for link in links {
+        if let Some(val) = link.pointer(pointer).and_then(Value::as_bool) {
+            values.insert(val);
+        }
+    }
+    if values.len() > 1 {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_ambiguous: {field_prefix} '{entity_id}' links carry conflicting {label} values"
+        )));
+    }
+    Ok(values.into_iter().next())
+}
+
+fn collect_unique_link_u64(
+    field_prefix: &str,
+    entity_id: &str,
+    links: &[&Value],
+    pointer: &str,
+    label: &str,
+) -> CoreResult<Option<u64>> {
+    let mut values: BTreeSet<u64> = BTreeSet::new();
+    for link in links {
+        if let Some(val) = link.pointer(pointer).and_then(Value::as_u64) {
+            values.insert(val);
+        }
+    }
+    if values.len() > 1 {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_ambiguous: {field_prefix} '{entity_id}' links carry conflicting {label} values"
+        )));
+    }
+    Ok(values.into_iter().next())
+}
+
+fn strip_correspondence_standing_for_subject_eq(ft: &Value) -> Value {
+    let mut cloned = ft.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.remove("correspondence_standing");
+    }
+    cloned
+}
+
+/// Verifies that the delivered checkpoint, acceptance, obligation, and (for reductions) route
+/// inside `native` match the exact canonical `native_packet` authenticated by the live referee
+/// review assignment (P0-1).
+fn validate_authenticated_checkpoint_subject_against_delivered(
+    field_prefix: &str,
+    native: &Value,
+    acc: &Value,
+    auth_pkt: &Value,
+    require_strict_envelope: bool,
+    effective_contract_digest: &str,
+) -> CoreResult<()> {
+    let acc_id = acc
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("<unknown>");
+    let ckpt_id = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} acceptance '{acc_id}' missing checkpoint_id"
+            ))
+        })?;
+    let ob_id = acc
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} acceptance '{acc_id}' missing obligation_id"
+            ))
+        })?;
+    let ckpt = native
+        .get("checkpoints")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|c| c.get("id").and_then(Value::as_str).map(str::trim) == Some(ckpt_id))
+        })
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} checkpoint '{ckpt_id}' for acceptance '{acc_id}' missing from native_attempt.checkpoints"
+            ))
+        })?;
+    let ob = native
+        .get("obligations")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(ob_id))
+        })
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} obligation '{ob_id}' for acceptance '{acc_id}' missing from native_attempt.obligations"
+            ))
+        })?;
+
+    if auth_pkt.get("id").and_then(Value::as_str).map(str::trim) != Some(ckpt_id) {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} authenticated checkpoint packet id disagrees with delivered checkpoint '{ckpt_id}'"
+        )));
+    }
+    let outcome = acc
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let expected_ckpt_kind = match outcome {
+        "reduction" => "reduction",
+        "proof" | "counterexample" => "proof",
+        "obstruction" => "obstruction",
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} acceptance '{acc_id}' has unsupported outcome '{outcome}'"
+            )));
+        }
+    };
+    let pkt_kind = auth_pkt
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if pkt_kind != expected_ckpt_kind
+        || ckpt.get("kind").and_then(Value::as_str).map(str::trim) != Some(pkt_kind)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} authenticated checkpoint kind '{pkt_kind}' disagrees with delivered acceptance '{acc_id}' ({outcome})"
+        )));
+    }
+    let pkt_ob = auth_pkt
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if pkt_ob != ob_id
+        || ckpt
+            .get("obligation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|c_ob| c_ob != ob_id)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} authenticated checkpoint obligation '{pkt_ob}' disagrees with delivered acceptance '{acc_id}' obligation '{ob_id}'"
+        )));
+    }
+
+    let pkt_claim = auth_pkt
+        .get("claim")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} authenticated checkpoint packet '{ckpt_id}' missing claim object"
+            ))
+        })?;
+    let ckpt_claim = ckpt.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} delivered checkpoint '{ckpt_id}' missing claim object"
+        ))
+    })?;
+    if encode_canonical_json(pkt_claim)? != encode_canonical_json(ckpt_claim)? {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} delivered checkpoint '{ckpt_id}' claim disagrees with authenticated review packet"
+        )));
+    }
+    let pkt_claim_id = compute_claim_identity(pkt_claim)?;
+    let ob_claim = ob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} delivered obligation '{ob_id}' missing claim object"
+        ))
+    })?;
+    let ob_claim_id = compute_claim_identity(ob_claim)?;
+    if matches!(expected_ckpt_kind, "proof" | "reduction") && pkt_claim_id != ob_claim_id {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} authenticated checkpoint '{ckpt_id}' claim identity '{pkt_claim_id}' disagrees with delivered obligation '{ob_id}' claim identity '{ob_claim_id}'"
+        )));
+    }
+    if let Some(acc_cid) = acc
+        .get("claim_identity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && acc_cid != ob_claim_id
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' claim_identity '{acc_cid}' disagrees with authenticated claim '{ob_claim_id}'"
+        )));
+    }
+    if let (Some(pkt_ev), Some(acc_ev)) = (
+        auth_pkt.get("evidence_digests").and_then(Value::as_array),
+        acc.get("evidence_digests").and_then(Value::as_array),
+    ) && pkt_ev != acc_ev
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' evidence_digests disagrees with authenticated checkpoint packet"
+        )));
+    }
+
+    let auth_cand_opt = auth_pkt.get("result_candidate").filter(|v| v.is_object());
+    let ckpt_cand_opt = ckpt.get("result_candidate").filter(|v| v.is_object());
+    if require_strict_envelope && auth_cand_opt.is_none() {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} strict authenticated checkpoint packet '{ckpt_id}' is missing result_candidate"
+        )));
+    }
+    if auth_cand_opt.is_some() != ckpt_cand_opt.is_some()
+        && (require_strict_envelope || ckpt_cand_opt.is_some())
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_subject_mismatch: {field_prefix} delivered checkpoint '{ckpt_id}' result_candidate presence disagrees with authenticated review packet"
+        )));
+    }
+    if let (Some(auth_cand), Some(ckpt_cand)) = (auth_cand_opt, ckpt_cand_opt) {
+        if encode_canonical_json(auth_cand)? != encode_canonical_json(ckpt_cand)? {
+            return Err(CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} delivered checkpoint '{ckpt_id}' result_candidate disagrees with authenticated review packet"
+            )));
+        }
+        let auth_cand_dig = compute_canonical_digest(auth_cand)?;
+        if let Some(acc_cdig) = acc
+            .get("result_candidate_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && acc_cdig != auth_cand_dig
+        {
+            return Err(CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' result_candidate_digest '{acc_cdig}' disagrees with authenticated packet candidate '{auth_cand_dig}'"
+            )));
+        }
+        if auth_cand.get("outcome").and_then(Value::as_str) != Some(outcome)
+            || auth_cand.get("claim_identity").and_then(Value::as_str)
+                != Some(pkt_claim_id.as_str())
+            || auth_cand.get("classification").and_then(Value::as_str)
+                != acc.get("classification").and_then(Value::as_str)
+            || auth_cand.get("standard").and_then(Value::as_str)
+                != acc.get("standard").and_then(Value::as_str)
+        {
+            return Err(CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' outcome/claim/classification/standard disagrees with authenticated checkpoint result_candidate"
+            )));
+        }
+        let mut auth_deps: Vec<String> = auth_cand
+            .get("dependency_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} authenticated result_candidate for '{ckpt_id}' missing dependency_ids"
+                ))
+            })?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_review_subject_mismatch: {field_prefix} authenticated result_candidate for '{ckpt_id}' has invalid dependency_ids entry"
+                        ))
+                    })
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+        auth_deps.sort();
+        let mut acc_deps: Vec<String> = match acc.get("dependency_ids").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_review_subject_mismatch: {field_prefix} acceptance '{acc_id}' has invalid dependency_ids entry"
+                            ))
+                        })
+                })
+                .collect::<CoreResult<Vec<_>>>()?,
+            Some(_) => {
+                return Err(CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} acceptance '{acc_id}' dependency_ids must be an array"
+                )));
+            }
+        };
+        acc_deps.sort();
+        if auth_deps != acc_deps {
+            return Err(CoreError::Validation(format!(
+                "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' dependency_ids disagrees with authenticated checkpoint result_candidate"
+            )));
+        }
+        let auth_ft = auth_cand
+            .get("formal_target")
+            .filter(|v| !v.is_null())
+            .or_else(|| auth_pkt.get("formal_target").filter(|v| !v.is_null()));
+        let acc_ft = acc.get("formal_target").filter(|v| !v.is_null());
+        match (auth_ft, acc_ft) {
+            (Some(aft), Some(dft)) => {
+                if encode_canonical_json(&strip_correspondence_standing_for_subject_eq(aft))?
+                    != encode_canonical_json(&strip_correspondence_standing_for_subject_eq(dft))?
+                {
+                    return Err(CoreError::Validation(format!(
+                        "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' formal_target disagrees with authenticated checkpoint packet"
+                    )));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} delivered acceptance '{acc_id}' formal_target presence disagrees with authenticated checkpoint packet"
+                )));
+            }
+            (None, None) => {}
+        }
+        if outcome == "reduction" {
+            let auth_rid = auth_cand
+                .get("route_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_review_subject_mismatch: {field_prefix} authenticated reduction result_candidate for '{ckpt_id}' missing route_id"
+                    ))
+                })?;
+            if acc.get("route_id").and_then(Value::as_str).map(str::trim) != Some(auth_rid)
+                || ckpt
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|r| r != auth_rid)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} delivered reduction '{acc_id}' route_id disagrees with authenticated checkpoint packet '{auth_rid}'"
+                )));
+            }
+            let route = native
+                .get("routes")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(auth_rid))
+                })
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_review_subject_mismatch: {field_prefix} reduction '{acc_id}' references missing route '{auth_rid}'"
+                    ))
+                })?;
+            if let Some(auth_prems) = auth_cand
+                .get("premise_obligation_ids")
+                .and_then(Value::as_array)
+                && route.get("premises").and_then(Value::as_array) != Some(auth_prems)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} delivered route '{auth_rid}' premises disagree with authenticated reduction checkpoint '{ckpt_id}'"
+                )));
+            }
+            if let Some(auth_imp_dig) = auth_cand
+                .get("route_implication_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let objective_id = native
+                    .get("objective_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let obs_by_id: BTreeMap<&str, &Value> = native
+                    .get("obligations")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|o| {
+                                o.get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .map(|id| (id, o))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (reconstructed_imp_dig, _) = build_canonical_route_review_packet_and_digest(
+                    objective_id,
+                    effective_contract_digest,
+                    auth_rid,
+                    route,
+                    |oid| {
+                        obs_by_id
+                            .get(oid)
+                            .and_then(|o| o.get("claim"))
+                            .map(compute_claim_identity)
+                            .transpose()
+                    },
+                )?;
+                if reconstructed_imp_dig != auth_imp_dig {
+                    return Err(CoreError::Validation(format!(
+                        "native_review_subject_mismatch: {field_prefix} delivered route '{auth_rid}' implication digest '{reconstructed_imp_dig}' disagrees with authenticated reduction checkpoint '{auth_imp_dig}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_live_native_acceptance_review_standing(
     field_prefix: &str,
     snap: &StoreSnapshot,
@@ -803,11 +1225,80 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
         "/review/contract_digest",
         "review.contract_digest",
     )?;
-    let is_strict_link = matching_links.iter().any(|link| {
-        link.pointer("/review/strict_envelope")
-            .and_then(Value::as_bool)
-            == Some(true)
-    });
+    let link_strict_envelope = collect_unique_link_bool(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/strict_envelope",
+        "review.strict_envelope",
+    )?;
+    let link_acc_policy_ver = collect_unique_link_u64(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/acceptance_policy_version",
+        "review.acceptance_policy_version",
+    )?;
+    let link_summary_policy_ver = collect_unique_link_u64(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/summary_policy_version",
+        "review.summary_policy_version",
+    )?;
+    let link_delivered_acc_digest = collect_unique_link_str(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/delivered_acceptance_digest",
+        "delivered_acceptance_digest",
+    )?;
+    let acc_policy_ver = acc.get("acceptance_policy_version").and_then(Value::as_u64);
+    if let (Some(l_ver), Some(a_ver)) = (link_acc_policy_ver, acc_policy_ver)
+        && l_ver != a_ver
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_policy_mismatch: {field_prefix} acceptance '{acc_id}' acceptance_policy_version {a_ver} disagrees with delivery link {l_ver}"
+        )));
+    }
+    let summary_is_strict_v2 = is_v2_delivered_native_summary(native)
+        && native
+            .pointer("/state/witness_mode")
+            .and_then(Value::as_str)
+            != Some("historical_v1_closure");
+    let is_strict_link = match (link_strict_envelope, link_acc_policy_ver) {
+        (Some(true), _) | (_, Some(2..)) => {
+            if acc_policy_ver == Some(1) {
+                return Err(CoreError::Validation(format!(
+                    "native_review_policy_downgrade_refused: {field_prefix} strict v2 acceptance '{acc_id}' cannot downgrade to acceptance_policy_version 1"
+                )));
+            }
+            true
+        }
+        (Some(false), _) | (_, Some(1)) => {
+            if acc_policy_ver.is_some_and(|v| v >= 2) {
+                return Err(CoreError::Validation(format!(
+                    "native_review_policy_mismatch: {field_prefix} historical v1 delivery link for acceptance '{acc_id}' disagrees with acceptance_policy_version {:?}",
+                    acc_policy_ver
+                )));
+            }
+            if summary_is_strict_v2 {
+                return Err(CoreError::Validation(format!(
+                    "native_review_policy_downgrade_refused: {field_prefix} strict v2 summary acceptance '{acc_id}' cannot downgrade to historical v1 review link"
+                )));
+            }
+            false
+        }
+        (None, Some(0)) => {
+            return Err(CoreError::Validation(format!(
+                "native_review_policy_invalid: {field_prefix} delivery link for acceptance '{acc_id}' has unsupported acceptance_policy_version 0"
+            )));
+        }
+        (None, None) => match acc_policy_ver {
+            Some(v) => v >= 2,
+            None => summary_is_strict_v2,
+        },
+    };
     let acc_checkpoint_sha = acc
         .get("checkpoint_sha256")
         .and_then(Value::as_str)
@@ -835,9 +1326,10 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
                 .flatten()
         })
         .unwrap_or("");
-    let require_strict_envelope = is_strict_link
-        || (expected_invocation_id.is_some()
-            && (link_checkpoint_sha.is_some() || acc_checkpoint_sha.is_some()));
+    // P1-3: Derive strict-envelope requirements solely from the acceptance's authenticated
+    // policy provenance, never flipping historical v1 acceptances to strict v2 merely because
+    // a fresh 0.95.1 delivery exported checkpoint_sha256 in a v2 summary.
+    let require_strict_envelope = is_strict_link;
     if is_strict_link && effective_checkpoint_sha.is_empty() {
         return Err(CoreError::Validation(format!(
             "native_review_checkpoint_missing: {field_prefix} strict v2 native acceptance '{acc_id}' is missing checkpoint_sha256 binding"
@@ -911,6 +1403,32 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
             "native_review_attestation_invalid: {field_prefix} live attestation revalidation failed for native acceptance '{acc_id}': {e}"
         ))
     })?;
+    // P0-1 / P1-3: Never allow a review assignment carrying a v2 canonical `native_packet` to
+    // downgrade to historical v1 semantics, and authenticate the complete delivered mathematical
+    // subject against that canonical `native_packet`.
+    if !require_strict_envelope && verified.authenticated_native_packet.is_some() {
+        return Err(CoreError::Validation(format!(
+            "native_review_policy_downgrade_refused: {field_prefix} review_assignment '{assignment_id}' for acceptance '{acc_id}' carries a v2 native_packet and cannot downgrade to historical v1"
+        )));
+    }
+    if require_strict_envelope || verified.authenticated_native_packet.is_some() {
+        let auth_pkt = verified
+            .authenticated_native_packet
+            .as_ref()
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_review_subject_missing: {field_prefix} strict review_assignment '{assignment_id}' for acceptance '{acc_id}' did not return canonical native_packet"
+                ))
+            })?;
+        validate_authenticated_checkpoint_subject_against_delivered(
+            field_prefix,
+            native,
+            acc,
+            auth_pkt,
+            require_strict_envelope,
+            effective_contract_digest,
+        )?;
+    }
     if let Some(exp_inv) = expected_invocation_id
         && verified.invocation_id != exp_inv
     {
@@ -1095,6 +1613,18 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
             )));
         }
     }
+    let actual_delivered_acc_digest = compute_delivered_acceptance_canonical_digest(acc)?;
+    if let Some(l_deliv) = link_delivered_acc_digest {
+        if l_deliv != actual_delivered_acc_digest {
+            return Err(CoreError::Validation(format!(
+                "native_review_acceptance_digest_mismatch: {field_prefix} delivered acceptance '{acc_id}' canonical projection '{actual_delivered_acc_digest}' disagrees with immutable delivery link '{l_deliv}'"
+            )));
+        }
+    } else if link_summary_policy_ver.is_some_and(|v| v >= 2) {
+        return Err(CoreError::Validation(format!(
+            "native_review_acceptance_digest_missing: {field_prefix} v2 delivery link for acceptance '{acc_id}' is missing delivered_acceptance_digest"
+        )));
+    }
     Ok(parsed_output_opt
         .and_then(|v| v.as_object().cloned())
         .map(|obj| (obj, output_ref.sha256)))
@@ -1274,11 +1804,35 @@ pub(crate) fn validate_live_native_route_review_standing(
         "/review/classification",
         "review.classification",
     )?;
-    let is_strict_link = matching_links.iter().any(|link| {
-        link.pointer("/review/strict_envelope")
-            .and_then(Value::as_bool)
-            == Some(true)
-    });
+    let link_delivered_route_digest = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/delivered_route_digest",
+        "delivered_route_digest",
+    )?;
+    let actual_delivered_route_digest = compute_delivered_route_canonical_digest(route)?;
+    match link_delivered_route_digest {
+        Some(l_deliv) if l_deliv == actual_delivered_route_digest => {}
+        Some(l_deliv) => {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_digest_mismatch: {field_prefix} delivered route '{route_id}' canonical projection '{actual_delivered_route_digest}' disagrees with immutable delivery link '{l_deliv}'"
+            )));
+        }
+        None => {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_digest_missing: {field_prefix} delivery link for route '{route_id}' is missing delivered_route_digest"
+            )));
+        }
+    }
+    let is_strict_link = collect_unique_link_bool(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/strict_envelope",
+        "review.strict_envelope",
+    )?
+    .unwrap_or(true);
     let est_packet_sha = est
         .get("packet_sha256")
         .and_then(Value::as_str)
@@ -1329,6 +1883,78 @@ pub(crate) fn validate_live_native_route_review_standing(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    // P0-1: Reconstruct the exact canonical route review packet from the delivered route and
+    // delivered obligations using the shared builder and verify digest AND full packet equality
+    // against the authenticated review subject.
+    let obs_by_id: BTreeMap<&str, &Value> = native
+        .get("obligations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    o.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .map(|id| (id, o))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let concl_id = route
+        .get("conclusion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_subject_mismatch: {field_prefix} delivered route '{route_id}' missing conclusion"
+            ))
+        })?;
+    if !obs_by_id.contains_key(concl_id) {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_subject_mismatch: {field_prefix} delivered route '{route_id}' conclusion '{concl_id}' missing from native_attempt.obligations"
+        )));
+    }
+    let route_prems = route
+        .get("premises")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_subject_mismatch: {field_prefix} delivered route '{route_id}' missing non-empty premises"
+            ))
+        })?;
+    for pv in route_prems {
+        let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_subject_mismatch: {field_prefix} delivered route '{route_id}' has invalid premise id"
+            )));
+        };
+        if !obs_by_id.contains_key(pid) {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_subject_mismatch: {field_prefix} delivered route '{route_id}' premise '{pid}' missing from native_attempt.obligations"
+            )));
+        }
+    }
+    let (reconstructed_route_pkt_sha, reconstructed_route_pkt) =
+        build_canonical_route_review_packet_and_digest(
+            objective_id,
+            effective_contract_digest,
+            route_id,
+            route,
+            |oid| {
+                obs_by_id
+                    .get(oid)
+                    .and_then(|o| o.get("claim"))
+                    .map(compute_claim_identity)
+                    .transpose()
+            },
+        )?;
+    if reconstructed_route_pkt_sha != effective_packet_sha {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_subject_mismatch: {field_prefix} reconstructed route packet digest '{reconstructed_route_pkt_sha}' for route '{route_id}' disagrees with authenticated packet '{effective_packet_sha}'"
+        )));
+    }
     let asg_state = assess_assignment_state(snap, assignment_id)?;
     if !asg_state
         .get("ready")
@@ -1357,6 +1983,21 @@ pub(crate) fn validate_live_native_route_review_standing(
             "native_route_review_attestation_invalid: {field_prefix} live attestation revalidation failed for route '{route_id}': {e}"
         ))
     })?;
+    if is_strict_link || verified.authenticated_native_packet.is_some() {
+        let auth_pkt = verified
+            .authenticated_native_packet
+            .as_ref()
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_route_review_subject_missing: {field_prefix} strict review_assignment '{assignment_id}' for route '{route_id}' did not return canonical native_packet"
+                ))
+            })?;
+        if encode_canonical_json(auth_pkt)? != encode_canonical_json(&reconstructed_route_pkt)? {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_subject_mismatch: {field_prefix} delivered route '{route_id}' canonical packet disagrees with authenticated review subject"
+            )));
+        }
+    }
     if let Some(exp_inv) = est
         .get("attestation_invocation_id")
         .and_then(Value::as_str)
@@ -1915,11 +2556,32 @@ fn validate_formal_acceptance_standing(
             verifier_dir_opt,
         },
     )?;
-    if !is_native_acceptance_eligible_for_credit(parent, entry) {
-        return Err(CoreError::Validation(format!(
-            "formal_proof_ineligible: {field} solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
-        )));
-    }
+    let acc_id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "formal_proof_ineligible: {field} solver proof entry is missing id"
+            ))
+        })?;
+    let _ = authenticate_delivered_native_acceptance_closure(
+        field,
+        snap,
+        artifacts,
+        parent,
+        acc_id,
+        NativeCreditAuthOptions {
+            require_cross_family: false,
+            require_link: false,
+        },
+    )
+    .map_err(|e| {
+        CoreError::Validation(format!(
+            "formal_proof_ineligible: {field} solver proof entry failed strict closure/review authentication: {e}"
+        ))
+    })?;
     Ok(acc_formal_target)
 }
 
@@ -3486,6 +4148,56 @@ fn resolve_native_acceptance_proved_claim(
     }))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NativeCreditAuthOptions {
+    pub(crate) require_cross_family: bool,
+    pub(crate) require_link: bool,
+}
+
+/// Validates a delivered acceptance's full transitive credit closure via the unified strict
+/// well-founded validator and authenticates live review lineage and canonical review subjects for
+/// the acceptance and EVERY contributing dependency (P1-2, P0-1).
+pub(crate) fn authenticate_delivered_native_acceptance_closure(
+    field_prefix: &str,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    native: &Value,
+    acceptance_id: &str,
+    options: NativeCreditAuthOptions,
+) -> CoreResult<BTreeMap<String, String>> {
+    let closure = validate_delivered_native_acceptance_credit_closure_in_snapshot(
+        native,
+        acceptance_id,
+        Some(snap),
+    )?;
+    let acceptances = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for dep_id in closure.keys() {
+        let dep_acc = acceptances
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str).map(str::trim) == Some(dep_id.as_str()))
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_acceptance_ineligible: {field_prefix} contributing acceptance '{dep_id}' missing from native_attempt.acceptances"
+                ))
+            })?;
+        let dep_field = format!("{field_prefix} ({dep_id})");
+        let _ = validate_live_native_acceptance_review_standing(
+            &dep_field,
+            snap,
+            artifacts,
+            native,
+            dep_acc,
+            options.require_cross_family,
+            options.require_link,
+        )?;
+    }
+    Ok(closure)
+}
+
 fn validate_cross_family_native_acceptance_standing(
     field_prefix: &str,
     acc: &Value,
@@ -3503,11 +4215,16 @@ fn validate_cross_family_native_acceptance_standing(
             "cross_family_standing_conflict: {field_prefix} references a non-accepted solver proof entry"
         )));
     }
-    if !is_native_acceptance_eligible_for_credit(native, acc) {
-        return Err(CoreError::Validation(format!(
-            "cross_family_proof_ineligible: {field_prefix} native solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
-        )));
-    }
+    let acc_id = acc
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "cross_family_proof_ineligible: {field_prefix} solver proof entry is missing id"
+            ))
+        })?;
     let raw_standing = acc
         .get("independence_standing")
         .filter(|v| !v.is_null())
@@ -3532,15 +4249,22 @@ fn validate_cross_family_native_acceptance_standing(
             ))
         })?;
     let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
-    let _ = validate_live_native_acceptance_review_standing(
+    let _ = authenticate_delivered_native_acceptance_closure(
         field_prefix,
         snap,
         artifacts,
         native,
-        acc,
-        true,
-        false,
-    )?;
+        acc_id,
+        NativeCreditAuthOptions {
+            require_cross_family: true,
+            require_link: false,
+        },
+    )
+    .map_err(|e| {
+        CoreError::Validation(format!(
+            "cross_family_proof_ineligible: {field_prefix} native solver proof entry failed strict closure/review authentication: {e}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -4708,29 +5432,56 @@ mod tests {
         );
     }
 
-    fn make_attested_acceptance(
-        id: &str,
+    fn make_attested_v2_attempt(
+        canon_attack_root: &str,
+        objective_id: &str,
+        acc_id: &str,
         result_sha: &str,
         receipt_sha: &str,
-        formal_semantics: &Value,
-    ) -> Value {
-        json!({
-            "id": id,
+        res_doc: &Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let claim_obj = json!({
+            "statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+            "quantifiers": [],
+            "assumption_ids": [],
+            "proof_policy": "lean-kernel",
+            "scope": {"kind": "named", "name": "unit_lean"}
+        });
+        let claim_id = crate::math_search::compute_claim_identity(&claim_obj)?;
+        let formal_target = res_doc["formal_target"].clone();
+        let formal_semantics = res_doc["formal_semantics"].clone();
+        let ax_status = res_doc["axiom_check_status"]
+            .as_str()
+            .unwrap_or("passed_standard");
+        let cand = json!({
+            "outcome": "proof",
+            "claim_identity": claim_id,
+            "classification": "analytical",
+            "standard": "lean-kernel",
+            "dependency_ids": [],
+            "formal_target": formal_target
+        });
+        let cdig = compute_canonical_digest(&cand)?;
+        let ck_id = format!("ck-{acc_id}");
+        let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+        let main_acc = json!({
+            "id": acc_id,
+            "obligation_id": "obligation-000001",
+            "checkpoint_id": ck_id,
             "status": "accepted",
             "standard": "lean-kernel",
+            "classification": "analytical",
             "outcome": "proof",
-            "claim": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+            "witness_eligible": true,
+            "dependency_ids": [],
+            "claim": claim_obj,
+            "claim_identity": claim_id,
+            "checkpoint_sha256": ck_sha,
+            "result_candidate_digest": cdig,
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
-            "axiom_check_status": "passed_zero_axioms",
-            "formal_target": {
-                "outcome": "proof",
-                "module": "Main",
-                "declaration": "verified_prop",
-                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-                "claim_statement": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-                "assumption_ids": []
-            },
+            "axiom_check_status": ax_status,
+            "formal_target": formal_target,
             "formal_semantics": formal_semantics,
             "verified_step_evidence": {
                 "schema_version": 1,
@@ -4741,10 +5492,53 @@ mod tests {
                     "exit_code": 0,
                     "result_sha256": result_sha,
                     "receipt_sha256": receipt_sha,
-                    "axiom_check_status": "passed_zero_axioms"
+                    "axiom_check_status": ax_status
                 }]
             }
-        })
+        });
+        let acceptances = vec![main_acc];
+        Ok(json!({
+            "schema_version": 1,
+            "summary_policy_version": 2,
+            "attack_root": canon_attack_root,
+            "objective_id": objective_id,
+            "contract": {
+                "root_obligation": "obligation-000001",
+                "proof_policy": "lean-kernel",
+                "original_claim": claim_obj
+            },
+            "state": {
+                "proof_status": "proved",
+                "execution_status": "resolved",
+                "witness_mode": "strict_v2",
+                "root_resolution_eligible": true,
+                "root_resolution_outcome": "proof",
+                "root_witness_kind": "direct_proof",
+                "root_witness_acceptance_ids": [acc_id],
+                "root_witness_route_ids": []
+            },
+            "obligations": [{
+                "id": "obligation-000001",
+                "status": "accepted",
+                "proof_policy": "lean-kernel",
+                "claim": claim_obj
+            }],
+            "routes": [],
+            "checkpoints": [{
+                "id": ck_id,
+                "obligation_id": "obligation-000001",
+                "kind": "proof",
+                "claim": claim_obj,
+                "claim_identity": claim_id,
+                "checkpoint_sha256": ck_sha,
+                "result_candidate": cand,
+                "result_candidate_digest": cdig
+            }],
+            "isolation_assurance_tier": "observed_runtime_rollout",
+            "independence_standing": "cross_family_attested",
+            "axiom_check_status": ax_status,
+            "acceptances": acceptances
+        }))
     }
 
     fn make_formal_claim_json(result_id: &str) -> Value {
@@ -4907,20 +5701,20 @@ mod tests {
             &mut snap,
             "native_attempt",
             "att-current",
-            json!({
-                "attack_root": canon_attack_root,
-                "objective_id": "obj-a",
-                "isolation_assurance_tier": "observed_runtime_rollout",
-                "independence_standing": "cross_family_attested",
-                "axiom_check_status": "passed_zero_axioms",
-                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
-            }),
+            make_attested_v2_attempt(
+                &canon_attack_root,
+                "obj-a",
+                "acc-lean",
+                &res_sha,
+                &receipt_sha,
+                &res_doc,
+            )?,
         );
         insert_snapshot_record(
             &mut snap,
             "native_attempt_current",
             &current_key,
-            json!({"native_attempt_digest": "att-current"}),
+            json!({"native_attempt_digest": "att-current", "summary_policy_version": 2}),
         );
         let step_ver_key =
             compute_native_step_verification_key(&canon_attack_root, "obj-a", &receipt_sha)?;
@@ -4950,29 +5744,25 @@ mod tests {
         );
 
         let mut mixed_snap = snap.clone();
-        insert_snapshot_record(
-            &mut mixed_snap,
-            "native_attempt",
-            "att-current",
-            json!({
-                "attack_root": canon_attack_root,
-                "objective_id": "obj-a",
+        let mut mixed_att = make_attested_v2_attempt(
+            &canon_attack_root,
+            "obj-a",
+            "acc-lean",
+            &res_sha,
+            &receipt_sha,
+            &res_doc["formal_semantics"],
+        )?;
+        if let Some(accs) = mixed_att["acceptances"].as_array_mut() {
+            accs.push(json!({
+                "id": "acc-informal",
+                "status": "accepted",
+                "standard": "reviewed",
+                "outcome": "proof",
                 "isolation_assurance_tier": "observed_runtime_rollout",
-                "independence_standing": "cross_family_attested",
-                "axiom_check_status": "passed_standard",
-                "acceptances": [
-                    make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"]),
-                    {
-                        "id": "acc-informal",
-                        "status": "accepted",
-                        "standard": "reviewed",
-                        "outcome": "proof",
-                        "isolation_assurance_tier": "observed_runtime_rollout",
-                        "independence_standing": "cross_family_attested"
-                    }
-                ]
-            }),
-        );
+                "independence_standing": "cross_family_attested"
+            }));
+        }
+        insert_snapshot_record(&mut mixed_snap, "native_attempt", "att-current", mixed_att);
         assert!(
             validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("att-current"),
@@ -4998,6 +5788,8 @@ mod tests {
             "native_attempt",
             "att-current",
             json!({
+                "schema_version": 1,
+                "summary_policy_version": 2,
                 "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
                 "isolation_assurance_tier": "observed_runtime_rollout",
@@ -5024,16 +5816,20 @@ mod tests {
         );
 
         let mut bad_parent_tier_snap = snap.clone();
+        let mut bad_tier_att = make_attested_v2_attempt(
+            &canon_attack_root,
+            "obj-a",
+            "acc-lean",
+            &res_sha,
+            &receipt_sha,
+            &res_doc["formal_semantics"],
+        )?;
+        bad_tier_att["isolation_assurance_tier"] = json!("bogus_tier");
         insert_snapshot_record(
             &mut bad_parent_tier_snap,
             "native_attempt",
             "att-current",
-            json!({
-                "attack_root": canon_attack_root,
-                "objective_id": "obj-a",
-                "isolation_assurance_tier": "bogus_tier",
-                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
-            }),
+            bad_tier_att,
         );
         assert!(
             validate_auxiliary_claims_in_verifier_dir(
@@ -5059,11 +5855,14 @@ mod tests {
             &mut superseded_snap,
             "native_attempt",
             "att-old",
-            json!({
-                "attack_root": canon_attack_root,
-                "objective_id": "obj-a",
-                "acceptances": [make_attested_acceptance("acc-old-only", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
-            }),
+            make_attested_v2_attempt(
+                &canon_attack_root,
+                "obj-a",
+                "acc-old-only",
+                &res_sha,
+                &receipt_sha,
+                &res_doc,
+            )?,
         );
         let old_attempt_err = validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim_json("att-old"),
@@ -5087,11 +5886,14 @@ mod tests {
             &mut ambiguous_snap,
             "native_attempt",
             "att-other",
-            json!({
-                "attack_root": "/tmp/attack-b",
-                "objective_id": "obj-b",
-                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha, &res_doc["formal_semantics"])]
-            }),
+            make_attested_v2_attempt(
+                "/tmp/attack-b",
+                "obj-b",
+                "acc-lean",
+                &res_sha,
+                &receipt_sha,
+                &res_doc,
+            )?,
         );
         assert!(
             validate_auxiliary_claims_in_verifier_dir(

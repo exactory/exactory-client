@@ -1689,44 +1689,108 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
     let artifacts2 = store2.build_artifact_store();
     let cur_key = compute_canonical_digest(&json!({"attack_root": "/a", "objective_id": "obj-1"}))?;
     let _ = store2.mutate("test.seed_native_claims", json!({}), rev2, "req-sn", |tx| {
+        let mk_v2_item = |ob_id: &str, ck_id: &str, acc_id: &str, statement: &str, outcome: &str|
+         -> Result<(Value, Value, Value), Box<dyn std::error::Error>> {
+            let claim = json!({
+                "statement": statement,
+                "quantifiers": ["forall n >= 1"],
+                "assumption_ids": [],
+                "proof_policy": "reviewed",
+                "scope": {"kind": "named", "name": "round5_p06"}
+            });
+            let cid = exactory_core::math_search::compute_claim_identity(&claim)?;
+            let cand = json!({
+                "outcome": outcome,
+                "claim_identity": cid,
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": []
+            });
+            let cdig = compute_canonical_digest(&cand)?;
+            let ck_sha = compute_canonical_digest(&json!({"id": ck_id, "cdig": cdig}))?;
+            Ok((
+                json!({"id": ob_id, "status": "accepted", "proof_policy": "reviewed", "claim": claim}),
+                json!({
+                    "id": ck_id,
+                    "obligation_id": ob_id,
+                    "kind": "proof",
+                    "claim": claim,
+                    "claim_identity": cid,
+                    "checkpoint_sha256": ck_sha,
+                    "result_candidate": cand,
+                    "result_candidate_digest": cdig
+                }),
+                json!({
+                    "id": acc_id,
+                    "obligation_id": ob_id,
+                    "checkpoint_id": ck_id,
+                    "status": "accepted",
+                    "outcome": outcome,
+                    "classification": "analytical",
+                    "standard": "reviewed",
+                    "witness_eligible": true,
+                    "dependency_ids": [],
+                    "claim": claim,
+                    "claim_identity": cid,
+                    "checkpoint_sha256": ck_sha,
+                    "result_candidate_digest": cdig,
+                    "independence_standing": "cross_family_attested",
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }),
+            ))
+        };
+        let (ob_exact, ck_exact, acc_exact) = mk_v2_item(
+            "obligation-000001",
+            "ck-exact",
+            "acc-exact",
+            stmt_text,
+            "proof",
+        )
+        .map_err(|e| exactory_core::error::CoreError::Validation(e.to_string()))?;
+        let (ob_diff, ck_diff, acc_diff) = mk_v2_item(
+            "obligation-000002",
+            "ck-diff",
+            "acc-diff",
+            "Completely unrelated theorem Z.",
+            "proof",
+        )
+        .map_err(|e| exactory_core::error::CoreError::Validation(e.to_string()))?;
+        let (ob_cex, ck_cex, acc_cex) = mk_v2_item(
+            "obligation-000003",
+            "ck-cex",
+            "acc-cex",
+            stmt_text,
+            "counterexample",
+        )
+        .map_err(|e| exactory_core::error::CoreError::Validation(e.to_string()))?;
         tx.put_record(
             "native_attempt",
             "na-1",
             json!({
                 "id": "na-1",
+                "schema_version": 1,
+                "summary_policy_version": 2,
                 "attack_root": "/a",
                 "objective_id": "obj-1",
-                "checkpoints": [
-                    {"id": "ck-diff", "claim": {"statement": "Completely unrelated theorem Z."}},
-                    {"id": "ck-cex", "claim": {"statement": stmt_text}},
-                    {"id": "ck-exact", "claim": {"statement": stmt_text}}
-                ],
-                "acceptances": [
-                    {
-                        "id": "acc-diff",
-                        "checkpoint_id": "ck-diff",
-                        "status": "accepted",
-                        "outcome": "proof",
-                        "independence_standing": "cross_family_attested",
-                        "isolation_assurance_tier": "harness_constructed_http_wire"
-                    },
-                    {
-                        "id": "acc-cex",
-                        "checkpoint_id": "ck-cex",
-                        "status": "accepted",
-                        "outcome": "counterexample",
-                        "independence_standing": "cross_family_attested",
-                        "isolation_assurance_tier": "harness_constructed_http_wire"
-                    },
-                    {
-                        "id": "acc-exact",
-                        "checkpoint_id": "ck-exact",
-                        "status": "accepted",
-                        "outcome": "proof",
-                        "independence_standing": "cross_family_attested",
-                        "isolation_assurance_tier": "harness_constructed_http_wire"
-                    }
-                ]
+                "contract": {
+                    "root_obligation": "obligation-000001",
+                    "proof_policy": "reviewed",
+                    "original_claim": ob_exact["claim"]
+                },
+                "state": {
+                    "proof_status": "open",
+                    "execution_status": "active",
+                    "witness_mode": "strict_v2",
+                    "root_resolution_eligible": false,
+                    "root_resolution_outcome": null,
+                    "root_witness_kind": null,
+                    "root_witness_acceptance_ids": [],
+                    "root_witness_route_ids": []
+                },
+                "obligations": [ob_exact, ob_diff, ob_cex],
+                "routes": [],
+                "checkpoints": [ck_diff, ck_cex, ck_exact],
+                "acceptances": [acc_diff, acc_cex, acc_exact]
             }),
         )?;
         tx.put_record(

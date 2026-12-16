@@ -1125,37 +1125,101 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                 "receipt_sha256": att_rcpt
             }))?;
             tx.put_record("native_step_verification", &sv_key, att_step_rec.clone())?;
+            let att_claim_obj = json!({
+                "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
+                "quantifiers": [],
+                "assumption_ids": [],
+                "proof_policy": "lean-kernel",
+                "scope": {"kind": "named", "name": "alpha10_lean"}
+            });
+            let att_claim_id = exactory_core::math_search::compute_claim_identity(&att_claim_obj)?;
+            let att_cand = json!({
+                "outcome": "proof",
+                "claim_identity": att_claim_id,
+                "classification": "analytical",
+                "standard": "lean-kernel",
+                "dependency_ids": [],
+                "formal_target": att_res_doc["formal_target"]
+            });
+            let att_cdig = exactory_core::store::compute_canonical_digest(&att_cand)?;
+            let att_ck_sha = exactory_core::store::compute_canonical_digest(&json!({
+                "id": "ck-attested",
+                "cdig": att_cdig
+            }))?;
+            let att_acc = json!({
+                "id": "acc-attested",
+                "obligation_id": "obligation-000001",
+                "checkpoint_id": "ck-attested",
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "classification": "analytical",
+                "outcome": "proof",
+                "witness_eligible": true,
+                "dependency_ids": [],
+                "claim": att_claim_obj,
+                "claim_identity": att_claim_id,
+                "checkpoint_sha256": att_ck_sha,
+                "result_candidate_digest": att_cdig,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": att_ax,
+                "formal_target": att_res_doc["formal_target"],
+                "formal_semantics": att_res_doc["formal_semantics"],
+                "verified_step_evidence": {
+                    "schema_version": 1,
+                    "entries": [{
+                        "step": "step-lean",
+                        "kind": "lean",
+                        "status": "pass",
+                        "exit_code": 0,
+                        "result_sha256": att_res_sha,
+                        "receipt_sha256": att_rcpt,
+                        "axiom_check_status": att_ax
+                    }]
+                }
+            });
             tx.put_record(
                 "native_attempt",
                 "na-attested",
                 json!({
                     "id": "na-attested",
+                    "schema_version": 1,
+                    "summary_policy_version": 2,
                     "attack_root": att_canon_root,
                     "objective_id": "obj-alpha10",
-                    "acceptances": [{
-                        "id": "acc-attested",
+                    "contract": {
+                        "root_obligation": "obligation-000001",
+                        "proof_policy": "lean-kernel",
+                        "original_claim": att_claim_obj
+                    },
+                    "state": {
+                        "proof_status": "proved",
+                        "execution_status": "resolved",
+                        "witness_mode": "strict_v2",
+                        "root_resolution_eligible": true,
+                        "root_resolution_outcome": "proof",
+                        "root_witness_kind": "direct_proof",
+                        "root_witness_acceptance_ids": ["acc-attested"],
+                        "root_witness_route_ids": []
+                    },
+                    "obligations": [{
+                        "id": "obligation-000001",
                         "status": "accepted",
-                        "standard": "lean-kernel",
-                        "outcome": "proof",
-                        "claim": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
-                        "isolation_assurance_tier": "harness_constructed_http_wire",
-                        "independence_standing": "cross_family_attested",
-                        "axiom_check_status": att_ax,
-                        "formal_target": alpha10_ft,
-                        "formal_semantics": att_res_doc["formal_semantics"],
-                        "verified_step_evidence": {
-                            "schema_version": 1,
-                            "entries": [{
-                                "step": "step-lean",
-                                "kind": "lean",
-                                "status": "pass",
-                                "exit_code": 0,
-                                "result_sha256": att_res_sha,
-                                "receipt_sha256": att_rcpt,
-                                "axiom_check_status": att_ax
-                            }]
-                        }
-                    }]
+                        "proof_policy": "lean-kernel",
+                        "claim": att_claim_obj
+                    }],
+                    "routes": [],
+                    "checkpoints": [{
+                        "id": "ck-attested",
+                        "obligation_id": "obligation-000001",
+                        "kind": "proof",
+                        "claim": att_claim_obj,
+                        "claim_identity": att_claim_id,
+                        "checkpoint_sha256": att_ck_sha,
+                        "result_candidate": att_cand,
+                        "result_candidate_digest": att_cdig
+                    }],
+                    "acceptances": [att_acc]
                 }),
             )?;
             Ok(json!({}))

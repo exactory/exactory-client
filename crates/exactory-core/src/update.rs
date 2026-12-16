@@ -325,6 +325,12 @@ pub struct UpdateLockGuard {
     _file: File,
 }
 
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UpdateEndpoints {
     api_base_url: String,

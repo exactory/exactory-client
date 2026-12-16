@@ -3814,6 +3814,7 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
                 m.remove("result_candidate_digest");
                 m.remove("review_id");
                 m.remove("review_assignment_id");
+                m.remove("acceptance_policy_version");
             }
         }
     }
