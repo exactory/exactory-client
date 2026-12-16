@@ -1156,6 +1156,7 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         "step": "step-1",
         "kind": "certificate",
         "status": "pass",
+        "exit_code": 0,
         "log_sha256": log_sha
     }))?;
     result_text.push('\n');

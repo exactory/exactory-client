@@ -28,7 +28,8 @@ use crate::fs_atomic::{
 use crate::research::UNVERIFIED_HISTORICAL_RECOVERY_STANDING_STR;
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, StoreSnapshot, compute_canonical_digest,
-    encode_canonical_json, is_sealed_source_rel_path, reject_sealed_workspace_path,
+    encode_canonical_json, is_sealed_source_rel_path, read_non_sealed_regular_file,
+    reject_sealed_workspace_path,
 };
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
@@ -581,13 +582,24 @@ fn write_confined_new_json_file_with_hook(
     #[cfg(unix)]
     {
         use rustix::fs::{
-            AtFlags, FileType, Mode, OFlags, fsync, linkat, openat, statat, unlinkat,
+            AtFlags, FileType, Mode, OFlags, fstat, fsync, linkat, openat, statat, unlinkat,
         };
         use rustix::io::Errno;
+        use std::io::Read;
 
-        // Open the confined directory capability step-by-step via openat(O_DIRECTORY | O_NOFOLLOW)
-        // and execute temp creation, fchmod, no-replace linkat, cleanup unlinkat, and fsync
-        // directly against that pinned directory descriptor (P1-G, P1-B).
+        let unlink_if_same_identity = |dir_fd: &rustix::fd::OwnedFd, name: &str, expected_id| {
+            if let Ok(st) = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+                && (st.st_dev, st.st_ino) == expected_id
+            {
+                let _ = unlinkat(dir_fd, name, AtFlags::empty());
+            }
+        };
+
+        // Open the confined directory capability step-by-step via openat(O_DIRECTORY | O_NOFOLLOW),
+        // keep the staged file descriptor open across publication, and verify exact inode,
+        // permissions, and bytes so neither parent directory replacement nor staged leaf replacement
+        // can divert publication (P1-G, P1-B, P1-5).
         let (dir_fd, dir_stat) = open_confined_dir_fd(workspace, dir_components)?;
         let pinned_dir_identity = (dir_stat.st_dev, dir_stat.st_ino);
 
@@ -597,7 +609,7 @@ fn write_confined_new_json_file_with_hook(
             match openat(
                 &dir_fd,
                 &tmp_name,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
             ) {
                 Ok(fd) => {
@@ -625,16 +637,20 @@ fn write_confined_new_json_file_with_hook(
             tmp_file.set_permissions(fs::Permissions::from_mode(0o400))?;
             Ok(())
         })();
-        drop(tmp_file);
         if let Err(err) = stage_result {
+            drop(tmp_file);
             let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
             return Err(CoreError::format_io(&PathBuf::from(&tmp_name), err));
         }
+        let staged_stat = fstat(&tmp_file)
+            .map_err(|err| CoreError::format_io(&PathBuf::from(&tmp_name), io::Error::from(err)))?;
+        let staged_identity = (staged_stat.st_dev, staged_stat.st_ino);
 
         if let Some(hook) = on_before_publish
             && let Err(err) = hook(file_name)
         {
-            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+            unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
+            drop(tmp_file);
             return Err(err);
         }
 
@@ -644,29 +660,53 @@ fn write_confined_new_json_file_with_hook(
             Ok((_recheck_fd, recheck_stat))
                 if (recheck_stat.st_dev, recheck_stat.st_ino) == pinned_dir_identity => {}
             Ok(_) => {
-                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
+                drop(tmp_file);
                 return Err(CoreError::Validation(format!(
                     "unsafe_run_directory: confined directory for '{file_name}' changed before publication"
                 )));
             }
             Err(err) => {
-                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
+                drop(tmp_file);
                 return Err(err);
             }
         }
 
+        // Verify the staged temporary directory entry still refers to our open staged inode BEFORE linkat.
+        let pre_link_stat = match statat(&dir_fd, &tmp_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(err) => {
+                drop(tmp_file);
+                return Err(CoreError::Validation(format!(
+                    "unsafe_run_directory: staged temp leaf '{tmp_name}' disappeared before publication: {err}"
+                )));
+            }
+        };
+        if FileType::from_raw_mode(pre_link_stat.st_mode) != FileType::RegularFile
+            || (pre_link_stat.st_dev, pre_link_stat.st_ino) != staged_identity
+            || (pre_link_stat.st_mode & 0o777) != 0o400
+        {
+            drop(tmp_file);
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: staged temp leaf '{tmp_name}' identity or permissions drifted before publication"
+            )));
+        }
+
         if let Err(err) = linkat(&dir_fd, &tmp_name, &dir_fd, file_name, AtFlags::empty()) {
-            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+            unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
+            drop(tmp_file);
             return Err(CoreError::format_io(
                 &PathBuf::from(file_name),
                 io::Error::from(err),
             ));
         }
-        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+        unlink_if_same_identity(&dir_fd, &tmp_name, staged_identity);
 
         if let Err(err) = fsync(&dir_fd)
             && !matches!(err, Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
         {
+            drop(tmp_file);
             return Err(CoreError::format_io(
                 &PathBuf::from(file_name),
                 io::Error::from(err),
@@ -675,15 +715,40 @@ fn write_confined_new_json_file_with_hook(
 
         let (_post_fd, post_stat) = open_confined_dir_fd(workspace, dir_components)?;
         if (post_stat.st_dev, post_stat.st_ino) != pinned_dir_identity {
+            drop(tmp_file);
             return Err(CoreError::Validation(format!(
                 "unsafe_run_directory: confined directory for '{file_name}' changed during publication"
             )));
         }
-        let target_stat = statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|e| CoreError::format_io(&PathBuf::from(file_name), io::Error::from(e)))?;
-        if FileType::from_raw_mode(target_stat.st_mode) != FileType::RegularFile {
+        let pub_fd = openat(
+            &dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| CoreError::format_io(&PathBuf::from(file_name), io::Error::from(err)))?;
+        let mut pub_file = File::from(pub_fd);
+        let pub_stat = fstat(&pub_file)
+            .map_err(|err| CoreError::format_io(&PathBuf::from(file_name), io::Error::from(err)))?;
+        if FileType::from_raw_mode(pub_stat.st_mode) != FileType::RegularFile
+            || (pub_stat.st_dev, pub_stat.st_ino) != staged_identity
+            || (pub_stat.st_mode & 0o777) != 0o400
+        {
+            drop(pub_file);
+            drop(tmp_file);
             return Err(CoreError::Validation(format!(
-                "unsafe_run_directory: reconstructed '{file_name}' is not a regular file"
+                "unsafe_run_directory: published '{file_name}' identity or permissions do not match staged descriptor"
+            )));
+        }
+        let mut published_bytes = Vec::with_capacity(encoded.len());
+        pub_file
+            .read_to_end(&mut published_bytes)
+            .map_err(|err| CoreError::format_io(&PathBuf::from(file_name), err))?;
+        drop(pub_file);
+        drop(tmp_file);
+        if published_bytes != encoded.as_bytes() {
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: published '{file_name}' bytes do not match canonical staged content"
             )));
         }
         Ok(())
@@ -2383,6 +2448,53 @@ fn validate_admitted_inputs_shape(inputs_val: &Value) -> CoreResult<()> {
     Ok(())
 }
 
+fn plan_admits_admission_id(plan_val: &Value, admission_id: &str) -> bool {
+    plan_val
+        .get("admissions")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .any(|aid| aid == admission_id)
+        })
+}
+
+fn cycle_plan_owns_cycle(
+    plan_id: &str,
+    plan_val: &Value,
+    cycle_id: &str,
+    admissions: &BTreeMap<String, Value>,
+) -> bool {
+    if plan_id == cycle_id
+        || plan_val
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(cycle_id)
+    {
+        return true;
+    }
+    if let Some(adm_arr) = plan_val.get("admissions").and_then(Value::as_array) {
+        for entry in adm_arr {
+            if let Some(adm_id) = entry.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && admissions
+                    .get(adm_id)
+                    .and_then(|adm| adm.get("cycle_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(cycle_id)
+            {
+                return true;
+            }
+        }
+    }
+    admissions.values().any(|adm| {
+        adm.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id)
+            && adm.get("plan_id").and_then(Value::as_str).map(str::trim) == Some(plan_id)
+    })
+}
+
 fn resolve_committed_cycle_plan(
     plans: &BTreeMap<String, Value>,
     admission: &Value,
@@ -2412,7 +2524,9 @@ fn resolve_committed_cycle_plan(
         let matches_id = key == cycle_id;
         let matches_cycle =
             val.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id);
-        if matches_id || matches_cycle {
+        let matches_membership = val.get("cycle_id").is_none_or(Value::is_null)
+            && plan_admits_admission_id(val, admission_id);
+        if matches_id || matches_cycle || matches_membership {
             matches.push((key.clone(), val.clone()));
         }
     }
@@ -3540,8 +3654,9 @@ fn verify_and_build_execution_finalization(
     let legacy_0950_summary_shape =
         !is_v2 && generation_id.is_none() && !has_terminal_missing_outputs;
 
-    // Recompute required output paths and verify missing_outputs matches seal_map.
-    // Historical 0.95.0 did not automatically seal `metric_output` unless also in `declared_outputs` (P1-C).
+    // Recompute the complete expected output inventory and verify both required missing_outputs
+    // AND that no previously absent inventory output has been newly introduced on disk (P1-C, P1-9).
+    // Historical 0.95.0 did not automatically seal `metric_output` unless also in `declared_outputs`.
     let optional_paths: BTreeSet<String> = output_specs
         .iter()
         .filter(|s| s.optional)
@@ -3553,6 +3668,19 @@ fn verify_and_build_execution_finalization(
             }
         })
         .collect();
+    let expected_stem = prelaunch
+        .get("script")
+        .or_else(|| config_val.get("script"))
+        .and_then(Value::as_str)
+        .or_else(|| expected_argv.get(1).map(String::as_str))
+        .and_then(|s| Path::new(s).file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("run");
+    let mut expected_inventory: BTreeSet<String> = BTreeSet::new();
+    expected_inventory.insert("stdout".to_string());
+    expected_inventory.insert("stderr".to_string());
+    expected_inventory.insert(format!("work/results/{expected_stem}.json"));
     let mut required_paths = BTreeSet::new();
     for item in &declared_outputs {
         let key = if item == "stdout" || item == "stderr" {
@@ -3560,12 +3688,20 @@ fn verify_and_build_execution_finalization(
         } else {
             format!("work/{item}")
         };
+        expected_inventory.insert(key.clone());
         if !optional_paths.contains(&key) {
             required_paths.insert(key);
         }
     }
     if !legacy_0950_summary_shape && let Some(ref metric_rel) = metric_output {
-        required_paths.insert(format!("work/{metric_rel}"));
+        let key = format!("work/{metric_rel}");
+        expected_inventory.insert(key.clone());
+        required_paths.insert(key);
+    }
+    for inv_path in &expected_inventory {
+        if !seal_map.contains_key(inv_path) {
+            verify_confined_path_absent(run_dir, inv_path)?;
+        }
     }
     let expected_missing: Vec<String> = required_paths
         .iter()
@@ -3942,11 +4078,109 @@ fn verify_and_build_execution_finalization(
     })
 }
 
+fn verify_confined_path_absent(run_dir: &Path, rel: &str) -> CoreResult<()> {
+    let norm = normalize_safe_rel_path("expected_output", rel, false)?;
+    let mut cur = run_dir.to_path_buf();
+    let components: Vec<&str> = norm.split('/').collect();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp);
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(CoreError::format_io(&cur, err)),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::Validation(format!(
+                        "unsafe_run_directory: symlink encountered along unsealed expected output path '{rel}'"
+                    )));
+                }
+                if is_last {
+                    return Err(CoreError::Validation(format!(
+                        "execution_terminal_evidence_invalid: newly introduced unsealed output '{rel}' found on disk"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "unsafe_run_directory: non-directory component in unsealed expected output path '{rel}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InterruptedRunDirState {
+    has_terminal_or_summary: bool,
+    may_have_spawned: bool,
+    has_staging_artifacts: bool,
+}
+
+impl InterruptedRunDirState {
+    const fn default_claimed() -> Self {
+        Self {
+            has_terminal_or_summary: false,
+            may_have_spawned: false,
+            has_staging_artifacts: false,
+        }
+    }
+
+    const fn interrupted_stage(self) -> &'static str {
+        if self.may_have_spawned {
+            "spawned"
+        } else if self.has_terminal_or_summary {
+            "terminal_present"
+        } else if self.has_staging_artifacts {
+            "staged"
+        } else {
+            "claimed"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReconcileRecoveryPlan {
+    is_sealed_terminal: bool,
+    can_recover_terminal: bool,
+    was_spawned: bool,
+    interrupted_stage: &'static str,
+}
+
+fn classify_reconcile_recovery(
+    existing_status: &str,
+    protocol_version: u64,
+    has_pinned_receipt: bool,
+    dir_state: InterruptedRunDirState,
+) -> ReconcileRecoveryPlan {
+    // Evaluate terminal recovery eligibility and possible child launch independently so an
+    // unsealed terminal file can never suppress conservative spawned-run classification (P1-4).
+    let is_sealed_terminal = existing_status == "terminal_sealed" && has_pinned_receipt;
+    let can_recover_terminal = if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
+        is_sealed_terminal
+    } else {
+        dir_state.has_terminal_or_summary || has_pinned_receipt
+    };
+    let was_spawned =
+        dir_state.may_have_spawned || matches!(existing_status, "spawned" | "recovery_required");
+    let interrupted_stage = if was_spawned {
+        "spawned"
+    } else {
+        dir_state.interrupted_stage()
+    };
+    ReconcileRecoveryPlan {
+        is_sealed_terminal,
+        can_recover_terminal,
+        was_spawned,
+        interrupted_stage,
+    }
+}
+
 fn inspect_interrupted_run_dir(
     run_dir: &Path,
     protocol_version: u64,
     launch_supervision: Option<&str>,
-) -> CoreResult<(bool, &'static str)> {
+) -> CoreResult<InterruptedRunDirState> {
     match fs::symlink_metadata(run_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -3956,37 +4190,31 @@ fn inspect_interrupted_run_dir(
                 )));
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, "claimed")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(InterruptedRunDirState::default_claimed());
+        }
         Err(err) => return Err(CoreError::format_io(run_dir, err)),
     }
-    if check_path_exists_strict(&run_dir.join("terminal.json"))?
-        || check_path_exists_strict(&run_dir.join("summary.json"))?
-    {
-        return Ok((true, "terminal_present"));
-    }
-    if check_path_exists_strict(&run_dir.join("spawn.json"))? {
-        return Ok((false, "spawned"));
-    }
+    let has_terminal_or_summary = check_path_exists_strict(&run_dir.join("terminal.json"))?
+        || check_path_exists_strict(&run_dir.join("summary.json"))?;
+    let has_spawn_marker = check_path_exists_strict(&run_dir.join("spawn.json"))?;
     // For legacy v1 runs or non-supervised/missing/unknown launch_supervision metadata,
     // log presence conservatively indicates possible child execution. Pre-spawn log files
-    // classify as "staged" ONLY when protocol_version >= 2 AND launch_supervision explicitly
-    // confirms the POSIX stdin gate (P1-1, P2-A, P2-C).
+    // classify as non-spawned ONLY when protocol_version >= 2 AND launch_supervision explicitly
+    // confirms the POSIX stdin gate (P1-1, P2-A, P2-C, P1-4).
     let has_stdout_or_stderr = check_path_exists_strict(&run_dir.join("stdout"))?
         || check_path_exists_strict(&run_dir.join("stderr"))?;
-    if has_stdout_or_stderr {
-        let is_supervised_pre_spawn = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2
-            && launch_supervision == Some(LAUNCH_SUPERVISION_POSIX_STDIN_GATE);
-        if is_supervised_pre_spawn {
-            return Ok((false, "staged"));
-        }
-        return Ok((false, "spawned"));
-    }
-    if check_path_exists_strict(&run_dir.join("config.json"))?
-        || check_path_exists_strict(&run_dir.join("work"))?
-    {
-        return Ok((false, "staged"));
-    }
-    Ok((false, "claimed"))
+    let is_supervised_pre_spawn = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2
+        && launch_supervision == Some(LAUNCH_SUPERVISION_POSIX_STDIN_GATE);
+    let may_have_spawned = has_spawn_marker || (has_stdout_or_stderr && !is_supervised_pre_spawn);
+    let has_staging_artifacts = has_stdout_or_stderr
+        || check_path_exists_strict(&run_dir.join("config.json"))?
+        || check_path_exists_strict(&run_dir.join("work"))?;
+    Ok(InterruptedRunDirState {
+        has_terminal_or_summary,
+        may_have_spawned,
+        has_staging_artifacts,
+    })
 }
 
 struct ReconcileTerminationConfirmation {
@@ -4111,13 +4339,18 @@ pub fn preview_reconcile_experiment_run(
         verify_existing_confined_dir_chain(workspace, &["research", "runs", run_id])?
     };
     let launch_supervision = existing.get("launch_supervision").and_then(Value::as_str);
-    let (has_terminal, stage) = match run_dir_opt {
+    let dir_state = match run_dir_opt {
         Some(ref rdir) => inspect_interrupted_run_dir(rdir, protocol_version, launch_supervision)?,
-        None => (false, "claimed"),
+        None => InterruptedRunDirState::default_claimed(),
     };
+    let recovery = classify_reconcile_recovery(
+        existing_status,
+        protocol_version,
+        has_pinned_receipt,
+        dir_state,
+    );
     // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
-    let is_sealed_terminal = existing_status == "terminal_sealed" && has_pinned_receipt;
-    if !is_sealed_terminal {
+    if !recovery.is_sealed_terminal {
         let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
         if let Some(ref ident) = spawn_ident
             && is_spawned_process_alive(ident)?
@@ -4128,12 +4361,7 @@ pub fn preview_reconcile_experiment_run(
             )));
         }
     }
-    let can_recover_terminal = if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
-        is_sealed_terminal
-    } else {
-        has_terminal || has_pinned_receipt
-    };
-    if can_recover_terminal {
+    if recovery.can_recover_terminal {
         let rdir = run_dir_opt.as_ref().ok_or_else(|| {
             CoreError::Validation(
                 "execution_terminal_evidence_invalid: missing run directory for terminal recovery"
@@ -4173,9 +4401,7 @@ pub fn preview_reconcile_experiment_run(
         }));
     }
 
-    let was_spawned =
-        stage == "spawned" || matches!(existing_status, "spawned" | "recovery_required");
-    if was_spawned {
+    if recovery.was_spawned {
         let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
         let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
         if let Some(ref ident) = spawn_ident
@@ -4214,7 +4440,7 @@ pub fn preview_reconcile_experiment_run(
         "preview": {
             "admission_id": admission_id,
             "status": "reconciled",
-            "interrupted_stage": stage,
+            "interrupted_stage": recovery.interrupted_stage,
             "ownership_established": true,
         }
     }))
@@ -4324,16 +4550,21 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 verify_existing_confined_dir_chain(workspace, &["research", "runs", &run_id])?
             };
             let launch_supervision = existing.get("launch_supervision").and_then(Value::as_str);
-            let (has_terminal_or_summary, interrupted_stage) = match run_dir {
+            let dir_state = match run_dir {
                 Some(ref rdir) => {
                     inspect_interrupted_run_dir(rdir, protocol_version, launch_supervision)?
                 }
-                None => (false, "claimed"),
+                None => InterruptedRunDirState::default_claimed(),
             };
+            let recovery = classify_reconcile_recovery(
+                existing_status,
+                protocol_version,
+                has_pinned_receipt,
+                dir_state,
+            );
 
             // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
-            let is_sealed_terminal = existing_status == "terminal_sealed" && has_pinned_receipt;
-            if !is_sealed_terminal
+            if !recovery.is_sealed_terminal
                 && let Some(ref ident) = read_spawn_marker_identity(run_dir.as_deref(), &existing)?
                 && is_spawned_process_alive(ident)?
             {
@@ -4343,12 +4574,7 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 )));
             }
 
-            let can_recover_terminal = if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
-                is_sealed_terminal
-            } else {
-                has_terminal_or_summary || has_pinned_receipt
-            };
-            if can_recover_terminal {
+            if recovery.can_recover_terminal {
                 let rdir = run_dir.as_ref().ok_or_else(|| {
                     CoreError::Validation(
                         "execution_terminal_evidence_invalid: missing run directory for terminal recovery".into(),
@@ -4435,9 +4661,7 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 return Ok(Value::Object(result_map));
             }
 
-            let was_spawned = interrupted_stage == "spawned"
-                || matches!(existing_status, "spawned" | "recovery_required");
-            if was_spawned {
+            if recovery.was_spawned {
                 let spawn_ident = read_spawn_marker_identity(run_dir.as_deref(), &existing)?;
                 let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
                 if let Some(ref ident) = spawn_ident
@@ -4494,7 +4718,7 @@ pub fn reconcile_experiment_run_with_publish_hook(
             updated.insert("status".into(), Value::String("reconciled".into()));
             updated.insert(
                 "interrupted_stage".into(),
-                Value::String(interrupted_stage.into()),
+                Value::String(recovery.interrupted_stage.into()),
             );
             updated.insert("reconcile_reason".into(), Value::String(reason));
             if let Some(ref evidence) = confirm.termination_evidence {
@@ -4519,7 +4743,7 @@ pub fn reconcile_experiment_run_with_publish_hook(
             Ok(json!({
                 "admission_id": admission_id,
                 "status": "reconciled",
-                "interrupted_stage": interrupted_stage,
+                "interrupted_stage": recovery.interrupted_stage,
                 "ownership_established": true,
                 "prelaunch": updated_val,
             }))
@@ -5039,11 +5263,6 @@ pub async fn run_admitted_experiment(
     validate_identifier_token("admission_id", &options.admission_id)?;
     let _ = validate_positive_timeout(options.timeout_seconds)?;
     let backend = validate_execution_backend(&options.backend)?;
-    if backend != "local" {
-        return Err(CoreError::Usage(format!(
-            "unsupported_local_backend: `lab run` local executor supports only backend 'local' (got '{backend}')"
-        )));
-    }
     if options.stream_limit_bytes == 0 {
         return Err(CoreError::Usage(
             "stream_limit_bytes must be greater than zero".into(),
@@ -5055,15 +5274,20 @@ pub async fn run_admitted_experiment(
 
     let store = ResearchStore::open(workspace, false)?;
     let snapshot = store.load_snapshot()?;
-    let binding_val = snapshot
-        .get_record("execution_binding", &options.admission_id)
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
+    let binding_val = match snapshot.get_record("execution_binding", &options.admission_id) {
+        Some(val) => val.clone(),
+        None => {
+            if backend != "local" {
+                return Err(CoreError::Usage(format!(
+                    "unsupported_local_backend: `lab run` local executor supports only backend 'local' (got '{backend}')"
+                )));
+            }
+            return Err(CoreError::Validation(format!(
                 "execution_binding_missing: no binding for admission '{}'",
                 options.admission_id
-            ))
-        })?
-        .clone();
+            )));
+        }
+    };
     let binding: RunBindingInput = serde_json::from_value(binding_val.clone()).map_err(|e| {
         CoreError::Validation(format!("invalid stored execution_binding record: {e}"))
     })?;
@@ -5136,6 +5360,13 @@ pub async fn run_admitted_experiment(
         && let Some(summary) = obs.get("summary")
     {
         return Ok(summary.clone());
+    }
+    // Check unsupported non-local backend AFTER committed receipt replay so historical
+    // non-local receipts still replay cleanly while new non-local launches fail closed (P2-4).
+    if backend != "local" {
+        return Err(CoreError::Usage(format!(
+            "unsupported_local_backend: `lab run` local executor supports only backend 'local' (got '{backend}')"
+        )));
     }
     if let Some(req_claim) = snapshot.get_record("execution_request_claim", &options.request_id) {
         let claim_adm = req_claim
@@ -6011,17 +6242,46 @@ fn store_probe_blob(
 fn ensure_preplan_cycle_unfrozen(
     cycle_id: &str,
     plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
 ) -> CoreResult<()> {
-    let is_frozen = plans.iter().any(|(key, val)| {
-        key == cycle_id
-            || val.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id)
-    });
+    let is_frozen = plans
+        .iter()
+        .any(|(key, val)| cycle_plan_owns_cycle(key, val, cycle_id, admissions));
     if is_frozen {
         return Err(CoreError::Validation(format!(
             "preplan_cycle_frozen: cycle '{cycle_id}' already has a committed cycle_plan"
         )));
     }
     Ok(())
+}
+
+fn normalize_probe_read_outputs(raw_outputs: &[String]) -> CoreResult<Vec<String>> {
+    let mut normalized = Vec::with_capacity(raw_outputs.len());
+    let mut seen = BTreeSet::new();
+    for (idx, raw) in raw_outputs.iter().enumerate() {
+        if raw.is_empty() || raw != raw.trim() {
+            return Err(CoreError::Validation(format!(
+                "probe_read_output_invalid: read_outputs[{idx}] ('{raw}') must be non-empty without leading or trailing whitespace"
+            )));
+        }
+        let canonical = if raw == "stdout" || raw == "stderr" {
+            raw.clone()
+        } else if let Some(rest) = raw.strip_prefix("work/") {
+            let norm = normalize_safe_rel_path("read_output", rest, false)?;
+            format!("work/{norm}")
+        } else {
+            return Err(CoreError::Validation(format!(
+                "probe_read_output_invalid: read_outputs[{idx}] ('{raw}') must be 'stdout', 'stderr', or 'work/<relative-path>'"
+            )));
+        };
+        if !seen.insert(canonical.clone()) {
+            return Err(CoreError::Validation(format!(
+                "probe_read_output_invalid: duplicate read_output path '{canonical}'"
+            )));
+        }
+        normalized.push(canonical);
+    }
+    Ok(normalized)
 }
 
 pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> CoreResult<Value> {
@@ -6086,16 +6346,24 @@ where
         (None, None)
     };
 
+    let validated_read_outputs = normalize_probe_read_outputs(&options.read_outputs)?;
+
     let store = ResearchStore::open(workspace, false)?;
     let snapshot = store.load_snapshot()?;
     if let Some(cycle_id) = validated_cycle_id.as_deref() {
-        ensure_preplan_cycle_unfrozen(cycle_id, &snapshot.list_kind("cycle_plan"))?;
+        ensure_preplan_cycle_unfrozen(
+            cycle_id,
+            &snapshot.list_kind("cycle_plan"),
+            &snapshot.list_kind("execution_admission"),
+        )?;
     }
 
-    reject_sealed_workspace_path(workspace, &options.script, "probe script")?;
-    let script_bytes = read_regular_file(&options.script)?;
-    let script_name = options
-        .script
+    // Resolve probe script and inputs ONCE against process cwd (matching documented CLI contract)
+    // and enforce the sealed-artifact guard through the common guarded reader (P1-6).
+    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+    let (resolved_script, script_bytes) =
+        read_non_sealed_regular_file(workspace, &cwd, &options.script, "probe script")?;
+    let script_name = resolved_script
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| {
@@ -6108,9 +6376,9 @@ where
 
     let mut staged_inputs: Vec<(String, Vec<u8>)> = Vec::with_capacity(options.inputs.len());
     for (idx, input_path) in options.inputs.iter().enumerate() {
-        reject_sealed_workspace_path(workspace, input_path, "probe input")?;
-        let bytes = read_regular_file(input_path)?;
-        let name = input_path
+        let (resolved_input, bytes) =
+            read_non_sealed_regular_file(workspace, &cwd, input_path, "probe input")?;
+        let name = resolved_input
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| {
@@ -6156,11 +6424,12 @@ where
         "id": options.id,
         "question": options.question,
         "script": prog_rel,
+        "inputs": staged_inputs.iter().map(|(rel, _)| rel.clone()).collect::<Vec<_>>(),
         "output_dir": output_dir_rel,
         "timeout_seconds": options.timeout_seconds,
         "cycle_id": validated_cycle_id,
         "program_path": validated_program_path,
-        "read_outputs": options.read_outputs,
+        "read_outputs": validated_read_outputs,
         "interpreter": interpreter,
     });
     let config_sha256 =
@@ -6176,10 +6445,14 @@ where
         json!({"id": options.id, "run_tag": run_tag, "config_sha256": config_sha256}),
         &intent_req,
         |tx, _| {
-            // Re-check cycle_plan inside the serialized launch transaction using the validated
-            // canonical cycle_id so a concurrent plan commit blocks the preplan launch atomically (P1-J, P1-G).
+            // Re-check cycle_plan inside the serialized launch transaction using the unified
+            // cycle-to-plan ownership resolver (including admission-membership plans) (P1-J, P1-G, P1-7).
             if let Some(cycle_id) = validated_cycle_id.as_deref() {
-                ensure_preplan_cycle_unfrozen(cycle_id, &tx.list_kind("cycle_plan"))?;
+                ensure_preplan_cycle_unfrozen(
+                    cycle_id,
+                    &tx.list_kind("cycle_plan"),
+                    &tx.list_kind("execution_admission"),
+                )?;
             }
             tx.put_record(
                 "probe_intent",
@@ -6208,7 +6481,12 @@ where
 
     let stdout_path = run_dir.join("stdout");
     let stderr_path = run_dir.join("stderr");
-    let args = vec![prog_rel.clone()];
+    // Forward copied script and staged input paths in documented CLI order (P2-3).
+    let mut args = Vec::with_capacity(1 + staged_inputs.len());
+    args.push(prog_rel.clone());
+    for (rel, _) in &staged_inputs {
+        args.push(rel.clone());
+    }
     let outcome = execute_capped_command(CappedCommandParams {
         program: &interpreter,
         args: &args,
@@ -6232,7 +6510,7 @@ where
         .err()
         .map(|e| e.to_string());
 
-    let outputs_unread = validated_cycle_id.is_some() && options.read_outputs.is_empty();
+    let outputs_unread = validated_cycle_id.is_some() && validated_read_outputs.is_empty();
     let artifacts = store.build_artifact_store();
     let stdout_ref = store_probe_blob(
         &artifacts,
@@ -6246,6 +6524,10 @@ where
         "text/plain",
         outputs_unread,
     )?;
+
+    let mut captured_digests: BTreeMap<String, String> = BTreeMap::new();
+    captured_digests.insert("stdout".to_string(), stdout_ref.sha256.clone());
+    captured_digests.insert("stderr".to_string(), stderr_ref.sha256.clone());
 
     let mut captured_outputs: Vec<Value> = Vec::new();
     let mut artifact_entries: Vec<Value> = vec![
@@ -6261,9 +6543,31 @@ where
             let bytes = read_regular_file(&scan_root.join(rel))?;
             let media = guess_media_type(rel);
             let aref = store_probe_blob(&artifacts, &bytes, media, outputs_unread)?;
+            let run_rel = if output_dir_rel == "." {
+                format!("work/{rel}")
+            } else {
+                format!("work/{output_dir_rel}/{rel}")
+            };
+            captured_digests.insert(run_rel, aref.sha256.clone());
             captured_outputs.push(json!({"path": rel, "artifact": aref}));
             artifact_entries.push(json!({"role": "output", "path": rel, "artifact": aref}));
         }
+    }
+
+    // Validate every declared read_output path against the captured inventory, bind its SHA-256
+    // digest, and fail closed if any declared disclosure was not produced (P2-3).
+    let mut resolved_read_outputs: Vec<Value> = Vec::with_capacity(validated_read_outputs.len());
+    for declared_path in &validated_read_outputs {
+        let Some(sha) = captured_digests.get(declared_path) else {
+            return Err(CoreError::Validation(format!(
+                "probe_read_output_missing: declared read_output '{declared_path}' was not produced by probe '{}'",
+                options.id
+            )));
+        };
+        resolved_read_outputs.push(json!({
+            "path": declared_path,
+            "sha256": sha,
+        }));
     }
 
     let exit_status = if capture_failure.is_some() {
@@ -6302,7 +6606,7 @@ where
         "observation": options.observation,
         "cycle_id": validated_cycle_id,
         "program_path": validated_program_path,
-        "read_outputs": options.read_outputs,
+        "read_outputs": resolved_read_outputs,
         "outputs_unread": outputs_unread,
         "exit_status": exit_status,
         "duration_s": outcome.duration_s,
@@ -6364,10 +6668,23 @@ fn verify_colab_job(job_dir: &Path, job_id: &str) -> Option<(Value, String, Stri
     if job_doc.get("job_id").and_then(Value::as_str) != Some(job_id) {
         return None;
     }
+    let admission_id = job_doc
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if validate_identifier_token("admission_id", admission_id).is_err() {
+        return None;
+    }
     if compute_canonical_digest(&job_doc).ok()? != ready_sha {
         return None;
     }
     let config = job_doc.get("config")?;
+    if let Some(cfg_adm) = config.get("admission_id").filter(|v| !v.is_null())
+        && cfg_adm.as_str().map(str::trim) != Some(admission_id)
+    {
+        return None;
+    }
     let declared_config_sha = job_doc
         .get("config_sha256")
         .and_then(Value::as_str)?
@@ -6402,7 +6719,21 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     let go_raw = String::from_utf8(go_bytes)
         .map_err(|e| CoreError::Validation(format!("invalid UTF-8 in GO file: {e}")))?;
     let go_doc = parse_strict_json(&go_raw, 64)?;
-    if go_doc.get("admission_id") != ctx.job_doc.get("admission_id")
+    let Some(job_admission_id) = ctx
+        .job_doc
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    if ctx.worker.get("job_sha256").and_then(Value::as_str) != Some(ctx.job_sha)
+        || go_doc
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(job_admission_id)
         || go_doc.get("job_sha256").and_then(Value::as_str) != Some(ctx.job_sha)
         || encode_canonical_json(go_doc.get("worker").unwrap_or(&Value::Null))?
             != encode_canonical_json(ctx.worker)?
@@ -6544,21 +6875,8 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     let work_job_root = ctx.sync_root.join("_work").join(ctx.job_id);
     fs::create_dir_all(&work_job_root).map_err(|e| CoreError::format_io(&work_job_root, e))?;
     let work_parent = work_job_root.join(ctx.nonce);
-    if fs::symlink_metadata(&work_parent).is_ok() {
-        return Err(CoreError::Validation(format!(
-            "colab_workspace_exists: exclusive colab work directory '{}' already exists",
-            work_parent.display()
-        )));
-    }
-
-    let started_doc = encode_canonical_json(&json!({
-        "job_sha256": ctx.job_sha,
-        "worker_nonce": ctx.nonce,
-    }))?;
-    if !create_exclusive_private_file(&started_path, started_doc.as_bytes())? {
-        return Ok(false);
-    }
-
+    // Reserve the exclusive work directory atomically BEFORE committing STARTED-{nonce} (P1-8).
+    // If STARTED-{nonce} loses a race or fails to write, remove the empty reservation immediately.
     fs::create_dir(&work_parent).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
             CoreError::Validation(format!(
@@ -6569,6 +6887,23 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
             CoreError::format_io(&work_parent, e)
         }
     })?;
+
+    let started_doc = encode_canonical_json(&json!({
+        "job_sha256": ctx.job_sha,
+        "worker_nonce": ctx.nonce,
+    }))?;
+    match create_exclusive_private_file(&started_path, started_doc.as_bytes()) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fs::remove_dir(&work_parent);
+            return Ok(false);
+        }
+        Err(err) => {
+            let _ = fs::remove_dir(&work_parent);
+            return Err(err);
+        }
+    }
+
     let work_dir = work_parent.join("work");
     fs::create_dir(&work_dir).map_err(|e| CoreError::format_io(&work_dir, e))?;
     for sub in RESERVED_STAGING_DIRS {
@@ -6726,6 +7061,7 @@ pub async fn serve_colab_once(
             && let Ok(proc_bytes) = read_regular_file(&processed_path)
             && let Ok(proc_raw) = String::from_utf8(proc_bytes)
             && let Ok(worker) = parse_strict_json(&proc_raw, 32)
+            && worker.get("job_sha256").and_then(Value::as_str) == Some(job_sha.as_str())
             && let Some(nonce) = worker.get("worker_nonce").and_then(Value::as_str)
             && validate_identifier_token("worker_nonce", nonce).is_ok()
             && execute_released_colab_job(&ColabReleaseContext {

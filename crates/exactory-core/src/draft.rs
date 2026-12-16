@@ -668,8 +668,19 @@ pub async fn deposit_draft(
 
     let title = load_draft_title(&options.workspace)?;
     let pdf_path = resolve_pdf_path(&options.workspace, options.pdf_path.as_deref())?;
-    let abs_bytes = read_regular_file(&options.abstract_file)
-        .map_err(|e| CoreError::Usage(format!("cannot read abstract file: {e}")))?;
+    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+    let (_resolved_abs, abs_bytes) = crate::store::read_non_sealed_regular_file(
+        &options.workspace,
+        &cwd,
+        &options.abstract_file,
+        "draft abstract",
+    )
+    .map_err(|e| match e {
+        CoreError::Validation(msg) if msg.starts_with("artifact_sealed:") => {
+            CoreError::Validation(msg)
+        }
+        other => CoreError::Usage(format!("cannot read abstract file: {other}")),
+    })?;
     let abstract_raw = String::from_utf8(abs_bytes)
         .map_err(|e| CoreError::Usage(format!("abstract file is not valid UTF-8: {e}")))?;
     let abstract_text = abstract_raw.trim();

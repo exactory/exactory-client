@@ -994,6 +994,7 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         "step": "step-1",
         "kind": "certificate",
         "status": "pass",
+        "exit_code": 0,
         "log_sha256": compute_sha256_hex(log_bytes)
     }))?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;

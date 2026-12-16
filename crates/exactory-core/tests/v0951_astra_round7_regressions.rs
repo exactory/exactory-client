@@ -101,21 +101,53 @@ fn write_lean_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let log_bytes = b"lean check passed; axioms: [propext, Classical.choice, Quot.sound]\n";
-    fs::write(step_dir.join("inspection.log"), log_bytes)?;
-    let axioms_bytes =
+    let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_s\n";
+    let axioms_out_bytes =
         b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-    fs::write(step_dir.join("axioms-check.log"), axioms_bytes)?;
+    let log_bytes = axioms_out_bytes;
+    fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
+    fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
+    let log_sha = compute_sha256_hex(log_bytes);
+    let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
+    let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
+    let receipt_body = json!({
+        "schema_version": 1,
+        "runner": "exactory-math-verify",
+        "step": step_name,
+        "kind": "lean",
+        "status": "pass",
+        "exit_code": 0,
+        "log_sha256": log_sha,
+        "checker_input": "axioms-check.lean",
+        "checker_input_sha256": axioms_sha,
+        "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
+        "toolchain": {"kind": "lean_lake", "program": "lake"},
+        "axioms_check_sha256": axioms_sha,
+        "axioms_output_sha256": axioms_out_sha,
+        "checked_declarations": ["Main.theorem_s"],
+        "axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "axiom_check_status": "passed_standard"
+    });
+    let receipt_sha = compute_canonical_digest(&receipt_body)?;
+    fs::write(
+        step_dir.join("verification-receipt.json"),
+        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+    )?;
     let res = json!({
         "step": step_name,
         "kind": "lean",
         "status": "pass",
-        "log_sha256": compute_sha256_hex(log_bytes),
+        "log_sha256": log_sha,
         "exit_code": 0,
+        "checker_input_sha256": axioms_sha,
         "axiom_check_status": "passed_standard",
-        "axioms_check_sha256": compute_sha256_hex(axioms_bytes),
+        "axioms_check_sha256": axioms_sha,
+        "axioms_output_sha256": axioms_out_sha,
         "checked_declarations": ["Main.theorem_s"],
-        "axioms": ["propext", "Classical.choice", "Quot.sound"]
+        "axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "verification_receipt": receipt_body,
+        "receipt_sha256": receipt_sha
     });
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
@@ -626,6 +658,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         let aux_claim = json!([{
             "id": "aux-root",
             "statement": stmt,
+            "assumption_ids": ["A1"],
             "strength_class": "strong_local",
             "weakest_sufficient": {"statement": stmt, "surplus_justification": null},
             "support_ref": {"kind": "result", "id": acc1_id},

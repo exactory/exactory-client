@@ -10,7 +10,7 @@ use exactory_core::review::{
     assess_assignment_state, assess_route_state, create_review_assignment, register_review_route,
 };
 use exactory_core::secret::SecretString;
-use exactory_core::store::ResearchStore;
+use exactory_core::store::{ResearchStore, compute_canonical_digest};
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -553,13 +553,37 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
         .ok_or("rev")?;
     let step_dir = attack_root.join("main-root/deterministic/step-1");
     fs::create_dir_all(&step_dir)?;
+    let check_bytes = b"#!/bin/sh\necho 'proof check passed'\n";
+    fs::write(step_dir.join("check.sh"), check_bytes)?;
     let log_bytes = b"proof check passed\n";
     fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    let receipt_body = json!({
+        "schema_version": 1,
+        "runner": "exactory-math-verify",
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "pass",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_bytes),
+        "checker_input": "check.sh",
+        "checker_input_sha256": compute_sha256_hex(check_bytes),
+        "command": [["/bin/sh", "check.sh"]],
+        "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
+    });
+    let receipt_sha = compute_canonical_digest(&receipt_body)?;
+    fs::write(
+        step_dir.join("verification-receipt.json"),
+        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+    )?;
     let res_bytes = serde_json::to_vec(&json!({
         "step": "step-1",
         "kind": "certificate",
         "status": "pass",
-        "log_sha256": compute_sha256_hex(log_bytes)
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_bytes),
+        "checker_input_sha256": compute_sha256_hex(check_bytes),
+        "verification_receipt": receipt_body,
+        "receipt_sha256": receipt_sha
     }))?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
     let ev_sha = compute_sha256_hex(&res_bytes);

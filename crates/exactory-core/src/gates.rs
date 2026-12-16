@@ -245,6 +245,8 @@ const PROTECTED_PATH_TEXT_MARKERS: &[&str] = &[
     "result.json",
     "inspection.log",
     "axioms-check.lean",
+    "axioms-check.stdout",
+    "verification-receipt.json",
     "math-search.json",
     "math-search.lock",
     "final/",
@@ -593,7 +595,11 @@ fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) ->
         && !parts[1].is_empty()
         && matches!(
             parts[2],
-            "result.json" | "inspection.log" | "axioms-check.lean"
+            "result.json"
+                | "inspection.log"
+                | "axioms-check.lean"
+                | "axioms-check.stdout"
+                | "verification-receipt.json"
         )
     {
         return true;

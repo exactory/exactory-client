@@ -40,32 +40,52 @@ pub(crate) fn is_sealed_source_rel_path(rel: &str) -> bool {
     trimmed == SEALED_DIR_REL || trimmed.starts_with(&format!("{SEALED_DIR_REL}/"))
 }
 
-pub(crate) fn reject_sealed_workspace_path(
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+pub(crate) fn reject_sealed_workspace_path_with_base(
     workspace: &Path,
+    base_dir: &Path,
     path: &Path,
     label: &str,
-) -> CoreResult<()> {
+) -> CoreResult<PathBuf> {
     let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let sealed_root = ws_canon.join(SEALED_DIR_REL);
     let candidate_abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        workspace.join(path)
+        base_dir.join(path)
     };
-    if let Ok(rel) = candidate_abs.strip_prefix(workspace) {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if is_sealed_source_rel_path(&rel_str) {
-            return Err(CoreError::Validation(format!(
-                "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
-            )));
-        }
-    }
-    if let Ok(rel) = candidate_abs.strip_prefix(&ws_canon) {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if is_sealed_source_rel_path(&rel_str) {
-            return Err(CoreError::Validation(format!(
-                "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
-            )));
+    let candidate_norm = normalize_lexical_path(&candidate_abs);
+    let ws_norm = normalize_lexical_path(workspace);
+    let ws_canon_norm = normalize_lexical_path(&ws_canon);
+    for (root, cand) in [
+        (workspace, &candidate_abs),
+        (&ws_norm, &candidate_norm),
+        (&ws_canon, &candidate_abs),
+        (&ws_canon_norm, &candidate_norm),
+    ] {
+        if let Ok(rel) = cand.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_sealed_source_rel_path(&rel_str) {
+                return Err(CoreError::Validation(format!(
+                    "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
+                )));
+            }
         }
     }
     if let Ok(canon) = fs::canonicalize(&candidate_abs)
@@ -76,7 +96,39 @@ pub(crate) fn reject_sealed_workspace_path(
             path.display()
         )));
     }
+    Ok(candidate_abs)
+}
+
+pub(crate) fn reject_sealed_workspace_path(
+    workspace: &Path,
+    path: &Path,
+    label: &str,
+) -> CoreResult<()> {
+    let _ = reject_sealed_workspace_path_with_base(workspace, workspace, path, label)?;
     Ok(())
+}
+
+pub(crate) fn read_non_sealed_regular_file(
+    workspace: &Path,
+    base_dir: &Path,
+    path: &Path,
+    label: &str,
+) -> CoreResult<(PathBuf, Vec<u8>)> {
+    let resolved = reject_sealed_workspace_path_with_base(workspace, base_dir, path, label)?;
+    let bytes = read_regular_file(&resolved)?;
+    Ok((resolved, bytes))
+}
+
+pub(crate) fn read_non_sealed_regular_file_capped(
+    workspace: &Path,
+    base_dir: &Path,
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> CoreResult<(PathBuf, Vec<u8>)> {
+    let resolved = reject_sealed_workspace_path_with_base(workspace, base_dir, path, label)?;
+    let bytes = read_regular_file_capped(&resolved, max_bytes)?;
+    Ok((resolved, bytes))
 }
 
 pub fn acquire_workspace_init_lock(workspace_root: &Path) -> CoreResult<File> {
@@ -271,7 +323,9 @@ impl ArtifactStore {
     }
 
     pub fn put_file(&self, src: &Path, media_type: &str) -> CoreResult<ArtifactRef> {
-        let bytes = read_regular_file(src)?;
+        let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+        let (_resolved, bytes) =
+            read_non_sealed_regular_file(&self.root, &cwd, src, "CAS artifact")?;
         self.put_bytes(&bytes, media_type)
     }
 

@@ -1486,13 +1486,19 @@ async fn dispatch_lab(ctx: &RuntimeContext, action: LabCommand) -> CoreResult<i3
                 ));
             }
             let ws = resolve_research_root(args.workspace, &ctx.cwd)?;
+            let resolved_script = resolve_path_against(&ctx.cwd, &args.script);
+            let resolved_inputs = args
+                .inputs
+                .iter()
+                .map(|p| resolve_path_against(&ctx.cwd, p))
+                .collect();
             let receipt = run_exploratory_probe(
                 &ws,
                 &ProbeOptions {
                     id: args.id,
                     question: args.question,
-                    script: args.script,
-                    inputs: args.inputs,
+                    script: resolved_script,
+                    inputs: resolved_inputs,
                     output_dir: args.output_dir,
                     timeout_seconds: args.timeout,
                     observation: args.observation,
@@ -1800,10 +1806,11 @@ async fn dispatch_research(
                 obtained_at: args.obtained_at,
                 statement: args.statement,
             };
+            let resolved_file = resolve_path_against(&ctx.cwd, &args.file);
             let out = import_fulltext_file_with_options(
                 &ws,
                 &args.identifier,
-                &args.file,
+                &resolved_file,
                 &origin,
                 req_id,
                 rev,

@@ -540,6 +540,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         "step": "step-01",
         "kind": "certificate",
         "status": "pass",
+        "exit_code": 0,
         "log_sha256": compute_sha256_hex(log_bytes)
     }))?;
     std::fs::write(step_dir.join("result.json"), &result_bytes)?;

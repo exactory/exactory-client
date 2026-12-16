@@ -21,7 +21,7 @@ use exactory_core::problem::{
 };
 use exactory_core::problem_v7::validate_auxiliary_claims;
 use exactory_core::research::{
-    compute_next_action, record_checkpoint, record_cycle, record_cycle_assessment,
+    evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result,
 };
 use exactory_core::review::{
@@ -100,30 +100,89 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
-    fs::write(step_dir.join("inspection.log"), &log_bytes)?;
     let res = if kind == "lean" {
-        let axioms_bytes =
+        let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r9\n";
+        let axioms_out_bytes =
             b"'Main.theorem_r9' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-        fs::write(step_dir.join("axioms-check.log"), axioms_bytes)?;
+        let log_bytes = axioms_out_bytes.to_vec();
+        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
+        fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
+        fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
+        let log_sha = compute_sha256_hex(&log_bytes);
+        let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
+        let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
+        let receipt_body = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "step": step_name,
+            "kind": "lean",
+            "status": status,
+            "exit_code": 0,
+            "log_sha256": log_sha,
+            "checker_input": "axioms-check.lean",
+            "checker_input_sha256": axioms_sha,
+            "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
+            "toolchain": {"kind": "lean_lake", "program": "lake"},
+            "axioms_check_sha256": axioms_sha,
+            "axioms_output_sha256": axioms_out_sha,
+            "checked_declarations": ["Main.theorem_r9"],
+            "axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "axiom_check_status": "passed_standard"
+        });
+        let receipt_sha = compute_canonical_digest(&receipt_body)?;
+        fs::write(
+            step_dir.join("verification-receipt.json"),
+            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        )?;
         json!({
             "step": step_name,
             "kind": "lean",
             "status": status,
-            "log_sha256": compute_sha256_hex(&log_bytes),
+            "log_sha256": log_sha,
             "exit_code": 0,
+            "checker_input_sha256": axioms_sha,
             "axiom_check_status": "passed_standard",
-            "axioms_check_sha256": compute_sha256_hex(axioms_bytes),
+            "axioms_check_sha256": axioms_sha,
+            "axioms_output_sha256": axioms_out_sha,
             "checked_declarations": ["Main.theorem_r9"],
-            "axioms": ["propext", "Classical.choice", "Quot.sound"]
+            "axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "verification_receipt": receipt_body,
+            "receipt_sha256": receipt_sha
         })
     } else {
+        let check_bytes = b"#!/bin/sh\necho 'certificate step verification'\n";
+        let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
+        fs::write(step_dir.join("check.sh"), check_bytes)?;
+        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
+        let log_sha = compute_sha256_hex(&log_bytes);
+        let check_sha = compute_sha256_hex(check_bytes);
+        let receipt_body = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "step": step_name,
+            "kind": kind,
+            "status": status,
+            "exit_code": 0,
+            "log_sha256": log_sha,
+            "checker_input": "check.sh",
+            "checker_input_sha256": check_sha,
+            "command": [["/bin/sh", "check.sh"]],
+            "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
+        });
+        let receipt_sha = compute_canonical_digest(&receipt_body)?;
+        fs::write(
+            step_dir.join("verification-receipt.json"),
+            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        )?;
         json!({
             "step": step_name,
             "kind": kind,
             "status": status,
-            "log_sha256": compute_sha256_hex(&log_bytes),
-            "exit_code": 0
+            "log_sha256": log_sha,
+            "exit_code": 0,
+            "checker_input_sha256": check_sha,
+            "verification_receipt": receipt_body,
+            "receipt_sha256": receipt_sha
         })
     };
     let res_bytes = serde_json::to_vec(&res)?;
@@ -385,12 +444,12 @@ async fn round9_p0_a_p1_c_p1_d_historical_standing_metrics_and_binding_replay() 
             .to_string();
         rev = rec["revision"].as_u64().ok_or("rev")?;
 
-        // Direct managed gate readiness MUST NOT count unverified_historical_recovery as successful execution!
-        let next_before = compute_next_action(&ws)?;
-        assert_ne!(
-            next_before["stage"],
-            json!("manuscript"),
-            "unverified historical recovery must not satisfy managed execution stage"
+        // Direct verification gate readiness MUST NOT count unverified_historical_recovery as successful execution (P2-1).
+        let gate_before = evaluate_research_gate(&ws, "verification")?;
+        assert_eq!(
+            gate_before["ready"],
+            json!(false),
+            "unverified historical recovery must not satisfy verification gate: {gate_before}"
         );
 
         // Citing the unverified historical recovery in a positive cycle assessment MUST NOT authorize a valid checkpoint!
@@ -484,6 +543,14 @@ async fn round9_p0_a_p1_c_p1_d_historical_standing_metrics_and_binding_replay() 
         .await?;
         assert_eq!(replayed["metric"], json!(42.5));
         assert_eq!(replayed["ok"], json!(true));
+
+        // Positive control for P2-1: authentic committed 0.95.0 observation satisfies verification gate directly.
+        let gate_auth = evaluate_research_gate(&ws, "verification")?;
+        assert_eq!(
+            gate_auth["ready"],
+            json!(true),
+            "authentic committed 0.95.0 observation must satisfy verification gate: {gate_auth}"
+        );
 
         let store = ResearchStore::open(&ws, false)?;
         let rev = store.load_snapshot()?.revision;
@@ -1730,15 +1797,17 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
         )
     };
 
-    // Deliver a valid cross-family native proof chain: root (lean-kernel) -> dep (lean-kernel).
+    // Deliver an unconditional native proof chain: root (lean-kernel) -> dep (lean-kernel).
     let mut contract = build_contract("n-root", stmt, "lean-kernel");
+    contract["assumption_ids"] = json!([]);
+    contract["original_claim"]["assumption_ids"] = json!([]);
     contract["authoring_provenance"] =
         json!([{"model_family": "anthropic", "serving_provider": "anthropic"}]);
     let claim_root = contract["original_claim"].clone();
     let claim_dep = json!({
         "statement": "Auxiliary lemma C_dep(n) holds for every n >= 1.",
         "quantifiers": ["forall n >= 1"],
-        "assumption_ids": ["A1"],
+        "assumption_ids": [],
         "proof_policy": "lean-kernel",
         "scope": {"kind": "named", "name": "c_dep"}
     });
@@ -2066,9 +2135,10 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     let snap_clean = store.load_snapshot()?;
     validate_auxiliary_claims(&aux_formal, &snap_clean, &artifacts)?;
 
-    // Also build a cross_family_attested delivered-native snapshot linked to the exact same
-    // live `native_acceptance_review` assignments (`asg-c-root`, `asg-c-dep`) to verify live
-    // cross-family contamination AND author-family overlap checks!
+    // Synthetic validator control (P2-2): production single-reviewer native acceptances retain
+    // conservative `single_family_degraded` standing (supporting `formally_checked` when
+    // Lean-verified). Clone the clean snapshot and inject `cross_family_attested` solely to test
+    // live cross-family contamination and author-family overlap enforcement in `problem_v7`.
     let mut xf_native = snap_clean
         .get_record("native_attempt", &native_dig)
         .cloned()

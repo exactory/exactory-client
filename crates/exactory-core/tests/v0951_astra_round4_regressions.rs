@@ -198,34 +198,90 @@ fn write_step_evidence(
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
     let log_bytes = if kind == "lean" {
-        b"lean check passed; axioms: [propext, Classical.choice, Quot.sound]\n".as_slice()
+        b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n".as_slice()
     } else {
         b"certificate passed\n".as_slice()
     };
     fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    let log_sha = compute_sha256_hex(log_bytes);
     let mut doc = json!({
         "step": step,
         "kind": kind,
         "status": "pass",
-        "log_sha256": compute_sha256_hex(log_bytes)
+        "exit_code": 0,
+        "log_sha256": log_sha
     });
-    if kind == "lean"
-        && let Some(obj) = doc.as_object_mut()
-    {
-        let axioms_bytes =
+    if kind == "lean" {
+        let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_s\n";
+        let axioms_out_bytes =
             b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-        fs::write(step_dir.join("axioms-check.log"), axioms_bytes)?;
-        obj.insert("exit_code".into(), json!(0));
-        obj.insert("axiom_check_status".into(), json!("passed_standard"));
-        obj.insert(
-            "axioms_check_sha256".into(),
-            json!(compute_sha256_hex(axioms_bytes)),
-        );
-        obj.insert("checked_declarations".into(), json!(["Main.theorem_s"]));
-        obj.insert(
-            "axioms".into(),
-            json!(["propext", "Classical.choice", "Quot.sound"]),
-        );
+        fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
+        fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
+        let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
+        let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
+        let receipt_body = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "step": step,
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "log_sha256": log_sha,
+            "checker_input": "axioms-check.lean",
+            "checker_input_sha256": axioms_sha,
+            "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
+            "toolchain": {"kind": "lean_lake", "program": "lake"},
+            "axioms_check_sha256": axioms_sha,
+            "axioms_output_sha256": axioms_out_sha,
+            "checked_declarations": ["Main.theorem_s"],
+            "axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "axiom_check_status": "passed_standard"
+        });
+        let receipt_sha = compute_canonical_digest(&receipt_body)?;
+        fs::write(
+            step_dir.join("verification-receipt.json"),
+            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        )?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("checker_input_sha256".into(), json!(axioms_sha));
+            obj.insert("axiom_check_status".into(), json!("passed_standard"));
+            obj.insert("axioms_check_sha256".into(), json!(axioms_sha));
+            obj.insert("axioms_output_sha256".into(), json!(axioms_out_sha));
+            obj.insert("checked_declarations".into(), json!(["Main.theorem_s"]));
+            obj.insert(
+                "axioms".into(),
+                json!(["propext", "Classical.choice", "Quot.sound"]),
+            );
+            obj.insert("verification_receipt".into(), receipt_body);
+            obj.insert("receipt_sha256".into(), json!(receipt_sha));
+        }
+    } else {
+        let check_bytes = b"#!/bin/sh\necho 'certificate passed'\n";
+        fs::write(step_dir.join("check.sh"), check_bytes)?;
+        let check_sha = compute_sha256_hex(check_bytes);
+        let receipt_body = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "step": step,
+            "kind": kind,
+            "status": "pass",
+            "exit_code": 0,
+            "log_sha256": log_sha,
+            "checker_input": "check.sh",
+            "checker_input_sha256": check_sha,
+            "command": [["/bin/sh", "check.sh"]],
+            "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
+        });
+        let receipt_sha = compute_canonical_digest(&receipt_body)?;
+        fs::write(
+            step_dir.join("verification-receipt.json"),
+            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        )?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("checker_input_sha256".into(), json!(check_sha));
+            obj.insert("verification_receipt".into(), receipt_body);
+            obj.insert("receipt_sha256".into(), json!(receipt_sha));
+        }
     }
     let res_bytes = serde_json::to_vec(&doc)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;

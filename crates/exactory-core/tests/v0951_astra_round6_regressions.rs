@@ -115,34 +115,37 @@ fn write_step_evidence(
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
     let log_bytes = if kind == "lean" {
-        b"lean check passed; axioms: [propext, Classical.choice, Quot.sound]\n".as_slice()
+        b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n".as_slice()
     } else {
         b"certificate passed\n".as_slice()
     };
     fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    let log_sha = compute_sha256_hex(log_bytes);
     let mut res = json!({
         "step": step_name,
         "kind": kind,
         "status": status,
-        "log_sha256": compute_sha256_hex(log_bytes)
+        "exit_code": 0,
+        "log_sha256": log_sha
     });
-    if kind == "lean"
-        && let Some(obj) = res.as_object_mut()
-    {
-        let axioms_bytes =
-            b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-        fs::write(step_dir.join("axioms-check.log"), axioms_bytes)?;
-        obj.insert("exit_code".into(), json!(0));
-        obj.insert("axiom_check_status".into(), json!("passed_standard"));
-        obj.insert(
-            "axioms_check_sha256".into(),
-            json!(compute_sha256_hex(axioms_bytes)),
-        );
-        obj.insert("checked_declarations".into(), json!(["Main.theorem_s"]));
-        obj.insert(
-            "axioms".into(),
-            json!(["propext", "Classical.choice", "Quot.sound"]),
-        );
+    if kind == "lean" {
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("axiom_check_status".into(), json!("passed_standard"));
+            obj.insert("checked_declarations".into(), json!(["Main.theorem_s"]));
+            obj.insert(
+                "axioms".into(),
+                json!(["propext", "Classical.choice", "Quot.sound"]),
+            );
+        }
+    } else {
+        let check_bytes = b"#!/bin/sh\necho 'certificate passed'\n";
+        fs::write(step_dir.join("check.sh"), check_bytes)?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert(
+                "checker_input_sha256".into(),
+                json!(compute_sha256_hex(check_bytes)),
+            );
+        }
     }
     if let (Some(extra), Some(res_obj)) = (extra_fields, res.as_object_mut())
         && let Some(extra_obj) = extra.as_object()
@@ -150,6 +153,111 @@ fn write_step_evidence(
         for (k, v) in extra_obj {
             res_obj.insert(k.clone(), v.clone());
         }
+    }
+    if kind == "lean" {
+        let decls: Vec<String> = res
+            .get("checked_declarations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["Main.theorem_s".to_string()]);
+        let axioms: Vec<String> = res
+            .get("axioms")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["propext".to_string()]);
+        let mut lean_src = String::from("import Main\n");
+        let mut out_txt = String::new();
+        for decl in &decls {
+            lean_src.push_str(&format!("#print axioms {decl}\n"));
+            if axioms.is_empty() {
+                out_txt.push_str(&format!("'{decl}' does not depend on any axioms\n"));
+            } else {
+                out_txt.push_str(&format!(
+                    "'{decl}' depends on axioms: [{}]\n",
+                    axioms.join(", ")
+                ));
+            }
+        }
+        fs::write(step_dir.join("axioms-check.lean"), lean_src.as_bytes())?;
+        fs::write(step_dir.join("axioms-check.stdout"), out_txt.as_bytes())?;
+        fs::write(step_dir.join("inspection.log"), out_txt.as_bytes())?;
+        let axioms_sha = compute_sha256_hex(lean_src.as_bytes());
+        let axioms_out_sha = compute_sha256_hex(out_txt.as_bytes());
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("log_sha256".into(), json!(axioms_out_sha));
+            obj.entry("checker_input_sha256".to_string())
+                .or_insert_with(|| json!(axioms_sha));
+            obj.entry("axioms_check_sha256".to_string())
+                .or_insert_with(|| json!(axioms_sha));
+            obj.entry("axioms_output_sha256".to_string())
+                .or_insert_with(|| json!(axioms_out_sha));
+        }
+    }
+    let checker_input_name = if kind == "lean" {
+        "axioms-check.lean"
+    } else {
+        "check.sh"
+    };
+    let mut receipt_body = json!({
+        "schema_version": 1,
+        "runner": "exactory-math-verify",
+        "step": res["step"],
+        "kind": res["kind"],
+        "status": res["status"],
+        "exit_code": res["exit_code"],
+        "log_sha256": res["log_sha256"],
+        "checker_input": checker_input_name,
+        "checker_input_sha256": res["checker_input_sha256"],
+        "command": if kind == "lean" {
+            json!([["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]])
+        } else {
+            json!([["/bin/sh", "check.sh"]])
+        },
+        "toolchain": if kind == "lean" {
+            json!({"kind": "lean_lake", "program": "lake"})
+        } else {
+            json!({"kind": "posix_sh", "program": "/bin/sh"})
+        }
+    });
+    if kind == "lean"
+        && let Some(rmap) = receipt_body.as_object_mut()
+    {
+        rmap.insert(
+            "axioms_check_sha256".into(),
+            res["axioms_check_sha256"].clone(),
+        );
+        rmap.insert(
+            "axioms_output_sha256".into(),
+            res["axioms_output_sha256"].clone(),
+        );
+        rmap.insert(
+            "checked_declarations".into(),
+            res["checked_declarations"].clone(),
+        );
+        rmap.insert("axioms".into(), res["axioms"].clone());
+        rmap.insert(
+            "axiom_check_status".into(),
+            res["axiom_check_status"].clone(),
+        );
+    }
+    let receipt_sha = compute_canonical_digest(&receipt_body)?;
+    fs::write(
+        step_dir.join("verification-receipt.json"),
+        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+    )?;
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("verification_receipt".into(), receipt_body);
+        obj.insert("receipt_sha256".into(), json!(receipt_sha));
     }
     let res_bytes = serde_json::to_vec(&res)?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;

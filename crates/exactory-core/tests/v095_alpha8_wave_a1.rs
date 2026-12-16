@@ -514,6 +514,7 @@ fn setup_search_checkpoint(
         "step": "step-1",
         "kind": "certificate",
         "status": "pass",
+        "exit_code": 0,
         "log_sha256": log_sha256
     }))?;
     encoded_result.push('\n');

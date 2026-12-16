@@ -100,30 +100,89 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
-    fs::write(step_dir.join("inspection.log"), &log_bytes)?;
     let res = if kind == "lean" {
-        let axioms_bytes =
+        let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r8\n";
+        let axioms_out_bytes =
             b"'Main.theorem_r8' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-        fs::write(step_dir.join("axioms-check.log"), axioms_bytes)?;
+        let log_bytes = axioms_out_bytes.to_vec();
+        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
+        fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
+        fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
+        let log_sha = compute_sha256_hex(&log_bytes);
+        let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
+        let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
+        let receipt_body = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "step": step_name,
+            "kind": "lean",
+            "status": status,
+            "exit_code": 0,
+            "log_sha256": log_sha,
+            "checker_input": "axioms-check.lean",
+            "checker_input_sha256": axioms_sha,
+            "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
+            "toolchain": {"kind": "lean_lake", "program": "lake"},
+            "axioms_check_sha256": axioms_sha,
+            "axioms_output_sha256": axioms_out_sha,
+            "checked_declarations": ["Main.theorem_r8"],
+            "axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "axiom_check_status": "passed_standard"
+        });
+        let receipt_sha = compute_canonical_digest(&receipt_body)?;
+        fs::write(
+            step_dir.join("verification-receipt.json"),
+            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        )?;
         json!({
             "step": step_name,
             "kind": "lean",
             "status": status,
-            "log_sha256": compute_sha256_hex(&log_bytes),
+            "log_sha256": log_sha,
             "exit_code": 0,
+            "checker_input_sha256": axioms_sha,
             "axiom_check_status": "passed_standard",
-            "axioms_check_sha256": compute_sha256_hex(axioms_bytes),
+            "axioms_check_sha256": axioms_sha,
+            "axioms_output_sha256": axioms_out_sha,
             "checked_declarations": ["Main.theorem_r8"],
-            "axioms": ["propext", "Classical.choice", "Quot.sound"]
+            "axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "verification_receipt": receipt_body,
+            "receipt_sha256": receipt_sha
         })
     } else {
+        let check_bytes = b"#!/bin/sh\necho 'certificate step verification'\n";
+        let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
+        fs::write(step_dir.join("check.sh"), check_bytes)?;
+        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
+        let log_sha = compute_sha256_hex(&log_bytes);
+        let check_sha = compute_sha256_hex(check_bytes);
+        let receipt_body = json!({
+            "schema_version": 1,
+            "runner": "exactory-math-verify",
+            "step": step_name,
+            "kind": kind,
+            "status": status,
+            "exit_code": 0,
+            "log_sha256": log_sha,
+            "checker_input": "check.sh",
+            "checker_input_sha256": check_sha,
+            "command": [["/bin/sh", "check.sh"]],
+            "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
+        });
+        let receipt_sha = compute_canonical_digest(&receipt_body)?;
+        fs::write(
+            step_dir.join("verification-receipt.json"),
+            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        )?;
         json!({
             "step": step_name,
             "kind": kind,
             "status": status,
-            "log_sha256": compute_sha256_hex(&log_bytes),
-            "exit_code": 0
+            "log_sha256": log_sha,
+            "exit_code": 0,
+            "checker_input_sha256": check_sha,
+            "verification_receipt": receipt_body,
+            "receipt_sha256": receipt_sha
         })
     };
     let res_bytes = serde_json::to_vec(&res)?;

@@ -16,7 +16,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{
-    AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
+    AttestationLookup, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW,
+    is_native_acceptance_eligible_for_credit, resolve_review_attestation_in_snapshot,
 };
 pub use crate::review::PerformerIndependence;
 use crate::review::{
@@ -224,6 +225,8 @@ pub struct AuxiliaryClaim {
     pub support_ref: ClaimRef,
     pub verification_standing: VerificationStanding,
     pub falsification_audit: Option<FalsificationAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,6 +656,32 @@ fn collect_native_acceptance_review_links<'a>(
         .collect()
 }
 
+fn collect_unique_link_str<'a>(
+    field_prefix: &str,
+    acc_id: &str,
+    links: &[&'a Value],
+    pointer: &str,
+    label: &str,
+) -> CoreResult<Option<&'a str>> {
+    let mut values: BTreeSet<&'a str> = BTreeSet::new();
+    for link in links {
+        if let Some(val) = link
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            values.insert(val);
+        }
+    }
+    if values.len() > 1 {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_ambiguous: {field_prefix} native acceptance '{acc_id}' links carry conflicting {label} values"
+        )));
+    }
+    Ok(values.into_iter().next())
+}
+
 fn validate_live_native_acceptance_review_standing(
     field_prefix: &str,
     snap: &StoreSnapshot,
@@ -721,11 +750,184 @@ fn validate_live_native_acceptance_review_standing(
             "native_review_assignment_superseded: {field_prefix} review_assignment '{assignment_id}' for native acceptance '{acc_id}' has been superseded"
         )));
     }
+    let link_invocation_id = collect_unique_link_str(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/invocation_id",
+        "review.invocation_id",
+    )?;
+    let link_output_digest = collect_unique_link_str(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/output_digest",
+        "review.output_digest",
+    )?;
+    let link_reviewer_id = collect_unique_link_str(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/reviewer_id",
+        "review.reviewer_id",
+    )?;
+    let link_checkpoint_sha = collect_unique_link_str(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/checkpoint_sha256",
+        "review.checkpoint_sha256",
+    )?;
+    let link_contract_digest = collect_unique_link_str(
+        field_prefix,
+        acc_id,
+        &matching_links,
+        "/review/contract_digest",
+        "review.contract_digest",
+    )?;
+    let is_strict_link = matching_links.iter().any(|link| {
+        link.pointer("/review/strict_envelope")
+            .and_then(Value::as_bool)
+            == Some(true)
+    });
+    let acc_checkpoint_sha = acc
+        .get("checkpoint_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(l_sha), Some(a_sha)) = (link_checkpoint_sha, acc_checkpoint_sha)
+        && l_sha != a_sha
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_checkpoint_mismatch: {field_prefix} native acceptance '{acc_id}' checkpoint_sha256 '{a_sha}' disagrees with delivery link '{l_sha}'"
+        )));
+    }
+    let effective_checkpoint_sha = link_checkpoint_sha
+        .or(acc_checkpoint_sha)
+        .or_else(|| {
+            (!is_strict_link)
+                .then(|| {
+                    assignment
+                        .pointer("/context/checkpoint_sha256")
+                        .or_else(|| assignment.get("checkpoint_sha256"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        })
+        .unwrap_or("");
+    let require_strict_envelope = is_strict_link
+        || (expected_invocation_id.is_some()
+            && (link_checkpoint_sha.is_some() || acc_checkpoint_sha.is_some()));
+    if is_strict_link && effective_checkpoint_sha.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "native_review_checkpoint_missing: {field_prefix} strict v2 native acceptance '{acc_id}' is missing checkpoint_sha256 binding"
+        )));
+    }
+    let computed_contract_digest = native
+        .get("contract")
+        .filter(|v| v.is_object())
+        .and_then(|c| compute_canonical_digest(c).ok());
+    if let (Some(l_cd), Some(c_cd)) = (link_contract_digest, &computed_contract_digest)
+        && l_cd != c_cd.as_str()
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_contract_mismatch: {field_prefix} native acceptance '{acc_id}' delivery link contract_digest '{l_cd}' disagrees with native attempt contract '{c_cd}'"
+        )));
+    }
+    let effective_contract_digest = link_contract_digest
+        .or(computed_contract_digest.as_deref())
+        .unwrap_or("");
+    let effective_reviewer_id = link_reviewer_id
+        .or_else(|| {
+            assignment
+                .get("reviewer_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_reviewer_missing: {field_prefix} review_assignment '{assignment_id}' for native acceptance '{acc_id}' lacks reviewer_id"
+            ))
+        })?;
+    let checkpoint_id = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     let asg_state = assess_assignment_state(snap, assignment_id)?;
-    if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
+    if !asg_state
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         return Err(CoreError::Validation(format!(
             "native_review_assignment_unready: {field_prefix} review_assignment '{assignment_id}' for native acceptance '{acc_id}' is no longer ready (obligations: {})",
             asg_state["obligations"]
+        )));
+    }
+    let attestation_id = format!("review-assignment:{assignment_id}");
+    // Reuse the strict native attestation resolver directly so live auxiliary standing
+    // re-verifies the blind-packet CAS artifact, canonical native_packet digest,
+    // versioned subject_envelope, route verification, context evidence, and output CAS artifact (P1-3).
+    let lookup = AttestationLookup {
+        attestation_id: &attestation_id,
+        reviewer_id: effective_reviewer_id,
+        role: "result",
+        target_id: checkpoint_id,
+        objective_id,
+        checkpoint_sha256: effective_checkpoint_sha,
+        packet_sha256: effective_checkpoint_sha,
+        contract_digest: effective_contract_digest,
+        require_strict_envelope,
+    };
+    let verified = resolve_review_attestation_in_snapshot(snap, artifacts, &lookup).map_err(|e| {
+        CoreError::Validation(format!(
+            "native_review_attestation_invalid: {field_prefix} live attestation revalidation failed for native acceptance '{acc_id}': {e}"
+        ))
+    })?;
+    if let Some(exp_inv) = expected_invocation_id
+        && verified.invocation_id != exp_inv
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_attempt_mismatch: {field_prefix} native acceptance '{acc_id}' bound attempt '{exp_inv}', but review_assignment '{assignment_id}' now resolves '{}'",
+            verified.invocation_id
+        )));
+    }
+    if let Some(link_inv) = link_invocation_id
+        && verified.invocation_id != link_inv
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_attempt_mismatch: {field_prefix} delivery link for native acceptance '{acc_id}' bound attempt '{link_inv}', but review_assignment '{assignment_id}' now resolves '{}'",
+            verified.invocation_id
+        )));
+    }
+    let acc_out_digest = acc
+        .get("attestation_output_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(a_out), Some(l_out)) = (acc_out_digest, link_output_digest)
+        && a_out != l_out
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_output_mismatch: {field_prefix} native acceptance '{acc_id}' attestation_output_digest '{a_out}' disagrees with delivery link '{l_out}'"
+        )));
+    }
+    let expected_out_digest = acc_out_digest.or(link_output_digest);
+    if let Some(exp_out_dig) = expected_out_digest
+        && verified.output_digest.as_deref() != Some(exp_out_dig)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_output_mismatch: {field_prefix} output artifact digest {:?} differs from delivered '{exp_out_dig}'",
+            verified.output_digest
         )));
     }
     let selected_attempt_id = asg_state
@@ -738,13 +940,6 @@ fn validate_live_native_acceptance_review_standing(
                 "native_review_attempt_missing: {field_prefix} review_assignment '{assignment_id}' has no selected attempt"
             ))
         })?;
-    if let Some(exp_inv) = expected_invocation_id
-        && selected_attempt_id != exp_inv
-    {
-        return Err(CoreError::Validation(format!(
-            "native_review_attempt_mismatch: {field_prefix} native acceptance '{acc_id}' bound attempt '{exp_inv}', but review_assignment '{assignment_id}' now selects '{selected_attempt_id}'"
-        )));
-    }
     let selected_rec = snap
         .get_record("review_attempt", selected_attempt_id)
         .or_else(|| snap.get_record("review_output_correction", selected_attempt_id))
@@ -770,16 +965,11 @@ fn validate_live_native_acceptance_review_standing(
                 "native_review_route_unverified: {field_prefix} review_assignment '{assignment_id}' is missing route_id"
             ))
         })?;
-    let (adapter, route_family) = resolve_active_verified_route(snap, route_id).ok_or_else(|| {
+    let (_adapter, route_family) = resolve_active_verified_route(snap, route_id).ok_or_else(|| {
         CoreError::Validation(format!(
             "native_review_route_unverified: {field_prefix} route '{route_id}' for native acceptance '{acc_id}' is no longer verified"
         ))
     })?;
-    if !is_context_evidence_verified(selected_rec, Some(&adapter), false) {
-        return Err(CoreError::Validation(format!(
-            "native_review_context_unverified: {field_prefix} selected attempt '{selected_attempt_id}' for native acceptance '{acc_id}' no longer has verified context evidence"
-        )));
-    }
     let output_val = asg_state
         .get("output")
         .filter(|v| !v.is_null())
@@ -793,27 +983,23 @@ fn validate_live_native_acceptance_review_standing(
             "native_review_output_invalid: {field_prefix} invalid output artifact reference on review_assignment '{assignment_id}': {e}"
         ))
     })?;
+    if let Some(exp_out_dig) = expected_out_digest
+        && output_ref.sha256 != exp_out_dig
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_output_mismatch: {field_prefix} selected output artifact digest '{}' differs from delivered '{exp_out_dig}'",
+            output_ref.sha256
+        )));
+    }
     let output_bytes = artifacts.read_verified(&output_ref).map_err(|e| {
         CoreError::Validation(format!(
             "native_review_output_invalid: {field_prefix} failed to verify output CAS artifact for review_assignment '{assignment_id}': {e}"
         ))
     })?;
-    if let Some(exp_out_dig) = acc
-        .get("attestation_output_digest")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && output_ref.sha256 != exp_out_dig
-    {
-        return Err(CoreError::Validation(format!(
-            "native_review_output_mismatch: {field_prefix} output artifact digest '{}' differs from delivered '{exp_out_dig}'",
-            output_ref.sha256
-        )));
-    }
     let parsed_output_opt = std::str::from_utf8(&output_bytes)
         .ok()
         .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok());
-    if expected_invocation_id.is_some()
+    if (expected_invocation_id.is_some() || is_strict_link)
         && parsed_output_opt
             .as_ref()
             .and_then(Value::as_object)
@@ -825,6 +1011,7 @@ fn validate_live_native_acceptance_review_standing(
     }
     if let Some(out_obj) = parsed_output_opt.as_ref().and_then(Value::as_object) {
         if (expected_invocation_id.is_some()
+            || is_strict_link
             || out_obj.contains_key("decision")
             || out_obj.contains_key("verdict"))
             && !has_consistent_affirmative_claim_decision(out_obj)
@@ -848,15 +1035,11 @@ fn validate_live_native_acceptance_review_standing(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && let Some(ckpt_id) = acc
-                .get("checkpoint_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && out_target != ckpt_id
+            && !checkpoint_id.is_empty()
+            && out_target != checkpoint_id
         {
             return Err(CoreError::Validation(format!(
-                "native_review_target_mismatch: {field_prefix} verified output target_id '{out_target}' disagrees with checkpoint '{ckpt_id}'"
+                "native_review_target_mismatch: {field_prefix} verified output target_id '{out_target}' disagrees with checkpoint '{checkpoint_id}'"
             )));
         }
     }
@@ -958,6 +1141,29 @@ fn validate_formal_acceptance_standing(
             ))
         })?;
     let _ = parse_axiom_check_status_value(field, raw_axiom)?;
+    if let Some(vse) = entry
+        .get("verified_step_evidence")
+        .filter(|value| !value.is_null())
+    {
+        let entries = vse
+            .get("entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_receipt_missing: {field} formally_checked solver proof entry has invalid verified_step_evidence.entries"
+                ))
+            })?;
+        let has_receipt = entries.iter().any(|item| {
+            item.get("receipt_sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|sha| validate_sha256_hex(sha).is_ok())
+        });
+        if !has_receipt {
+            return Err(CoreError::Validation(format!(
+                "evidence_receipt_missing: {field} formally_checked solver proof entry verified_step_evidence lacks an authenticated receipt_sha256"
+            )));
+        }
+    }
     validate_live_native_acceptance_review_standing(field, snap, artifacts, parent, entry, false)?;
     Ok(())
 }
@@ -982,7 +1188,11 @@ where
         visited: BTreeSet<String>,
     }
 
-    fn visit_dep<F>(ctx: &mut DepWalkCtx<'_, F>, dep_id: &str) -> CoreResult<()>
+    fn visit_dep<F>(
+        ctx: &mut DepWalkCtx<'_, F>,
+        consumer_assumptions: Option<&BTreeSet<String>>,
+        dep_id: &str,
+    ) -> CoreResult<()>
     where
         F: Fn(&str, &Value, &Value) -> CoreResult<()>,
     {
@@ -992,15 +1202,27 @@ where
                 ctx.err_prefix, ctx.field
             )));
         }
-        if ctx.visited.contains(dep_id) {
-            return Ok(());
-        }
         let dep = ctx.acc_by_id.get(dep_id).copied().ok_or_else(|| {
             CoreError::Validation(format!(
                 "{}: {} references unknown dependency acceptance '{dep_id}'",
                 ctx.err_prefix, ctx.field
             ))
         })?;
+        let dep_assumptions = resolve_native_acceptance_assumptions(ctx.parent, dep)?;
+        if let Some(ref dep_set) = dep_assumptions {
+            let empty_fallback = BTreeSet::new();
+            let allowed = consumer_assumptions.unwrap_or(&empty_fallback);
+            let extra: Vec<String> = dep_set.difference(allowed).cloned().collect();
+            if !extra.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "dependency_assumption_leak: {} dependency acceptance '{dep_id}' requires undisclosed assumptions {extra:?} absent from consuming proof context",
+                    ctx.field
+                )));
+            }
+        }
+        if ctx.visited.contains(dep_id) {
+            return Ok(());
+        }
         (ctx.validate_dep)(ctx.field, dep, ctx.parent)?;
         ctx.visiting.insert(dep_id.to_string());
         if let Some(raw_deps) = dep.get("dependency_ids").filter(|v| !v.is_null()) {
@@ -1021,7 +1243,7 @@ where
                             ctx.err_prefix, ctx.field
                         ))
                     })?;
-                visit_dep(ctx, next_id)?;
+                visit_dep(ctx, dep_assumptions.as_ref(), next_id)?;
             }
         }
         ctx.visiting.remove(dep_id);
@@ -1049,6 +1271,7 @@ where
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    let root_assumptions = resolve_native_acceptance_assumptions(parent, entry)?;
     let mut ctx = DepWalkCtx {
         field,
         acc_by_id,
@@ -1077,7 +1300,7 @@ where
                         "{err_prefix}: {field} solver proof entry has invalid dependency_ids entry"
                     ))
                 })?;
-            visit_dep(&mut ctx, dep_id)?;
+            visit_dep(&mut ctx, root_assumptions.as_ref(), dep_id)?;
         }
     }
     Ok(())
@@ -1092,17 +1315,18 @@ fn validate_formal_acceptance(
     artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
     validate_formal_acceptance_standing(field, entry, parent, snap, artifacts)?;
-    let proved_stmt = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
+    let proved = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
         CoreError::Validation(format!(
             "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
         ))
     })?;
     let expected_stmt = collapse_whitespace(&claim.statement);
-    if proved_stmt != expected_stmt {
+    if proved.statement != expected_stmt {
         return Err(CoreError::Validation(format!(
             "formal_claim_mismatch: {field} solver proof statement does not match auxiliary claim statement"
         )));
     }
+    validate_auxiliary_claim_assumptions(field, claim, proved.assumption_ids.as_ref())?;
     let validate_dep = |f: &str, dep: &Value, par: &Value| {
         validate_formal_acceptance_standing(f, dep, par, snap, artifacts)
     };
@@ -1200,7 +1424,7 @@ fn validate_formally_checked_result(
         let mut first_matching_err: Option<CoreError> = None;
         for acc in &accepted {
             match resolve_native_acceptance_proved_claim(native, acc) {
-                Ok(Some(stmt)) if stmt == expected_stmt => {
+                Ok(Some(proved)) if proved.statement == expected_stmt => {
                     validate_formal_acceptance(field, acc, native, claim, snap, artifacts)?;
                     matched = true;
                     break;
@@ -2102,6 +2326,11 @@ fn has_verified_claim_bound_review(
     })
 }
 
+struct ResolvedNativeProvedClaim {
+    statement: String,
+    assumption_ids: Option<BTreeSet<String>>,
+}
+
 fn extract_claim_statement_text(val: &Value) -> Option<String> {
     val.as_str()
         .or_else(|| val.get("statement").and_then(Value::as_str))
@@ -2109,10 +2338,147 @@ fn extract_claim_statement_text(val: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn extract_optional_assumption_set(val: &Value) -> CoreResult<Option<BTreeSet<String>>> {
+    let Some(raw) = val.get("assumption_ids").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        CoreError::Validation(
+            "native_claim_conflict: claim assumption_ids must be an array of strings".into(),
+        )
+    })?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "native_claim_conflict: claim assumption_ids entries must be non-empty strings"
+                        .into(),
+                )
+            })?;
+        set.insert(s.to_string());
+    }
+    Ok(Some(set))
+}
+
+fn resolve_native_acceptance_assumptions(
+    native: &Value,
+    acc: &Value,
+) -> CoreResult<Option<BTreeSet<String>>> {
+    let mut collected: Vec<BTreeSet<String>> = Vec::new();
+    if let Some(claim_val) = acc.get("claim")
+        && let Some(set) = extract_optional_assumption_set(claim_val)?
+    {
+        collected.push(set);
+    }
+    let scopes: Vec<&Value> = native
+        .get("summary")
+        .filter(|v| v.is_object())
+        .into_iter()
+        .chain(std::iter::once(native))
+        .collect();
+    if let Some(oid) = acc
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for scope in &scopes {
+            if let Some(ob_claim) = scope
+                .get("obligations")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(oid))
+                })
+                .and_then(|o| o.get("claim"))
+                && let Some(set) = extract_optional_assumption_set(ob_claim)?
+            {
+                collected.push(set);
+            }
+            let root_ob = scope
+                .pointer("/contract/root_obligation")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if oid == "root" || Some(oid) == root_ob {
+                if let Some(root_claim) = scope
+                    .pointer("/contract/original_claim")
+                    .or_else(|| scope.pointer("/contract/claim"))
+                    && let Some(set) = extract_optional_assumption_set(root_claim)?
+                {
+                    collected.push(set);
+                }
+                if let Some(contract) = scope.get("contract")
+                    && let Some(set) = extract_optional_assumption_set(contract)?
+                {
+                    collected.push(set);
+                }
+            }
+        }
+    }
+    if let Some(cid) = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for scope in &scopes {
+            if let Some(ck_claim) = scope
+                .get("checkpoints")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| c.get("id").and_then(Value::as_str).map(str::trim) == Some(cid))
+                })
+                .and_then(|c| c.get("claim"))
+                && let Some(set) = extract_optional_assumption_set(ck_claim)?
+            {
+                collected.push(set);
+            }
+        }
+    }
+    let Some(first) = collected.first() else {
+        return Ok(None);
+    };
+    if collected.iter().any(|other| other != first) {
+        return Err(CoreError::Validation(
+            "native_claim_conflict: acceptance, checkpoint, obligation, and contract assumption_ids disagree".into(),
+        ));
+    }
+    Ok(Some(first.clone()))
+}
+
+fn validate_auxiliary_claim_assumptions(
+    field: &str,
+    claim: &AuxiliaryClaim,
+    proved_assumptions: Option<&BTreeSet<String>>,
+) -> CoreResult<()> {
+    let mut allowed = BTreeSet::new();
+    if let Some(ref declared) = claim.assumption_ids {
+        for raw in declared {
+            let trimmed = require_non_empty_trimmed(&format!("{field}.assumption_ids"), raw)?;
+            allowed.insert(trimmed.to_string());
+        }
+    }
+    if let Some(actual) = proved_assumptions {
+        let extra: Vec<String> = actual.difference(&allowed).cloned().collect();
+        if !extra.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "dependency_assumption_leak: {field} native solver proof requires undisclosed assumptions {extra:?} absent from auxiliary claim '{}'",
+                claim.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_native_acceptance_proved_claim(
     native: &Value,
     acc: &Value,
-) -> CoreResult<Option<String>> {
+) -> CoreResult<Option<ResolvedNativeProvedClaim>> {
     if acc.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof") {
         return Ok(None);
     }
@@ -2193,7 +2559,14 @@ fn resolve_native_acceptance_proved_claim(
                 .into(),
         ));
     }
-    Ok(collected.into_iter().next())
+    let Some(statement) = collected.into_iter().next() else {
+        return Ok(None);
+    };
+    let assumption_ids = resolve_native_acceptance_assumptions(native, acc)?;
+    Ok(Some(ResolvedNativeProvedClaim {
+        statement,
+        assumption_ids,
+    }))
 }
 
 fn validate_cross_family_native_acceptance_standing(
@@ -2262,19 +2635,20 @@ fn validate_cross_family_native_acceptance(
     artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
     validate_cross_family_native_acceptance_standing(field_prefix, acc, native, snap, artifacts)?;
-    // Bind native proof support to the exact canonical claim statement and positive proof outcome (P0-6).
+    // Bind native proof support to the exact canonical claim statement, assumption context, and positive proof outcome (P0-2, P0-6).
     let expected_stmt = collapse_whitespace(&claim.statement);
-    let proved_stmt = resolve_native_acceptance_proved_claim(native, acc)?.ok_or_else(|| {
+    let proved = resolve_native_acceptance_proved_claim(native, acc)?.ok_or_else(|| {
         CoreError::Validation(format!(
             "cross_family_claim_mismatch: {field_prefix} native solver entry is not an accepted proof bound to a canonical claim statement"
         ))
     })?;
-    if proved_stmt != expected_stmt {
+    if proved.statement != expected_stmt {
         return Err(CoreError::Validation(format!(
             "cross_family_claim_mismatch: {field_prefix} native solver proof statement does not match auxiliary claim '{}'",
             claim.id
         )));
     }
+    validate_auxiliary_claim_assumptions(field_prefix, claim, proved.assumption_ids.as_ref())?;
     let validate_dep = |f: &str, dep: &Value, par: &Value| {
         validate_cross_family_native_acceptance_standing(f, dep, par, snap, artifacts)
     };
@@ -2318,8 +2692,8 @@ fn validate_cross_family_attested_claim(
                                 "cross_family_standing_conflict: {field_prefix} native_attempt '{target_id}' contains disallowed local standing"
                             )));
                         }
-                        if resolve_native_acceptance_proved_claim(native_attempt, acc)?.as_deref()
-                            == Some(expected_stmt.as_str())
+                        if resolve_native_acceptance_proved_claim(native_attempt, acc)?
+                            .is_some_and(|proved| proved.statement == expected_stmt)
                         {
                             matching_proofs.push(acc);
                         }
@@ -2434,6 +2808,14 @@ pub fn validate_auxiliary_claims(
             )));
         }
         let _ = require_non_empty_trimmed(&format!("{field_prefix}.statement"), &claim.statement)?;
+        if let Some(ref assump_ids) = claim.assumption_ids {
+            for (a_idx, raw_a) in assump_ids.iter().enumerate() {
+                let _ = require_non_empty_trimmed(
+                    &format!("{field_prefix}.assumption_ids[{a_idx}]"),
+                    raw_a,
+                )?;
+            }
+        }
 
         let is_external = claim.strength_class == ClaimStrengthClass::ExternalTheorem;
         if !is_external && claim.verification_standing == VerificationStanding::ExternalFulltext {
@@ -3473,6 +3855,7 @@ mod tests {
             },
             verification_standing: VerificationStanding::ExternalFulltext,
             falsification_audit: None,
+            assumption_ids: None,
         };
         assert_eq!(
             inspect_v7_auxiliary_readiness(&[strong_external]),
@@ -3765,6 +4148,7 @@ mod tests {
             },
             verification_standing: VerificationStanding::UnrefereedSessionOnly,
             falsification_audit: Some(refuted_audit.clone()),
+            assumption_ids: None,
         };
         let refuted_formal = AuxiliaryClaim {
             id: "c-formal".into(),
@@ -3777,6 +4161,7 @@ mod tests {
             support_ref: ClaimRef::Result { id: "acc-1".into() },
             verification_standing: VerificationStanding::FormallyChecked,
             falsification_audit: Some(refuted_audit),
+            assumption_ids: None,
         };
         assert_eq!(
             inspect_v7_auxiliary_readiness(&[refuted_comp]),

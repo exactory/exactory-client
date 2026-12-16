@@ -1785,8 +1785,10 @@ pub fn record_local_artifact_with_options(
         return Err(CoreError::Usage("media_type must not be empty".into()));
     }
     let store = ResearchStore::open(workspace, false)?;
-    let bytes = read_regular_file(file_path)?;
-    let source_name = file_path
+    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+    let (resolved_file, bytes) =
+        crate::store::read_non_sealed_regular_file(workspace, &cwd, file_path, "local artifact")?;
+    let source_name = resolved_file
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("artifact")
@@ -3325,68 +3327,197 @@ const DECLARED_MEASUREMENT_KEYS: &[&str] = &[
     "estimate",
 ];
 
-const DIRECT_STRUCTURED_EVIDENCE_REF_KEYS: &[&str] = &[
-    "artifact",
-    "artifact_id",
-    "sha256",
-    "execution_id",
-    "reading_id",
-    "locator",
-    "quote",
-    "metric",
-    "value",
-    "score",
-];
-
-const TYPED_STRUCTURED_EVIDENCE_BINDING_KEYS: &[&str] = &[
-    "artifact",
-    "artifact_id",
-    "sha256",
-    "execution_id",
-    "reading_id",
-    "version_id",
-    "locator",
-    "quote",
-    "claim",
-    "value",
-    "metric",
-    "score",
-    "path",
-    "id",
-    "summary",
-    "output_id",
-    "record_id",
-];
-
-fn has_meaningful_evidence_binding_value(val: &Value) -> bool {
-    match val {
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
-        Value::Object(m) => !m.is_empty(),
-        _ => false,
+fn is_verified_local_or_probe_artifact<'a>(
+    aid: &str,
+    artifacts: Option<&ArtifactStore>,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    if let Some(local) = lookup_record("local_artifact", aid) {
+        let Some(aref_val) = local.get("artifact").filter(|v| !v.is_null()) else {
+            return false;
+        };
+        let Ok(aref) = serde_json::from_value::<ArtifactRef>(aref_val.clone()) else {
+            return false;
+        };
+        if crate::store::validate_sha256_hex(&aref.sha256).is_err()
+            || crate::store::is_sealed_source_rel_path(&aref.path)
+        {
+            return false;
+        }
+        return artifacts.is_none_or(|store| store.read_verified(&aref).is_ok());
     }
+    if let Some(probe_art) = lookup_record("probe_artifact", aid) {
+        if probe_art.get("sealed").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        return probe_art
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                !entries.is_empty()
+                    && entries.iter().all(|entry| {
+                        entry
+                            .get("artifact")
+                            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
+                            .is_some_and(|aref| {
+                                !crate::store::is_sealed_source_rel_path(&aref.path)
+                                    && artifacts
+                                        .is_none_or(|store| store.read_verified(&aref).is_ok())
+                            })
+                    })
+            });
+    }
+    false
 }
 
-fn is_meaningful_structured_evidence_item(item_obj: &Map<String, Value>) -> bool {
-    if inspect_evidence_object_signals(item_obj).is_none() {
+fn validate_structured_evidence_item<'a>(
+    item_obj: &Map<String, Value>,
+    expected_cycle_id: &str,
+    declared_exec_ids: &BTreeSet<String>,
+    artifacts: Option<&ArtifactStore>,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    let Some(item_signals) = inspect_evidence_object_signals(item_obj) else {
         return false;
+    };
+    let mut has_verified_binding = item_signals.has_numeric_measurement;
+
+    if let Some(exec_val) = item_obj.get("execution_id") {
+        let Some(eid) = exec_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        match classify_cited_execution(expected_cycle_id, eid, lookup_record) {
+            CitedExecutionStanding::ManagedSuccess | CitedExecutionStanding::ImportedSuccess => {
+                if !declared_exec_ids.is_empty() && !declared_exec_ids.contains(eid) {
+                    return false;
+                }
+                has_verified_binding = true;
+            }
+            CitedExecutionStanding::InvalidOrFailed => return false,
+        }
     }
-    let has_kind = item_obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_kind {
-        return TYPED_STRUCTURED_EVIDENCE_BINDING_KEYS.iter().any(|k| {
-            item_obj
-                .get(*k)
-                .is_some_and(has_meaningful_evidence_binding_value)
-        });
+
+    if let Some(read_val) = item_obj.get("reading_id") {
+        let Some(rid) = read_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(reading) = lookup_record("reading", rid) else {
+            return false;
+        };
+        if let Some(ver_val) = item_obj.get("version_id").filter(|v| !v.is_null()) {
+            let Some(vid) = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if let Some(rec_vid) = reading
+                .get("version_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && rec_vid != vid
+            {
+                return false;
+            }
+        }
+        has_verified_binding = true;
     }
-    DIRECT_STRUCTURED_EVIDENCE_REF_KEYS.iter().any(|k| {
-        item_obj
-            .get(*k)
-            .is_some_and(has_meaningful_evidence_binding_value)
-    })
+
+    if let Some(art_id_val) = item_obj.get("artifact_id") {
+        let Some(aid) = art_id_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !is_verified_local_or_probe_artifact(aid, artifacts, lookup_record) {
+            return false;
+        }
+        has_verified_binding = true;
+    }
+
+    if let Some(art_val) = item_obj.get("artifact") {
+        match art_val {
+            Value::Object(_) => {
+                let Ok(aref) = serde_json::from_value::<ArtifactRef>(art_val.clone()) else {
+                    return false;
+                };
+                if crate::store::validate_sha256_hex(&aref.sha256).is_err()
+                    || crate::store::is_sealed_source_rel_path(&aref.path)
+                {
+                    return false;
+                }
+                if artifacts.is_some_and(|store| store.read_verified(&aref).is_err()) {
+                    return false;
+                }
+                has_verified_binding = true;
+            }
+            Value::String(s) => {
+                let aid = s.trim();
+                if aid.is_empty()
+                    || !is_verified_local_or_probe_artifact(aid, artifacts, lookup_record)
+                {
+                    return false;
+                }
+                has_verified_binding = true;
+            }
+            _ => return false,
+        }
+    }
+
+    if let Some(sha_val) = item_obj.get("sha256") {
+        let Some(sha) = sha_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if crate::store::validate_sha256_hex(sha).is_err() {
+            return false;
+        }
+        if let Some(store) = artifacts {
+            let obj_path = store
+                .workspace_root()
+                .join("research")
+                .join("sources")
+                .join("objects")
+                .join(sha);
+            let sealed_path = store
+                .workspace_root()
+                .join("research")
+                .join("sources")
+                .join("sealed")
+                .join(sha);
+            if !obj_path.is_file() || sealed_path.exists() {
+                return false;
+            }
+        }
+        has_verified_binding = true;
+    }
+
+    for num_key in ["value", "metric", "score"] {
+        if let Some(v) = item_obj.get(num_key)
+            && v.as_f64().is_some_and(f64::is_finite)
+        {
+            has_verified_binding = true;
+            break;
+        }
+    }
+
+    has_verified_binding
+}
+
+fn validate_structured_evidence_array<'a>(
+    arr: &[Value],
+    expected_cycle_id: &str,
+    declared_exec_ids: &BTreeSet<String>,
+    artifacts: Option<&ArtifactStore>,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    !arr.is_empty()
+        && arr.iter().all(|item| {
+            item.as_object().is_some_and(|item_obj| {
+                validate_structured_evidence_item(
+                    item_obj,
+                    expected_cycle_id,
+                    declared_exec_ids,
+                    artifacts,
+                    lookup_record,
+                )
+            })
+        })
 }
 
 const POSITIVE_EVIDENCE_STATUSES: &[&str] = &[
@@ -3409,14 +3540,12 @@ const POSITIVE_EVIDENCE_STATUSES: &[&str] = &[
 struct EvidenceObjectSignals {
     has_explicit_positive: bool,
     has_numeric_measurement: bool,
-    has_structured_evidence: bool,
 }
 
 fn inspect_evidence_object_signals(obj: &Map<String, Value>) -> Option<EvidenceObjectSignals> {
     let mut signals = EvidenceObjectSignals {
         has_explicit_positive: false,
         has_numeric_measurement: false,
-        has_structured_evidence: false,
     };
     for pos_key in ["ok", "passed", "success", "valid"] {
         match parse_strict_optional_bool(obj, pos_key) {
@@ -3478,36 +3607,45 @@ fn inspect_evidence_object_signals(obj: &Map<String, Value>) -> Option<EvidenceO
             return None;
         }
     }
-    if obj
-        .get("statement")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-        && obj
-            .get("evidence")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                !arr.is_empty()
-                    && arr.iter().all(|item| {
-                        item.as_object()
-                            .is_some_and(is_meaningful_structured_evidence_item)
-                    })
-            })
-    {
-        signals.has_structured_evidence = true;
-    }
     Some(signals)
 }
 
-fn is_positive_assessment_result_object(res_obj: &Map<String, Value>) -> bool {
+fn is_positive_assessment_result_object_with_lookup<'a>(
+    res_obj: &Map<String, Value>,
+    expected_cycle_id: &str,
+    declared_exec_ids: &BTreeSet<String>,
+    artifacts: Option<&ArtifactStore>,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
     if res_obj.is_empty() {
         return false;
     }
     let Some(signals) = inspect_evidence_object_signals(res_obj) else {
         return false;
     };
-    signals.has_explicit_positive
-        || signals.has_numeric_measurement
-        || signals.has_structured_evidence
+    let mut has_structured_evidence = false;
+    if let Some(ev_val) = res_obj.get("evidence").filter(|v| !v.is_null()) {
+        let Some(arr) = ev_val.as_array() else {
+            return false;
+        };
+        if !validate_structured_evidence_array(
+            arr,
+            expected_cycle_id,
+            declared_exec_ids,
+            artifacts,
+            lookup_record,
+        ) {
+            return false;
+        }
+        if res_obj
+            .get("statement")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            has_structured_evidence = true;
+        }
+    }
+    signals.has_explicit_positive || signals.has_numeric_measurement || has_structured_evidence
 }
 
 fn is_imported_execution_result_successful<'a>(
@@ -3603,6 +3741,7 @@ fn is_positive_validity_check_object(chk_obj: &Map<String, Value>) -> bool {
 fn is_valid_positive_assessment_with_lookup<'a>(
     assessment: &Value,
     expected_cycle_id: &str,
+    artifacts: Option<&ArtifactStore>,
     mut lookup_record: impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     if assessment
@@ -3633,12 +3772,42 @@ fn is_valid_positive_assessment_with_lookup<'a>(
     {
         return false;
     }
+    let mut has_verified_managed_execution = false;
+    let mut declared_exec_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(raw_exec_ids) = assessment.get("execution_ids").filter(|v| !v.is_null()) {
+        let Some(exec_ids) = raw_exec_ids.as_array() else {
+            return false;
+        };
+        for item in exec_ids {
+            let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            match classify_cited_execution(expected_cycle_id, eid, &mut lookup_record) {
+                CitedExecutionStanding::ManagedSuccess => {
+                    has_verified_managed_execution = true;
+                    declared_exec_ids.insert(eid.to_string());
+                }
+                CitedExecutionStanding::ImportedSuccess => {
+                    declared_exec_ids.insert(eid.to_string());
+                }
+                CitedExecutionStanding::InvalidOrFailed => {
+                    return false;
+                }
+            }
+        }
+    }
     let mut has_positive_result = false;
     if let Some(res_val) = assessment.get("result").filter(|v| !v.is_null()) {
         let Some(res_obj) = res_val.as_object() else {
             return false;
         };
-        if !is_positive_assessment_result_object(res_obj) {
+        if !is_positive_assessment_result_object_with_lookup(
+            res_obj,
+            expected_cycle_id,
+            &declared_exec_ids,
+            artifacts,
+            &mut lookup_record,
+        ) {
             return false;
         }
         has_positive_result = true;
@@ -3669,27 +3838,7 @@ fn is_valid_positive_assessment_with_lookup<'a>(
             return false;
         }
     }
-    let mut has_verified_managed_execution = false;
-    if let Some(raw_exec_ids) = assessment.get("execution_ids").filter(|v| !v.is_null()) {
-        let Some(exec_ids) = raw_exec_ids.as_array() else {
-            return false;
-        };
-        for item in exec_ids {
-            let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            match classify_cited_execution(expected_cycle_id, eid, &mut lookup_record) {
-                CitedExecutionStanding::ManagedSuccess => {
-                    has_verified_managed_execution = true;
-                }
-                CitedExecutionStanding::ImportedSuccess => {}
-                CitedExecutionStanding::InvalidOrFailed => {
-                    return false;
-                }
-            }
-        }
-    }
-    // Require at least one positively validated evidence representation (P1-B, P1-C, P1-5).
+    // Require at least one positively validated evidence representation (P1-B, P1-C, P1-5, P1-2).
     // Imported execution_result entries are validated when cited, but cannot substitute on
     // their own for structured assessment result, positive validity_checks, or a full managed execution.
     has_positive_result || has_positive_validity || has_verified_managed_execution
@@ -3697,12 +3846,16 @@ fn is_valid_positive_assessment_with_lookup<'a>(
 
 fn is_valid_positive_assessment_record(
     snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
     assessment: &Value,
     expected_cycle_id: &str,
 ) -> bool {
-    is_valid_positive_assessment_with_lookup(assessment, expected_cycle_id, |kind, id| {
-        snap.get_record(kind, id)
-    })
+    is_valid_positive_assessment_with_lookup(
+        assessment,
+        expected_cycle_id,
+        Some(artifacts),
+        |kind, id| snap.get_record(kind, id),
+    )
 }
 
 fn verify_checkpoint_evidence_artifacts(
@@ -3776,9 +3929,9 @@ fn has_valid_checkpoint(snap: &StoreSnapshot, artifacts: &ArtifactStore) -> bool
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(aid) = assessment_id_opt {
-                return snap
-                    .get_record("cycle_assessment", aid)
-                    .is_some_and(|ass| is_valid_positive_assessment_record(snap, ass, cycle_id));
+                return snap.get_record("cycle_assessment", aid).is_some_and(|ass| {
+                    is_valid_positive_assessment_record(snap, artifacts, ass, cycle_id)
+                });
             }
             verify_checkpoint_evidence_artifacts(artifacts, cp_obj).unwrap_or(false)
         })
@@ -4050,9 +4203,12 @@ pub fn record_checkpoint(
                     )));
                 }
                 if is_positive_checkpoint
-                    && !is_valid_positive_assessment_with_lookup(&ass, &cycle_id, |kind, key| {
-                        tx.get_record(kind, key)
-                    })
+                    && !is_valid_positive_assessment_with_lookup(
+                        &ass,
+                        &cycle_id,
+                        Some(&artifacts),
+                        |kind, key| tx.get_record(kind, key),
+                    )
                 {
                     return Err(CoreError::Validation(format!(
                         "checkpoint_assessment_not_positive: positive checkpoint '{id}' cannot cite non-positive or failed cycle_assessment '{aid}'"

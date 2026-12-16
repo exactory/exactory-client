@@ -274,13 +274,37 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
+    let check_bytes = b"#!/bin/sh\necho 'certificate passed'\n";
+    fs::write(step_dir.join("check.sh"), check_bytes)?;
     let log_bytes = b"certificate passed\n";
     fs::write(step_dir.join("inspection.log"), log_bytes)?;
+    let receipt_body = json!({
+        "schema_version": 1,
+        "runner": "exactory-math-verify",
+        "step": step,
+        "kind": "certificate",
+        "status": "pass",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_bytes),
+        "checker_input": "check.sh",
+        "checker_input_sha256": compute_sha256_hex(check_bytes),
+        "command": [["/bin/sh", "check.sh"]],
+        "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
+    });
+    let receipt_sha = compute_canonical_digest(&receipt_body)?;
+    fs::write(
+        step_dir.join("verification-receipt.json"),
+        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+    )?;
     let res_bytes = serde_json::to_vec(&json!({
         "step": step,
         "kind": "certificate",
         "status": "pass",
-        "log_sha256": compute_sha256_hex(log_bytes)
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_bytes),
+        "checker_input_sha256": compute_sha256_hex(check_bytes),
+        "verification_receipt": receipt_body,
+        "receipt_sha256": receipt_sha
     }))?;
     fs::write(step_dir.join("result.json"), &res_bytes)?;
     Ok(compute_sha256_hex(&res_bytes))

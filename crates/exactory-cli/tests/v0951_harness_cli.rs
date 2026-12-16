@@ -539,3 +539,154 @@ fn auto_sync_keeps_stderr_clean_for_newer_local_binary_and_non_tty_json_commands
     let _parsed_status: Value = serde_json::from_slice(&status_out.stdout)?;
     Ok(())
 }
+
+#[test]
+fn sealed_relative_paths_from_subdirectory_fail_closed_across_cli_commands() -> TestResult {
+    let dir = tempdir()?;
+    let ws = dir.path().join("study");
+    let _ = exactory_core::lab::init_study_workspace(&ws, "cli-p16", None)?;
+    let store = exactory_core::store::ResearchStore::open(&ws, false)?;
+    let sealed_ref = store
+        .build_artifact_store()
+        .put_sealed(b"sealed probe secret\n", "text/plain")?;
+
+    let sub = ws.join("sub");
+    fs::create_dir_all(&sub)?;
+    let ok_script = sub.join("ok.py");
+    fs::write(&ok_script, b"print('ok')\n")?;
+    let rel_sealed = format!("../{}", sealed_ref.path);
+
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "lab probe --script",
+            vec![
+                "lab",
+                "probe",
+                "--workspace",
+                "..",
+                "--id",
+                "prb-sealed-script",
+                "--question",
+                "q",
+                "--script",
+                &rel_sealed,
+            ],
+        ),
+        (
+            "lab probe --input",
+            vec![
+                "lab",
+                "probe",
+                "--workspace",
+                "..",
+                "--id",
+                "prb-sealed-input",
+                "--question",
+                "q",
+                "--script",
+                "ok.py",
+                "--input",
+                &rel_sealed,
+            ],
+        ),
+        (
+            "research artifact --check",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "artifact",
+                "--id",
+                "art-sealed-chk",
+                "--file",
+                &rel_sealed,
+                "--media-type",
+                "text/plain",
+                "--check",
+            ],
+        ),
+        (
+            "research artifact",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "artifact",
+                "--id",
+                "art-sealed",
+                "--file",
+                &rel_sealed,
+                "--media-type",
+                "text/plain",
+                "--request-id",
+                "req-art-sealed",
+            ],
+        ),
+        (
+            "research import-fulltext --check",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "import-fulltext",
+                "--identifier",
+                "arxiv:2401.00001v1",
+                "--file",
+                &rel_sealed,
+                "--saved-by",
+                "test",
+                "--obtained-from",
+                "local",
+                "--obtained-at",
+                "2026-12-16T00:00:00Z",
+                "--statement",
+                "test",
+                "--check",
+            ],
+        ),
+        (
+            "research import-fulltext",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "import-fulltext",
+                "--identifier",
+                "arxiv:2401.00001v1",
+                "--file",
+                &rel_sealed,
+                "--saved-by",
+                "test",
+                "--obtained-from",
+                "local",
+                "--obtained-at",
+                "2026-12-16T00:00:00Z",
+                "--statement",
+                "test",
+                "--request-id",
+                "req-ft-sealed",
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = cargo_bin_cmd!("exactory")
+            .current_dir(&sub)
+            .args(&args)
+            .output()?;
+        assert!(
+            !out.status.success(),
+            "{label}: expected failure on relative sealed path '{rel_sealed}'"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("artifact_sealed"),
+            "{label}: expected artifact_sealed, got: {combined}"
+        );
+    }
+    Ok(())
+}
