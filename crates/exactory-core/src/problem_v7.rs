@@ -16,6 +16,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{ACCEPTANCE_OUTCOMES, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
+pub use crate::review::PerformerIndependence;
 use crate::review::{IndependenceStanding, IsolationAssuranceTier};
 use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
 use crate::store::{
@@ -117,14 +118,6 @@ pub enum ProbeKind {
     Scaling,
     Computation,
     Other,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PerformerIndependence {
-    IndependentRoute,
-    IsolatedSameFamily,
-    SessionOnly,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

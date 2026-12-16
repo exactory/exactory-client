@@ -103,6 +103,71 @@ fn math_search_and_check_lookup_resolve_relative_paths_against_workspace() -> Te
     );
     let st_json: Value = serde_json::from_slice(&st_out.stdout)?;
     assert_eq!(st_json["slug"], json!("main"));
+
+    // Sibling: check lookup --workspace W resolves default draft/references.bib under W, not cwd.
+    fs::create_dir_all(ws.path().join("draft"))?;
+    fs::write(ws.path().join("draft/references.bib"), "")?;
+    let lookup_out = cargo_bin_cmd!("exactory")
+        .current_dir(other_cwd.path())
+        .args(["check", "lookup", "--workspace", ws_str])
+        .output()?;
+    let lookup_stderr = String::from_utf8_lossy(&lookup_out.stderr);
+    assert!(
+        !lookup_stderr.contains("No such file") && !lookup_stderr.contains("not found"),
+        "check lookup --workspace should find W/draft/references.bib, stderr: {lookup_stderr}"
+    );
+    assert!(
+        ws.path().join(".exactory/citation-check.json").is_file(),
+        "check lookup should write report under workspace, stdout: {}",
+        String::from_utf8_lossy(&lookup_out.stdout)
+    );
+    let report_json: Value =
+        serde_json::from_slice(&fs::read(ws.path().join(".exactory/citation-check.json"))?)?;
+    assert!(report_json.is_object());
+    assert!(
+        !other_cwd.path().join(".exactory").exists(),
+        "cwd must remain untouched by check lookup --workspace"
+    );
+
+    // Sibling: problem init --check validates without creating store, and review --check --execute is refused.
+    let prob_dir = tempdir()?;
+    let prob_init_file = other_cwd.path().join("prob-init.json");
+    fs::write(
+        &prob_init_file,
+        serde_json::to_vec(&json!({
+            "slug": "dry-run-prob",
+            "area": "math.NT",
+            "field": "Number theory",
+            "authors": ["author-1"]
+        }))?,
+    )?;
+    cargo_bin_cmd!("exactory")
+        .args([
+            "problem",
+            "init",
+            "--dir",
+            prob_dir.path().to_str().ok_or("utf8")?,
+            "--file",
+            prob_init_file.to_str().ok_or("utf8")?,
+            "--check",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !prob_dir.path().join(".exactory/store-v2.json").exists(),
+        "problem init --check must not create store-v2.json"
+    );
+    cargo_bin_cmd!("exactory")
+        .args([
+            "review",
+            "--workspace",
+            ws_str,
+            "probe",
+            "--execute",
+            "--check",
+        ])
+        .assert()
+        .failure();
     Ok(())
 }
 
@@ -388,7 +453,10 @@ fn ai_science_lifecycle_subcommands_check_flags_and_multicall_routing_work() -> 
 
     // 7. gate-auto-pass must explicitly refuse untrusted stop_id.
     let ap_file = ws.path().join("auto-pass.json");
-    fs::write(&ap_file, serde_json::to_vec(&json!({"stop_id": "stop-fake"}))?)?;
+    fs::write(
+        &ap_file,
+        serde_json::to_vec(&json!({"stop_id": "stop-fake"}))?,
+    )?;
     cargo_bin_cmd!("exactory")
         .args([
             "research",

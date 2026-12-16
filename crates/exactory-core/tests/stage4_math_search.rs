@@ -125,10 +125,10 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
     let root = tmp.path().join("attack");
     init_attack(&root, "root-prob", None)?;
     init_attack(&root, "child-case", Some("root-prob"))?;
-    // Grandchild native nesting must fail.
-    assert!(init_attack(&root, "grand-child", Some("child-case")).is_err());
+    // Multi-level native nesting (grandchild) is supported up to MAX_NATIVE_NESTING_DEPTH.
+    init_attack(&root, "grand-child", Some("child-case"))?;
 
-    // Parent cannot finish while child lacks units/FINISHED.json.
+    // Parent cannot finish while child or grandchild lacks units/FINISHED.json.
     let root_dir = root.join("root-prob");
     std::fs::write(root_dir.join("study/problem.md"), "problem study notes")?;
     std::fs::write(root_dir.join("novelty.md"), "novelty notes")?;
@@ -138,7 +138,11 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
             .is_some_and(|e| e.to_string().contains("unfinished_children"))
     );
 
-    // Finish child in stage 3 (solved-in-literature).
+    // Finish grandchild and child in stage 3 (solved-in-literature).
+    let grand_dir = root.join("grand-child");
+    std::fs::write(grand_dir.join("study/problem.md"), "grandchild study")?;
+    std::fs::write(grand_dir.join("novelty.md"), "grandchild novelty")?;
+    finish_attack(&root, "grand-child")?;
     let child_dir = root.join("child-case");
     std::fs::write(child_dir.join("study/problem.md"), "child study")?;
     std::fs::write(child_dir.join("novelty.md"), "child novelty")?;

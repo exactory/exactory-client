@@ -32,6 +32,7 @@ pub const UPDATE_STATE_SCHEMA_VERSION: u32 = 1;
 pub const RELEASE_TAG_PREFIX: &str = "exactory--v";
 pub const DEFAULT_CHECK_COOLDOWN_SECS: i64 = 3_600;
 pub const DEFAULT_ERROR_COOLDOWN_SECS: i64 = 900;
+pub const UNPUBLISHED_MANIFEST_COOLDOWN_SECS: i64 = 6 * 3_600;
 pub const MAX_RETRY_AFTER_SECS: i64 = 6 * 3_600;
 pub const DEFAULT_METADATA_TIMEOUT_SECS: u64 = 15;
 pub const PLUGIN_CHECKSUM_TIMEOUT_SECS: u64 = 15;
@@ -1086,6 +1087,50 @@ pub fn is_version_strictly_newer(candidate: &str, current: &str) -> bool {
 }
 
 #[must_use]
+pub fn should_sync_plugin_version(manifest_version: &str, current_version: &str) -> bool {
+    is_version_strictly_newer(manifest_version, current_version)
+}
+
+#[must_use]
+pub fn is_same_core_prerelease_of_stable(current_version: &str, target_version: &str) -> bool {
+    match (
+        Version::parse(current_version),
+        Version::parse(target_version),
+    ) {
+        (Ok(curr), Ok(targ)) => {
+            curr.major == targ.major
+                && curr.minor == targ.minor
+                && curr.patch == targ.patch
+                && !curr.pre.is_empty()
+                && targ.pre.is_empty()
+        }
+        _ => false,
+    }
+}
+
+#[must_use]
+pub fn resolve_plugin_sync_failure_cooldown_secs(
+    err: &CoreError,
+    current_version: &str,
+    target_version: &str,
+) -> i64 {
+    if matches!(err, CoreError::Http { status: 404, .. })
+        || (is_same_core_prerelease_of_stable(current_version, target_version)
+            && matches!(
+                err,
+                CoreError::Http {
+                    status: 404 | 410,
+                    ..
+                }
+            ))
+    {
+        UNPUBLISHED_MANIFEST_COOLDOWN_SECS
+    } else {
+        DEFAULT_ERROR_COOLDOWN_SECS
+    }
+}
+
+#[must_use]
 pub fn acknowledge_running_version(
     state_dir: &Path,
     current_exe: &Path,
@@ -1583,7 +1628,11 @@ pub async fn check_target_update(
 ) -> CoreResult<Option<String>> {
     match &plan.source {
         ReleaseSource::ExactVersion(version) => {
-            if !plan.skip_current_version_check && version == opts.current_version {
+            if !plan.skip_current_version_check
+                && (version == opts.current_version
+                    || (plan.is_plugin_managed_default
+                        && !should_sync_plugin_version(version, opts.current_version)))
+            {
                 Ok(None)
             } else {
                 Ok(Some(version.clone()))

@@ -23,6 +23,7 @@ use crate::http_guard::{
 use crate::lab::{RuntimeStamp, is_legacy_sqlite_workspace};
 use crate::market::{MarketClient, check_public_write_override_guard};
 use crate::secret::SecretString;
+use crate::store::ResearchStore;
 use crate::validation::{
     DEFAULT_JSON_MAX_DEPTH, build_api_path, encode_uri_component, parse_strict_json, validate_uuid,
 };
@@ -180,15 +181,17 @@ pub fn init_draft_workspace(
             constitution_sha256: compute_constitution_sha256(),
         },
     };
-    let mut rendered = serde_json::to_string_pretty(&state)
-        .map_err(|e| CoreError::Json(format!("failed to serialize draft.json: {e}")))?;
-    rendered.push('\n');
-    write_atomic_bytes(&draft_json_path, rendered.as_bytes(), false)?;
+    let _store = ResearchStore::open(dir, true)?;
 
     let lit_path = dir.join("research").join("literature.md");
     if !lit_path.exists() {
         write_atomic_bytes(&lit_path, b"# Literature Notes\n", true)?;
     }
+
+    let mut rendered = serde_json::to_string_pretty(&state)
+        .map_err(|e| CoreError::Json(format!("failed to serialize draft.json: {e}")))?;
+    rendered.push('\n');
+    write_atomic_bytes(&draft_json_path, rendered.as_bytes(), false)?;
 
     Ok(state)
 }

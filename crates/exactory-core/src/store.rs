@@ -408,6 +408,9 @@ impl ResearchStore {
             ));
         }
         let store_path = workspace_root.join(STORE_FILE_REL);
+        let store = Self {
+            root: workspace_root.to_path_buf(),
+        };
         if !store_path.exists() {
             if !create {
                 return Err(CoreError::Validation(format!(
@@ -417,23 +420,23 @@ impl ResearchStore {
             }
             let meta_dir = workspace_root.join(".exactory");
             ensure_private_dir(&meta_dir)?;
-            let initial = StoreSnapshot {
-                schema_version: STORE_SCHEMA_VERSION,
-                revision: 0,
-                runtime: RuntimeStamp {
-                    kind: "exactory-rust".into(),
-                    version: CLI_VERSION_STR.into(),
-                    constitution_sha256: compute_constitution_sha256(),
-                },
-                records: BTreeMap::new(),
-                events: Vec::new(),
-                receipts: BTreeMap::new(),
-            };
-            save_snapshot(&store_path, &initial)?;
+            let _lock = store.acquire_lock()?;
+            if !store_path.exists() {
+                let initial = StoreSnapshot {
+                    schema_version: STORE_SCHEMA_VERSION,
+                    revision: 0,
+                    runtime: RuntimeStamp {
+                        kind: "exactory-rust".into(),
+                        version: CLI_VERSION_STR.into(),
+                        constitution_sha256: compute_constitution_sha256(),
+                    },
+                    records: BTreeMap::new(),
+                    events: Vec::new(),
+                    receipts: BTreeMap::new(),
+                };
+                save_snapshot(&store_path, &initial)?;
+            }
         }
-        let store = Self {
-            root: workspace_root.to_path_buf(),
-        };
         let _ = store.verify_integrity()?;
         Ok(store)
     }

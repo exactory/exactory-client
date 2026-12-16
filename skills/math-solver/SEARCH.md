@@ -2422,11 +2422,7 @@ reads it, and the action `kind` of `next` is unchanged.
 
 ### Workspace discovery and session ownership
 
-`init`, `focus`, and `resume` accept optional `--workspace-root DIRECTORY`. The
-default is the canonical attack root's direct parent, for both CLI and service
-calls. An explicit directory authorizes writes only there. Registration never
-chooses a destination by searching ancestors, and symlinked registration paths
-are rejected. The pointer file is `<workspace>/.exactory/math-search.json`:
+`exactory math` accepts global `--workspace-root DIRECTORY` (alias `--workspace`) across all subcommands and resolves relative `--attack-root` paths against that directory when provided. The default workspace root is the canonical attack root's direct parent, for both CLI and service calls. An explicit directory authorizes writes only there. Registration never chooses a destination by searching ancestors, and symlinked registration paths are rejected. The pointer file is `<workspace>/.exactory/math-search.json`:
 
 ```text
 {schema_version: 1,

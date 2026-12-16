@@ -375,6 +375,25 @@ pub struct PanelReviewerLineage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PerformerIndependence {
+    IndependentRoute,
+    IsolatedSameFamily,
+    SessionOnly,
+}
+
+impl PerformerIndependence {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IndependentRoute => "independent_route",
+            Self::IsolatedSameFamily => "isolated_same_family",
+            Self::SessionOnly => "session_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IndependenceStanding {
     CrossFamilyAttested,
     SingleFamilyDegraded,

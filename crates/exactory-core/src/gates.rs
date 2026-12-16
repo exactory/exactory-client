@@ -222,7 +222,34 @@ const MANAGED_READ_ONLY_COMMANDS: &[&str] = &[
     "cat", "ls", "grep", "rg", "head", "tail", "wc", "echo", "printf", "pwd", "du",
 ];
 
+const MANAGED_READ_ONLY_GLOB_COMMANDS: &[&str] = &["ls", "wc", "head", "tail", "cat", "du"];
+
+const VERSION_PROBE_BASE_COMMANDS: &[&str] = &[
+    "python", "python3", "lean", "lake", "rustc", "cargo", "node", "git", "bash", "sh", "zsh",
+];
+
 const MANAGED_WRITE_COMMANDS: &[&str] = &["tee", "cp", "mv", "rm", "truncate", "dd", "sed"];
+
+const PROTECTED_PATH_TEXT_MARKERS: &[&str] = &[
+    ".exactory",
+    ".search",
+    "search_tree.md",
+    "lineage.md",
+    "journal.jsonl",
+    "openings.json",
+    "parent.json",
+    "tasks.json",
+    "activity.jsonl",
+    "finished.json",
+    "check-unit.json",
+    "result.json",
+    "inspection.log",
+    "axioms-check.lean",
+    "math-search.json",
+    "math-search.lock",
+    "final/",
+    "intermediate/",
+];
 
 const HARNESS_EXECUTABLES: &[&str] = &["exactory-math", "exactory", "attack.py"];
 
@@ -1979,6 +2006,71 @@ fn check_cp_write_destination(args: &[String]) -> Result<&str, String> {
         .ok_or_else(|| "cp missing destination operand".into())
 }
 
+fn is_version_probe_executable_name(base: &str) -> bool {
+    VERSION_PROBE_BASE_COMMANDS.contains(&base)
+        || base
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_trusted_probe_executable(cwd: &Path, raw_exec: &str, roots: &[PathBuf]) -> bool {
+    let base = extract_basename(raw_exec);
+    if !is_version_probe_executable_name(base) {
+        return false;
+    }
+    if !raw_exec.contains('/') {
+        return true;
+    }
+    let exec_path = Path::new(raw_exec);
+    if !exec_path.is_absolute() {
+        return false;
+    }
+    let effective = resolve_effective_path(cwd, exec_path);
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    !effective.starts_with(&norm_cwd) && !roots.iter().any(|r| effective.starts_with(r))
+}
+
+fn is_safe_version_probe_segment(
+    cwd: &Path,
+    raw_exec: &str,
+    args: &[String],
+    roots: &[PathBuf],
+) -> bool {
+    let base = extract_basename(raw_exec);
+    if base == "which" {
+        if raw_exec.contains('/') && !Path::new(raw_exec).is_absolute() {
+            return false;
+        }
+        let mut saw_name = false;
+        for arg in args {
+            if arg == "-a" {
+                continue;
+            }
+            if arg.starts_with('-') || arg.contains('/') || has_glob_meta(arg) || arg.is_empty() {
+                return false;
+            }
+            saw_name = true;
+        }
+        return saw_name;
+    }
+    is_trusted_probe_executable(cwd, raw_exec, roots)
+        && matches!(
+            args.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["-V"] | ["--version"] | ["-VV"]
+        )
+}
+
+fn is_null_sink_target(raw: &str) -> bool {
+    raw == "/dev/null"
+}
+
+fn is_fd_token(raw: &str) -> bool {
+    matches!(raw, "0" | "1" | "2")
+}
+
 fn check_managed_shell_command(
     cwd: &Path,
     command: &str,
@@ -2030,6 +2122,21 @@ fn check_managed_shell_command(
         let mut clean_args = Vec::new();
         while idx < seg.len() {
             let tok = seg[idx].as_str();
+            // Handle fd-prefixed harmless redirections such as `2>/dev/null` and `2>&1`.
+            if is_fd_token(tok)
+                && let Some(op) = seg.get(idx + 1).map(String::as_str)
+            {
+                if matches!(op, ">" | ">>" | ">|")
+                    && seg.get(idx + 2).is_some_and(|t| is_null_sink_target(t))
+                {
+                    idx += 3;
+                    continue;
+                }
+                if op == ">&" && seg.get(idx + 2).is_some_and(|t| t == "-" || is_fd_token(t)) {
+                    idx += 3;
+                    continue;
+                }
+            }
             if matches!(tok, ">" | ">>" | ">|") {
                 let target = seg
                     .get(idx + 1)
@@ -2040,7 +2147,13 @@ fn check_managed_shell_command(
                         reason: "glob metacharacter blocked in redirection target".into(),
                     }));
                 }
-                write_targets.extend(collect_candidate_paths(cwd, Path::new(target)));
+                if !is_null_sink_target(target) {
+                    write_targets.extend(collect_candidate_paths(cwd, Path::new(target)));
+                }
+                idx += 2;
+                continue;
+            }
+            if tok == ">&" && seg.get(idx + 1).is_some_and(|t| t == "-" || is_fd_token(t)) {
                 idx += 2;
                 continue;
             }
@@ -2071,12 +2184,14 @@ fn check_managed_shell_command(
         let exec_base = extract_basename(raw_exec);
         if (exec_base == "python" || exec_base == "python3")
             && let Some(first_arg) = args.first()
+            && extract_basename(first_arg) == "attack.py"
         {
             raw_exec = first_arg.as_str();
             args = &args[1..];
         }
         let base = extract_basename(raw_exec);
-        let is_read_only = MANAGED_READ_ONLY_COMMANDS.contains(&base);
+        let is_version_probe = is_safe_version_probe_segment(cwd, raw_exec, args, &state.roots);
+        let is_read_only = MANAGED_READ_ONLY_COMMANDS.contains(&base) || is_version_probe;
         let is_harness = is_allowed_harness_exec(cwd, raw_exec, &state.roots);
         let is_write = MANAGED_WRITE_COMMANDS.contains(&base);
         if !is_read_only && !is_harness && !is_write {
@@ -2094,7 +2209,9 @@ fn check_managed_shell_command(
             }));
         }
         if is_read_only {
-            if args.iter().any(|a| has_glob_meta(a)) {
+            let allows_plain_glob =
+                write_targets.is_empty() && MANAGED_READ_ONLY_GLOB_COMMANDS.contains(&base);
+            if !allows_plain_glob && args.iter().any(|a| has_glob_meta(a)) {
                 return Ok(Some(GateDecision::Deny {
                     rule: "guard-attack-files".into(),
                     reason: format!(
@@ -2144,6 +2261,9 @@ fn check_managed_shell_command(
     }
 
     for target in &write_targets {
+        if let Some(denied) = check_exactory_file_write(target) {
+            return Ok(Some(denied));
+        }
         if let Some(denied) = check_protected_file_write(target, &state.registries, true) {
             return Ok(Some(denied));
         }
@@ -2194,12 +2314,76 @@ fn is_inline_interpreter_name(base: &str) -> bool {
         || matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
 }
 
-fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<PathBuf> {
+fn has_protected_text_reference(text: &str, cwd: &Path, roots: &[PathBuf]) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if PROTECTED_PATH_TEXT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    for root in roots {
+        let root_lower = root.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(&root_lower) {
+            return true;
+        }
+        if let Ok(rel) = root.strip_prefix(&norm_cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            let rel_prefix =
+                format!("{}/", rel.to_string_lossy().replace('\\', "/")).to_ascii_lowercase();
+            if lower.contains(&rel_prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_inline_interpreter_targets(cwd: &Path, payload_text: &str, out: &mut Vec<PathBuf>) {
+    let lower = payload_text.to_ascii_lowercase();
+    let may_write = INLINE_INTERPRETER_WRITE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if !may_write {
+        return;
+    }
+    for piece in payload_text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '(' | ')' | ',' | ';' | '[' | ']' | '{' | '}'
+            )
+    }) {
+        let piece_lower = piece.to_ascii_lowercase();
+        let mentions_protected = PROTECTED_PATH_TEXT_MARKERS
+            .iter()
+            .any(|marker| piece_lower.contains(marker))
+            || piece_lower.contains("final")
+            || piece_lower.contains("intermediate");
+        if mentions_protected && is_path_candidate(piece) {
+            out.extend(collect_candidate_paths(cwd, Path::new(piece)));
+        }
+    }
+}
+
+fn collect_unmanaged_segment_write_targets(
+    cwd: &Path,
+    seg: &[String],
+    full_command: &str,
+) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let mut clean_args: Vec<&str> = Vec::new();
     let mut idx = 0usize;
+    let mut has_heredoc = false;
     while idx < seg.len() {
         let tok = seg[idx].as_str();
+        if matches!(tok, "<<" | "<<-" | "<<<") {
+            has_heredoc = true;
+            idx += 2;
+            continue;
+        }
         if OUTPUT_REDIRECTIONS.contains(&tok) {
             let is_fd_dup = tok == ">&"
                 && seg.get(idx + 1).is_some_and(|next| {
@@ -2209,6 +2393,7 @@ fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<Pa
                 && let Some(next) = seg.get(idx + 1)
                 && !is_separator(next)
                 && !ALL_REDIRECTIONS.contains(&next.as_str())
+                && !is_null_sink_target(next)
                 && is_path_candidate(next)
             {
                 targets.extend(collect_candidate_paths(cwd, Path::new(next)));
@@ -2251,7 +2436,7 @@ fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<Pa
     let args = &clean_args[cmd_idx + 1..];
 
     let push_path = |raw: &str, out: &mut Vec<PathBuf>| {
-        if !raw.is_empty() && is_path_candidate(raw) {
+        if !raw.is_empty() && !is_null_sink_target(raw) && is_path_candidate(raw) {
             out.extend(collect_candidate_paths(cwd, Path::new(raw)));
         }
     };
@@ -2347,26 +2532,9 @@ fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<Pa
         }
         other if is_inline_interpreter_name(other) => {
             let joined = args.join(" ");
-            let lower = joined.to_ascii_lowercase();
-            let may_write = INLINE_INTERPRETER_WRITE_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker));
-            if may_write {
-                for piece in joined.split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '"' | '\'' | '(' | ')' | ',' | ';' | '[' | ']' | '{' | '}'
-                        )
-                }) {
-                    if piece.contains("final")
-                        || piece.contains("intermediate")
-                        || piece.contains(".exactory")
-                        || piece.contains(".search")
-                    {
-                        push_path(piece, &mut targets);
-                    }
-                }
+            collect_inline_interpreter_targets(cwd, &joined, &mut targets);
+            if has_heredoc {
+                collect_inline_interpreter_targets(cwd, full_command, &mut targets);
             }
         }
         _ => {}
@@ -2379,12 +2547,16 @@ fn check_unmanaged_shell_writes(
     cwd: &Path,
     tokens: &[String],
     registries: &[PathBuf],
+    full_command: &str,
 ) -> Option<GateDecision> {
     for seg in tokens.split(|tok| is_separator(tok)) {
         if seg.is_empty() {
             continue;
         }
-        for abs in collect_unmanaged_segment_write_targets(cwd, seg) {
+        for abs in collect_unmanaged_segment_write_targets(cwd, seg, full_command) {
+            if let Some(denied) = check_exactory_file_write(&abs) {
+                return Some(denied);
+            }
             if let Some(denied) = check_protected_file_write(&abs, registries, true) {
                 return Some(denied);
             }
@@ -2560,6 +2732,9 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                 }
             };
             for abs in &candidates {
+                if let Some(denied) = check_exactory_file_write(abs) {
+                    return denied;
+                }
                 if let Some(denied) =
                     check_protected_file_write(abs, &state.registries, include_container_dirs)
                 {
@@ -2628,10 +2803,30 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                 }
                 return GateDecision::Allow;
             }
-            let Ok(tokens) = split_shell_words(command) else {
-                return GateDecision::Allow;
+            let tokens = match split_shell_words(command) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    if has_protected_text_reference(command, cwd, &state.roots) {
+                        return GateDecision::Deny {
+                            rule: "guard-attack-files".into(),
+                            reason: format!(
+                                "fail-closed: cannot parse shell command referencing protected path ({err})"
+                            ),
+                        };
+                    }
+                    return GateDecision::Allow;
+                }
             };
-            check_unmanaged_shell_writes(cwd, &tokens, &state.registries)
+            if tokens
+                .iter()
+                .any(|tok| matches!(tok.as_str(), "(" | ")") && command.contains("e:"))
+            {
+                return GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: "zsh glob qualifier execution is blocked".into(),
+                };
+            }
+            check_unmanaged_shell_writes(cwd, &tokens, &state.registries, command)
                 .unwrap_or(GateDecision::Allow)
         }
         ToolAction::Other { name, raw_input } => {

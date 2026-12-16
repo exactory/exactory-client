@@ -1,0 +1,34 @@
+# TDD Evidence Report: v0.95.1 Harness Defect Fixes
+
+## Scope
+
+This report records the RED and GREEN test evidence for the six abstracted defect classes fixed in release `0.95.1` (resolving harness improvement records `20261213143800`, `20261214173400`, and `20261214192500`).
+
+## Test suites added
+
+- `crates/exactory-core/tests/v0951_harness_defects.rs` (10 integration tests)
+- `crates/exactory-cli/tests/v0951_harness_cli.rs` (3 CLI integration tests)
+- `crates/exactory-cli/src/main.rs` unit tests (multicall routing and quiet background diagnostic policy)
+- Updated `crates/exactory-core/tests/stage4_math_search.rs` for multi-level native nesting and `crates/exactory-cli/tests/v095_alpha7_cli.rs` for newly exposed `budget` and `gate-override` examples.
+
+## RED phase (commit `eb6a97d9`)
+
+Before modifying production code, the failing reproducers confirmed every target defect:
+
+1. `float_roundtrip_preserves_event_73_digest_and_boundary_f64_values`: failed with `store integrity mismatch: event 1 digest mismatch` on exact IEEE-754 value `0x400f54c8b6f9b7f8` (`3.9163984579999997`).
+2. `lab_init_and_draft_init_initialize_verified_v2_store_and_reject_non_finite_floats`: failed with `store_missing` after `lab init` and `draft init`.
+3. `bind_run_validates_example_preserves_admission_and_blocks_script_collision`: failed because input-vs-script collision was accepted, `1e300` timeout panicked or succeeded, and `bind-run` example lacked `metric_output`.
+4. `pretool_hook_narrows_managed_scope_and_enforces_unified_protected_paths`: failed with `command '/opt/homebrew/bin/python3.11' is not allowlisted` on `work/` heredoc and version probes, and `GuardAttackFiles` failed to block direct `.exactory/store-v2.json` writes.
+5. `math_solver_supports_multilevel_nesting_and_spinoff_handoffs`: failed with `native_nesting_depth_exceeded` on grandchild creation and missing `handoff` command.
+6. `isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_and_parent_delivery`: failed with missing `packet_sha256` on `review-packet` and missing `isolated-same-family:` support.
+7. `gate_override_never_flips_objective_readiness_and_enforces_instruction_confinement`: failed because `evaluate_research_gate` returned `ready: true` when an override existed or ignored ID-keyed overrides.
+8. `math_search_and_check_lookup_resolve_relative_paths_against_workspace`: failed because `math search --workspace-root W --attack-root attack` wrote `tree.json` into `cwd/attack` instead of `W/attack`.
+9. `ai_science_lifecycle_subcommands_check_flags_and_multicall_routing_work`: failed on `lab init` followed by `research status` (`store_missing`) and unrecognized lifecycle subcommands.
+
+## GREEN phase
+
+After implementing the six defect-class fixes and sibling sweeps:
+
+- `cargo test --workspace --locked` passed across `exactory-core`, `exactory-agent`, and `exactory-cli` (including all 13 new tests in `v0951_harness_defects.rs` and `v0951_harness_cli.rs`, all 24 `docs/research-cli-examples.json` domain validator round-trips, and all existing regression suites).
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --all -- --check`, `! grep -rn '#\[allow(' crates/`, `sh -n` on shell wrappers, `exactory plugin generate --root . --check`, and `git diff --check` all passed.
+- Live read-only verification confirmed `./target/release/exactory research --workspace /Users/ryshiro/exactory/exactory-research/studies/haar-purity-subsystem-geometry record-check` passes cleanly on the real event 73 store without modifying any stored bytes.

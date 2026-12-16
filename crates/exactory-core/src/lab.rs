@@ -12,6 +12,7 @@ use crate::assets::compute_constitution_sha256;
 use crate::credentials::load_api_key;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{read_regular_file, write_atomic_bytes};
+use crate::store::ResearchStore;
 
 pub const STUDY_STAGES: &[&str] = &[
     "initiate",
@@ -151,10 +152,7 @@ pub fn init_study_workspace(
         },
     };
 
-    let mut rendered = serde_json::to_string_pretty(&state)
-        .map_err(|e| CoreError::Json(format!("failed to serialize study.json: {e}")))?;
-    rendered.push('\n');
-    write_atomic_bytes(&study_path, rendered.as_bytes(), false)?;
+    let _store = ResearchStore::open(dir, true)?;
 
     let context_readme = dir.join("context").join("README.md");
     if !context_readme.exists() {
@@ -169,6 +167,11 @@ pub fn init_study_workspace(
     if !literature_md.exists() {
         write_atomic_bytes(&literature_md, b"# Literature Notes\n", true)?;
     }
+
+    let mut rendered = serde_json::to_string_pretty(&state)
+        .map_err(|e| CoreError::Json(format!("failed to serialize study.json: {e}")))?;
+    rendered.push('\n');
+    write_atomic_bytes(&study_path, rendered.as_bytes(), false)?;
 
     Ok(state)
 }
@@ -284,6 +287,11 @@ pub fn update_study_state(
             .or_insert_with(|| json!({"target": null, "budget": null, "notes": ""}));
         if let Some(loop_obj) = loop_entry.as_object_mut() {
             if let Some(target) = patch.loop_target {
+                if !target.is_finite() {
+                    return Err(CoreError::Usage(format!(
+                        "loop_target must be a finite number (got {target})"
+                    )));
+                }
                 loop_obj.insert("target".into(), json!(target));
             }
             if let Some(budget) = patch.loop_budget {

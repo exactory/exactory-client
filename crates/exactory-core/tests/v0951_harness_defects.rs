@@ -7,9 +7,10 @@ use std::os::unix::fs::symlink;
 
 use exactory_core::assets::lookup_research_cli_example;
 use exactory_core::draft::init_draft_workspace;
+use exactory_core::error::CoreError;
 use exactory_core::execution::{
     DEFAULT_STREAM_LIMIT_BYTES, RunBindingInput, RunExperimentOptions, bind_experiment_run,
-    run_admitted_experiment,
+    bind_experiment_run_request, parse_run_binding_request, run_admitted_experiment,
 };
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
@@ -20,9 +21,20 @@ use exactory_core::math_search::{
 use exactory_core::plugin::{HookEvent, HookTarget, PluginHost, execute_plugin_hook};
 use exactory_core::research::{
     check_store_records, compute_next_action, compute_workspace_status, evaluate_research_gate,
-    put_named_record,
+    put_named_record, record_context, record_contribution_analysis, record_cycle_assessment,
+    record_depth_plan, record_execution_result, record_gate_auto_pass, record_gate_override,
+    record_grand_challenge, record_innovation, record_manuscript, record_manuscript_prediction,
+    record_manuscript_review, record_publication_scope, record_rationale, record_research_decision,
+    record_research_lead, record_resource_budget, record_scoped_review, record_source_impact,
+    record_standards, record_strategy_dossier, record_study_intent, record_study_target,
+    record_work_item, select_publication_scope,
 };
 use exactory_core::store::ResearchStore;
+use exactory_core::update::{
+    DEFAULT_ERROR_COOLDOWN_SECS, UNPUBLISHED_MANIFEST_COOLDOWN_SECS,
+    is_same_core_prerelease_of_stable, resolve_plugin_sync_failure_cooldown_secs,
+    should_sync_plugin_version,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -282,10 +294,7 @@ async fn bind_run_validates_example_preserves_admission_and_blocks_script_collis
         rev,
         "req-bad-be",
     );
-    assert!(
-        bad_backend.is_err(),
-        "unsupported backend must be rejected"
-    );
+    assert!(bad_backend.is_err(), "unsupported backend must be rejected");
 
     // Binding run-1 with valid RunBindingInput preserves plan_digest on execution_admission.
     let bound = bind_experiment_run(
@@ -695,10 +704,7 @@ fn math_solver_supports_multilevel_nesting_and_spinoff_handoffs() -> TestResult 
     assert!(mroot.join("lvl2/LINEAGE.md").is_file());
 
     // Tampering with verification script must trigger handoff_artifact_drift in audit.
-    fs::write(
-        mws.path().join("work/verify_spinoff.py"),
-        "assert 2+2==5\n",
-    )?;
+    fs::write(mws.path().join("work/verify_spinoff.py"), "assert 2+2==5\n")?;
     let audit = execute_search_command(
         &mroot,
         &SearchCommandRequest {
@@ -1113,7 +1119,11 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
             is_check: false,
         },
     )?;
-    assert_eq!(audit["ok"], json!(true), "unexpected audit findings: {audit}");
+    assert_eq!(
+        audit["ok"],
+        json!(true),
+        "unexpected audit findings: {audit}"
+    );
 
     // Option B: parent delivery MUST refuse isolated same-family lineage!
     let deliver_err = execute_search_command(
@@ -1136,8 +1146,8 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
 }
 
 #[test]
-fn gate_override_never_flips_objective_readiness_and_enforces_instruction_confinement()
--> TestResult {
+fn gate_override_never_flips_objective_readiness_and_enforces_instruction_confinement() -> TestResult
+{
     let ws = tempdir()?;
     let _ = init_study_workspace(ws.path(), "gate-ov", None)?;
     fs::create_dir_all(ws.path().join("context"))?;
@@ -1146,20 +1156,84 @@ fn gate_override_never_flips_objective_readiness_and_enforces_instruction_confin
         "Proceed past direction gate on owner authority.\n",
     )?;
 
-    // Record override keyed by immutable ID (via direct store write or record_gate_override once added).
-    let _ = put_named_record(
+    // Preview gate override with --check must not mutate store or CAS.
+    let ov_payload = json!({
+        "id": "ov-dir-1",
+        "gate": "direction",
+        "instruction": "context/instruction.txt",
+        "reason": "Owner explicitly instructed continuing."
+    });
+    let chk = record_gate_override(ws.path(), ov_payload.clone(), 0, "__check__", true)?;
+    assert_eq!(chk["valid"], json!(true));
+    assert_eq!(chk["check_only"], json!(true));
+    assert_eq!(
+        ResearchStore::open(ws.path(), false)?
+            .load_snapshot()?
+            .revision,
+        0
+    );
+
+    // Record override via validated domain writer.
+    let recorded = record_gate_override(ws.path(), ov_payload, 0, "req-ov-1", false)?;
+    assert_eq!(recorded["revision"], json!(1));
+    assert_eq!(
+        recorded["result"]["provenance"]["source"],
+        json!("reported_by_agent")
+    );
+
+    // Duplicate ID with different reason must fail with gate_override_conflict.
+    let conflict = record_gate_override(
         ws.path(),
-        "research.gate_override",
-        "gate_override",
         json!({
             "id": "ov-dir-1",
             "gate": "direction",
             "instruction": "context/instruction.txt",
-            "reason": "Owner explicitly instructed continuing."
+            "reason": "Mutated reason for existing override ID."
         }),
-        0,
-        "req-ov-1",
-    )?;
+        1,
+        "req-ov-conflict",
+        false,
+    );
+    assert!(
+        conflict
+            .err()
+            .is_some_and(|e| e.to_string().contains("gate_override_conflict")),
+        "duplicate gate_override ID with changed fields must fail"
+    );
+
+    // Reserved provenance field and path outside context/ must be rejected.
+    assert!(
+        record_gate_override(
+            ws.path(),
+            json!({
+                "id": "ov-bad-prov",
+                "gate": "direction",
+                "instruction": "context/instruction.txt",
+                "reason": "test",
+                "provenance": {"source": "harness"}
+            }),
+            1,
+            "req-ov-prov",
+            false,
+        )
+        .is_err()
+    );
+    fs::write(ws.path().join("outside-context.txt"), "not under context/")?;
+    assert!(
+        record_gate_override(
+            ws.path(),
+            json!({
+                "id": "ov-outside",
+                "gate": "direction",
+                "instruction": "outside-context.txt",
+                "reason": "test"
+            }),
+            1,
+            "req-ov-outside",
+            false,
+        )
+        .is_err()
+    );
 
     let report = evaluate_research_gate(ws.path(), "direction")?;
     assert_eq!(
@@ -1168,6 +1242,11 @@ fn gate_override_never_flips_objective_readiness_and_enforces_instruction_confin
         "gate override must NOT flip objective readiness to true when reasons remain: {report}"
     );
     assert_eq!(report["overridden"], json!(true));
+    assert_eq!(
+        report["overrides"].as_array().map(Vec::len),
+        Some(1),
+        "overrides list must expose recorded override"
+    );
     assert!(
         report["reasons"]
             .as_array()
@@ -1181,7 +1260,322 @@ fn gate_override_never_flips_objective_readiness_and_enforces_instruction_confin
         let ext = outside.path().join("secret.txt");
         fs::write(&ext, "external")?;
         symlink(&ext, ws.path().join("context/sym.txt"))?;
-        assert!(ws.path().join("context/sym.txt").exists());
+        let sym_err = record_gate_override(
+            ws.path(),
+            json!({
+                "id": "ov-sym",
+                "gate": "direction",
+                "instruction": "context/sym.txt",
+                "reason": "Symlink escape attempt."
+            }),
+            1,
+            "req-ov-sym",
+            false,
+        );
+        assert!(
+            sym_err
+                .err()
+                .is_some_and(|e| e.to_string().contains("symlink_instruction_forbidden")),
+            "symlinked instruction under context/ must be rejected"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn update_policy_enforces_semver_upgrade_only_and_6h_404_cooldown() -> TestResult {
+    assert!(!should_sync_plugin_version("0.95.0", "0.95.1"));
+    assert!(!should_sync_plugin_version("0.95.0", "0.95.0"));
+    assert!(should_sync_plugin_version("0.95.1", "0.95.0"));
+    assert!(should_sync_plugin_version("0.95.0", "0.95.0-alpha.11"));
+    assert!(!should_sync_plugin_version("not-semver", "0.95.0"));
+
+    assert!(is_same_core_prerelease_of_stable(
+        "0.95.0-alpha.11",
+        "0.95.0"
+    ));
+    assert!(!is_same_core_prerelease_of_stable("0.95.0", "0.95.1"));
+    assert!(!is_same_core_prerelease_of_stable(
+        "0.95.0-alpha.11",
+        "0.95.1"
+    ));
+
+    let err_404 = CoreError::Http {
+        status: 404,
+        message: "not published".into(),
+        detail: String::new(),
+        error_code: None,
+        successor_id: None,
+        retry_after_seconds: None,
+    };
+    assert_eq!(
+        resolve_plugin_sync_failure_cooldown_secs(&err_404, "0.95.0-alpha.11", "0.95.0"),
+        UNPUBLISHED_MANIFEST_COOLDOWN_SECS
+    );
+
+    let err_500 = CoreError::Http {
+        status: 500,
+        message: "server error".into(),
+        detail: String::new(),
+        error_code: None,
+        successor_id: None,
+        retry_after_seconds: None,
+    };
+    assert_eq!(
+        resolve_plugin_sync_failure_cooldown_secs(&err_500, "0.95.0-alpha.11", "0.95.0"),
+        DEFAULT_ERROR_COOLDOWN_SECS
+    );
+    Ok(())
+}
+
+#[test]
+fn research_cli_examples_parse_and_pass_domain_validators_without_escalation() -> TestResult {
+    let ws = tempdir()?;
+    let _ = init_study_workspace(ws.path(), "examples-parity", None)?;
+    fs::create_dir_all(ws.path().join("experiment/code"))?;
+    fs::create_dir_all(ws.path().join("context"))?;
+    fs::write(
+        ws.path().join("experiment/code/program.py"),
+        "print('{\"metric\": 1}')\n",
+    )?;
+    fs::write(
+        ws.path().join("context/owner-instruction.txt"),
+        "Authorized override for example contract test.\n",
+    )?;
+
+    let mut rev = 0u64;
+    let ex =
+        |name: &str| -> Result<Value, Box<dyn Error>> {
+            Ok(lookup_research_cli_example(name)?
+                .ok_or_else(|| format!("missing example '{name}'"))?)
+        };
+
+    // Admit run-1 first so bind-run example inherits cycle_id seamlessly.
+    let adm = put_named_record(
+        ws.path(),
+        "execution.admit",
+        "execution_admission",
+        ex("admit")?,
+        rev,
+        "req-ex-admit",
+    )?;
+    rev = adm["revision"].as_u64().ok_or("rev")?;
+    let bind_req = parse_run_binding_request(ex("bind-run")?)?;
+    let bind_chk = bind_experiment_run_request(ws.path(), &bind_req, rev, "__check__", true)?;
+    assert_eq!(bind_chk["valid"], json!(true));
+    let bound = bind_experiment_run_request(ws.path(), &bind_req, rev, "req-ex-bind", false)?;
+    rev = bound["revision"].as_u64().ok_or("rev")?;
+
+    type WriterFn =
+        fn(&std::path::Path, Value, u64, &str) -> exactory_core::error::CoreResult<Value>;
+    let writers: [(&str, WriterFn); 20] = [
+        ("intent", record_study_intent),
+        ("target", record_study_target),
+        ("grand-challenge", record_grand_challenge),
+        ("standards", record_standards),
+        ("rationale", record_rationale),
+        ("innovation", record_innovation),
+        ("context", record_context),
+        ("depth", record_depth_plan),
+        ("strategy", record_strategy_dossier),
+        ("work-item", record_work_item),
+        ("research-lead", record_research_lead),
+        ("research-decision", record_research_decision),
+        ("source-impact", record_source_impact),
+        ("result", record_execution_result),
+        ("assess", record_cycle_assessment),
+        ("manuscript", record_manuscript),
+        ("manuscript-prediction", record_manuscript_prediction),
+        ("contribution-analysis", record_contribution_analysis),
+        ("publication-scope", record_publication_scope),
+        ("select-publication-scope", select_publication_scope),
+    ];
+    for (idx, (name, writer)) in writers.iter().enumerate() {
+        let out = writer(ws.path(), ex(name)?, rev, &format!("req-ex-{idx}"))?;
+        rev = out["revision"].as_u64().ok_or("rev")?;
+    }
+    let scoped = record_scoped_review(ws.path(), ex("scoped-review")?, rev, "req-ex-scoped")?;
+    rev = scoped["revision"].as_u64().ok_or("rev")?;
+    let budget = record_resource_budget(ws.path(), ex("budget")?, rev, "req-ex-budget")?;
+    rev = budget["revision"].as_u64().ok_or("rev")?;
+    let ms_rev = record_manuscript_review(
+        ws.path(),
+        ex("manuscript-review")?,
+        rev,
+        "req-ex-ms-rev",
+        false,
+    )?;
+    rev = ms_rev["revision"].as_u64().ok_or("rev")?;
+    let gov = record_gate_override(ws.path(), ex("gate-override")?, rev, "req-ex-gov", false)?;
+    rev = gov["revision"].as_u64().ok_or("rev")?;
+
+    // gate-auto-pass example must fail closed with gate_auto_pass_untrusted.
+    let gap_err = record_gate_auto_pass(ws.path(), ex("gate-auto-pass")?, rev, "req-ex-gap");
+    assert!(
+        gap_err
+            .err()
+            .is_some_and(|e| e.to_string().contains("gate_auto_pass_untrusted")),
+        "gate-auto-pass must refuse untrusted stop_id"
+    );
+
+    // Anti-escalation on manuscript-review and execution result.
+    assert!(
+        record_manuscript_review(
+            ws.path(),
+            json!({
+                "id": "ms-rev-forged",
+                "manuscript_id": "ms-1",
+                "verdict": "accept",
+                "reviewer_id": "rev-1",
+                "performer_independence": "independent_route"
+            }),
+            rev,
+            "req-forged-indep",
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        record_execution_result(
+            ws.path(),
+            json!({
+                "id": "res-prospective",
+                "cycle_id": "cycle-1",
+                "origin": {"kind": "prospective"}
+            }),
+            rev,
+            "req-forged-res",
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn math_search_check_is_side_effect_free_and_standalone_blocks_duplicate_subagent_id() -> TestResult
+{
+    // Uninitialized directory: --check must fail without creating .search/ or tree.lock.
+    let empty_ws = tempdir()?;
+    let empty_attack = empty_ws.path().join("attack");
+    let chk_err = execute_search_command(
+        &empty_attack,
+        &SearchCommandRequest {
+            command: "render",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(empty_ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-chk-empty"),
+            is_check: true,
+        },
+    );
+    assert!(chk_err.is_err());
+    assert!(
+        !empty_attack.join(".search").exists(),
+        "--check must not create .search/ or tree.lock on uninitialized attack root"
+    );
+
+    // Standalone proposal with 2 isolated approvals reusing the same subagent_id must be rejected.
+    let ws = tempdir()?;
+    let attack_root = ws.path().join("attack");
+    let init = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "init",
+            target: None,
+            spec: build_test_contract("main"),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(0),
+            request_id: Some("req-init"),
+            is_check: false,
+        },
+    )?;
+    let mut rev = init["revision"].as_u64().ok_or("rev")?;
+    let prop = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "propose",
+            target: None,
+            spec: build_test_proposal("spectral", "standalone", "spinoff-1", None),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-prop"),
+            is_check: false,
+        },
+    )?;
+    rev = prop["revision"].as_u64().ok_or("rev")?;
+    let pid = prop["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    let pkt = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&pid),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let pkt_sha = pkt["packet_sha256"].as_str().ok_or("pkt_sha")?.to_string();
+    fs::create_dir_all(ws.path().join("work/reviews"))?;
+    let art = br#"{"decision":"approve"}"#;
+    fs::write(ws.path().join("work/reviews/s.json"), art)?;
+    let sha = compute_sha256_hex(art);
+
+    for (idx, rev_id) in ["rev-a", "rev-b"].iter().enumerate() {
+        let rv = execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "review",
+                target: None,
+                spec: json!({
+                    "target_id": pid,
+                    "kind": "proposal",
+                    "decision": "approve",
+                    "reviewer": {
+                        "id": rev_id,
+                        "attestation_id": format!("isolated-same-family:dup-{idx}"),
+                        "isolated_subagent": {
+                            "host": "antigravity",
+                            "model_family": "google",
+                            "subagent_id": "shared-subagent-conv",
+                            "blind_packet_sha256": pkt_sha,
+                            "artifact_path": "work/reviews/s.json",
+                            "artifact_sha256": sha,
+                            "author_context_excluded": true
+                        }
+                    },
+                    "findings": {"statement": "ok"}
+                }),
+                workspace_root: Some(ws.path()),
+                expected_revision: Some(rev),
+                request_id: Some(&format!("req-rv-{idx}")),
+                is_check: false,
+            },
+        )?;
+        rev = rv["revision"].as_u64().ok_or("rev")?;
+    }
+    let dup_adm = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "admit",
+            target: Some(&pid),
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: Some(rev),
+            request_id: Some("req-adm-dup"),
+            is_check: false,
+        },
+    );
+    assert!(
+        dup_adm
+            .err()
+            .is_some_and(|e| e.to_string().contains("duplicate_subagent_id")),
+        "standalone proposal must reject duplicate subagent_id across the two reviewers"
+    );
     Ok(())
 }

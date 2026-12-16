@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::acquisition::{EXTRA_FULLTEXT_IMPORT_PREFIX_STR, normalize_atom_provider_identifier};
 use crate::error::{CoreError, CoreResult};
-use crate::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
+use crate::fs_atomic::{compute_sha256_hex, read_regular_file, write_atomic_bytes};
+use crate::review::{IndependenceStanding, PerformerIndependence};
 use crate::sources::{
     self, SCHOLARLY_SOURCES, ScholarlySourceSpec, extract_source_url_bare_id,
     matches_atom_entry_id, strip_ascii_prefix_ignore_case,
@@ -1397,6 +1398,162 @@ pub fn put_named_record(
     )
 }
 
+const MAX_GATE_OVERRIDE_INSTRUCTION_BYTES: usize = 64 * 1024;
+const MAX_MANUSCRIPT_REVIEW_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+const GATE_OVERRIDE_ALLOWED_PREFIX_STR: &str = "context/";
+const GATE_OVERRIDE_PROVENANCE_SOURCE_STR: &str = "reported_by_agent";
+const GATE_OVERRIDE_RESERVED_FIELDS: &[&str] = &[
+    "provenance",
+    "recorded_revision",
+    "instruction_artifact",
+    "instruction_sha256",
+];
+const MANUSCRIPT_REVIEW_RESERVED_FIELDS: &[&str] =
+    &["independence_standing", "provenance", "artifact_size"];
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_confined_workspace_file(
+    workspace: &Path,
+    raw_rel: &str,
+    allowed_prefix: Option<&str>,
+    max_bytes: usize,
+    field_name: &str,
+) -> CoreResult<(String, Vec<u8>)> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid_{field_name}_path: '{field_name}' must be a workspace-relative POSIX path"
+        )));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let text = seg.to_str().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "invalid_{field_name}_path: non-UTF-8 segment in '{trimmed}'"
+                    ))
+                })?;
+                parts.push(text.to_string());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::Validation(format!(
+                    "invalid_{field_name}_path: '{trimmed}' escapes workspace"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "invalid_{field_name}_path: '{trimmed}' must identify a regular file"
+        )));
+    }
+    let normalized = parts.join("/");
+    if let Some(prefix) = allowed_prefix
+        && !normalized.starts_with(prefix)
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid_{field_name}_path: '{normalized}' must reside under '{prefix}'"
+        )));
+    }
+
+    let mut cur = workspace.to_path_buf();
+    for seg in &parts {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|_| {
+            CoreError::Validation(format!(
+                "missing_{field_name}_file: '{normalized}' does not exist in workspace"
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Validation(format!(
+                "symlink_{field_name}_forbidden: refusing symlink in '{normalized}'"
+            )));
+        }
+    }
+    let meta = fs::symlink_metadata(&cur).map_err(|e| CoreError::format_io(&cur, e))?;
+    if !meta.is_file() {
+        return Err(CoreError::Validation(format!(
+            "invalid_{field_name}_file: '{normalized}' must be a regular file"
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(CoreError::Validation(format!(
+            "{field_name}_too_large: '{normalized}' exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let bytes = read_regular_file(&cur)?;
+    if bytes.len() > max_bytes {
+        return Err(CoreError::Validation(format!(
+            "{field_name}_too_large: '{normalized}' exceeds {max_bytes}-byte limit"
+        )));
+    }
+    Ok((normalized, bytes))
+}
+
+fn parse_optional_non_empty_str(
+    obj: &Map<String, Value>,
+    field: &str,
+) -> CoreResult<Option<String>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "field '{field}' must be a non-empty string when provided"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "field '{field}' must be a string"
+        ))),
+    }
+}
+
+fn require_non_empty_object_array<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+) -> CoreResult<&'a [Value]> {
+    let arr = obj
+        .get(field)
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!("field '{field}' must be a non-empty array"))
+        })?;
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_object() {
+            return Err(CoreError::Validation(format!(
+                "{field}[{idx}] must be a JSON object"
+            )));
+        }
+    }
+    Ok(arr.as_slice())
+}
+
+fn extract_gate_override_core(rec: &Value) -> Value {
+    json!({
+        "id": rec.get("id").cloned().unwrap_or(Value::Null),
+        "gate": rec.get("gate").cloned().unwrap_or(Value::Null),
+        "instruction": rec.get("instruction").cloned().unwrap_or(Value::Null),
+        "instruction_sha256": rec.get("instruction_sha256").cloned().unwrap_or(Value::Null),
+        "reason": rec.get("reason").cloned().unwrap_or(Value::Null),
+        "stop_code": rec.get("stop_code").cloned().unwrap_or(Value::Null),
+        "transition": rec.get("transition").cloned().unwrap_or(Value::Null),
+        "public_action": rec.get("public_action").cloned().unwrap_or(Value::Null),
+    })
+}
+
 pub fn record_local_artifact(
     workspace: &Path,
     id: &str,
@@ -1405,21 +1562,78 @@ pub fn record_local_artifact(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
-    if id.trim().is_empty() {
+    record_local_artifact_with_options(
+        workspace,
+        id,
+        file_path,
+        media_type,
+        expected_revision,
+        request_id,
+        false,
+    )
+}
+
+pub fn record_local_artifact_with_options(
+    workspace: &Path,
+    id: &str,
+    file_path: &Path,
+    media_type: &str,
+    expected_revision: u64,
+    request_id: &str,
+    is_check_only: bool,
+) -> CoreResult<Value> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
         return Err(CoreError::Usage("artifact id must not be empty".into()));
     }
+    let trimmed_media = media_type.trim();
+    if trimmed_media.is_empty() {
+        return Err(CoreError::Usage("media_type must not be empty".into()));
+    }
     let store = ResearchStore::open(workspace, false)?;
-    let artifacts = store.build_artifact_store();
-    let aref = artifacts.put_file(file_path, media_type)?;
+    let bytes = read_regular_file(file_path)?;
     let source_name = file_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("artifact")
         .to_string();
+
+    if is_check_only {
+        let snap = store.load_snapshot()?;
+        if snap.revision != expected_revision {
+            return Err(CoreError::Validation(format!(
+                "revision_mismatch: expected {expected_revision}, actual {}",
+                snap.revision
+            )));
+        }
+        let sha256 = compute_sha256_hex(&bytes);
+        let preview_ref = ArtifactRef {
+            path: format!("research/sources/objects/{sha256}"),
+            sha256,
+            size: bytes.len() as u64,
+            media_type: trimmed_media.to_string(),
+        };
+        let record = json!({
+            "id": trimmed_id,
+            "source_name": source_name,
+            "media_type": trimmed_media,
+            "artifact": preview_ref,
+        });
+        return Ok(json!({
+            "valid": true,
+            "check_only": true,
+            "operation": "research artifact",
+            "revision": snap.revision,
+            "preview": record,
+        }));
+    }
+
+    let artifacts = store.build_artifact_store();
+    let aref = artifacts.put_bytes(&bytes, trimmed_media)?;
     let record = json!({
-        "id": id,
+        "id": trimmed_id,
         "source_name": source_name,
-        "media_type": media_type,
+        "media_type": trimmed_media,
         "artifact": aref,
     });
     store.mutate(
@@ -1428,9 +1642,925 @@ pub fn record_local_artifact(
         expected_revision,
         request_id,
         |tx| {
-            tx.put_record("local_artifact", id, record.clone())?;
+            tx.put_record("local_artifact", trimmed_id, record.clone())?;
             Ok(record)
         },
+    )
+}
+
+pub fn record_gate_override(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    is_check_only: bool,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "gate_override payload")?;
+    for reserved in GATE_OVERRIDE_RESERVED_FIELDS {
+        if obj.get(*reserved).is_some_and(|v| !v.is_null()) {
+            return Err(CoreError::Validation(format!(
+                "gate_override_reserved_field: field '{reserved}' is derived by the harness and must not be supplied"
+            )));
+        }
+    }
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let gate = require_enum_str(obj, "gate", RESEARCH_GATES)?.to_string();
+    let raw_instruction = require_non_empty_str(obj, "instruction")?;
+    let reason = require_non_empty_str(obj, "reason")?.to_string();
+    let stop_code = parse_optional_non_empty_str(obj, "stop_code")?;
+    let transition = parse_optional_non_empty_str(obj, "transition")?;
+    let public_action = parse_optional_non_empty_str(obj, "public_action")?;
+
+    let (instruction_rel, instruction_bytes) = read_confined_workspace_file(
+        workspace,
+        raw_instruction,
+        Some(GATE_OVERRIDE_ALLOWED_PREFIX_STR),
+        MAX_GATE_OVERRIDE_INSTRUCTION_BYTES,
+        "instruction",
+    )?;
+    let instruction_text = std::str::from_utf8(&instruction_bytes).map_err(|e| {
+        CoreError::Validation(format!(
+            "invalid_instruction_utf8: '{instruction_rel}' is not valid UTF-8: {e}"
+        ))
+    })?;
+    if instruction_text.trim().is_empty() {
+        return Err(CoreError::Validation(format!(
+            "empty_instruction_file: '{instruction_rel}' must contain non-whitespace text"
+        )));
+    }
+    let instruction_sha256 = compute_sha256_hex(&instruction_bytes);
+
+    let store = ResearchStore::open(workspace, false)?;
+    if !is_check_only
+        && let Some(receipt) =
+            store.read_committed_request_checked(request_id, "research.gate_override", &payload)?
+    {
+        return Ok(receipt);
+    }
+
+    let build_record = |aref: ArtifactRef, recorded_revision: u64| {
+        let mut rec = Map::new();
+        rec.insert("id".into(), Value::String(id.clone()));
+        rec.insert("gate".into(), Value::String(gate.clone()));
+        rec.insert("instruction".into(), Value::String(instruction_rel.clone()));
+        rec.insert(
+            "instruction_sha256".into(),
+            Value::String(instruction_sha256.clone()),
+        );
+        rec.insert(
+            "instruction_artifact".into(),
+            json!({
+                "path": aref.path,
+                "sha256": aref.sha256,
+                "size": aref.size,
+                "media_type": aref.media_type,
+            }),
+        );
+        rec.insert("reason".into(), Value::String(reason.clone()));
+        if let Some(ref val) = stop_code {
+            rec.insert("stop_code".into(), Value::String(val.clone()));
+        }
+        if let Some(ref val) = transition {
+            rec.insert("transition".into(), Value::String(val.clone()));
+        }
+        if let Some(ref val) = public_action {
+            rec.insert("public_action".into(), Value::String(val.clone()));
+        }
+        rec.insert(
+            "provenance".into(),
+            json!({ "source": GATE_OVERRIDE_PROVENANCE_SOURCE_STR }),
+        );
+        rec.insert("recorded_revision".into(), json!(recorded_revision));
+        Value::Object(rec)
+    };
+
+    let snap = store.load_snapshot()?;
+    let preview_ref = ArtifactRef {
+        path: format!("research/sources/objects/{instruction_sha256}"),
+        sha256: instruction_sha256.clone(),
+        size: instruction_bytes.len() as u64,
+        media_type: "text/plain".into(),
+    };
+    let candidate_preview = build_record(preview_ref, snap.revision.saturating_add(1));
+
+    if let Some(existing) = snap.get_record("gate_override", &id)
+        && extract_gate_override_core(existing) != extract_gate_override_core(&candidate_preview)
+    {
+        return Err(CoreError::Validation(format!(
+            "gate_override_conflict: gate_override '{id}' already exists with different fields"
+        )));
+    }
+
+    if is_check_only {
+        if snap.revision != expected_revision {
+            return Err(CoreError::Validation(format!(
+                "revision_mismatch: expected {expected_revision}, actual {}",
+                snap.revision
+            )));
+        }
+        return Ok(json!({
+            "valid": true,
+            "check_only": true,
+            "operation": "research gate-override",
+            "revision": snap.revision,
+            "preview": candidate_preview,
+        }));
+    }
+
+    let stored_ref = store
+        .build_artifact_store()
+        .put_bytes(&instruction_bytes, "text/plain")?;
+    let stored = build_record(stored_ref, expected_revision.saturating_add(1));
+    let expected_core = extract_gate_override_core(&stored);
+    store.mutate(
+        "research.gate_override",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            if let Some(existing) = tx.get_record("gate_override", &id)
+                && extract_gate_override_core(existing) != expected_core
+            {
+                return Err(CoreError::Validation(format!(
+                    "gate_override_conflict: gate_override '{id}' already exists with different fields"
+                )));
+            }
+            tx.put_record("gate_override", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn record_gate_auto_pass(
+    workspace: &Path,
+    payload: Value,
+    _expected_revision: u64,
+    _request_id: &str,
+) -> CoreResult<Value> {
+    let _store = ResearchStore::open(workspace, false)?;
+    let obj = require_object(&payload, "gate_auto_pass payload")?;
+    let stop_id = require_non_empty_str(obj, "stop_id")?;
+    Err(CoreError::Validation(format!(
+        "gate_auto_pass_untrusted: stop_id '{stop_id}' cannot automatically pass a gate from caller input; automatic pass requires a harness-committed review_series_stop record"
+    )))
+}
+
+pub fn record_study_intent(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "intent payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _full_objective = require_non_empty_str(obj, "full_objective")?;
+    if obj.get("authors").is_some_and(|v| !v.is_null()) {
+        let _ = require_string_array(obj, "authors")?;
+    }
+    if obj.get("deliverables").is_some_and(|v| !v.is_null()) {
+        let _ = require_string_array(obj, "deliverables")?;
+    }
+    if let Some(objective) = obj.get("objective").filter(|v| !v.is_null()) {
+        let _ = require_object(objective, "intent.objective")?;
+    }
+    put_named_record(
+        workspace,
+        "research.intent",
+        "intent",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_study_target(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "target payload")?;
+    let target_val = obj
+        .get("target")
+        .ok_or_else(|| CoreError::Validation("missing required object field 'target'".into()))?;
+    let target = require_object(target_val, "target")?;
+    let _kind = require_non_empty_str(target, "kind")?;
+    let _target_id = require_non_empty_str(target, "id")?;
+    let _statement = require_non_empty_str(target, "statement")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "research.target",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("study_target", "active", payload.clone())?;
+            Ok(payload)
+        },
+    )
+}
+
+pub fn record_grand_challenge(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "grand_challenge payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    let challenges = require_non_empty_object_array(obj, "challenges")?;
+    for (idx, item) in challenges.iter().enumerate() {
+        let item_obj = require_object(item, &format!("challenges[{idx}]"))?;
+        let _cid = require_non_empty_str(item_obj, "id")?;
+        let _stmt = require_non_empty_str(item_obj, "statement")?;
+    }
+    put_named_record(
+        workspace,
+        "research.grand_challenge",
+        "grand_challenge",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_standards(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "standards payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _scope = require_non_empty_str(obj, "scope")?;
+    let _field = require_non_empty_str(obj, "field")?;
+    put_named_record(
+        workspace,
+        "research.standards",
+        "standards",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_rationale(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "rationale payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _scope = require_non_empty_str(obj, "scope")?;
+    let has_content = ["and", "but", "therefore", "summary"]
+        .iter()
+        .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()));
+    if !has_content {
+        return Err(CoreError::Validation(
+            "rationale payload must include at least one of 'and', 'but', 'therefore', or 'summary'"
+                .into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "research.rationale",
+        "rationale",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_innovation(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "innovation payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _scope = require_non_empty_str(obj, "scope")?;
+    let cases = require_non_empty_object_array(obj, "cases")?;
+    for (idx, item) in cases.iter().enumerate() {
+        let item_obj = require_object(item, &format!("cases[{idx}]"))?;
+        let _cid = require_non_empty_str(item_obj, "id")?;
+    }
+    put_named_record(
+        workspace,
+        "research.innovation",
+        "innovation",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_context(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "context payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _profile = require_non_empty_str(obj, "profile")?;
+    let _scope = require_non_empty_str(obj, "scope")?;
+    if let Some(current) = obj.get("current").filter(|v| !v.is_null())
+        && !current.is_array()
+    {
+        return Err(CoreError::Validation(
+            "field 'current' must be an array".into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "research.context",
+        "context",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_depth_plan(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "depth payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    let values = obj
+        .get("values")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("field 'values' must be a non-empty JSON object".into())
+        })?;
+    let _ = values;
+    put_named_record(
+        workspace,
+        "research.depth",
+        "depth_plan",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_strategy_dossier(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "strategy payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _intent_id = require_non_empty_str(obj, "intent_id")?;
+    let _phase = require_non_empty_str(obj, "phase")?;
+    match obj.get("objective") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {}
+        Some(Value::Object(map)) => {
+            let _stmt = require_non_empty_str(map, "statement")?;
+        }
+        _ => {
+            return Err(CoreError::Validation(
+                "field 'objective' must be a non-empty string or an object with 'statement'".into(),
+            ));
+        }
+    }
+    if let Some(candidates) = obj.get("candidates").filter(|v| !v.is_null())
+        && !candidates.is_array()
+    {
+        return Err(CoreError::Validation(
+            "field 'candidates' must be an array".into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "research.strategy",
+        "strategy_dossier",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_work_item(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "work_item payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _item_id = require_non_empty_str(obj, "item_id")?;
+    let _intent_id = require_non_empty_str(obj, "intent_id")?;
+    let _disposition = require_non_empty_str(obj, "disposition")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    put_named_record(
+        workspace,
+        "research.work_item",
+        "work_item",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_research_lead(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "research_lead payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _intent_id = require_non_empty_str(obj, "intent_id")?;
+    let _origin = require_non_empty_str(obj, "origin")?;
+    let _discrepancy = require_non_empty_str(obj, "discrepancy")?;
+    let _disposition = require_non_empty_str(obj, "disposition")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    put_named_record(
+        workspace,
+        "research.lead",
+        "research_lead",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_research_decision(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "research_decision payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _dossier_id = require_non_empty_str(obj, "dossier_id")?;
+    let _phase = require_non_empty_str(obj, "phase")?;
+    let _action = require_non_empty_str(obj, "action")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    put_named_record(
+        workspace,
+        "research.decision",
+        "workspace_decision",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_source_impact(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "source_impact payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _decision_id = require_non_empty_str(obj, "decision_id")?;
+    let impact_val = obj
+        .get("source_impact")
+        .ok_or_else(|| CoreError::Validation("missing required object 'source_impact'".into()))?;
+    let _ = require_object(impact_val, "source_impact")?;
+    put_named_record(
+        workspace,
+        "research.source_impact",
+        "source_impact",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_execution_result(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "result payload")?;
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let _cycle_id = require_non_empty_str(obj, "cycle_id")?;
+    let origin_val = obj
+        .get("origin")
+        .ok_or_else(|| CoreError::Validation("missing required object 'origin'".into()))?;
+    let origin = require_object(origin_val, "origin")?;
+    let origin_kind = require_non_empty_str(origin, "kind")?;
+    if origin_kind != "imported" {
+        return Err(CoreError::Validation(format!(
+            "result_origin_forbidden: external `research result` only accepts origin.kind 'imported' (got '{origin_kind}'); use `lab run` for admitted executions"
+        )));
+    }
+    let mut rec = obj.clone();
+    rec.insert("provenance".into(), Value::String("imported_result".into()));
+    let stored = Value::Object(rec);
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "research.result",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("execution_result", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn record_cycle_assessment(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "assess payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _cycle_id = require_non_empty_str(obj, "cycle_id")?;
+    let has_disposition = obj
+        .get("disposition")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_result = obj.get("result").is_some_and(Value::is_object);
+    let has_findings = obj
+        .get("findings")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if !has_disposition && !has_result && !has_findings {
+        return Err(CoreError::Validation(
+            "assess payload must include 'disposition', 'result', or non-empty 'findings'".into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "research.assess",
+        "cycle_assessment",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_manuscript(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "manuscript payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let files = obj
+        .get("files")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("field 'files' must be a non-empty JSON object".into())
+        })?;
+    let _ = files;
+    put_named_record(
+        workspace,
+        "research.manuscript",
+        "manuscript",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_manuscript_review(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    is_check_only: bool,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "manuscript_review payload")?;
+    for reserved in MANUSCRIPT_REVIEW_RESERVED_FIELDS {
+        if obj.get(*reserved).is_some_and(|v| !v.is_null()) {
+            return Err(CoreError::Validation(format!(
+                "manuscript_review_reserved_field: field '{reserved}' is derived by the harness and must not be supplied"
+            )));
+        }
+    }
+    let id = require_non_empty_str(obj, "id")?.to_string();
+    let has_target = parse_optional_non_empty_str(obj, "manuscript_id")?.is_some()
+        || parse_optional_non_empty_str(obj, "bundle_digest")?.is_some();
+    if !has_target {
+        return Err(CoreError::Validation(
+            "manuscript_review payload requires 'manuscript_id' or 'bundle_digest'".into(),
+        ));
+    }
+    let has_reviewer = parse_optional_non_empty_str(obj, "reviewer_id")?.is_some()
+        || obj
+            .get("assessor")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_reviewer {
+        return Err(CoreError::Validation(
+            "manuscript_review payload requires 'reviewer_id' or 'assessor.id'".into(),
+        ));
+    }
+    let has_outcome = parse_optional_non_empty_str(obj, "verdict")?.is_some()
+        || obj.get("review").is_some_and(Value::is_object);
+    if !has_outcome {
+        return Err(CoreError::Validation(
+            "manuscript_review payload requires 'verdict' or a 'review' artifact object".into(),
+        ));
+    }
+
+    let independence = match parse_optional_non_empty_str(obj, "performer_independence")? {
+        Some(raw) => {
+            let parsed: PerformerIndependence = serde_json::from_value(Value::String(raw.clone()))
+                .map_err(|_| {
+                    CoreError::Validation(format!(
+                        "invalid performer_independence '{raw}' (expected one of: independent_route, isolated_same_family, session_only)"
+                    ))
+                })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let mut rec = obj.clone();
+    match independence {
+        Some(PerformerIndependence::IndependentRoute) => {
+            return Err(CoreError::Validation(
+                "manuscript_review_independence_unverified: independent_route cannot be claimed in caller input; run an instrumented blind review assignment"
+                    .into(),
+            ));
+        }
+        Some(PerformerIndependence::IsolatedSameFamily) => {
+            let raw_path = require_non_empty_str(obj, "artifact_path")?;
+            let expected_sha = require_non_empty_str(obj, "artifact_sha256")?.to_ascii_lowercase();
+            if !is_valid_sha256_hex(&expected_sha) {
+                return Err(CoreError::Validation(format!(
+                    "invalid artifact_sha256 '{expected_sha}' (expected 64 lowercase hex characters)"
+                )));
+            }
+            let (norm_path, bytes) = read_confined_workspace_file(
+                workspace,
+                raw_path,
+                None,
+                MAX_MANUSCRIPT_REVIEW_ARTIFACT_BYTES,
+                "artifact_path",
+            )?;
+            let actual_sha = compute_sha256_hex(&bytes);
+            if actual_sha != expected_sha {
+                return Err(CoreError::Validation(format!(
+                    "manuscript_review_artifact_mismatch: '{norm_path}' SHA-256 is '{actual_sha}', expected '{expected_sha}'"
+                )));
+            }
+            rec.insert("artifact_path".into(), Value::String(norm_path));
+            rec.insert("artifact_sha256".into(), Value::String(actual_sha));
+            rec.insert("artifact_size".into(), json!(bytes.len() as u64));
+            rec.insert(
+                "performer_independence".into(),
+                Value::String(PerformerIndependence::IsolatedSameFamily.as_str().into()),
+            );
+            rec.insert(
+                "independence_standing".into(),
+                Value::String(IndependenceStanding::SingleFamilyDegraded.as_str().into()),
+            );
+            rec.insert(
+                "provenance".into(),
+                Value::String("operator_reported_isolated_subagent".into()),
+            );
+        }
+        Some(PerformerIndependence::SessionOnly) => {
+            rec.insert(
+                "performer_independence".into(),
+                Value::String(PerformerIndependence::SessionOnly.as_str().into()),
+            );
+            rec.insert(
+                "independence_standing".into(),
+                Value::String(IndependenceStanding::Bypassed.as_str().into()),
+            );
+            rec.insert("provenance".into(), Value::String("caller_supplied".into()));
+        }
+        None => {
+            rec.insert(
+                "independence_standing".into(),
+                Value::String(IndependenceStanding::UnknownIsolation.as_str().into()),
+            );
+            rec.insert("provenance".into(), Value::String("caller_supplied".into()));
+        }
+    }
+
+    let stored = Value::Object(rec);
+    let store = ResearchStore::open(workspace, false)?;
+    if is_check_only {
+        let snap = store.load_snapshot()?;
+        if snap.revision != expected_revision {
+            return Err(CoreError::Validation(format!(
+                "revision_mismatch: expected {expected_revision}, actual {}",
+                snap.revision
+            )));
+        }
+        return Ok(json!({
+            "valid": true,
+            "check_only": true,
+            "operation": "research manuscript-review",
+            "revision": snap.revision,
+            "preview": stored,
+        }));
+    }
+
+    store.mutate(
+        "research.manuscript_review",
+        payload,
+        expected_revision,
+        request_id,
+        |tx| {
+            tx.put_record("manuscript_review", &id, stored.clone())?;
+            Ok(stored)
+        },
+    )
+}
+
+pub fn record_manuscript_prediction(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "manuscript_prediction payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let has_target = parse_optional_non_empty_str(obj, "manuscript_id")?.is_some()
+        || parse_optional_non_empty_str(obj, "bundle_digest")?.is_some();
+    if !has_target {
+        return Err(CoreError::Validation(
+            "manuscript_prediction payload requires 'manuscript_id' or 'bundle_digest'".into(),
+        ));
+    }
+    let has_prediction = obj.get("prediction").is_some_and(Value::is_object)
+        || obj
+            .get("predictions")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+    if !has_prediction {
+        return Err(CoreError::Validation(
+            "manuscript_prediction payload requires 'prediction' object or non-empty 'predictions' array"
+                .into(),
+        ));
+    }
+    put_named_record(
+        workspace,
+        "research.manuscript_prediction",
+        "manuscript_prediction",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_contribution_analysis(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "contribution_analysis payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let has_target = parse_optional_non_empty_str(obj, "bundle_digest")?.is_some()
+        || parse_optional_non_empty_str(obj, "manuscript_id")?.is_some();
+    if !has_target {
+        return Err(CoreError::Validation(
+            "contribution_analysis payload requires 'bundle_digest' or 'manuscript_id'".into(),
+        ));
+    }
+    let position_val = obj
+        .get("position")
+        .ok_or_else(|| CoreError::Validation("missing required object 'position'".into()))?;
+    let _ = require_object(position_val, "position")?;
+    put_named_record(
+        workspace,
+        "research.contribution_analysis",
+        "contribution_analysis",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_publication_scope(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "publication_scope payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _policy = require_non_empty_str(obj, "policy")?;
+    let scope_val = obj
+        .get("scope")
+        .ok_or_else(|| CoreError::Validation("missing required object 'scope'".into()))?;
+    let scope = require_object(scope_val, "scope")?;
+    let _scope_id = require_non_empty_str(scope, "id")?;
+    let _scope_stmt = require_non_empty_str(scope, "statement")?;
+    put_named_record(
+        workspace,
+        "research.publication_scope",
+        "publication_scope",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn select_publication_scope(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "select_publication_scope payload")?;
+    let scope_id = require_non_empty_str(obj, "id")?.to_string();
+    let store = ResearchStore::open(workspace, false)?;
+    store.mutate(
+        "research.select_publication_scope",
+        payload.clone(),
+        expected_revision,
+        request_id,
+        |tx| {
+            if tx.get_record("publication_scope", &scope_id).is_none() {
+                return Err(CoreError::Validation(format!(
+                    "unknown_publication_scope: publication_scope '{scope_id}' does not exist"
+                )));
+            }
+            tx.put_record("publication_scope_selection", "active", payload.clone())?;
+            Ok(payload)
+        },
+    )
+}
+
+pub fn record_scoped_review(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "scoped_review payload")?;
+    if obj
+        .get("independence_standing")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(CoreError::Validation(
+            "scoped_review_reserved_field: field 'independence_standing' is derived by the harness and must not be supplied"
+                .into(),
+        ));
+    }
+    let _id = require_non_empty_str(obj, "id")?;
+    let _candidate_digest = require_non_empty_str(obj, "candidate_digest")?;
+    let _verdict = require_non_empty_str(obj, "verdict")?;
+    let assessor_val = obj
+        .get("assessor")
+        .ok_or_else(|| CoreError::Validation("missing required object 'assessor'".into()))?;
+    let assessor = require_object(assessor_val, "assessor")?;
+    let _assessor_id = require_non_empty_str(assessor, "id")?;
+    put_named_record(
+        workspace,
+        "research.scoped_review",
+        "scoped_review",
+        payload,
+        expected_revision,
+        request_id,
+    )
+}
+
+pub fn record_resource_budget(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+) -> CoreResult<Value> {
+    let obj = require_object(&payload, "budget payload")?;
+    let _id = require_non_empty_str(obj, "id")?;
+    let _reason = require_non_empty_str(obj, "reason")?;
+    let resources = require_non_empty_object_array(obj, "resources")?;
+    for (idx, item) in resources.iter().enumerate() {
+        let item_obj = require_object(item, &format!("resources[{idx}]"))?;
+        let _kind = require_non_empty_str(item_obj, "kind")?;
+    }
+    put_named_record(
+        workspace,
+        "research.budget",
+        "resource_budget",
+        payload,
+        expected_revision,
+        request_id,
     )
 }
 
@@ -1711,6 +2841,11 @@ pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
             "plan_cycle",
             "create a research cycle and bind an experiment",
         )
+    } else if !has("execution_binding") {
+        (
+            "bind_run",
+            "bind an experiment script and outputs with `research bind-run`",
+        )
     } else if !has("execution_observation") {
         (
             "run_experiment",
@@ -1792,12 +2927,32 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
         _ => {}
     }
 
-    let overridden = snap.get_record("gate_override", action).is_some();
-    let ready = reasons.is_empty() || overridden;
+    let mut matching_overrides: Vec<(u64, String, Value)> = snap
+        .list_kind("gate_override")
+        .into_iter()
+        .filter(|(key, rec)| {
+            rec.get("gate").and_then(Value::as_str) == Some(action) || key == action
+        })
+        .map(|(key, rec)| {
+            let rev = rec
+                .get("recorded_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (rev, key, rec)
+        })
+        .collect();
+    matching_overrides.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let overrides: Vec<Value> = matching_overrides
+        .into_iter()
+        .map(|(_, _, rec)| rec)
+        .collect();
+    let overridden = !overrides.is_empty();
+    let ready = reasons.is_empty();
     Ok(json!({
         "gate": action,
         "ready": ready,
         "overridden": overridden,
+        "overrides": overrides,
         "reasons": reasons,
         "revision": snap.revision,
     }))

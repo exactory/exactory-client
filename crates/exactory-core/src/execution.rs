@@ -29,6 +29,7 @@ pub const DEFAULT_COLAB_POLL_SECS: f64 = 10.0;
 const STDERR_TAIL_MAX_CHARS: usize = 800;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const METRIC_JSON_MAX_DEPTH: usize = 32;
+pub const SUPPORTED_EXECUTION_BACKENDS: &[&str] = &["local", "colab"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBindingInput {
@@ -44,6 +45,69 @@ pub struct RunBindingInput {
     pub declared_outputs: Vec<String>,
     pub metric_output: Option<String>,
     pub interpreter: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredOutputSpec {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub requirement_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RunOutputEntry {
+    Path(String),
+    Spec(DeclaredOutputSpec),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunBindingRequest {
+    pub admission_id: String,
+    #[serde(default)]
+    pub cycle_id: Option<String>,
+    pub script: String,
+    pub backend: String,
+    pub timeout_seconds: f64,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub declared_outputs: Option<Vec<String>>,
+    #[serde(default)]
+    pub outputs: Option<Vec<RunOutputEntry>>,
+    #[serde(default)]
+    pub metric_output: Option<String>,
+    #[serde(default)]
+    pub interpreter: Option<String>,
+    #[serde(default)]
+    pub usage_unit: Option<String>,
+}
+
+impl From<&RunBindingInput> for RunBindingRequest {
+    fn from(input: &RunBindingInput) -> Self {
+        Self {
+            admission_id: input.admission_id.clone(),
+            cycle_id: Some(input.cycle_id.clone()),
+            script: input.script.clone(),
+            backend: input.backend.clone(),
+            timeout_seconds: input.timeout_seconds,
+            seed: input.seed,
+            inputs: input.inputs.clone(),
+            declared_outputs: Some(input.declared_outputs.clone()),
+            outputs: None,
+            metric_output: input.metric_output.clone(),
+            interpreter: input.interpreter.clone(),
+            usage_unit: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,13 +165,163 @@ struct CommandOutcome {
     duration_s: f64,
 }
 
-fn validate_positive_timeout(timeout_seconds: f64) -> CoreResult<()> {
+fn validate_positive_timeout(timeout_seconds: f64) -> CoreResult<Duration> {
     if !timeout_seconds.is_finite() || timeout_seconds <= 0.0 {
         return Err(CoreError::Usage(format!(
             "timeout must be a finite positive number (got {timeout_seconds})"
         )));
     }
-    Ok(())
+    Duration::try_from_secs_f64(timeout_seconds).map_err(|_| {
+        CoreError::Usage(format!(
+            "timeout exceeds representable duration range (got {timeout_seconds})"
+        ))
+    })
+}
+
+fn validate_execution_backend(backend: &str) -> CoreResult<&'static str> {
+    let trimmed = backend.trim();
+    SUPPORTED_EXECUTION_BACKENDS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == trimmed)
+        .ok_or_else(|| {
+            CoreError::Usage(format!(
+                "unsupported execution backend '{backend}' (expected one of: {})",
+                SUPPORTED_EXECUTION_BACKENDS.join(", ")
+            ))
+        })
+}
+
+fn paths_collide_in_stage_tree(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let prefix_a = format!("{a}/");
+    let prefix_b = format!("{b}/");
+    b.starts_with(&prefix_a) || a.starts_with(&prefix_b)
+}
+
+fn resolve_input_file_for_staging(workspace: &Path, raw_in: &str) -> CoreResult<(String, PathBuf)> {
+    let rel = normalize_safe_rel_path("input", raw_in, false)?;
+    let direct_candidate = workspace.join(&rel);
+    if fs::symlink_metadata(&direct_candidate).is_ok() {
+        let abs = verify_no_symlink_components(workspace, &rel)?;
+        return Ok((rel, abs));
+    }
+    if !rel.starts_with("experiment/") {
+        let exp_rel = format!("experiment/{rel}");
+        let exp_candidate = workspace.join(&exp_rel);
+        if fs::symlink_metadata(&exp_candidate).is_ok() {
+            let abs = verify_no_symlink_components(workspace, &exp_rel)?;
+            return Ok((rel, abs));
+        }
+    }
+    let abs = verify_no_symlink_components(workspace, &rel)?;
+    Ok((rel, abs))
+}
+
+fn resolve_staged_input_rel(rel: &str) -> &str {
+    rel.strip_prefix("experiment/").unwrap_or(rel)
+}
+
+fn normalize_run_outputs(
+    declared_outputs: Option<&[String]>,
+    outputs: Option<&[RunOutputEntry]>,
+) -> CoreResult<(Vec<String>, Vec<DeclaredOutputSpec>)> {
+    let normalize_output_path = |raw: &str| -> CoreResult<String> {
+        if raw == "stdout" || raw == "stderr" {
+            Ok(raw.to_string())
+        } else {
+            normalize_safe_rel_path("declared_output", raw, false)
+        }
+    };
+
+    let mut norm_declared = Vec::new();
+    if let Some(items) = declared_outputs {
+        let mut seen = BTreeSet::new();
+        for raw_out in items {
+            let norm = normalize_output_path(raw_out)?;
+            if !seen.insert(norm.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "duplicate declared output path '{norm}'"
+                )));
+            }
+            norm_declared.push(norm);
+        }
+    }
+
+    let mut norm_specs = Vec::new();
+    let mut paths_from_outputs = Vec::new();
+    if let Some(entries) = outputs {
+        let mut seen_paths = BTreeSet::new();
+        let mut seen_ids = BTreeSet::new();
+        for entry in entries {
+            let mut spec = match entry {
+                RunOutputEntry::Path(p) => DeclaredOutputSpec {
+                    id: None,
+                    requirement_id: None,
+                    path: p.clone(),
+                    media_type: None,
+                },
+                RunOutputEntry::Spec(s) => s.clone(),
+            };
+            spec.path = normalize_output_path(&spec.path)?;
+            if !seen_paths.insert(spec.path.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "duplicate output path '{}'",
+                    spec.path
+                )));
+            }
+            if let Some(ref id) = spec.id {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::Validation(
+                        "outputs[].id must not be empty".into(),
+                    ));
+                }
+                if !seen_ids.insert(trimmed.to_string()) {
+                    return Err(CoreError::Validation(format!(
+                        "duplicate output id '{trimmed}'"
+                    )));
+                }
+                spec.id = Some(trimmed.to_string());
+            }
+            if let Some(ref req_id) = spec.requirement_id {
+                let trimmed = req_id.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::Validation(
+                        "outputs[].requirement_id must not be empty".into(),
+                    ));
+                }
+                spec.requirement_id = Some(trimmed.to_string());
+            }
+            if let Some(ref media_type) = spec.media_type {
+                let trimmed = media_type.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::Validation(
+                        "outputs[].media_type must not be empty".into(),
+                    ));
+                }
+                spec.media_type = Some(trimmed.to_string());
+            }
+            paths_from_outputs.push(spec.path.clone());
+            norm_specs.push(spec);
+        }
+    }
+
+    match (declared_outputs.is_some(), outputs.is_some()) {
+        (true, true) => {
+            if norm_declared != paths_from_outputs {
+                return Err(CoreError::Validation(
+                    "conflicting 'declared_outputs' and 'outputs' in bind-run payload".into(),
+                ));
+            }
+            Ok((norm_declared, norm_specs))
+        }
+        (true, false) => Ok((norm_declared, Vec::new())),
+        (false, true) => Ok((paths_from_outputs, norm_specs)),
+        (false, false) => Ok((Vec::new(), Vec::new())),
+    }
 }
 
 fn validate_identifier_token(field: &str, raw: &str) -> CoreResult<()> {
@@ -381,7 +595,7 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         Arc::clone(&overflow_notify),
     ));
 
-    let timeout_dur = Duration::from_secs_f64(params.timeout_seconds);
+    let timeout_dur = validate_positive_timeout(params.timeout_seconds)?;
     let mut timed_out = false;
     let mut stream_exceeded = false;
     let mut exit_code: Option<i32> = None;
@@ -490,6 +704,7 @@ fn build_output_seal(
     run_root: &Path,
     stem: &str,
     declared_outputs: &[String],
+    metric_output: Option<&str>,
 ) -> CoreResult<Vec<Value>> {
     let mut rel_paths = BTreeSet::new();
     rel_paths.insert("stdout".to_string());
@@ -502,6 +717,10 @@ fn build_output_seal(
             let norm = normalize_safe_rel_path("declared_output", item, false)?;
             rel_paths.insert(format!("work/{norm}"));
         }
+    }
+    if let Some(metric_rel) = metric_output {
+        let norm = normalize_safe_rel_path("metric_output", metric_rel, false)?;
+        rel_paths.insert(format!("work/{norm}"));
     }
 
     let mut sealed = Vec::new();
@@ -572,87 +791,196 @@ fn create_exclusive_private_file(path: &Path, bytes: &[u8]) -> CoreResult<bool> 
     }
 }
 
+pub fn parse_run_binding_request(payload: Value) -> CoreResult<RunBindingRequest> {
+    serde_json::from_value(payload)
+        .map_err(|e| CoreError::Validation(format!("invalid run binding JSON: {e}")))
+}
+
 pub fn bind_experiment_run(
     workspace: &Path,
     binding: &RunBindingInput,
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
+    let req = RunBindingRequest::from(binding);
+    bind_experiment_run_request(workspace, &req, expected_revision, request_id, false)
+}
+
+pub fn bind_experiment_run_request(
+    workspace: &Path,
+    binding: &RunBindingRequest,
+    expected_revision: u64,
+    request_id: &str,
+    is_check_only: bool,
+) -> CoreResult<Value> {
     validate_identifier_token("admission_id", &binding.admission_id)?;
-    validate_identifier_token("cycle_id", &binding.cycle_id)?;
-    validate_positive_timeout(binding.timeout_seconds)?;
-    if binding.backend.trim().is_empty() {
-        return Err(CoreError::Usage("backend must not be empty".into()));
+    if let Some(ref cycle_id) = binding.cycle_id {
+        validate_identifier_token("cycle_id", cycle_id)?;
     }
+    let _ = validate_positive_timeout(binding.timeout_seconds)?;
+    let backend = validate_execution_backend(&binding.backend)?;
+    if let Some(ref unit) = binding.usage_unit
+        && unit.trim().is_empty()
+    {
+        return Err(CoreError::Validation(
+            "usage_unit must not be empty when supplied".into(),
+        ));
+    }
+
     let (script_abs, script_rel, _stem) = resolve_experiment_script(workspace, &binding.script)?;
     let script_bytes = read_regular_file(&script_abs)?;
     let program_sha256 = compute_sha256_hex(&script_bytes);
 
     let mut norm_inputs = Vec::with_capacity(binding.inputs.len());
+    let mut input_digests = BTreeMap::new();
+    let mut staged_paths: Vec<String> = vec![script_rel.clone()];
     for raw_in in &binding.inputs {
-        let rel = normalize_safe_rel_path("input", raw_in, false)?;
-        let abs = verify_no_symlink_components(workspace, &rel)?;
-        let _ = read_regular_file(&abs)?;
+        let (rel, abs) = resolve_input_file_for_staging(workspace, raw_in)?;
+        let staged_rel = resolve_staged_input_rel(&rel).to_string();
+        if paths_collide_in_stage_tree(&script_rel, &staged_rel)
+            || paths_collide_in_stage_tree(&script_rel, &rel)
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: input '{rel}' collides with experiment script '{script_rel}'"
+            )));
+        }
+        if staged_paths
+            .iter()
+            .skip(1)
+            .any(|existing| paths_collide_in_stage_tree(existing, &staged_rel))
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: duplicate or overlapping input path '{rel}'"
+            )));
+        }
+        let bytes = read_regular_file(&abs)?;
+        input_digests.insert(rel.clone(), compute_sha256_hex(&bytes));
+        staged_paths.push(staged_rel);
         norm_inputs.push(rel);
     }
 
-    let mut norm_outputs = Vec::with_capacity(binding.declared_outputs.len());
-    for raw_out in &binding.declared_outputs {
-        if raw_out == "stdout" || raw_out == "stderr" {
-            norm_outputs.push(raw_out.clone());
-        } else {
-            norm_outputs.push(normalize_safe_rel_path("declared_output", raw_out, false)?);
-        }
-    }
+    let (norm_outputs, norm_output_specs) = normalize_run_outputs(
+        binding.declared_outputs.as_deref(),
+        binding.outputs.as_deref(),
+    )?;
 
     let norm_metric_output = match &binding.metric_output {
         Some(raw) => Some(normalize_safe_rel_path("metric_output", raw, false)?),
         None => None,
     };
 
-    let binding_core = json!({
-        "admission_id": binding.admission_id,
-        "cycle_id": binding.cycle_id,
-        "script": script_rel,
-        "backend": binding.backend,
-        "timeout_seconds": binding.timeout_seconds,
-        "seed": binding.seed,
-        "inputs": norm_inputs,
-        "declared_outputs": norm_outputs,
-        "metric_output": norm_metric_output,
-        "interpreter": binding.interpreter,
-        "program_sha256": program_sha256,
-    });
-    let binding_digest = compute_canonical_digest(&binding_core)?;
-    let mut binding_record = binding_core.clone();
-    if let Some(obj) = binding_record.as_object_mut() {
-        obj.insert("id".into(), Value::String(binding.admission_id.clone()));
-        obj.insert(
-            "binding_digest".into(),
-            Value::String(binding_digest.clone()),
-        );
-    }
+    let build_records = |existing_admission: Option<&Value>| -> CoreResult<(Value, Value, Value)> {
+        let existing_cycle = existing_admission
+            .and_then(|rec| rec.get("cycle_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_cycle = match (existing_cycle, binding.cycle_id.as_deref()) {
+            (Some(adm_cycle), None) => adm_cycle.to_string(),
+            (Some(adm_cycle), Some(req_cycle)) => {
+                if adm_cycle != req_cycle {
+                    return Err(CoreError::Validation(format!(
+                        "cycle_id_mismatch: bind-run cycle_id '{req_cycle}' differs from execution_admission cycle_id '{adm_cycle}'"
+                    )));
+                }
+                req_cycle.to_string()
+            }
+            (None, Some(req_cycle)) => req_cycle.to_string(),
+            (None, None) => {
+                return Err(CoreError::Validation(format!(
+                    "missing_cycle_id: bind-run requires 'cycle_id' when execution_admission '{}' does not exist",
+                    binding.admission_id
+                )));
+            }
+        };
+        validate_identifier_token("cycle_id", &resolved_cycle)?;
 
-    let admission_record = json!({
-        "id": binding.admission_id,
-        "admission_id": binding.admission_id,
-        "cycle_id": binding.cycle_id,
-        "script": script_rel,
-        "backend": binding.backend,
-        "binding_digest": binding_digest,
-    });
+        let mut binding_core = json!({
+            "admission_id": binding.admission_id,
+            "cycle_id": resolved_cycle,
+            "script": script_rel,
+            "backend": backend,
+            "timeout_seconds": binding.timeout_seconds,
+            "seed": binding.seed,
+            "inputs": norm_inputs,
+            "declared_outputs": norm_outputs,
+            "metric_output": norm_metric_output,
+            "interpreter": binding.interpreter,
+            "program_sha256": program_sha256,
+        });
+        if let Some(obj) = binding_core.as_object_mut() {
+            if !input_digests.is_empty() {
+                obj.insert("input_digests".into(), json!(input_digests));
+            }
+            if !norm_output_specs.is_empty() {
+                obj.insert("outputs".into(), json!(norm_output_specs));
+            }
+            if let Some(ref unit) = binding.usage_unit {
+                obj.insert("usage_unit".into(), Value::String(unit.trim().to_string()));
+            }
+        }
+        let binding_digest = compute_canonical_digest(&binding_core)?;
+        let mut binding_record = binding_core.clone();
+        if let Some(obj) = binding_record.as_object_mut() {
+            obj.insert("id".into(), Value::String(binding.admission_id.clone()));
+            obj.insert(
+                "binding_digest".into(),
+                Value::String(binding_digest.clone()),
+            );
+        }
+
+        // Preserve any pre-existing execution_admission fields (such as plan_digest, command, reserved_units).
+        let mut admission_map = existing_admission
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        admission_map.insert("id".into(), Value::String(binding.admission_id.clone()));
+        admission_map.insert(
+            "admission_id".into(),
+            Value::String(binding.admission_id.clone()),
+        );
+        admission_map.insert("cycle_id".into(), Value::String(resolved_cycle));
+        admission_map.insert("script".into(), Value::String(script_rel.clone()));
+        admission_map.insert("backend".into(), Value::String(backend.to_string()));
+        admission_map.insert("binding_digest".into(), Value::String(binding_digest));
+
+        Ok((binding_core, binding_record, Value::Object(admission_map)))
+    };
 
     let store = ResearchStore::open(workspace, false)?;
+    if is_check_only {
+        let snap = store.load_snapshot()?;
+        if snap.revision != expected_revision {
+            return Err(CoreError::Validation(format!(
+                "stale_revision: expected revision {expected_revision}, current revision is {}",
+                snap.revision
+            )));
+        }
+        let existing_adm = snap.get_record("execution_admission", &binding.admission_id);
+        let (_core, binding_record, _adm) = build_records(existing_adm)?;
+        return Ok(json!({
+            "valid": true,
+            "check_only": true,
+            "operation": "research bind-run",
+            "preview": binding_record,
+        }));
+    }
+
+    let snap = store.load_snapshot()?;
+    let (pre_core, _, _) =
+        build_records(snap.get_record("execution_admission", &binding.admission_id))?;
     store.mutate(
         "execution.bind",
-        binding_core,
+        pre_core,
         expected_revision,
         request_id,
         |tx| {
+            let existing_adm = tx.get_record("execution_admission", &binding.admission_id);
+            let (_core, binding_record, admission_record) = build_records(existing_adm)?;
             tx.put_record(
                 "execution_admission",
                 &binding.admission_id,
-                admission_record.clone(),
+                admission_record,
             )?;
             tx.put_record(
                 "execution_binding",
@@ -669,7 +997,13 @@ pub async fn run_admitted_experiment(
     options: &RunExperimentOptions,
 ) -> CoreResult<Value> {
     validate_identifier_token("admission_id", &options.admission_id)?;
-    validate_positive_timeout(options.timeout_seconds)?;
+    let _ = validate_positive_timeout(options.timeout_seconds)?;
+    let backend = validate_execution_backend(&options.backend)?;
+    if backend != "local" {
+        return Err(CoreError::Usage(format!(
+            "unsupported_local_backend: `lab run` local executor supports only backend 'local' (got '{backend}')"
+        )));
+    }
     if options.stream_limit_bytes == 0 {
         return Err(CoreError::Usage(
             "stream_limit_bytes must be greater than zero".into(),
@@ -682,6 +1016,13 @@ pub async fn run_admitted_experiment(
     let (script_abs, script_rel, stem) = resolve_experiment_script(workspace, &options.script)?;
     let store = ResearchStore::open(workspace, false)?;
     let snapshot = store.load_snapshot()?;
+
+    let observe_req = format!("{}:observe", options.request_id);
+    if let Some(existing_receipt) = snapshot.receipts.get(&observe_req)
+        && let Some(summary) = existing_receipt.response.get("result")
+    {
+        return Ok(summary.clone());
+    }
 
     if let Some(expected) = options.expected_revision
         && snapshot.revision != expected
@@ -703,6 +1044,15 @@ pub async fn run_admitted_experiment(
     let binding: RunBindingInput = serde_json::from_value(binding_val.clone()).map_err(|e| {
         CoreError::Validation(format!("invalid stored execution_binding record: {e}"))
     })?;
+    let pinned_input_digests: BTreeMap<String, String> = binding_val
+        .get("input_digests")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
     let bound_program_sha = binding_val
         .get("program_sha256")
         .and_then(Value::as_str)
@@ -721,7 +1071,7 @@ pub async fn run_admitted_experiment(
         .strip_prefix("experiment/")
         .unwrap_or(&binding.script);
     if bound_script_rel != script_rel
-        || binding.backend != options.backend
+        || binding.backend != backend
         || binding.timeout_seconds.to_bits() != options.timeout_seconds.to_bits()
         || binding.seed != options.seed
         || (!bound_program_sha.is_empty() && bound_program_sha != live_program_sha)
@@ -732,21 +1082,30 @@ pub async fn run_admitted_experiment(
         )));
     }
 
-    let run_id = compute_canonical_digest(&json!({"admission_id": options.admission_id}))?;
-    let run_dir = workspace.join("research").join("runs").join(&run_id);
-    let work_dir = run_dir.join("work");
-    for sub in ["logs", "results", "plots"] {
-        fs::create_dir_all(work_dir.join(sub))
-            .map_err(|e| CoreError::format_io(&work_dir.join(sub), e))?;
-    }
-
-    stage_readonly_file(&work_dir.join(&script_rel), &script_bytes)?;
+    let mut verified_inputs: Vec<(String, Vec<u8>)> = Vec::with_capacity(binding.inputs.len());
     for input_rel in &binding.inputs {
-        let abs_in = verify_no_symlink_components(workspace, input_rel)?;
+        let (norm_rel, abs_in) = resolve_input_file_for_staging(workspace, input_rel)?;
+        let stage_rel = resolve_staged_input_rel(&norm_rel).to_string();
+        if paths_collide_in_stage_tree(&script_rel, &stage_rel)
+            || paths_collide_in_stage_tree(&script_rel, &norm_rel)
+        {
+            return Err(CoreError::Validation(format!(
+                "staging_collision: input '{norm_rel}' collides with experiment script '{script_rel}'"
+            )));
+        }
         let bytes = read_regular_file(&abs_in)?;
-        stage_readonly_file(&work_dir.join(input_rel), &bytes)?;
+        if let Some(expected_sha) = pinned_input_digests.get(&norm_rel) {
+            let live_sha = compute_sha256_hex(&bytes);
+            if &live_sha != expected_sha {
+                return Err(CoreError::Validation(format!(
+                    "execution_input_drift: input '{norm_rel}' digest '{live_sha}' differs from bound digest '{expected_sha}'"
+                )));
+            }
+        }
+        verified_inputs.push((stage_rel, bytes));
     }
 
+    let run_id = compute_canonical_digest(&json!({"admission_id": options.admission_id}))?;
     let interpreter = binding
         .interpreter
         .clone()
@@ -758,7 +1117,7 @@ pub async fn run_admitted_experiment(
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
         "script": script_rel,
-        "backend": options.backend,
+        "backend": backend,
         "timeout_seconds": options.timeout_seconds,
         "seed": options.seed,
         "declared_outputs": binding.declared_outputs,
@@ -767,49 +1126,65 @@ pub async fn run_admitted_experiment(
         "program_sha256": live_program_sha,
         "binding_digest": binding_digest,
     });
-    let config_sha256 =
-        write_canonical_json_file(&run_dir.join("config.json"), &config_doc, false)?;
+    let config_sha256 = compute_canonical_digest(&config_doc)?;
 
     let prelaunch_doc = json!({
         "id": options.admission_id,
         "admission_id": options.admission_id,
         "run_id": run_id,
+        "request_id": options.request_id,
         "config_sha256": config_sha256,
         "binding_digest": binding_digest,
         "program_sha256": live_program_sha,
-        "backend": options.backend,
+        "backend": backend,
     });
     let prelaunch_req = format!("{}:prelaunch", options.request_id);
+    let check_and_claim = |tx: &mut crate::store::StoreTx| -> CoreResult<Value> {
+        if let Some(existing) = tx.get_record("execution_prelaunch", &options.admission_id)
+            && existing.get("request_id").and_then(Value::as_str)
+                != Some(options.request_id.as_str())
+        {
+            return Err(CoreError::Validation(format!(
+                "execution_already_claimed: admission '{}' was already launched under another request",
+                options.admission_id
+            )));
+        }
+        tx.put_record(
+            "execution_prelaunch",
+            &options.admission_id,
+            prelaunch_doc.clone(),
+        )?;
+        Ok(prelaunch_doc.clone())
+    };
     if let Some(expected) = options.expected_revision {
         let _ = store.mutate(
             "execution.prelaunch",
             prelaunch_doc.clone(),
             expected,
             &prelaunch_req,
-            |tx| {
-                tx.put_record(
-                    "execution_prelaunch",
-                    &options.admission_id,
-                    prelaunch_doc.clone(),
-                )?;
-                Ok(prelaunch_doc)
-            },
+            check_and_claim,
         )?;
     } else {
         let _ = store.mutate_serialized(
             "execution.prelaunch",
             prelaunch_doc.clone(),
             &prelaunch_req,
-            |tx, _| {
-                tx.put_record(
-                    "execution_prelaunch",
-                    &options.admission_id,
-                    prelaunch_doc.clone(),
-                )?;
-                Ok(prelaunch_doc)
-            },
+            |tx, _| check_and_claim(tx),
         )?;
     }
+
+    let run_dir = workspace.join("research").join("runs").join(&run_id);
+    let work_dir = run_dir.join("work");
+    for sub in ["logs", "results", "plots"] {
+        fs::create_dir_all(work_dir.join(sub))
+            .map_err(|e| CoreError::format_io(&work_dir.join(sub), e))?;
+    }
+
+    stage_readonly_file(&work_dir.join(&script_rel), &script_bytes)?;
+    for (stage_rel, bytes) in &verified_inputs {
+        stage_readonly_file(&work_dir.join(stage_rel), bytes)?;
+    }
+    let _ = write_canonical_json_file(&run_dir.join("config.json"), &config_doc, false)?;
 
     let stdout_path = run_dir.join("stdout");
     let stderr_path = run_dir.join("stderr");
@@ -828,7 +1203,12 @@ pub async fn run_admitted_experiment(
 
     let stdout_bytes = read_regular_file(&stdout_path)?;
     let stderr_bytes = read_regular_file(&stderr_path)?;
-    let sealed_files = build_output_seal(&run_dir, &stem, &binding.declared_outputs)?;
+    let sealed_files = build_output_seal(
+        &run_dir,
+        &stem,
+        &binding.declared_outputs,
+        binding.metric_output.as_deref(),
+    )?;
     let terminal_doc = json!({
         "status": outcome.status,
         "exit_code": outcome.exit_code,
@@ -1441,7 +1821,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     })
     .await?;
 
-    let sealed_files = build_output_seal(&work_parent, &stem, &declared_outputs)?;
+    let sealed_files = build_output_seal(&work_parent, &stem, &declared_outputs, None)?;
     fs::create_dir_all(&result_dir).map_err(|e| CoreError::format_io(&result_dir, e))?;
     for entry in &sealed_files {
         if let Some(rel) = entry.get("path").and_then(Value::as_str) {
@@ -1582,11 +1962,10 @@ pub async fn serve_colab_loop(
     poll_secs: f64,
     run_once: bool,
 ) -> CoreResult<ColabScanResult> {
-    validate_positive_timeout(poll_secs)?;
+    let sleep_dur = validate_positive_timeout(poll_secs)?;
     if run_once {
         return serve_colab_once(sync_root, DEFAULT_STREAM_LIMIT_BYTES).await;
     }
-    let sleep_dur = Duration::from_secs_f64(poll_secs);
     loop {
         let last = serve_colab_once(sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
         tokio::select! {
