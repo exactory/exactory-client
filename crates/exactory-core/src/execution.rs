@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Notify;
@@ -21,8 +22,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::CLI_VERSION_STR;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
-    compute_sha256_hex, ensure_private_dir, read_confined_regular_file, read_regular_file,
-    write_atomic_bytes,
+    compute_sha256_hex, ensure_private_dir, open_verified_regular_file, read_confined_regular_file,
+    read_regular_file, read_regular_file_capped, write_atomic_bytes,
 };
 use crate::store::{
     ArtifactRef, ArtifactStore, ResearchStore, compute_canonical_digest, encode_canonical_json,
@@ -386,10 +387,26 @@ fn read_spawn_marker_identity(
     }))
 }
 
+fn validate_single_dir_component(comp: &str) -> CoreResult<()> {
+    if comp.is_empty()
+        || comp == "."
+        || comp == ".."
+        || comp.contains('/')
+        || comp.contains('\\')
+        || comp.contains('\0')
+    {
+        return Err(CoreError::Validation(format!(
+            "unsafe_run_directory: invalid directory component '{comp}'"
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_confined_dir_chain(workspace: &Path, components: &[&str]) -> CoreResult<PathBuf> {
     let ws_canon = fs::canonicalize(workspace).map_err(|e| CoreError::format_io(workspace, e))?;
     let mut cur = ws_canon.clone();
     for comp in components {
+        validate_single_dir_component(comp)?;
         cur = cur.join(comp);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
@@ -401,7 +418,21 @@ fn ensure_confined_dir_chain(workspace: &Path, components: &[&str]) -> CoreResul
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&cur).map_err(|e| CoreError::format_io(&cur, e))?;
+                if let Err(create_err) = fs::create_dir(&cur) {
+                    if create_err.kind() == io::ErrorKind::AlreadyExists {
+                        // Re-validate concurrently created shared directory (P2-3).
+                        let meta = fs::symlink_metadata(&cur)
+                            .map_err(|e| CoreError::format_io(&cur, e))?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(CoreError::Validation(format!(
+                                "unsafe_run_directory: '{}' must be a real non-symlink directory inside workspace",
+                                cur.display()
+                            )));
+                        }
+                    } else {
+                        return Err(CoreError::format_io(&cur, create_err));
+                    }
+                }
             }
             Err(err) => return Err(CoreError::format_io(&cur, err)),
         }
@@ -414,6 +445,82 @@ fn ensure_confined_dir_chain(workspace: &Path, components: &[&str]) -> CoreResul
         }
     }
     Ok(cur)
+}
+
+fn verify_existing_confined_dir_chain(
+    workspace: &Path,
+    components: &[&str],
+) -> CoreResult<Option<PathBuf>> {
+    let ws_canon = fs::canonicalize(workspace).map_err(|e| CoreError::format_io(workspace, e))?;
+    let mut cur = ws_canon.clone();
+    for comp in components {
+        validate_single_dir_component(comp)?;
+        cur = cur.join(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "unsafe_run_directory: '{}' must be a real non-symlink directory inside workspace",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::format_io(&cur, err)),
+        }
+        let canon_cur = fs::canonicalize(&cur).map_err(|e| CoreError::format_io(&cur, e))?;
+        if !canon_cur.starts_with(&ws_canon) {
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: '{}' escapes workspace root",
+                cur.display()
+            )));
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn write_confined_new_json_file(
+    workspace: &Path,
+    dir_components: &[&str],
+    file_name: &str,
+    value: &Value,
+) -> CoreResult<()> {
+    validate_single_dir_component(file_name)?;
+    let verified_dir =
+        verify_existing_confined_dir_chain(workspace, dir_components)?.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "unsafe_run_directory: target directory for '{file_name}' does not exist"
+            ))
+        })?;
+    let encoded = format!("{}\n", encode_canonical_json(value)?);
+    let target = verified_dir.join(file_name);
+    // Atomic O_CREAT | O_EXCL creation refuses any symlink or unexpected pre-existing target (P1-2).
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(&target)
+        .map_err(|e| CoreError::format_io(&target, e))?;
+    file.write_all(encoded.as_bytes())
+        .map_err(|e| CoreError::format_io(&target, e))?;
+    file.sync_all()
+        .map_err(|e| CoreError::format_io(&target, e))?;
+    drop(file);
+    let post_dir =
+        verify_existing_confined_dir_chain(workspace, dir_components)?.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "unsafe_run_directory: target directory for '{file_name}' disappeared after write"
+            ))
+        })?;
+    let canon_target = fs::canonicalize(&target).map_err(|e| CoreError::format_io(&target, e))?;
+    if !canon_target.starts_with(&post_dir) {
+        return Err(CoreError::Validation(format!(
+            "unsafe_run_directory: reconstructed '{}' escapes confined run directory",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 const RESERVED_STAGING_DIRS: &[&str] = &["logs", "results", "plots"];
@@ -648,9 +755,19 @@ struct CappedCommandParams<'a> {
     spawn_marker: Option<SpawnMarkerSpec<'a>>,
 }
 
+#[derive(Clone, Debug)]
+struct StreamCaptureEvidence {
+    bytes: Vec<u8>,
+    bytes_written: u64,
+    sha256: String,
+    #[cfg(unix)]
+    file_identity: Option<(u64, u64)>,
+}
+
 struct StreamPumpOutcome {
     overflow: bool,
     io_error: Option<String>,
+    capture: StreamCaptureEvidence,
 }
 
 struct CommandOutcome {
@@ -659,6 +776,8 @@ struct CommandOutcome {
     duration_s: f64,
     spawned_pid: Option<u32>,
     spawned_start_time: Option<String>,
+    stdout_capture: StreamCaptureEvidence,
+    stderr_capture: StreamCaptureEvidence,
 }
 
 fn validate_positive_timeout(timeout_seconds: f64) -> CoreResult<Duration> {
@@ -1131,6 +1250,25 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut written: u64 = 0;
     let mut overflow = false;
+    let mut hasher = Sha256::new();
+    let mut captured: Vec<u8> = Vec::new();
+    #[cfg(unix)]
+    let file_identity = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+
+    let make_capture = |bytes: Vec<u8>, bytes_written: u64, h: Sha256| -> StreamCaptureEvidence {
+        let mut digest = String::with_capacity(64);
+        for b in h.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(digest, "{b:02x}");
+        }
+        StreamCaptureEvidence {
+            bytes,
+            bytes_written,
+            sha256: digest,
+            #[cfg(unix)]
+            file_identity,
+        }
+    };
 
     loop {
         match reader.read(&mut buf).await {
@@ -1138,13 +1276,20 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
             Ok(n) => {
                 let remaining = limit_bytes.saturating_sub(written);
                 let to_write = (n as u64).min(remaining) as usize;
-                if to_write > 0
-                    && let Err(err) = file.write_all(&buf[..to_write])
-                {
-                    return StreamPumpOutcome {
-                        overflow,
-                        io_error: Some(format!("failed to write {}: {err}", dest_path.display())),
-                    };
+                if to_write > 0 {
+                    let slice = &buf[..to_write];
+                    if let Err(err) = file.write_all(slice) {
+                        return StreamPumpOutcome {
+                            overflow,
+                            io_error: Some(format!(
+                                "failed to write {}: {err}",
+                                dest_path.display()
+                            )),
+                            capture: make_capture(captured, written, hasher),
+                        };
+                    }
+                    hasher.update(slice);
+                    captured.extend_from_slice(slice);
                 }
                 written = written.saturating_add(to_write as u64);
                 if (n as u64) > remaining {
@@ -1157,6 +1302,7 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
                 return StreamPumpOutcome {
                     overflow,
                     io_error: Some(format!("stream read error: {err}")),
+                    capture: make_capture(captured, written, hasher),
                 };
             }
         }
@@ -1166,12 +1312,14 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
         return StreamPumpOutcome {
             overflow,
             io_error: Some(format!("failed to sync {}: {err}", dest_path.display())),
+            capture: make_capture(captured, written, hasher),
         };
     }
 
     StreamPumpOutcome {
         overflow,
         io_error: None,
+        capture: make_capture(captured, written, hasher),
     }
 }
 
@@ -1352,6 +1500,13 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
                     io_error: Some(format!(
                         "{label} stream remained open past {STREAM_DRAIN_GRACE_SECS}s drain grace after process exit"
                     )),
+                    capture: StreamCaptureEvidence {
+                        bytes: Vec::new(),
+                        bytes_written: 0,
+                        sha256: compute_sha256_hex(b""),
+                        #[cfg(unix)]
+                        file_identity: None,
+                    },
                 })
             }
         }
@@ -1385,6 +1540,8 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         duration_s: started.elapsed().as_secs_f64(),
         spawned_pid,
         spawned_start_time,
+        stdout_capture: out_res.capture,
+        stderr_capture: err_res.capture,
     })
 }
 
@@ -1440,12 +1597,75 @@ fn extract_run_metric_from_captured(
     None
 }
 
+fn verify_pumped_log_file_integrity(
+    run_root: &Path,
+    rel: &str,
+    expected: &StreamCaptureEvidence,
+) -> CoreResult<()> {
+    let target = run_root.join(rel);
+    let link_meta = fs::symlink_metadata(&target).map_err(|e| {
+        CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' missing or unreadable: {e}"
+        ))
+    })?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' is no longer a regular file"
+        )));
+    }
+    let canon_root = fs::canonicalize(run_root).map_err(|e| CoreError::format_io(run_root, e))?;
+    let canon_target = fs::canonicalize(&target).map_err(|e| CoreError::format_io(&target, e))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' escapes run root"
+        )));
+    }
+    let opened = open_verified_regular_file(&target).map_err(|e| {
+        CoreError::Validation(format!(
+            "execution_log_tampered: failed to open captured log '{rel}': {e}"
+        ))
+    })?;
+    let meta = opened
+        .metadata()
+        .map_err(|e| CoreError::format_io(&target, e))?;
+    #[cfg(unix)]
+    if let Some((exp_dev, exp_ino)) = expected.file_identity
+        && (meta.dev(), meta.ino()) != (exp_dev, exp_ino)
+    {
+        return Err(CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' was replaced on disk after execution"
+        )));
+    }
+    if meta.len() != expected.bytes_written {
+        return Err(CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' size {} disagrees with pump-captured size {}",
+            meta.len(),
+            expected.bytes_written
+        )));
+    }
+    drop(opened);
+    let disk_bytes = read_regular_file_capped(&target, expected.bytes_written).map_err(|e| {
+        CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' exceeded pump-captured cap ({e})"
+        ))
+    })?;
+    let disk_sha = compute_sha256_hex(&disk_bytes);
+    if disk_sha != expected.sha256 || disk_bytes != expected.bytes {
+        return Err(CoreError::Validation(format!(
+            "execution_log_tampered: captured log '{rel}' digest '{disk_sha}' disagrees with pump-captured digest '{}'",
+            expected.sha256
+        )));
+    }
+    Ok(())
+}
+
 fn capture_and_seal_outputs(
     run_root: &Path,
     stem: &str,
     declared_outputs: &[String],
     output_specs: &[DeclaredOutputSpec],
     metric_output: Option<&str>,
+    pumped_streams: Option<(&StreamCaptureEvidence, &StreamCaptureEvidence)>,
 ) -> CoreResult<CapturedOutputSeal> {
     let optional_paths: BTreeSet<String> = output_specs
         .iter()
@@ -1492,6 +1712,28 @@ fn capture_and_seal_outputs(
     let mut captured_bytes = BTreeMap::new();
     let mut missing_outputs = Vec::new();
     for rel in rel_paths {
+        if let Some((out_cap, err_cap)) = pumped_streams {
+            if rel == "stdout" {
+                verify_pumped_log_file_integrity(run_root, "stdout", out_cap)?;
+                sealed_files.push(json!({
+                    "path": "stdout",
+                    "sha256": out_cap.sha256,
+                    "size": out_cap.bytes_written,
+                }));
+                captured_bytes.insert(rel, out_cap.bytes.clone());
+                continue;
+            }
+            if rel == "stderr" {
+                verify_pumped_log_file_integrity(run_root, "stderr", err_cap)?;
+                sealed_files.push(json!({
+                    "path": "stderr",
+                    "sha256": err_cap.sha256,
+                    "size": err_cap.bytes_written,
+                }));
+                captured_bytes.insert(rel, err_cap.bytes.clone());
+                continue;
+            }
+        }
         match read_confined_regular_file(run_root, &rel)? {
             Some(bytes) => {
                 sealed_files.push(json!({
@@ -1515,15 +1757,20 @@ fn capture_and_seal_outputs(
     })
 }
 
-fn build_output_seal(
+fn build_output_seal_with_streams(
     run_root: &Path,
     stem: &str,
     declared_outputs: &[String],
     metric_output: Option<&str>,
-) -> CoreResult<Vec<Value>> {
-    Ok(
-        capture_and_seal_outputs(run_root, stem, declared_outputs, &[], metric_output)?
-            .sealed_files,
+    pumped_streams: Option<(&StreamCaptureEvidence, &StreamCaptureEvidence)>,
+) -> CoreResult<CapturedOutputSeal> {
+    capture_and_seal_outputs(
+        run_root,
+        stem,
+        declared_outputs,
+        &[],
+        metric_output,
+        pumped_streams,
     )
 }
 
@@ -1662,6 +1909,93 @@ fn validate_typed_admission_command_shape(cmd: &Value) -> CoreResult<()> {
     Ok(())
 }
 
+enum ParsedAdmittedInput {
+    WorkspacePath {
+        norm_path: String,
+        expected_sha256: Option<String>,
+    },
+    DigestOnly {
+        expected_sha256: String,
+    },
+}
+
+fn parse_admitted_input_entry(idx: usize, item: &Value) -> CoreResult<ParsedAdmittedInput> {
+    if let Some(s) = item.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "execution_admission_invalid: inputs[{idx}] must be a non-empty string"
+            )));
+        }
+        let norm_path = normalize_safe_rel_path("input", trimmed, false)?;
+        if norm_path.starts_with("research/sources/") {
+            return Err(CoreError::Validation(format!(
+                "execution_admission_invalid: CAS input inputs[{idx}] under 'research/sources/' requires an object with a valid 64-hex 'sha256'"
+            )));
+        }
+        Ok(ParsedAdmittedInput::WorkspacePath {
+            norm_path,
+            expected_sha256: None,
+        })
+    } else if let Some(obj) = item.as_object() {
+        let norm_path = match obj.get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                Some(normalize_safe_rel_path("input", s.trim(), false)?)
+            }
+            Some(_) => {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_invalid: inputs[{idx}].path must be a non-empty string"
+                )));
+            }
+        };
+        let expected_sha256 = if let Some(sha_val) = obj.get("sha256").filter(|v| !v.is_null()) {
+            let sha = sha_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "execution_admission_invalid: inputs[{idx}].sha256 must be a valid SHA-256 hex string"
+                    ))
+                })?;
+            crate::store::validate_sha256_hex(sha)?;
+            Some(sha.to_string())
+        } else {
+            None
+        };
+        let is_cas_ref = norm_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("research/sources/"));
+        if is_cas_ref {
+            let Some(sha) = expected_sha256 else {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_invalid: CAS input inputs[{idx}] under 'research/sources/' requires a valid 64-hex 'sha256'"
+                )));
+            };
+            return Ok(ParsedAdmittedInput::DigestOnly {
+                expected_sha256: sha,
+            });
+        }
+        match (norm_path, expected_sha256) {
+            (Some(norm_path), expected_sha256) => Ok(ParsedAdmittedInput::WorkspacePath {
+                norm_path,
+                expected_sha256,
+            }),
+            (None, Some(expected_sha256)) => {
+                Ok(ParsedAdmittedInput::DigestOnly { expected_sha256 })
+            }
+            (None, None) => Err(CoreError::Validation(format!(
+                "execution_admission_invalid: inputs[{idx}] must specify 'path' or 'sha256'"
+            ))),
+        }
+    } else {
+        Err(CoreError::Validation(format!(
+            "execution_admission_invalid: inputs[{idx}] must be a string or object"
+        )))
+    }
+}
+
 fn validate_admitted_inputs_shape(inputs_val: &Value) -> CoreResult<()> {
     let arr = inputs_val.as_array().ok_or_else(|| {
         CoreError::Validation(
@@ -1669,61 +2003,7 @@ fn validate_admitted_inputs_shape(inputs_val: &Value) -> CoreResult<()> {
         )
     })?;
     for (idx, item) in arr.iter().enumerate() {
-        if let Some(s) = item.as_str() {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err(CoreError::Validation(format!(
-                    "execution_admission_invalid: inputs[{idx}] must be a non-empty string"
-                )));
-            }
-            let _ = normalize_safe_rel_path("input", trimmed, false)?;
-        } else if let Some(obj) = item.as_object() {
-            let norm_path = match obj.get("path") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) if !s.trim().is_empty() => {
-                    Some(normalize_safe_rel_path("input", s.trim(), false)?)
-                }
-                Some(_) => {
-                    return Err(CoreError::Validation(format!(
-                        "execution_admission_invalid: inputs[{idx}].path must be a non-empty string"
-                    )));
-                }
-            };
-            let has_path = norm_path.is_some();
-            let has_sha = if let Some(sha_val) = obj.get("sha256").filter(|v| !v.is_null()) {
-                let sha = sha_val
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "execution_admission_invalid: inputs[{idx}].sha256 must be a valid SHA-256 hex string"
-                        ))
-                    })?;
-                crate::store::validate_sha256_hex(sha)?;
-                true
-            } else {
-                false
-            };
-            if norm_path
-                .as_deref()
-                .is_some_and(|p| p.starts_with("research/sources/"))
-                && !has_sha
-            {
-                return Err(CoreError::Validation(format!(
-                    "execution_admission_invalid: CAS input inputs[{idx}] under 'research/sources/' requires a valid 64-hex 'sha256'"
-                )));
-            }
-            if !has_path && !has_sha {
-                return Err(CoreError::Validation(format!(
-                    "execution_admission_invalid: inputs[{idx}] must specify 'path' or 'sha256'"
-                )));
-            }
-        } else {
-            return Err(CoreError::Validation(format!(
-                "execution_admission_invalid: inputs[{idx}] must be a string or object"
-            )));
-        }
+        let _ = parse_admitted_input_entry(idx, item)?;
     }
     Ok(())
 }
@@ -1862,6 +2142,7 @@ struct BindingVerificationContext<'a> {
     admission_id: &'a str,
     cycle_id: &'a str,
     script_rel: &'a str,
+    backend: &'a str,
     program_sha256: &'a str,
     seed: Option<i64>,
     interpreter: Option<&'a str>,
@@ -1994,55 +2275,29 @@ fn verify_binding_against_admission(
             )));
         }
         let mut remaining: BTreeMap<String, String> = bound_digests.clone();
-        // Match path-constrained inputs FIRST, then digest-only / CAS inputs, and require remaining.is_empty() (P0-D).
+        // Match path-constrained inputs FIRST, then digest-only / CAS inputs through one unified parser (P0-D, P2-1).
         let mut digest_only_requirements: Vec<String> = Vec::new();
-        for item in adm_arr {
-            if let Some(raw_path) = item.as_str() {
-                let norm_p = normalize_safe_rel_path("input", raw_path, false)?;
-                if remaining.remove(&norm_p).is_none() {
-                    return Err(CoreError::Validation(format!(
-                        "input_mismatch: admitted input '{norm_p}' is missing from bind-run inputs"
-                    )));
-                }
-            } else if let Some(obj) = item.as_object() {
-                let req_sha = obj
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let req_path = obj
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let norm_path = req_path
-                    .map(|p| normalize_safe_rel_path("input", p, false))
-                    .transpose()?;
-                let is_cas_ref = norm_path
-                    .as_deref()
-                    .is_some_and(|p| p.starts_with("research/sources/"));
-                if let Some(norm_p) = norm_path
-                    && !is_cas_ref
-                {
-                    let Some(actual_sha) = remaining.remove(&norm_p) else {
+        for (idx, item) in adm_arr.iter().enumerate() {
+            match parse_admitted_input_entry(idx, item)? {
+                ParsedAdmittedInput::WorkspacePath {
+                    norm_path,
+                    expected_sha256,
+                } => {
+                    let Some(actual_sha) = remaining.remove(&norm_path) else {
                         return Err(CoreError::Validation(format!(
-                            "input_mismatch: admitted input '{norm_p}' is missing from bind-run inputs"
+                            "input_mismatch: admitted input '{norm_path}' is missing from bind-run inputs"
                         )));
                     };
-                    if let Some(exp_sha) = req_sha
+                    if let Some(exp_sha) = expected_sha256
                         && actual_sha != exp_sha
                     {
                         return Err(CoreError::Validation(format!(
-                            "input_digest_mismatch: bind-run input '{norm_p}' SHA-256 '{actual_sha}' does not match admitted '{exp_sha}'"
+                            "input_digest_mismatch: bind-run input '{norm_path}' SHA-256 '{actual_sha}' does not match admitted '{exp_sha}'"
                         )));
                     }
-                } else if let Some(exp_sha) = req_sha {
-                    digest_only_requirements.push(exp_sha.to_string());
-                } else {
-                    return Err(CoreError::Validation(
-                        "execution_admission_invalid: admitted CAS input must specify a valid SHA-256 digest"
-                            .into(),
-                    ));
+                }
+                ParsedAdmittedInput::DigestOnly { expected_sha256 } => {
+                    digest_only_requirements.push(expected_sha256);
                 }
             }
         }
@@ -2062,6 +2317,52 @@ fn verify_binding_against_admission(
             return Err(CoreError::Validation(format!(
                 "input_mismatch: unmatched bound input(s) remain after matching admitted inputs: {:?}",
                 remaining.keys().collect::<Vec<_>>()
+            )));
+        }
+    }
+
+    // Enforce top-level admitted script and backend constraints even when command.argv is omitted (P2-2).
+    if let Some(raw_script_val) = existing_admission.get("script").filter(|v| !v.is_null()) {
+        let raw_script = raw_script_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission script must be a non-empty string"
+                        .into(),
+                )
+            })?;
+        let admitted_script_rel = normalize_experiment_script_rel(ctx.workspace, raw_script)
+            .map_err(|_| {
+                CoreError::Validation(format!(
+                    "script_mismatch: execution_admission script '{raw_script}' is not a valid experiment script path matching '{}'",
+                    ctx.script_rel
+                ))
+            })?;
+        if admitted_script_rel != ctx.script_rel {
+            return Err(CoreError::Validation(format!(
+                "script_mismatch: bind-run script '{}' does not match execution_admission script '{raw_script}' ('{admitted_script_rel}')",
+                ctx.script_rel
+            )));
+        }
+    }
+    if let Some(raw_backend_val) = existing_admission.get("backend").filter(|v| !v.is_null()) {
+        let raw_backend = raw_backend_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission backend must be a non-empty string"
+                        .into(),
+                )
+            })?;
+        let admitted_backend = validate_execution_backend(raw_backend)?;
+        if admitted_backend != ctx.backend {
+            return Err(CoreError::Validation(format!(
+                "backend_mismatch: bind-run backend '{}' does not match execution_admission backend '{admitted_backend}'",
+                ctx.backend
             )));
         }
     }
@@ -2270,8 +2571,50 @@ pub fn record_execution_admission(
                     "execution_admission_conflict: execution_admission '{id}' already exists and is immutable"
                 )));
             }
+            let mut top_script_norm: Option<String> = None;
+            if let Some(script_val) = payload.get("script").filter(|v| !v.is_null()) {
+                let raw_script = script_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "execution_admission_invalid: script must be a non-empty string".into(),
+                        )
+                    })?;
+                top_script_norm = Some(normalize_experiment_script_rel(workspace, raw_script)?);
+            }
+            if let Some(backend_val) = payload.get("backend").filter(|v| !v.is_null()) {
+                let raw_backend = backend_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "execution_admission_invalid: backend must be a non-empty string"
+                                .into(),
+                        )
+                    })?;
+                let _ = validate_execution_backend(raw_backend)?;
+            }
             if let Some(cmd) = payload.get("command").filter(|v| !v.is_null()) {
                 validate_typed_admission_command_shape(cmd)?;
+                if let Some(ref top_s) = top_script_norm {
+                    let cmd_argv = cmd
+                        .as_array()
+                        .or_else(|| cmd.get("argv").and_then(Value::as_array));
+                    if let Some(argv) = cmd_argv
+                        && let Some(cmd_script_raw) = argv.get(1).and_then(Value::as_str)
+                    {
+                        let cmd_s =
+                            normalize_experiment_script_rel(workspace, cmd_script_raw.trim())?;
+                        if &cmd_s != top_s {
+                            return Err(CoreError::Validation(format!(
+                                "execution_admission_invalid: command.argv[1] '{cmd_s}' disagrees with top-level script '{top_s}'"
+                            )));
+                        }
+                    }
+                }
             }
             if let Some(inputs_val) = payload.get("inputs").filter(|v| !v.is_null()) {
                 validate_admitted_inputs_shape(inputs_val)?;
@@ -2956,12 +3299,15 @@ fn verify_and_build_execution_finalization(
     })
 }
 
-fn inspect_interrupted_run_dir(run_dir: &Path) -> CoreResult<(bool, &'static str)> {
+fn inspect_interrupted_run_dir(
+    run_dir: &Path,
+    protocol_version: u64,
+) -> CoreResult<(bool, &'static str)> {
     match fs::symlink_metadata(run_dir) {
         Ok(meta) => {
-            if !meta.is_dir() {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(CoreError::Validation(format!(
-                    "execution_run_dir_invalid: run path '{}' is not a directory",
+                    "execution_run_dir_invalid: run path '{}' is not a real directory",
                     run_dir.display()
                 )));
             }
@@ -2974,11 +3320,19 @@ fn inspect_interrupted_run_dir(run_dir: &Path) -> CoreResult<(bool, &'static str
     {
         return Ok((true, "terminal_present"));
     }
-    if check_path_exists_strict(&run_dir.join("spawn.json"))?
-        || check_path_exists_strict(&run_dir.join("stdout"))?
-        || check_path_exists_strict(&run_dir.join("stderr"))?
-    {
+    if check_path_exists_strict(&run_dir.join("spawn.json"))? {
         return Ok((false, "spawned"));
+    }
+    // For legacy v1 runs without the supervised launch handshake, log presence conservatively
+    // indicates possible child execution. For v2 supervised Unix launches, exclusive pre-spawn
+    // log files precede spawn commitment and cannot by themselves establish workload execution (P1-1).
+    let has_stdout_or_stderr = check_path_exists_strict(&run_dir.join("stdout"))?
+        || check_path_exists_strict(&run_dir.join("stderr"))?;
+    if has_stdout_or_stderr {
+        if protocol_version < EXECUTION_PROTOCOL_VERSION_V2 {
+            return Ok((false, "spawned"));
+        }
+        return Ok((false, "staged"));
     }
     if check_path_exists_strict(&run_dir.join("config.json"))?
         || check_path_exists_strict(&run_dir.join("work"))?
@@ -3104,21 +3458,19 @@ pub fn preview_reconcile_experiment_run(
         .get("terminal_receipt")
         .is_some_and(|v| !v.is_null());
     let run_id = existing.get("run_id").and_then(Value::as_str).unwrap_or("");
-    let run_dir = workspace.join("research").join("runs").join(run_id);
-    let (has_terminal, stage) = if run_id.is_empty() {
-        (false, "claimed")
-    } else {
-        inspect_interrupted_run_dir(&run_dir)?
-    };
-    // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
     let run_dir_opt = if run_id.is_empty() {
         None
     } else {
-        Some(run_dir.as_path())
+        verify_existing_confined_dir_chain(workspace, &["research", "runs", run_id])?
     };
+    let (has_terminal, stage) = match run_dir_opt {
+        Some(ref rdir) => inspect_interrupted_run_dir(rdir, protocol_version)?,
+        None => (false, "claimed"),
+    };
+    // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
     let is_sealed_terminal = existing_status == "terminal_sealed" && has_pinned_receipt;
     if !is_sealed_terminal {
-        let spawn_ident = read_spawn_marker_identity(run_dir_opt, existing)?;
+        let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
         if let Some(ref ident) = spawn_ident
             && is_spawned_process_alive(ident)?
         {
@@ -3134,8 +3486,14 @@ pub fn preview_reconcile_experiment_run(
         has_terminal || has_pinned_receipt
     };
     if can_recover_terminal {
+        let rdir = run_dir_opt.as_ref().ok_or_else(|| {
+            CoreError::Validation(
+                "execution_terminal_evidence_invalid: missing run directory for terminal recovery"
+                    .into(),
+            )
+        })?;
         let artifacts = store.build_artifact_store();
-        let verified = verify_and_build_execution_finalization(&run_dir, existing, &artifacts)?;
+        let verified = verify_and_build_execution_finalization(rdir, existing, &artifacts)?;
         return Ok(json!({
             "valid": true,
             "check_only": true,
@@ -3153,7 +3511,7 @@ pub fn preview_reconcile_experiment_run(
     let was_spawned =
         stage == "spawned" || matches!(existing_status, "spawned" | "recovery_required");
     if was_spawned {
-        let spawn_ident = read_spawn_marker_identity(run_dir_opt, existing)?;
+        let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
         let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
         if let Some(ref ident) = spawn_ident
             && is_spawned_process_alive(ident)?
@@ -3282,10 +3640,10 @@ pub fn reconcile_experiment_run(
             let run_dir = if run_id.is_empty() {
                 None
             } else {
-                Some(workspace.join("research").join("runs").join(&run_id))
+                verify_existing_confined_dir_chain(workspace, &["research", "runs", &run_id])?
             };
             let (has_terminal_or_summary, interrupted_stage) = match run_dir {
-                Some(ref rdir) => inspect_interrupted_run_dir(rdir)?,
+                Some(ref rdir) => inspect_interrupted_run_dir(rdir, protocol_version)?,
                 None => (false, "claimed"),
             };
 
@@ -3317,17 +3675,19 @@ pub fn reconcile_experiment_run(
                 let verified =
                     verify_and_build_execution_finalization(rdir, &existing, &artifacts)?;
                 if verified.terminal_missing_on_disk {
-                    let _ = write_canonical_json_file(
-                        &rdir.join("terminal.json"),
+                    write_confined_new_json_file(
+                        workspace,
+                        &["research", "runs", &run_id],
+                        "terminal.json",
                         &verified.terminal_doc,
-                        false,
                     )?;
                 }
                 if verified.summary_missing_on_disk {
-                    let _ = write_canonical_json_file(
-                        &rdir.join("summary.json"),
+                    write_confined_new_json_file(
+                        workspace,
+                        &["research", "runs", &run_id],
+                        "summary.json",
                         &verified.summary_doc,
-                        false,
                     )?;
                 }
                 let mut completed = existing.as_object().cloned().unwrap_or_default();
@@ -3630,6 +3990,7 @@ pub fn bind_experiment_run_request(
                     admission_id: &binding.admission_id,
                     cycle_id: &resolved_cycle,
                     script_rel: &script_rel,
+                    backend,
                     program_sha256: &program_sha256,
                     seed: binding.seed,
                     interpreter: binding.interpreter.as_deref(),
@@ -4164,6 +4525,7 @@ pub async fn run_admitted_experiment(
                     admission_id: &options.admission_id,
                     cycle_id: &binding.cycle_id,
                     script_rel: &script_rel,
+                    backend,
                     program_sha256: &live_program_sha,
                     seed: options.seed,
                     interpreter: Some(interpreter.as_str()),
@@ -4396,13 +4758,15 @@ pub async fn run_admitted_experiment(
     })
     .await?;
 
-    // Single-read capture of stdout, stderr, and all declared outputs under strict path confinement (P1-5).
+    // Re-verify confined run directory chain before sealing outputs and verify pump-captured log integrity (P1-2, P1-3).
+    let _ = verify_existing_confined_dir_chain(workspace, &["research", "runs", &active_run_id])?;
     let captured_seal = capture_and_seal_outputs(
         &run_dir,
         &stem,
         &binding.declared_outputs,
         &output_specs,
         binding.metric_output.as_deref(),
+        Some((&outcome.stdout_capture, &outcome.stderr_capture)),
     )?;
     let stdout_bytes = captured_seal
         .captured_bytes
@@ -5181,16 +5545,24 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     })
     .await?;
 
-    let sealed_files = build_output_seal(&work_parent, &stem, &declared_outputs, None)?;
+    let captured_seal = build_output_seal_with_streams(
+        &work_parent,
+        &stem,
+        &declared_outputs,
+        None,
+        Some((&outcome.stdout_capture, &outcome.stderr_capture)),
+    )?;
+    let sealed_files = captured_seal.sealed_files;
     fs::create_dir_all(&result_dir).map_err(|e| CoreError::format_io(&result_dir, e))?;
     for entry in &sealed_files {
-        if let Some(rel) = entry.get("path").and_then(Value::as_str) {
-            let bytes = read_regular_file(&work_parent.join(rel))?;
+        if let Some(rel) = entry.get("path").and_then(Value::as_str)
+            && let Some(bytes) = captured_seal.captured_bytes.get(rel)
+        {
             let dest = result_dir.join(rel);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| CoreError::format_io(parent, e))?;
             }
-            write_atomic_bytes(&dest, &bytes, false)?;
+            write_atomic_bytes(&dest, bytes, false)?;
         }
     }
 

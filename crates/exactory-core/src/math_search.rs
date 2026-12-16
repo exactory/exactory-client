@@ -30,7 +30,7 @@ use crate::review::{
     resolve_model_lineage, validate_authoring_provenance,
 };
 use crate::store::{
-    ArtifactRef, ResearchStore, compute_canonical_digest, encode_canonical_json,
+    ArtifactRef, ResearchStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
     validate_sha256_hex,
 };
 use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
@@ -311,12 +311,24 @@ pub trait AttestationResolver: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct WorkspaceAttestationResolver<'a> {
     store: &'a ResearchStore,
+    pinned_snapshot: Option<&'a StoreSnapshot>,
 }
 
 impl<'a> WorkspaceAttestationResolver<'a> {
     #[must_use]
     pub fn new(store: &'a ResearchStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            pinned_snapshot: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_pinned_snapshot(store: &'a ResearchStore, snapshot: &'a StoreSnapshot) -> Self {
+        Self {
+            store,
+            pinned_snapshot: Some(snapshot),
+        }
     }
 }
 
@@ -1007,7 +1019,13 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
                 ))
             })?;
 
-        let snap = self.store.load_snapshot()?;
+        let owned_snap;
+        let snap: &StoreSnapshot = if let Some(pinned) = self.pinned_snapshot {
+            pinned
+        } else {
+            owned_snap = self.store.load_snapshot()?;
+            &owned_snap
+        };
         let assignment = snap
             .get_record("review_assignment", assignment_id)
             .ok_or_else(|| {
@@ -1439,7 +1457,7 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
             }
         }
 
-        let assignment_state = assess_assignment_state(&snap, assignment_id)?;
+        let assignment_state = assess_assignment_state(snap, assignment_id)?;
         let obligations: Vec<&str> = assignment_state
             .get("obligations")
             .and_then(Value::as_array)
@@ -1626,6 +1644,107 @@ fn extract_normalized_blocking_objections(
     }
 }
 
+struct ParsedRefereeEnvelope {
+    decision: Option<String>,
+    blocking_objections: Vec<String>,
+    openness_outcome: Option<String>,
+    target_id: Option<String>,
+    packet_sha256: Option<String>,
+    objective_id: Option<String>,
+    contract_digest: Option<String>,
+    reviewer_id: Option<String>,
+    subagent_id: Option<String>,
+    classification: Option<String>,
+}
+
+fn parse_referee_envelope_object(
+    parsed: &Value,
+    parsed_obj: &Map<String, Value>,
+    err_prefix: &str,
+    label: &str,
+) -> CoreResult<ParsedRefereeEnvelope> {
+    let opt_str = |key: &str| -> CoreResult<Option<String>> {
+        match parsed_obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
+            Some(_) => Err(CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} JSON field '{key}' must be a non-empty string"
+            ))),
+        }
+    };
+    let env_obj = match parsed_obj.get("subject_envelope") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_invalid: {label} JSON field 'subject_envelope' must be an object"
+            )));
+        }
+    };
+    let merge_envelope_str = |key: &str| -> CoreResult<Option<String>> {
+        let top = opt_str(key)?;
+        let from_env = match env_obj.and_then(|m| m.get(key)) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}_invalid: {label} subject_envelope.{key} must be a non-empty string"
+                )));
+            }
+        };
+        match (top, from_env) {
+            (Some(a), Some(b)) if a != b => Err(CoreError::Validation(format!(
+                "{err_prefix}_conflict: {label} top-level '{key}' ('{a}') disagrees with subject_envelope.{key} ('{b}')"
+            ))),
+            (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
+            (None, None) => Ok(None),
+        }
+    };
+    let decision = opt_str("decision")?;
+    let blocking_objections = extract_normalized_blocking_objections(parsed_obj, label)?;
+    let openness_outcome = parsed
+        .pointer("/findings/openness/outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let packet_sha256 = match (
+        merge_envelope_str("packet_sha256")?,
+        merge_envelope_str("blind_packet_sha256")?,
+        merge_envelope_str("checkpoint_sha256")?,
+    ) {
+        (Some(a), Some(b), _) if a != b => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_conflict: {label} packet_sha256 disagrees with blind_packet_sha256"
+            )));
+        }
+        (Some(a), _, Some(c)) if a != c => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_conflict: {label} packet_sha256 disagrees with checkpoint_sha256"
+            )));
+        }
+        (None, Some(b), Some(c)) if b != c => {
+            return Err(CoreError::Validation(format!(
+                "{err_prefix}_conflict: {label} blind_packet_sha256 disagrees with checkpoint_sha256"
+            )));
+        }
+        (a, b, c) => a.or(b).or(c),
+    };
+    let classification = extract_review_classification_strict(parsed, label)?;
+    Ok(ParsedRefereeEnvelope {
+        decision,
+        blocking_objections,
+        openness_outcome,
+        target_id: merge_envelope_str("target_id")?,
+        packet_sha256,
+        objective_id: merge_envelope_str("objective_id")?,
+        contract_digest: merge_envelope_str("contract_digest")?,
+        reviewer_id: opt_str("reviewer_id")?,
+        subagent_id: opt_str("subagent_id")?,
+        classification,
+    })
+}
+
 fn read_and_parse_attempt_output(
     store: &ResearchStore,
     completed_attempt: &Value,
@@ -1686,111 +1805,28 @@ fn read_and_parse_attempt_output(
             "attestation_output_invalid: review_attempt '{invocation_id}' JSON output must be a JSON object"
         ))
     })?;
-    let opt_str = |key: &str| -> CoreResult<Option<String>> {
-        match parsed_obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
-            Some(_) => Err(CoreError::Validation(format!(
-                "attestation_output_invalid: review_attempt '{invocation_id}' JSON field '{key}' must be a non-empty string"
-            ))),
-        }
-    };
-    let env_obj = match parsed_obj.get("subject_envelope") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(m)) => Some(m),
-        Some(_) => {
-            return Err(CoreError::Validation(format!(
-                "attestation_output_invalid: review_attempt '{invocation_id}' JSON field 'subject_envelope' must be an object"
-            )));
-        }
-    };
-    let merge_envelope_str = |key: &str| -> CoreResult<Option<String>> {
-        let top = opt_str(key)?;
-        let from_env = match env_obj.and_then(|m| m.get(key)) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            Some(_) => {
-                return Err(CoreError::Validation(format!(
-                    "attestation_output_invalid: review_attempt '{invocation_id}' subject_envelope.{key} must be a non-empty string"
-                )));
-            }
-        };
-        match (top, from_env) {
-            (Some(a), Some(b)) if a != b => Err(CoreError::Validation(format!(
-                "attestation_output_conflict: review_attempt '{invocation_id}' top-level '{key}' ('{a}') disagrees with subject_envelope.{key} ('{b}')"
-            ))),
-            (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
-            (None, None) => Ok(None),
-        }
-    };
-    let decision = opt_str("decision")?;
-    if is_json_media && decision.is_none() {
+    let env = parse_referee_envelope_object(
+        &parsed,
+        parsed_obj,
+        "attestation_output",
+        &format!("review_attempt '{invocation_id}'"),
+    )?;
+    if is_json_media && env.decision.is_none() {
         return Err(CoreError::Validation(format!(
             "attestation_output_invalid: review_attempt '{invocation_id}' JSON referee output is missing string field 'decision'"
         )));
     }
-    let blocking_objections = extract_normalized_blocking_objections(
-        parsed_obj,
-        &format!("review_attempt '{invocation_id}'"),
-    )?;
-    let openness_outcome = parsed
-        .pointer("/findings/openness/outcome")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let packet_sha256 = match (
-        merge_envelope_str("packet_sha256")?,
-        opt_str("blind_packet_sha256")?,
-        merge_envelope_str("checkpoint_sha256")?,
-    ) {
-        (Some(a), Some(b), _) if a != b => {
-            return Err(CoreError::Validation(format!(
-                "attestation_output_conflict: review_attempt '{invocation_id}' packet_sha256 disagrees with blind_packet_sha256"
-            )));
-        }
-        (Some(a), _, Some(c)) if a != c => {
-            return Err(CoreError::Validation(format!(
-                "attestation_output_conflict: review_attempt '{invocation_id}' packet_sha256 disagrees with checkpoint_sha256"
-            )));
-        }
-        (None, Some(b), Some(c)) if b != c => {
-            return Err(CoreError::Validation(format!(
-                "attestation_output_conflict: review_attempt '{invocation_id}' blind_packet_sha256 disagrees with checkpoint_sha256"
-            )));
-        }
-        (a, b, c) => a.or(b).or(c),
-    };
-    let top_class = opt_str("classification")?;
-    let findings_class = match parsed.pointer("/findings/classification") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(_) => {
-            return Err(CoreError::Validation(format!(
-                "attestation_output_invalid: review_attempt '{invocation_id}' findings.classification must be a non-empty string"
-            )));
-        }
-    };
-    let output_classification = match (top_class, findings_class) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(CoreError::Validation(format!(
-                "attestation_classification_conflict: review_attempt '{invocation_id}' classification '{a}' disagrees with findings.classification '{b}'"
-            )));
-        }
-        (Some(a), _) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
     Ok(ParsedAttemptOutput {
         output_digest: Some(output_ref.sha256),
-        output_decision: decision,
-        output_blocking_objections: Some(blocking_objections),
-        output_openness_outcome: openness_outcome,
-        output_target_id: merge_envelope_str("target_id")?,
-        output_packet_sha256: packet_sha256,
-        output_objective_id: merge_envelope_str("objective_id")?,
-        output_contract_digest: merge_envelope_str("contract_digest")?,
-        output_reviewer_id: opt_str("reviewer_id")?,
-        output_classification,
+        output_decision: env.decision,
+        output_blocking_objections: Some(env.blocking_objections),
+        output_openness_outcome: env.openness_outcome,
+        output_target_id: env.target_id,
+        output_packet_sha256: env.packet_sha256,
+        output_objective_id: env.objective_id,
+        output_contract_digest: env.contract_digest,
+        output_reviewer_id: env.reviewer_id,
+        output_classification: env.classification,
         output_is_structured_json: true,
     })
 }
@@ -3260,16 +3296,19 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             "isolated_review_artifact_invalid_json: review artifact '{norm_path}' must be a JSON object"
         ))
     })?;
-    let art_decision = parsed_obj
-        .get("decision")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "isolated_review_artifact_missing_decision: review artifact '{norm_path}' must include string field 'decision'"
-            ))
-        })?;
+    // Reuse shared referee-envelope parser so isolated reviews enforce identical alias,
+    // packet-digest, and enclosing objective/contract consistency checks as workspace reviews (P1-9).
+    let env = parse_referee_envelope_object(
+        &parsed,
+        parsed_obj,
+        "isolated_review_packet",
+        &format!("isolated review artifact '{norm_path}'"),
+    )?;
+    let art_decision = env.decision.as_deref().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "isolated_review_artifact_missing_decision: review artifact '{norm_path}' must include string field 'decision'"
+        ))
+    })?;
     if let Some(claimed_decision) = review.get("decision").and_then(Value::as_str)
         && art_decision != claimed_decision
     {
@@ -3277,47 +3316,31 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             "isolated_review_decision_mismatch: artifact decision '{art_decision}' disagrees with submitted decision '{claimed_decision}'"
         )));
     }
-    let art_packet_sha = parsed_obj
-        .get("blind_packet_sha256")
-        .or_else(|| parsed_obj.get("packet_sha256"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "isolated_review_packet_missing: review artifact '{norm_path}' must include string 'packet_sha256' or 'blind_packet_sha256'"
-            ))
-        })?;
+    let art_packet_sha = env.packet_sha256.as_deref().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "isolated_review_packet_missing: review artifact '{norm_path}' must include string 'packet_sha256' or 'blind_packet_sha256'"
+        ))
+    })?;
     if art_packet_sha != expected_packet_sha {
         return Err(CoreError::Validation(format!(
             "isolated_review_packet_mismatch: artifact packet digest '{art_packet_sha}' disagrees with target digest '{expected_packet_sha}'"
         )));
     }
-    let art_target = parsed_obj
-        .get("target_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "isolated_review_target_missing: review artifact '{norm_path}' must include string 'target_id'"
-            ))
-        })?;
+    let art_target = env.target_id.as_deref().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "isolated_review_target_missing: review artifact '{norm_path}' must include string 'target_id'"
+        ))
+    })?;
     if art_target != expected_target_id {
         return Err(CoreError::Validation(format!(
             "isolated_review_target_mismatch: artifact target_id '{art_target}' disagrees with '{expected_target_id}'"
         )));
     }
-    let art_reviewer = parsed_obj
-        .get("reviewer_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "isolated_review_reviewer_missing: review artifact '{norm_path}' must include string 'reviewer_id'"
-            ))
-        })?;
+    let art_reviewer = env.reviewer_id.as_deref().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "isolated_review_reviewer_missing: review artifact '{norm_path}' must include string 'reviewer_id'"
+        ))
+    })?;
     if normalize_actor_id(art_reviewer) != normalize_actor_id(reviewer_id) {
         return Err(CoreError::Validation(format!(
             "isolated_review_reviewer_mismatch: artifact reviewer_id '{art_reviewer}' disagrees with '{reviewer_id}'"
@@ -3329,65 +3352,52 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             "isolated_review_invalid: reviewer.isolated_subagent.subagent_id must normalize to non-empty identifier".into(),
         ));
     }
-    let art_subagent = parsed_obj
-        .get("subagent_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "isolated_review_subagent_missing: review artifact '{norm_path}' must include string 'subagent_id'"
-            ))
-        })?;
+    let art_subagent = env.subagent_id.as_deref().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "isolated_review_subagent_missing: review artifact '{norm_path}' must include string 'subagent_id'"
+        ))
+    })?;
     if normalize_actor_id(art_subagent) != norm_subagent_id {
         return Err(CoreError::Validation(format!(
             "isolated_review_subagent_mismatch: artifact subagent_id '{art_subagent}' disagrees with '{subagent_id}'"
         )));
     }
-    if let Some(art_obj_id) = parsed_obj
-        .get("objective_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && art_obj_id != state.objective_id
-    {
-        return Err(CoreError::Validation(format!(
-            "isolated_review_objective_mismatch: artifact objective_id '{art_obj_id}' disagrees with '{}'",
-            state.objective_id
-        )));
+    let is_checkpoint_target = state.checkpoints.contains_key(expected_target_id);
+    match env.objective_id.as_deref() {
+        Some(art_obj_id) if art_obj_id != state.objective_id => {
+            return Err(CoreError::Validation(format!(
+                "isolated_review_objective_mismatch: artifact objective_id '{art_obj_id}' disagrees with '{}'",
+                state.objective_id
+            )));
+        }
+        None if is_checkpoint_target => {
+            return Err(CoreError::Validation(format!(
+                "isolated_review_objective_missing: isolated checkpoint review artifact '{norm_path}' must bind 'objective_id'"
+            )));
+        }
+        _ => {}
     }
-    if let Some(art_contract) = parsed_obj
-        .get("contract_digest")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && art_contract != state.contract_digest
-    {
-        return Err(CoreError::Validation(format!(
-            "isolated_review_contract_mismatch: artifact contract_digest '{art_contract}' disagrees with '{}'",
-            state.contract_digest
-        )));
+    match env.contract_digest.as_deref() {
+        Some(art_contract) if art_contract != state.contract_digest => {
+            return Err(CoreError::Validation(format!(
+                "isolated_review_contract_mismatch: artifact contract_digest '{art_contract}' disagrees with '{}'",
+                state.contract_digest
+            )));
+        }
+        None if is_checkpoint_target => {
+            return Err(CoreError::Validation(format!(
+                "isolated_review_contract_missing: isolated checkpoint review artifact '{norm_path}' must bind 'contract_digest'"
+            )));
+        }
+        _ => {}
     }
-    let art_objections = extract_normalized_blocking_objections(
-        parsed_obj,
-        &format!("isolated review artifact '{norm_path}'"),
-    )?;
-    let art_openness = parsed
-        .pointer("/findings/openness/outcome")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let art_classification = extract_review_classification_strict(
-        &parsed,
-        &format!("isolated review artifact '{norm_path}'"),
-    )?;
     verify_review_semantic_claims(
         review,
         &ReviewSemanticOutput {
             decision: Some(art_decision),
-            blocking_objections: Some(&art_objections),
-            openness_outcome: art_openness,
-            classification: art_classification.as_deref(),
+            blocking_objections: Some(&env.blocking_objections),
+            openness_outcome: env.openness_outcome.as_deref(),
+            classification: env.classification.as_deref(),
         },
         true,
         "isolated_review",
@@ -3426,6 +3436,198 @@ fn extract_reviewer_credentials<'a>(
     Ok((reviewer_id, attestation_id))
 }
 
+fn collect_native_attempt_conflict_sets(native: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut disproved_obs = BTreeSet::new();
+    let mut proved_obs = BTreeSet::new();
+    let mut conflicted_obs = BTreeSet::new();
+    if let Some(obs) = native.get("obligations").and_then(Value::as_array) {
+        for o in obs {
+            let Some(oid) = o.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            match o.get("status").and_then(Value::as_str).map(str::trim) {
+                Some("conflicted") => {
+                    conflicted_obs.insert(oid.to_string());
+                    disproved_obs.insert(oid.to_string());
+                }
+                Some("disproved") => {
+                    disproved_obs.insert(oid.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(accs) = native.get("acceptances").and_then(Value::as_array) {
+        for a in accs {
+            if a.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted") {
+                continue;
+            }
+            let Some(oid) = a
+                .get("obligation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
+            match a.get("outcome").and_then(Value::as_str).map(str::trim) {
+                Some("proof") => {
+                    proved_obs.insert(oid.to_string());
+                }
+                Some("counterexample") => {
+                    disproved_obs.insert(oid.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    for oid in proved_obs.intersection(&disproved_obs) {
+        conflicted_obs.insert(oid.clone());
+    }
+    (disproved_obs, conflicted_obs)
+}
+
+#[must_use]
+pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Value) -> bool {
+    if acceptance
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some("accepted")
+    {
+        return false;
+    }
+    if let Some(flag_val) = acceptance.get("witness_eligible").filter(|v| !v.is_null())
+        && flag_val.as_bool() != Some(true)
+    {
+        return false;
+    }
+    let (disproved_obs, conflicted_obs) = collect_native_attempt_conflict_sets(native);
+    let outcome = acceptance
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if let Some(oid) = acceptance
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if conflicted_obs.contains(oid) {
+            return false;
+        }
+        if outcome == "proof" && disproved_obs.contains(oid) {
+            return false;
+        }
+    }
+    let acc_by_id: BTreeMap<&str, &Value> = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|id| (id, a))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let self_id = acceptance
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    fn visit_native_dependency(
+        dep_id: &str,
+        acc_by_id: &BTreeMap<&str, &Value>,
+        disproved_obs: &BTreeSet<String>,
+        conflicted_obs: &BTreeSet<String>,
+        visiting: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        if visiting.contains(dep_id) {
+            return false;
+        }
+        if visited.contains(dep_id) {
+            return true;
+        }
+        let Some(dep) = acc_by_id.get(dep_id).copied() else {
+            return false;
+        };
+        if dep.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted")
+            || dep.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof")
+        {
+            return false;
+        }
+        if let Some(flag_val) = dep.get("witness_eligible").filter(|v| !v.is_null())
+            && flag_val.as_bool() != Some(true)
+        {
+            return false;
+        }
+        if let Some(dep_oid) = dep
+            .get("obligation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            && (conflicted_obs.contains(dep_oid) || disproved_obs.contains(dep_oid))
+        {
+            return false;
+        }
+        visiting.insert(dep_id.to_string());
+        if let Some(raw_deps) = dep.get("dependency_ids").filter(|v| !v.is_null()) {
+            let Some(arr) = raw_deps.as_array() else {
+                return false;
+            };
+            for item in arr {
+                let Some(next_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                if !visit_native_dependency(
+                    next_id,
+                    acc_by_id,
+                    disproved_obs,
+                    conflicted_obs,
+                    visiting,
+                    visited,
+                ) {
+                    return false;
+                }
+            }
+        }
+        visiting.remove(dep_id);
+        visited.insert(dep_id.to_string());
+        true
+    }
+
+    let mut visiting: BTreeSet<String> = BTreeSet::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    if !self_id.is_empty() {
+        visiting.insert(self_id.to_string());
+    }
+    if let Some(raw_deps) = acceptance.get("dependency_ids").filter(|v| !v.is_null()) {
+        let Some(arr) = raw_deps.as_array() else {
+            return false;
+        };
+        for item in arr {
+            let Some(dep_id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if !visit_native_dependency(
+                dep_id,
+                &acc_by_id,
+                &disproved_obs,
+                &conflicted_obs,
+                &mut visiting,
+                &mut visited,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[must_use]
 pub fn is_native_attempt_resolved(native: &Value) -> bool {
     let proof_status = native
@@ -3435,39 +3637,59 @@ pub fn is_native_attempt_resolved(native: &Value) -> bool {
     if proof_status == Some("invalidated") {
         return false;
     }
-    if matches!(proof_status, Some("proved" | "disproved")) {
-        return true;
-    }
     let root_ob = native
         .get("contract")
         .and_then(|c| c.get("root_obligation"))
         .and_then(Value::as_str)
         .unwrap_or("obligation-000001");
-    if native
-        .get("obligations")
+    let (_, conflicted_obs) = collect_native_attempt_conflict_sets(native);
+    if conflicted_obs.contains(root_ob) {
+        return false;
+    }
+    // Honor authoritative controller root_resolution_eligible when present on v2 deliveries (P0-1).
+    if let Some(elig_val) = native
+        .pointer("/state/root_resolution_eligible")
+        .filter(|v| !v.is_null())
+    {
+        return elig_val.as_bool() == Some(true);
+    }
+    if matches!(proof_status, Some("proved" | "disproved")) {
+        return true;
+    }
+    let root_acceptances: Vec<&Value> = native
+        .get("acceptances")
         .and_then(Value::as_array)
-        .is_some_and(|obs| {
-            obs.iter().any(|o| {
-                o.get("id").and_then(Value::as_str) == Some(root_ob)
-                    && o.get("status").and_then(Value::as_str) == Some("accepted")
-            })
+        .map(|accs| {
+            accs.iter()
+                .filter(|a| {
+                    a.get("status").and_then(Value::as_str) == Some("accepted")
+                        && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
+                        && matches!(
+                            a.get("outcome").and_then(Value::as_str),
+                            Some("proof" | "counterexample")
+                        )
+                })
+                .collect()
         })
+        .unwrap_or_default();
+    if root_acceptances
+        .iter()
+        .any(|a| is_native_acceptance_eligible_for_credit(native, a))
     {
         return true;
     }
-    native
-        .get("acceptances")
-        .and_then(Value::as_array)
-        .is_some_and(|accs| {
-            accs.iter().any(|a| {
-                a.get("status").and_then(Value::as_str) == Some("accepted")
-                    && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
-                    && matches!(
-                        a.get("outcome").and_then(Value::as_str),
-                        Some("proof" | "counterexample")
-                    )
+    // Legacy v1 summaries without direct root acceptances (route-derived resolution):
+    // accept root obligation status "accepted" only when no ineligible direct root acceptance exists.
+    root_acceptances.is_empty()
+        && native
+            .get("obligations")
+            .and_then(Value::as_array)
+            .is_some_and(|obs| {
+                obs.iter().any(|o| {
+                    o.get("id").and_then(Value::as_str) == Some(root_ob)
+                        && o.get("status").and_then(Value::as_str) == Some("accepted")
+                })
             })
-        })
 }
 
 fn normalize_and_validate_scope(scope: &Value, allow_bounded: bool) -> CoreResult<Value> {
@@ -5639,6 +5861,21 @@ fn is_acceptance_eligible_for_witness(
     if !compatible {
         return Ok(false);
     }
+    // Exclude historical checkpoints lacking a v2 result_candidate BEFORE computing strict
+    // claim identities so legacy string-shaped claims cannot abort unrelated v2 witnesses (P1-7).
+    if mode == WitnessEligibilityMode::StrictV2
+        && ckpt
+            .get("result_candidate")
+            .and_then(Value::as_object)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    if !ob.get("claim").is_some_and(Value::is_object)
+        || !ckpt.get("claim").is_some_and(Value::is_object)
+    {
+        return Ok(false);
+    }
     let ob_cid = compute_claim_identity(&ob["claim"])?;
     let ckpt_cid = compute_claim_identity(&ckpt["claim"])?;
     if matches!(ckind, "proof" | "reduction") && ckpt_cid != ob_cid {
@@ -5652,6 +5889,9 @@ fn is_acceptance_eligible_for_witness(
             return Ok(false);
         }
         if matches!(ckind, "proof" | "reduction") {
+            if !node.get("claim").is_some_and(Value::is_object) {
+                return Ok(false);
+            }
             let node_cid = compute_claim_identity(&node["claim"])?;
             if node_cid != ckpt_cid {
                 return Ok(false);
@@ -6303,39 +6543,119 @@ fn compute_root_proof_witness_v2(state: &ControllerState) -> CoreResult<Option<R
     compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
 }
 
-fn check_active_closure_authorization_unchanged(state: &ControllerState, cls: &Value) -> bool {
+fn compute_acceptance_witness_eligibility(
+    state: &ControllerState,
+    acc_id: &str,
+    acc: &Value,
+    table: &ObligationWitnessTable,
+    mode: WitnessEligibilityMode,
+) -> CoreResult<bool> {
+    if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+        return Ok(false);
+    }
+    if !is_acceptance_eligible_for_witness(state, acc, mode)? {
+        return Ok(false);
+    }
+    let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let Some(outcome) = acc.get("outcome").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    if table.conflicted_obs.contains(ob_id) {
+        return Ok(false);
+    }
+    if outcome == "proof" && table.disproved_obs.contains(ob_id) {
+        return Ok(false);
+    }
+    if matches!(outcome, "proof" | "counterexample" | "reduction") {
+        let mut seed = BTreeMap::new();
+        seed.insert(
+            acc_id.to_string(),
+            resolve_obligation_policy(state, ob_id).to_string(),
+        );
+        return Ok(collect_valid_acceptance_dependencies(
+            state,
+            &seed,
+            &table.disproved_obs,
+            mode,
+        )?
+        .is_some());
+    }
+    Ok(true)
+}
+
+fn validate_active_closure_witness(
+    state: &ControllerState,
+    closure: &Value,
+) -> CoreResult<RootProofWitness> {
+    // Single authoritative active-closure validator shared by deliver-closure,
+    // deliver-attempt, audit, and closure invalidation (P0-2).
     let expected_outcome = if state.proof_status == "proved" {
         "proof"
     } else if state.proof_status == "disproved" {
         "counterexample"
     } else {
-        return false;
+        return Err(CoreError::Validation(
+            "closure_reclosure_required: active closure requires proved/disproved proof_status"
+                .into(),
+        ));
     };
-    let Ok(Some(new_witness)) = compute_root_proof_witness_v2(state) else {
-        return false;
-    };
-    if new_witness.outcome != expected_outcome {
-        return false;
-    }
-    let Ok(table) = compute_obligation_witnesses_v2(state) else {
-        return false;
-    };
-    let orig_accs: BTreeSet<String> = cls
+    let mut recorded_ids = BTreeSet::new();
+    let raw_arr = closure
         .pointer("/support_graph/acceptance_ids")
-        .or_else(|| cls.get("acceptance_ids"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let new_accs: BTreeSet<String> = new_witness.acceptance_ids.iter().cloned().collect();
-    if orig_accs != new_accs {
-        return false;
+        .or_else(|| closure.get("acceptance_ids"))
+        .and_then(Value::as_array);
+    if let Some(arr) = raw_arr {
+        for item in arr {
+            let aid = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "closure_support_invalid: closure acceptance_ids entries must be non-empty strings".into(),
+                    )
+                })?;
+            if !state.acceptances.contains_key(aid) {
+                return Err(CoreError::Validation(format!(
+                    "closure_support_invalid: closure references unknown acceptance '{aid}'"
+                )));
+            }
+            recorded_ids.insert(aid.to_string());
+        }
     }
-    let orig_has_conflicted_ob = orig_accs.iter().any(|aid| {
+    if recorded_ids.is_empty() {
+        return Err(CoreError::Validation(
+            "closure_reclosure_required: closure omitted or recorded empty acceptance_ids; re-close under v2".into(),
+        ));
+    }
+    let mode = resolve_closure_witness_mode(state);
+    let table = compute_obligation_witnesses_with_mode(state, mode)?;
+    let witness = compute_root_proof_witness_with_mode(state, mode)?.ok_or_else(|| {
+        CoreError::Validation(
+            "closure_reclosure_required: active closure lacks a reconstructible policy-valid proof witness; re-close under v2".into(),
+        )
+    })?;
+    if witness.outcome != expected_outcome {
+        return Err(CoreError::Validation(format!(
+            "closure_reclosure_required: reconstructed witness outcome '{}' disagrees with proof_status '{}'",
+            witness.outcome, state.proof_status
+        )));
+    }
+    let witness_set: BTreeSet<String> = witness.acceptance_ids.iter().cloned().collect();
+    if witness_set.is_empty() {
+        return Err(CoreError::Validation(
+            "closure_reclosure_required: active closure proof witness is empty; re-close under v2"
+                .into(),
+        ));
+    }
+    if recorded_ids != witness_set {
+        return Err(CoreError::Validation(format!(
+            "closure_witness_mismatch: closure acceptance_ids {recorded_ids:?} diverge from reconstructed proof witness {witness_set:?}"
+        )));
+    }
+    let has_conflicted_ob = witness_set.iter().any(|aid| {
         state
             .acceptances
             .get(aid)
@@ -6346,31 +6666,42 @@ fn check_active_closure_authorization_unchanged(state: &ControllerState, cls: &V
                     || (expected_outcome == "proof" && table.disproved_obs.contains(oid))
             })
     });
-    if orig_has_conflicted_ob {
-        return false;
+    if has_conflicted_ob {
+        return Err(CoreError::Validation(
+            "closure_witness_invalid: active closure relies on a conflicted or disproved obligation"
+                .into(),
+        ));
     }
-    // Verify EVERY route authorization recorded at closure still matches the live route establishment
-    // and satisfies its policy (P1-2).
-    if let Some(orig_auths_val) = cls.pointer("/support_graph/route_authorizations") {
-        let Ok(orig_auths) =
-            serde_json::from_value::<Vec<RouteAuthorization>>(orig_auths_val.clone())
-        else {
-            return false;
-        };
+    if let Some(orig_auths_val) = closure.pointer("/support_graph/route_authorizations") {
+        let orig_auths = serde_json::from_value::<Vec<RouteAuthorization>>(orig_auths_val.clone())
+            .map_err(|e| {
+                CoreError::Validation(format!(
+                    "closure_witness_invalid: malformed support_graph.route_authorizations: {e}"
+                ))
+            })?;
         let mut live_by_route: BTreeMap<&str, &RouteAuthorization> = BTreeMap::new();
-        for auth in &new_witness.route_authorizations {
+        for auth in &witness.route_authorizations {
             live_by_route.insert(auth.route_id.as_str(), auth);
         }
         if orig_auths.len() != live_by_route.len() {
-            return false;
+            return Err(CoreError::Validation(
+                "closure_witness_invalid: active closure route_authorizations count diverges from live proof witness".into(),
+            ));
         }
         for orig in &orig_auths {
             if live_by_route.get(orig.route_id.as_str()) != Some(&orig) {
-                return false;
+                return Err(CoreError::Validation(format!(
+                    "closure_witness_invalid: active closure authorization for route '{}' diverges from live proof witness",
+                    orig.route_id
+                )));
             }
         }
     }
-    true
+    Ok(witness)
+}
+
+fn check_active_closure_authorization_unchanged(state: &ControllerState, cls: &Value) -> bool {
+    validate_active_closure_witness(state, cls).is_ok()
 }
 
 fn invalidate_active_closure_if_authorization_changed(
@@ -7060,7 +7391,9 @@ fn apply_operation(
             rec.insert("decision".into(), Value::String(decision.into()));
             copy_admission_fields(&mut rec, admission, REVIEW_ADMISSION_FIELD_KEYS);
             let mut resp = json!({"review_id": rev_id});
-            if let Some(resp_obj) = resp.as_object_mut() {
+            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
+                && let Some(resp_obj) = resp.as_object_mut()
+            {
                 for key in [
                     "standing",
                     "independence_standing",
@@ -8256,6 +8589,30 @@ fn apply_operation(
                         "proof_witness_missing: root obligation lacks a valid non-empty proof witness".into(),
                     )
                 })?;
+                // Require the selected objective review's replay-reconstructed packet digest to match
+                // the current closure-candidate packet for EVERY provenance class (P1-10).
+                let expected_cls_pkt =
+                    compute_target_review_packet_digest(state, Some(state.objective_id.as_str()))?;
+                let selected_rev_id = review
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let reviewed_cls_pkt = state
+                    .replayed_review_packet_digests
+                    .get(selected_rev_id)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        review
+                            .get("reviewed_packet_sha256")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                    });
+                if reviewed_cls_pkt != Some(expected_cls_pkt.as_str()) {
+                    return Err(CoreError::Validation(format!(
+                        "closure_review_stale: objective closure review '{selected_rev_id}' predates the current proof witness (reviewed packet {reviewed_cls_pkt:?} != current '{expected_cls_pkt}'); record a fresh objective review before completing"
+                    )));
+                }
                 let witness_acc_set: BTreeSet<String> =
                     witness.acceptance_ids.iter().cloned().collect();
                 if let Some(raw_val) = obj.get("acceptance_ids").filter(|v| !v.is_null()) {
@@ -8661,20 +9018,26 @@ fn validate_replayed_event_result(
                     ev.sequence
                 )));
             }
-            if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
-                let recomputed_dig = compute_canonical_digest(&expected_summary)?;
-                if recomputed_dig != dig {
-                    return Err(CoreError::Validation(format!(
-                        "tree_event_result_mismatch: event {} ('deliver-attempt') native_attempt_digest '{dig}' disagrees with summary digest '{recomputed_dig}'",
-                        ev.sequence
-                    )));
-                }
+            let recomputed_dig = compute_canonical_digest(&expected_summary)?;
+            if recomputed_dig != dig {
+                return Err(CoreError::Validation(format!(
+                    "tree_event_result_mismatch: event {} ('deliver-attempt') native_attempt_digest '{dig}' disagrees with summary digest '{recomputed_dig}'",
+                    ev.sequence
+                )));
             }
         } else if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
             return Err(CoreError::Validation(format!(
                 "tree_event_result_invalid: event {} ('deliver-attempt') missing summary",
                 ev.sequence
             )));
+        } else if !stored_attack_root.trim().is_empty() {
+            let recomputed_dig = compute_canonical_digest(&expected_summary)?;
+            if recomputed_dig != dig {
+                return Err(CoreError::Validation(format!(
+                    "tree_event_result_mismatch: event {} ('deliver-attempt') native_attempt_digest '{dig}' disagrees with summary digest '{recomputed_dig}'",
+                    ev.sequence
+                )));
+            }
         }
         if policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
             let expected_ws = ev
@@ -8976,43 +9339,73 @@ fn build_attempt_summary_with_root_str(
             })
         })
         .collect();
-    let acceptances: Vec<Value> = state
-        .acceptances
-        .values()
-        .map(|a| {
-            let mut entry = Map::new();
-            for key in [
-                "id",
-                "checkpoint_id",
-                "obligation_id",
-                "outcome",
-                "classification",
-                "standard",
-                "status",
-                "claims_openness",
-                "evidence_digests",
-            ] {
-                entry.insert(key.to_string(), a.get(key).cloned().unwrap_or(Value::Null));
+    let v2_eligibility = if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+        let witness_mode = if resolve_active_closure(state).is_some() {
+            resolve_closure_witness_mode(state)
+        } else {
+            WitnessEligibilityMode::StrictV2
+        };
+        let table = compute_obligation_witnesses_with_mode(state, witness_mode)?;
+        let root_witness_ok = compute_root_proof_witness_with_mode(state, witness_mode)
+            .ok()
+            .flatten()
+            .is_some();
+        let active_closure_ok = resolve_active_closure(state)
+            .is_some_and(|cls| validate_active_closure_witness(state, cls).is_ok());
+        let root_resolution_eligible = state.proof_status != "invalidated"
+            && !table.conflicted_obs.contains("obligation-000001")
+            && (active_closure_ok || root_witness_ok);
+        Some((witness_mode, table, root_resolution_eligible))
+    } else {
+        None
+    };
+    let mut acceptances: Vec<Value> = Vec::with_capacity(state.acceptances.len());
+    for (aid, a) in &state.acceptances {
+        let mut entry = Map::new();
+        for key in [
+            "id",
+            "checkpoint_id",
+            "obligation_id",
+            "outcome",
+            "classification",
+            "standard",
+            "status",
+            "claims_openness",
+            "evidence_digests",
+        ] {
+            entry.insert(key.to_string(), a.get(key).cloned().unwrap_or(Value::Null));
+        }
+        for opt_key in [
+            "standing",
+            "isolation_assurance_tier",
+            "independence_standing",
+            "performer_independence",
+            "provenance",
+            "attestation_invocation_id",
+            "axiom_check_status",
+            "verified_step_evidence",
+        ] {
+            if let Some(val) = a.get(opt_key)
+                && !val.is_null()
+            {
+                entry.insert(opt_key.to_string(), val.clone());
             }
-            for opt_key in [
-                "standing",
-                "isolation_assurance_tier",
-                "independence_standing",
-                "performer_independence",
-                "provenance",
-                "attestation_invocation_id",
-                "axiom_check_status",
-                "verified_step_evidence",
-            ] {
-                if let Some(val) = a.get(opt_key)
-                    && !val.is_null()
-                {
-                    entry.insert(opt_key.to_string(), val.clone());
-                }
-            }
-            Value::Object(entry)
-        })
-        .collect();
+        }
+        if let Some((witness_mode, ref table, _)) = v2_eligibility {
+            let mut dep_ids = a
+                .as_object()
+                .and_then(|obj| {
+                    parse_strict_dependency_ids(obj, &format!("acceptance '{aid}'")).ok()
+                })
+                .unwrap_or_default();
+            dep_ids.sort();
+            entry.insert("dependency_ids".into(), json!(dep_ids));
+            let eligible =
+                compute_acceptance_witness_eligibility(state, aid, a, table, witness_mode)?;
+            entry.insert("witness_eligible".into(), Value::Bool(eligible));
+        }
+        acceptances.push(Value::Object(entry));
+    }
     let nodes: Vec<Value> = state
         .nodes
         .values()
@@ -9025,17 +9418,29 @@ fn build_attempt_summary_with_root_str(
             })
         })
         .collect();
+    let mut state_map = Map::new();
+    state_map.insert(
+        "proof_status".into(),
+        Value::String(state.proof_status.clone()),
+    );
+    state_map.insert(
+        "execution_status".into(),
+        Value::String(state.execution_status.clone()),
+    );
+    state_map.insert("openness".into(), json!(openness));
+    state_map.insert("closure_digest".into(), closure_digest);
+    if let Some((_, _, root_resolution_eligible)) = v2_eligibility {
+        state_map.insert(
+            "root_resolution_eligible".into(),
+            Value::Bool(root_resolution_eligible),
+        );
+    }
     let mut summary = json!({
         "schema_version": 1,
         "objective_id": state.objective_id,
         "attack_root": attack_root_str,
         "contract": state.contract,
-        "state": {
-            "proof_status": state.proof_status,
-            "execution_status": state.execution_status,
-            "openness": openness,
-            "closure_digest": closure_digest,
-        },
+        "state": Value::Object(state_map),
         "obligations": obligations,
         "checkpoints": checkpoints,
         "acceptances": acceptances,
@@ -9511,72 +9916,55 @@ fn collect_scoped_acceptance_ids(
             .map(|(id, _)| id.clone())
             .collect()),
         DeliveryVerificationScope::ActiveClosure(closure) => {
-            let mut ids = BTreeSet::new();
-            let raw_arr = closure
-                .pointer("/support_graph/acceptance_ids")
-                .or_else(|| closure.get("acceptance_ids"))
-                .and_then(Value::as_array);
-            if let Some(arr) = raw_arr {
-                for item in arr {
-                    let aid = item
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(
-                                "closure_support_invalid: closure acceptance_ids entries must be non-empty strings".into(),
-                            )
-                        })?;
-                    if !state.acceptances.contains_key(aid) {
-                        return Err(CoreError::Validation(format!(
-                            "closure_support_invalid: closure references unknown acceptance '{aid}'"
-                        )));
-                    }
-                    ids.insert(aid.to_string());
-                }
-            }
-            // Always reconstruct an independent, non-empty, policy-valid root witness for BOTH
-            // v1 and v2 closures rather than trusting caller-supplied or empty historical lists (P0-C).
-            let expected_outcome = if state.proof_status == "proved" {
-                "proof"
-            } else if state.proof_status == "disproved" {
-                "counterexample"
-            } else {
-                return Err(CoreError::Validation(
-                    "closure_reclosure_required: closure delivery requires active proved/disproved proof_status".into(),
-                ));
-            };
-            let mode = resolve_closure_witness_mode(state);
-            let witness = compute_root_proof_witness_with_mode(state, mode)?.ok_or_else(|| {
-                CoreError::Validation(
-                    "closure_reclosure_required: active closure lacks a reconstructible policy-valid proof witness; re-close under v2".into(),
-                )
-            })?;
-            if witness.outcome != expected_outcome {
-                return Err(CoreError::Validation(format!(
-                    "closure_reclosure_required: reconstructed witness outcome '{}' disagrees with proof_status '{}'",
-                    witness.outcome, state.proof_status
-                )));
-            }
-            let witness_set: BTreeSet<String> = witness.acceptance_ids.into_iter().collect();
-            if witness_set.is_empty() {
-                return Err(CoreError::Validation(
-                    "closure_reclosure_required: active closure proof witness is empty; re-close under v2".into(),
-                ));
-            }
-            if ids.is_empty() {
-                return Err(CoreError::Validation(
-                    "closure_reclosure_required: closure omitted or recorded empty acceptance_ids; re-close under v2".into(),
-                ));
-            }
-            if ids != witness_set {
-                return Err(CoreError::Validation(format!(
-                    "closure_witness_mismatch: closure acceptance_ids {ids:?} diverge from reconstructed proof witness {witness_set:?}"
-                )));
-            }
-            Ok(witness_set)
+            let witness = validate_active_closure_witness(state, closure)?;
+            Ok(witness.acceptance_ids.into_iter().collect())
         }
     }
+}
+
+fn propagate_inherited_acceptance_policies(
+    state: &ControllerState,
+    root_acc_id: &str,
+    root_policy: &str,
+    target: &mut BTreeMap<String, String>,
+) -> CoreResult<()> {
+    let canonical_root: &'static str = match root_policy {
+        "lean-kernel" => "lean-kernel",
+        "certificate" => "certificate",
+        _ => "reviewed",
+    };
+    let mut queue: VecDeque<(String, &'static str)> = VecDeque::new();
+    queue.push_back((root_acc_id.to_string(), canonical_root));
+    while let Some((cur, incoming)) = queue.pop_front() {
+        let Some(acc) = state.acceptances.get(&cur) else {
+            continue;
+        };
+        let local: &'static str = acc
+            .get("obligation_id")
+            .and_then(Value::as_str)
+            .map(|oid| match resolve_obligation_policy(state, oid) {
+                "lean-kernel" => "lean-kernel",
+                "certificate" => "certificate",
+                _ => "reviewed",
+            })
+            .unwrap_or("reviewed");
+        let effective = select_stricter_proof_policy(incoming, local);
+        if let Some(prev) = target.get(&cur)
+            && resolve_proof_policy_rank(prev.as_str()) >= resolve_proof_policy_rank(effective)
+        {
+            continue;
+        }
+        target.insert(cur.clone(), effective.to_string());
+        if let Some(acc_obj) = acc.as_object() {
+            let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{cur}'"))?;
+            for dep in deps {
+                if dep != cur {
+                    queue.push_back((dep, effective));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_contributing_proposal_reviews<'a>(
@@ -10001,61 +10389,38 @@ fn verify_accepted_attestations(
     let scoped_acceptance_ids = collect_scoped_acceptance_ids(state, scope)?;
     verify_delivery_lineage_provenance(state, resolver, scope, &scoped_acceptance_ids)?;
     let mut closure_witness_policies: BTreeMap<String, String> = BTreeMap::new();
-    let mode = resolve_closure_witness_mode(state);
     match scope {
-        DeliveryVerificationScope::ActiveClosure(_) => {
-            if let Some(w) = compute_root_proof_witness_with_mode(state, mode)? {
-                merge_stricter_acceptance_policies(
-                    &mut closure_witness_policies,
-                    &w.acceptance_policies,
-                );
-            }
+        DeliveryVerificationScope::ActiveClosure(closure) => {
+            let witness = validate_active_closure_witness(state, closure)?;
+            merge_stricter_acceptance_policies(
+                &mut closure_witness_policies,
+                &witness.acceptance_policies,
+            );
         }
         DeliveryVerificationScope::AllAttempt => {
-            // Seed attempt-wide delivery with the active closure's inherited policy map AND
-            // transitive dependency policies of accepted records so deliver-attempt enforces the
-            // exact same inherited policies as complete, deliver-closure, and audit (P1-L).
+            // Whenever an active closure exists, enforce the EXACT same mandatory witness
+            // reconstruction as deliver-closure and audit (fail closed on mismatch; P0-2).
             if let Some(active_cls) = resolve_active_closure(state) {
-                let root_pol = resolve_obligation_policy(state, "obligation-000001");
-                if let Some(w) = compute_root_proof_witness_with_mode(state, mode)? {
-                    merge_stricter_acceptance_policies(
-                        &mut closure_witness_policies,
-                        &w.acceptance_policies,
-                    );
-                }
-                if let Some(arr) = active_cls
-                    .pointer("/support_graph/acceptance_ids")
-                    .or_else(|| active_cls.get("acceptance_ids"))
-                    .and_then(Value::as_array)
-                {
-                    for aid in arr.iter().filter_map(Value::as_str) {
-                        let entry = closure_witness_policies
-                            .entry(aid.to_string())
-                            .or_insert_with(|| root_pol.to_string());
-                        *entry = select_stricter_proof_policy(entry.as_str(), root_pol).to_string();
-                    }
-                }
+                let witness = validate_active_closure_witness(state, active_cls)?;
+                merge_stricter_acceptance_policies(
+                    &mut closure_witness_policies,
+                    &witness.acceptance_policies,
+                );
             }
-            let empty_disproved = BTreeSet::new();
+            // Propagate inherited proof policies transitively along every explicit dependency edge
+            // without ignoring failures, while still permitting delivery of open conflicted attempts (P0-1, P1-L).
             for acc_id in &scoped_acceptance_ids {
                 if let Some(acc) = state.acceptances.get(acc_id)
                     && acc.get("status").and_then(Value::as_str) == Some("accepted")
                     && let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str)
                 {
-                    let mut seed = BTreeMap::new();
-                    let local_pol = resolve_obligation_policy(state, ob_id).to_string();
-                    seed.insert(acc_id.clone(), local_pol);
-                    if let Ok(Some(dep_pols)) = collect_valid_acceptance_dependencies(
+                    let local_pol = resolve_obligation_policy(state, ob_id);
+                    propagate_inherited_acceptance_policies(
                         state,
-                        &seed,
-                        &empty_disproved,
-                        WitnessEligibilityMode::HistoricalV1Closure,
-                    ) {
-                        merge_stricter_acceptance_policies(
-                            &mut closure_witness_policies,
-                            &dep_pols,
-                        );
-                    }
+                        acc_id,
+                        local_pol,
+                        &mut closure_witness_policies,
+                    )?;
                 }
             }
         }
@@ -10160,6 +10525,8 @@ fn verify_accepted_attestations(
     Ok(verified_assignments)
 }
 
+const DELIVERY_MAX_REVISION_RETRIES: usize = 4;
+
 fn deliver_attempt_records(
     attack_root: &Path,
     state: &ControllerState,
@@ -10181,105 +10548,121 @@ fn deliver_attempt_records(
         "objective_id": state.objective_id,
     }))?;
     let store = ResearchStore::open(target_workspace, false)?;
-    let resolver = WorkspaceAttestationResolver::new(&store);
-    let verified_assignments = verify_accepted_attestations(
-        attack_root,
-        state,
-        &resolver,
-        &DeliveryVerificationScope::AllAttempt,
-    )?;
-
-    let snap = store.load_snapshot()?;
-    let req_id = if store
-        .read_committed_request(&format!("native-attempt:{summary_digest}"))?
-        .is_some()
-    {
-        format!(
-            "native-attempt:{summary_digest}:current:{}",
-            snap.revision + 1
-        )
-    } else {
-        format!("native-attempt:{summary_digest}")
-    };
-    let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let provenance = json!({
         "source": "operator",
         "actor_id": "search-controller",
         "delivery_integrity_id": DELIVERY_ATTEMPT_INTEGRITY_ID,
     });
 
-    let mut attempt_rec = summary.as_object().cloned().unwrap_or_default();
-    attempt_rec.insert("provenance".into(), provenance.clone());
-    attempt_rec.insert("recorded_at".into(), Value::String(now));
+    // Verify entire contributing lineage against ONE pinned destination snapshot and commit
+    // with its exact expected revision, rerunning verification on revision conflict (P1-12).
+    for attempt_idx in 0..=DELIVERY_MAX_REVISION_RETRIES {
+        let snap = store.load_snapshot()?;
+        let resolver = WorkspaceAttestationResolver::with_pinned_snapshot(&store, &snap);
+        let verified_assignments = verify_accepted_attestations(
+            attack_root,
+            state,
+            &resolver,
+            &DeliveryVerificationScope::AllAttempt,
+        )?;
+        let req_id = if store
+            .read_committed_request(&format!("native-attempt:{summary_digest}"))?
+            .is_some()
+        {
+            format!(
+                "native-attempt:{summary_digest}:current:{}",
+                snap.revision + 1
+            )
+        } else {
+            format!("native-attempt:{summary_digest}")
+        };
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut attempt_rec = summary.as_object().cloned().unwrap_or_default();
+        attempt_rec.insert("provenance".into(), provenance.clone());
+        attempt_rec.insert("recorded_at".into(), Value::String(now));
 
-    let _ = store.mutate_serialized(
-        "native_math.deliver_attempt",
-        json!({"digest": summary_digest}),
-        &req_id,
-        |tx, rev| {
-            let mut with_rev = attempt_rec.clone();
-            with_rev.insert("recorded_revision".into(), json!(rev));
-            if tx.get_record("native_attempt", &summary_digest).is_none() {
-                put_immutable_record(
-                    tx,
-                    "native_attempt",
-                    &summary_digest,
-                    Value::Object(with_rev),
-                )?;
-            }
-            tx.put_record(
-                "native_attempt_current",
-                &current_key,
-                json!({
-                    "attack_root": canon_root,
-                    "objective_id": state.objective_id,
-                    "native_attempt_digest": summary_digest,
-                    "recorded_revision": rev,
-                }),
-            )?;
-            for (acc_id, acc) in &state.acceptances {
-                let Some(verified) = verified_assignments.get(acc_id) else {
-                    continue;
-                };
-                let acc_dig = compute_canonical_digest(acc)?;
-                let link_key = compute_canonical_digest(&json!({
-                    "attack_root": canon_root,
-                    "objective_id": state.objective_id,
-                    "acceptance_digest": acc_dig,
-                }))?;
-                if tx
-                    .get_record("native_acceptance_review", &link_key)
-                    .is_none()
-                {
+        match store.mutate_with_revision(
+            "native_math.deliver_attempt",
+            json!({"digest": summary_digest}),
+            Some(snap.revision),
+            &req_id,
+            |tx, rev| {
+                let mut with_rev = attempt_rec.clone();
+                with_rev.insert("recorded_revision".into(), json!(rev));
+                if tx.get_record("native_attempt", &summary_digest).is_none() {
                     put_immutable_record(
                         tx,
-                        "native_acceptance_review",
-                        &link_key,
-                        json!({
-                            "attack_root": canon_root,
-                            "objective_id": state.objective_id,
-                            "acceptance_digest": acc_dig,
-                            "acceptance_id": acc["id"],
-                            "checkpoint_id": acc["checkpoint_id"],
-                            "evidence_digests": acc["evidence_digests"],
-                            "review": {"assignment_id": verified.assignment_id},
-                            "provenance": provenance,
-                        }),
+                        "native_attempt",
+                        &summary_digest,
+                        Value::Object(with_rev),
                     )?;
                 }
+                tx.put_record(
+                    "native_attempt_current",
+                    &current_key,
+                    json!({
+                        "attack_root": canon_root,
+                        "objective_id": state.objective_id,
+                        "native_attempt_digest": summary_digest,
+                        "recorded_revision": rev,
+                    }),
+                )?;
+                for (acc_id, acc) in &state.acceptances {
+                    let Some(verified) = verified_assignments.get(acc_id) else {
+                        continue;
+                    };
+                    let acc_dig = compute_canonical_digest(acc)?;
+                    let link_key = compute_canonical_digest(&json!({
+                        "attack_root": canon_root,
+                        "objective_id": state.objective_id,
+                        "acceptance_digest": acc_dig,
+                    }))?;
+                    if tx
+                        .get_record("native_acceptance_review", &link_key)
+                        .is_none()
+                    {
+                        put_immutable_record(
+                            tx,
+                            "native_acceptance_review",
+                            &link_key,
+                            json!({
+                                "attack_root": canon_root,
+                                "objective_id": state.objective_id,
+                                "acceptance_digest": acc_dig,
+                                "acceptance_id": acc["id"],
+                                "checkpoint_id": acc["checkpoint_id"],
+                                "evidence_digests": acc["evidence_digests"],
+                                "review": {"assignment_id": verified.assignment_id},
+                                "provenance": provenance,
+                            }),
+                        )?;
+                    }
+                }
+                Ok(json!({"native_attempt_digest": summary_digest}))
+            },
+        ) {
+            Ok(_) => {
+                return Ok(json!({
+                    "objective_id": state.objective_id,
+                    "attack_root": canon_root,
+                    "native_attempt_digest": summary_digest,
+                    "workspace": target_workspace.display().to_string(),
+                    "state": summary["state"],
+                    "summary": summary,
+                }));
             }
-            Ok(json!({"native_attempt_digest": summary_digest}))
-        },
-    )?;
-
-    Ok(json!({
-        "objective_id": state.objective_id,
-        "attack_root": canon_root,
-        "native_attempt_digest": summary_digest,
-        "workspace": target_workspace.display().to_string(),
-        "state": summary["state"],
-        "summary": summary,
-    }))
+            Err(CoreError::Validation(msg))
+                if msg.starts_with("stale_revision:")
+                    && attempt_idx < DELIVERY_MAX_REVISION_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CoreError::Validation(format!(
+        "contention_retry_exhausted: native_math.deliver_attempt exceeded {DELIVERY_MAX_REVISION_RETRIES} retries"
+    )))
 }
 
 fn deliver_closure_record(
@@ -10318,14 +10701,6 @@ fn deliver_closure_record(
         ));
     }
     let store = ResearchStore::open(target_workspace, false)?;
-    let resolver = WorkspaceAttestationResolver::new(&store);
-    // Verify ONLY the active closure's exact contributing lineage + live step evidence (P1-C).
-    let _ = verify_accepted_attestations(
-        attack_root,
-        state,
-        &resolver,
-        &DeliveryVerificationScope::ActiveClosure(closure),
-    )?;
     let cls_digest = compute_canonical_digest(closure)?;
     let canon_root = fs::canonicalize(attack_root)
         .unwrap_or_else(|_| attack_root.to_path_buf())
@@ -10343,23 +10718,49 @@ fn deliver_closure_record(
             "delivery_integrity_id": DELIVERY_CLOSURE_INTEGRITY_ID,
         },
     });
-    let _ = store.mutate_serialized(
-        "native_math.deliver_closure",
-        json!({"digest": cls_digest}),
-        &format!("native-closure:{cls_digest}"),
-        |tx, _| {
-            if tx.get_record("native_closure", &cls_digest).is_none() {
-                put_immutable_record(tx, "native_closure", &cls_digest, rec.clone())?;
+    for attempt_idx in 0..=DELIVERY_MAX_REVISION_RETRIES {
+        let snap = store.load_snapshot()?;
+        let resolver = WorkspaceAttestationResolver::with_pinned_snapshot(&store, &snap);
+        // Verify ONLY the active closure's exact contributing lineage + live step evidence against
+        // this exact pinned snapshot before revision-checked commit (P1-C, P1-12).
+        let _ = verify_accepted_attestations(
+            attack_root,
+            state,
+            &resolver,
+            &DeliveryVerificationScope::ActiveClosure(closure),
+        )?;
+        match store.mutate_with_revision(
+            "native_math.deliver_closure",
+            json!({"digest": cls_digest}),
+            Some(snap.revision),
+            &format!("native-closure:{cls_digest}"),
+            |tx, _| {
+                if tx.get_record("native_closure", &cls_digest).is_none() {
+                    put_immutable_record(tx, "native_closure", &cls_digest, rec.clone())?;
+                }
+                Ok(json!({"native_closure_digest": cls_digest}))
+            },
+        ) {
+            Ok(_) => {
+                return Ok(json!({
+                    "objective_id": state.objective_id,
+                    "attack_root": canon_root,
+                    "native_closure_digest": cls_digest,
+                    "workspace": target_workspace.display().to_string(),
+                }));
             }
-            Ok(json!({"native_closure_digest": cls_digest}))
-        },
-    )?;
-    Ok(json!({
-        "objective_id": state.objective_id,
-        "attack_root": canon_root,
-        "native_closure_digest": cls_digest,
-        "workspace": target_workspace.display().to_string(),
-    }))
+            Err(CoreError::Validation(msg))
+                if msg.starts_with("stale_revision:")
+                    && attempt_idx < DELIVERY_MAX_REVISION_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CoreError::Validation(format!(
+        "contention_retry_exhausted: native_math.deliver_closure exceeded {DELIVERY_MAX_REVISION_RETRIES} retries"
+    )))
 }
 
 struct AuditAttestationTarget<'a> {
@@ -10723,7 +11124,7 @@ fn build_audit_report(
                 review: acc.get("review").unwrap_or(&Value::Null),
                 standing: acc.get("standing").and_then(Value::as_str),
                 persisted_record: Some(acc),
-                require_persisted_metadata: true,
+                require_persisted_metadata: is_v2_acc,
                 require_strict_envelope: is_v2_acc,
                 require_output_digest: is_v2_acc,
                 historical_packet_sha256: None,
@@ -10762,7 +11163,7 @@ fn build_audit_report(
                 review: closure.get("review").unwrap_or(&Value::Null),
                 standing: closure.get("standing").and_then(Value::as_str),
                 persisted_record: Some(closure),
-                require_persisted_metadata: true,
+                require_persisted_metadata: is_v2_cls,
                 require_strict_envelope: is_v2_cls,
                 require_output_digest: is_v2_cls,
                 historical_packet_sha256: None,
@@ -10772,54 +11173,40 @@ fn build_audit_report(
             state,
             resolver,
         );
-        if is_v2_cls {
-            let root_policy = resolve_obligation_policy(state, "obligation-000001");
-            match compute_root_proof_witness_v2(state) {
-                Ok(Some(witness)) => {
-                    if !check_active_closure_authorization_unchanged(state, closure) {
+        // Always validate the active closure witness on BOTH historical v1 and v2 closures
+        // using the exact same authoritative validator used by deliver-closure and deliver-attempt (P0-2).
+        let root_policy = resolve_obligation_policy(state, "obligation-000001");
+        match validate_active_closure_witness(state, closure) {
+            Ok(witness) => {
+                for acc_id in &witness.acceptance_ids {
+                    let acc_policy = witness
+                        .acceptance_policies
+                        .get(acc_id)
+                        .map(String::as_str)
+                        .unwrap_or(root_policy);
+                    if let Some(acc) = state.acceptances.get(acc_id)
+                        && let Err(err) = verify_acceptance_live_step_evidence(
+                            attack_root,
+                            state,
+                            acc_id,
+                            acc,
+                            Some(acc_policy),
+                        )
+                    {
                         findings.push(json!({
-                            "code": "closure_witness_invalid",
-                            "record_id": state.objective_id,
-                            "detail": "active closure authorization or support graph diverges from live proof witness",
+                            "code": "evidence_policy_violation",
+                            "record_id": acc_id,
+                            "detail": err.to_string(),
                         }));
                     }
-                    for acc_id in &witness.acceptance_ids {
-                        let acc_policy = witness
-                            .acceptance_policies
-                            .get(acc_id)
-                            .map(String::as_str)
-                            .unwrap_or(root_policy);
-                        if let Some(acc) = state.acceptances.get(acc_id)
-                            && let Err(err) = verify_acceptance_live_step_evidence(
-                                attack_root,
-                                state,
-                                acc_id,
-                                acc,
-                                Some(acc_policy),
-                            )
-                        {
-                            findings.push(json!({
-                                "code": "evidence_policy_violation",
-                                "record_id": acc_id,
-                                "detail": err.to_string(),
-                            }));
-                        }
-                    }
                 }
-                Ok(None) => {
-                    findings.push(json!({
-                        "code": "closure_witness_invalid",
-                        "record_id": state.objective_id,
-                        "detail": "active closure no longer has a valid policy-compliant root proof witness",
-                    }));
-                }
-                Err(err) => {
-                    findings.push(json!({
-                        "code": "closure_witness_invalid",
-                        "record_id": state.objective_id,
-                        "detail": err.to_string(),
-                    }));
-                }
+            }
+            Err(err) => {
+                findings.push(json!({
+                    "code": "closure_witness_invalid",
+                    "record_id": state.objective_id,
+                    "detail": err.to_string(),
+                }));
             }
         }
     }
@@ -11534,6 +11921,27 @@ fn prepare_complete_admission(
     let mut admission = Map::new();
     let cls_pkt_sha =
         compute_target_review_packet_digest(state, Some(state.objective_id.as_str()))?;
+    // Enforce closure-review packet freshness for ALL provenance classes before admission (P1-10).
+    let selected_rev_id = review
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let reviewed_cls_pkt = state
+        .replayed_review_packet_digests
+        .get(selected_rev_id)
+        .map(String::as_str)
+        .or_else(|| {
+            review
+                .get("reviewed_packet_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+        });
+    if reviewed_cls_pkt != Some(cls_pkt_sha.as_str()) {
+        return Err(CoreError::Validation(format!(
+            "closure_review_stale: objective closure review '{selected_rev_id}' predates the current proof witness (reviewed packet {reviewed_cls_pkt:?} != current '{cls_pkt_sha}'); record a fresh objective review before completing"
+        )));
+    }
     let provenance = classify_review_provenance(review, resolver.is_some())?;
     match provenance {
         MathReviewProvenance::IsolatedSameFamily => {

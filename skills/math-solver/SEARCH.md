@@ -1488,24 +1488,35 @@ It must never expose arbitrary event injection or accept a public verification
 flag in place of those checks. Pure replay checks bindings and logical sufficiency;
 it neither authenticates a person nor opens an evidence file.
 
-`CheckpointInput` has exactly:
+`CheckpointInput` carries:
 
 ```text
 schema_version: 1
 kind: "proof" | "reduction" | "obstruction" | "hypothesis"
+obligation_id: ObligationID
 claim: Claim
 origin: JournalOrigin | ExternalOrigin
 evidence_digests: [SHA256]
+evidence_artifacts: [ArtifactRef]          # optional
 verification_status: "pending"
-what_changed: Text
-remaining_obligation_ids: [ObligationID]
-next_hypothesis: Text
+what_changed: Text                         # optional in v2
+remaining_obligation_ids: [ObligationID]   # optional in v2
+next_hypothesis: Text                      # optional in v2
 milestone_id: Text | null
+intended_outcome: "proof" | "counterexample" | "reduction" | "obstruction"  # optional; defaults by kind
+classification: "analytical" | "computational"                              # optional; defaults to "analytical"
+standard: "reviewed" | "certificate" | "lean-kernel"                        # optional; defaults from policy
+dependency_ids: [AcceptanceID]                                              # optional; sorted before binding
+route_id: RouteID                                                           # required when kind == "reduction"
+premise_obligation_ids: [ObligationID]                                      # optional for reduction checks
 ```
 
-Evidence is nonempty except for hypotheses. The reducer adds its stable `id` to
-the stored checkpoint; all later bindings use the digest of this complete stored
-record, including `id`. The pending status is immutable snapshot metadata.
+Evidence is nonempty except for hypotheses. The reducer adds its stable `id` and,
+under v2 policy, binds an immutable `result_candidate` object (covering `outcome`,
+`claim_identity`, `classification`, `standard`, `dependency_ids`, and for reductions
+`route_id`, `premise_obligation_ids`, and `route_implication_digest`) to the stored
+checkpoint before referee review. All later bindings use the canonical digest of this
+complete stored record, including `id`. The pending status is immutable snapshot metadata.
 Acceptance is represented separately and never edits the checkpoint.
 
 ```text
@@ -2643,64 +2654,64 @@ artifacts in the complete manifest dependency closure, including `source` and
 
 `search deliver-closure` exports the currently completed objective;
 `search deliver-attempt` exports the current attempt, including unresolved work.
-Both commands take an exact empty `{}` file and the current native controller
-revision, with no positional target or workspace-routing options:
+Both commands take the current native controller revision, a non-empty `--request-id`,
+and an explicit destination research workspace via `--workspace-root <workspace>` or
+`spec.workspace` (if both are given they must resolve to the same canonical directory):
 
 ```sh
-exactory-math --attack-root attack search deliver-closure --file empty.json \
-  --expected-revision N --request-id deliver-closure --json
-exactory-math --attack-root attack search deliver-attempt --spec empty.json \
-  --expected-revision N --request-id deliver-attempt --json
+exactory math --workspace-root <workspace> search --attack-root attack deliver-closure \
+  --spec '{}' --expected-revision N --request-id deliver-closure --json
+exactory math --workspace-root <workspace> search --attack-root attack deliver-attempt \
+  --spec '{}' --expected-revision N --request-id deliver-attempt --json
 ```
 
-`--file` and `--spec` are aliases for these commands. `--request-id` must be
-nonempty text; the common mutation uses the deterministic identity below.
-The destination is the common store resolved by `reviewer.common_root`: the
-recorded `review_workspace`, otherwise the associated foundation root, otherwise
-the canonical attack root. The store must already exist. To deliver to a research
-workspace above the attack root, associate it through the proposal's
-`review_workspace` (for example `".."`). These records provide the common-store
+`--file` and `--spec` are aliases for these commands (`deliver-attempt` also accepts
+optional `authoring_provenance` in its spec when attaching attempt provenance).
+The destination store must already exist. These records provide the common-store
 boundary for consumers; the research harness reads no native store. It shows each
 delivered record in the workspace root's `final/math/deliveries/`: the attempt
 that the current pointer names in `attempts/`, every closure in `closures/`, and
 the earlier attempts in `final/history/math/deliveries/attempts/`.
 
-Delivery holds the native writer lock and appends no native event. Before a common
-write, `audit_state(..., common_guard=<common snapshot>, fresh=True)` must pass for
-every accepted acceptance and any closure whose proof status is `proved` or
-`disproved`. The common mutation checks that snapshot's revision; a concurrent
-change retries with a fresh snapshot
-and audit. An identical current record re-audits and writes neither a record nor
-a receipt, except for the acceptance links of an attempt that the store lacks
-([Attempt delivery](#attempt-delivery)). A changed summary writes a new immutable record and preserves the old
-one. Re-delivering an earlier attempt updates its current pointer as described
-below, without rewriting that immutable record.
+Delivery holds the native writer lock, validates the full contributing lineage
+(mandatory active-closure witness reconstruction, live step evidence under inherited
+policies, and workspace-attested review assignments) against one pinned common-store
+snapshot, commits to the common store with that snapshot's expected revision (retrying
+full verification on concurrent revision conflict), and records a native
+`service_operation` event with `delivery_workspace` in `.search/tree.json`. An
+identical current record re-verifies before committing; a changed summary writes a
+new immutable record and preserves the old one. Re-delivering an earlier attempt
+updates its current pointer as described below without rewriting that immutable record.
 
 ### Closure delivery
 
-`deliver-closure` requires a non-null closure, `proof_status` of `proved` or
-`disproved`, `execution_status: resolved`, no `control.state_error`, and an observed
-closure review with a `review-assignment:` attestation. The closure must equal its
-pinned blob. The existing record is:
+`deliver-closure` requires a non-null active closure, `proof_status` of `proved` or
+`disproved`, `execution_status: resolved`, no `control.state_error`, an exact match
+between the closure's recorded `acceptance_ids` (and v2 `route_authorizations`) and the
+independently reconstructed policy-valid root witness, and workspace-attested
+`review-assignment:` provenance across the closure and its entire contributing lineage.
+The written common-store record is:
 
 ```text
 native_closure/<digest(closure)> = {
   schema_version: 1, objective_id: ID, attack_root: AbsolutePath,
-  contract: Contract, closure: {subject, review, audit},
+  contract: Contract, closure: Closure,
   provenance: {source: "operator", actor_id: "search-controller",
-               attestation_id: "filesystem-audit:deliver-closure"}
+               delivery_integrity_id: "delivery:deliver-closure"}
 }
 ```
 
 The operation is `native_math.deliver_closure` with common request ID
-`native-closure:<digest(closure)>`. Output has exactly
+`native-closure:<digest(closure)>`. Output has
 `{objective_id, attack_root, native_closure_digest, workspace}`. Closure delivery
 writes no `native_attempt_current` pointer.
 
 ### Attempt delivery
 
-`deliver-attempt` requires no closure. It exports the following exact `summary`
-from controller records; it copies no local file contents:
+`deliver-attempt` requires no closure (when an active closure is present, it enforces
+the same mandatory active-closure witness reconstruction as `deliver-closure` and
+`audit`). It exports the following `summary` from controller records without copying
+local file contents:
 
 ```text
 {
@@ -2708,12 +2719,14 @@ from controller records; it copies no local file contents:
   state: {
     proof_status, execution_status,
     openness: {status, outcome, statement_digest} | null,
-    closure_digest: digest(closure) | null
+    closure_digest: digest(closure) | null,
+    root_resolution_eligible: Boolean         # included in v2 deliveries
   },
   obligations: [{id, status, claim}],
   checkpoints: [{id, kind, claim, verification_status, origin_kind}],
   acceptances: [{id, checkpoint_id, obligation_id, outcome, classification,
-                 standard, status, claims_openness, evidence_digests}],
+                 standard, status, claims_openness, evidence_digests,
+                 dependency_ids: [AcceptanceID], witness_eligible: Boolean, ...}],
   retreats: [as recorded],
   failed_strategies: [as recorded],
   nodes: [{id, status, cashout_action, finish_receipt: {id, post_digest} | null}],
@@ -2721,7 +2734,8 @@ from controller records; it copies no local file contents:
 }
 ```
 
-When the controller holds a disposition ([Dispositions on the user's
+Historical v1 replay preserves the pre-v2 summary fields so historical digests remain
+stable. When the controller holds a disposition ([Dispositions on the user's
 instruction](#dispositions-on-the-users-instruction)), the summary also has
 `dispositions: [as recorded]`, each entry with its `kind`, the user's words and
 its provenance. Without one the key is absent, so a summary from before 0.80.0
@@ -2729,15 +2743,15 @@ keeps its bytes and its digest.
 
 The record is `native_attempt/<digest(summary)>`, containing `summary` plus
 `provenance: {source: "operator", actor_id: "search-controller",
-attestation_id: "filesystem-audit:deliver-attempt"}`, `recorded_revision`,
+delivery_integrity_id: "delivery:deliver-attempt"}`, `recorded_revision`,
 the common-store revision at first delivery, and `recorded_at`, the UTC time
 of that first delivery as a timestamp with an offset. The digest excludes
 provenance, `recorded_revision` and `recorded_at` and uses the controller's canonical digest, identical to
 `research_harness.evidence.digest`. A record that a release before 0.91.2
 delivered has no `recorded_at`, and a repeat of its delivery keeps its bytes.
 The operation is `native_math.deliver_attempt`
-with common request ID `native-attempt:<digest(summary)>`. Output has exactly
-`{objective_id, attack_root, native_attempt_digest, workspace, state}`, where
+with common request ID `native-attempt:<digest(summary)>`. Output has
+`{objective_id, attack_root, native_attempt_digest, workspace, state, summary}`, where
 `state` is the summary's state record.
 
 Each delivery also declares the current snapshot for the pair `(attack_root,

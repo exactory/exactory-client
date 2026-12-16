@@ -252,6 +252,7 @@ const PROTECTED_PATH_TEXT_MARKERS: &[&str] = &[
 ];
 
 const HARNESS_EXECUTABLES: &[&str] = &["exactory-math", "exactory", "attack.py"];
+const ALLOWED_CANONICAL_HARNESS_BIN_NAMES: &[&str] = &["exactory", "exactory-math"];
 
 const INTERPRETER_NAMES: &[&str] = &[
     "sh", "ash", "bash", "rbash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "python",
@@ -2183,6 +2184,20 @@ fn is_allowed_harness_script(
     false
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    true
+}
+
 fn is_allowed_harness_exec(
     cwd: &Path,
     raw_exec: &str,
@@ -2198,15 +2213,12 @@ fn is_allowed_harness_exec(
         return is_allowed_harness_script(cwd, raw_exec, roots, trusted_plugin_roots);
     }
     let check_abs = |exec_path: &Path| -> bool {
-        if !exec_path.is_absolute() {
+        if !exec_path.is_absolute() || !is_executable_file(exec_path) {
             return false;
         }
         let Ok(meta) = fs::metadata(exec_path) else {
             return false;
         };
-        if !meta.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         if meta.permissions().mode() & 0o002 != 0 {
             return false;
@@ -2223,8 +2235,14 @@ fn is_allowed_harness_exec(
         {
             return true;
         }
-        // Require verified canonical residence inside an independently established plugin
-        // installation root or the running exactory binary's own trusted directory (P1-I).
+        // Require BOTH an exact allowed canonical executable name AND canonical residence inside
+        // an independently established trusted harness bin directory (P1-11).
+        let Some(canon_name) = canon_exec.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if !ALLOWED_CANONICAL_HARNESS_BIN_NAMES.contains(&canon_name) {
+            return false;
+        }
         canon_exec
             .parent()
             .is_some_and(|p| is_trusted_harness_bin_dir(p, cwd, roots, trusted_plugin_roots))
@@ -2232,9 +2250,11 @@ fn is_allowed_harness_exec(
     if raw_exec.contains('/') {
         return check_abs(Path::new(raw_exec));
     }
+    // Mirror POSIX shell PATH search semantics: skip non-regular and non-executable entries so
+    // an unexecutable decoy cannot mask a later executable binary on PATH (P1-11).
     if let Some(dir) = prepended_bin_dir {
         let candidate = dir.join(raw_exec);
-        if candidate.exists() {
+        if is_executable_file(&candidate) {
             return check_abs(&candidate);
         }
     }
@@ -2244,13 +2264,13 @@ fn is_allowed_harness_exec(
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             let candidate = cwd.join(&dir).join(raw_exec);
-            if candidate.exists() {
+            if is_executable_file(&candidate) {
                 return false;
             }
             continue;
         }
         let candidate = dir.join(raw_exec);
-        if candidate.exists() {
+        if is_executable_file(&candidate) {
             return check_abs(&candidate);
         }
     }

@@ -931,20 +931,51 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
                       rev: u64,
                       req_id: &str|
      -> Result<u64, Box<dyn Error>> {
-        let pkt_sha = fetch_packet_sha(&attack_root, ws.path(), target_id)?;
-        let rel = format!("reviews/{art_name}.json");
-        let art_sha = write_isolated_artifact(
-            ws.path(),
-            &IsolatedArtifactSpec {
-                rel_path: &rel,
-                decision: "approve",
-                target_id,
-                packet_sha256: &pkt_sha,
-                reviewer_id,
-                subagent_id,
-                openness,
+        let pkt = execute_search_command(
+            &attack_root,
+            &SearchCommandRequest {
+                command: "review-packet",
+                target: Some(target_id),
+                spec: json!({}),
+                workspace_root: Some(ws.path()),
+                expected_revision: None,
+                request_id: None,
+                is_check: false,
             },
         )?;
+        let pkt_sha = pkt
+            .get("checkpoint_sha256")
+            .or_else(|| pkt.get("packet_sha256"))
+            .and_then(Value::as_str)
+            .ok_or("missing packet sha")?
+            .to_string();
+        let rel = format!("reviews/{art_name}.json");
+        let full = ws.path().join(&rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut art_doc = json!({
+            "decision": "approve",
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "reviewer_id": reviewer_id,
+            "subagent_id": subagent_id,
+            "blocking_objections": []
+        });
+        if let Some(obj) = art_doc.as_object_mut() {
+            if let Some(oid) = pkt.get("objective_id").and_then(Value::as_str) {
+                obj.insert("objective_id".into(), Value::String(oid.to_string()));
+            }
+            if let Some(cd) = pkt.get("contract_digest").and_then(Value::as_str) {
+                obj.insert("contract_digest".into(), Value::String(cd.to_string()));
+            }
+            if let Some(outcome) = openness {
+                obj.insert("findings".into(), json!({"openness": {"outcome": outcome}}));
+            }
+        }
+        let art_bytes = serde_json::to_vec(&art_doc)?;
+        fs::write(&full, &art_bytes)?;
+        let art_sha = compute_sha256_hex(&art_bytes);
         let mut findings = json!({"statement": "ok"});
         if let Some(out) = openness {
             findings["openness"] = json!({"outcome": out});

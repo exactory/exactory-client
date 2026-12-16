@@ -232,34 +232,6 @@ fn write_step_evidence(
     Ok(compute_sha256_hex(&res_bytes))
 }
 
-fn fetch_target_packet_sha(
-    attack_root: &Path,
-    ws_root: &Path,
-    target: &str,
-) -> Result<String, Box<dyn Error>> {
-    let pkt = execute_search_command(
-        attack_root,
-        &SearchCommandRequest {
-            command: "review-packet",
-            target: Some(target),
-            spec: json!({}),
-            workspace_root: Some(ws_root),
-            expected_revision: None,
-            request_id: None,
-            is_check: false,
-        },
-    )?;
-    let key = if pkt.get("checkpoint_sha256").is_some() {
-        "checkpoint_sha256"
-    } else {
-        "packet_sha256"
-    };
-    Ok(pkt[key]
-        .as_str()
-        .ok_or_else(|| format!("missing {key} in {pkt}"))?
-        .to_string())
-}
-
 struct IsoReviewParams<'a> {
     target_id: &'a str,
     kind: &'a str,
@@ -276,7 +248,24 @@ fn record_iso_review(
     params: &IsoReviewParams<'_>,
     rev: u64,
 ) -> Result<u64, Box<dyn Error>> {
-    let pkt_sha = fetch_target_packet_sha(attack_root, ws_root, params.target_id)?;
+    let pkt = execute_search_command(
+        attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(params.target_id),
+            spec: json!({}),
+            workspace_root: Some(ws_root),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let pkt_sha = pkt
+        .get("checkpoint_sha256")
+        .or_else(|| pkt.get("packet_sha256"))
+        .and_then(Value::as_str)
+        .ok_or("missing packet sha")?
+        .to_string();
     let rel = format!("reviews/{}.json", params.art_name);
     let full = ws_root.join(&rel);
     if let Some(parent) = full.parent() {
@@ -290,8 +279,16 @@ fn record_iso_review(
         "subagent_id": params.subagent_id,
         "blocking_objections": []
     });
-    if let (Some(out), Some(obj)) = (params.openness, art_doc.as_object_mut()) {
-        obj.insert("findings".into(), json!({"openness": {"outcome": out}}));
+    if let Some(obj) = art_doc.as_object_mut() {
+        if let Some(oid) = pkt.get("objective_id").and_then(Value::as_str) {
+            obj.insert("objective_id".into(), Value::String(oid.to_string()));
+        }
+        if let Some(cd) = pkt.get("contract_digest").and_then(Value::as_str) {
+            obj.insert("contract_digest".into(), Value::String(cd.to_string()));
+        }
+        if let Some(out) = params.openness {
+            obj.insert("findings".into(), json!({"openness": {"outcome": out}}));
+        }
     }
     let bytes = serde_json::to_vec(&art_doc)?;
     fs::write(&full, &bytes)?;
@@ -3509,10 +3506,17 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
             && let Some(evs) = tree_val["events"].as_array_mut()
         {
             for ev in evs {
-                let cmd = ev["payload"]["command"].as_str().unwrap_or("");
-                if matches!(cmd, "deliver-attempt" | "deliver-closure") {
+                let cmd = ev["payload"]["command"].as_str().unwrap_or("").to_string();
+                if matches!(cmd.as_str(), "deliver-attempt" | "deliver-closure") {
                     let recomputed = compute_canonical_digest(&ev["payload"]["spec"])?;
                     ev["payload"]["spec_digest"] = Value::String(recomputed);
+                }
+                if cmd == "deliver-attempt"
+                    && let Some(summary) = ev["payload"]["result"].get("summary")
+                {
+                    let recomputed_dig = compute_canonical_digest(summary)?;
+                    ev["payload"]["result"]["native_attempt_digest"] =
+                        Value::String(recomputed_dig);
                 }
             }
         }
@@ -3589,14 +3593,35 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
         .replace("__ATTACK_ROOT__", &att1.to_string_lossy())
         .replace("__WS_ROOT__", &ws1.to_string_lossy());
     let expected_sum_val: Value = serde_json::from_str(&expected_sum_str)?;
+    // New 0.95.1 v2 delivery augments summary with authoritative root_resolution_eligible and
+    // per-acceptance dependency_ids/witness_eligible while preserving every 0.95.0 field intact (P0-1).
+    let actual_sum = &del_att["result"]["summary"];
+    assert_eq!(actual_sum["state"]["root_resolution_eligible"], json!(true));
     assert_eq!(
-        del_att["result"]["summary"], expected_sum_val,
-        "0.95.1 deliver-attempt summary must match 0.95.0 summary exactly"
+        actual_sum["acceptances"][0]["witness_eligible"],
+        json!(true)
     );
+    assert_eq!(actual_sum["acceptances"][0]["dependency_ids"], json!([]));
     assert_eq!(
         del_att["result"]["native_attempt_digest"].as_str(),
-        Some(compute_canonical_digest(&expected_sum_val)?.as_str()),
-        "0.95.1 native_attempt_digest must match exact 0.95.0 summary digest"
+        Some(compute_canonical_digest(actual_sum)?.as_str()),
+        "0.95.1 native_attempt_digest must match canonical digest of delivered summary"
+    );
+    let mut stripped_v2 = actual_sum.clone();
+    if let Some(st) = stripped_v2["state"].as_object_mut() {
+        st.remove("root_resolution_eligible");
+    }
+    if let Some(accs) = stripped_v2["acceptances"].as_array_mut() {
+        for acc in accs {
+            if let Some(m) = acc.as_object_mut() {
+                m.remove("dependency_ids");
+                m.remove("witness_eligible");
+            }
+        }
+    }
+    assert_eq!(
+        stripped_v2, expected_sum_val,
+        "stripping 0.95.1 v2 eligibility fields must match 0.95.0 summary bit-for-bit"
     );
     assert_eq!(
         del_att["result"]["state"]["closure_digest"], fixture["complete_result"]["closure_digest"],

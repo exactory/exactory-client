@@ -278,11 +278,19 @@ fn record_iso_review(
         "subagent_id": params.subagent_id,
         "blocking_objections": []
     });
-    if let (Some(cls), Some(obj)) = (params.classification, art_doc.as_object_mut()) {
-        obj.insert("classification".into(), Value::String(cls.into()));
-    }
-    if let (Some(out), Some(obj)) = (params.openness, art_doc.as_object_mut()) {
-        obj.insert("findings".into(), json!({"openness": {"outcome": out}}));
+    if let Some(obj) = art_doc.as_object_mut() {
+        if let Some(oid) = pkt.get("objective_id").and_then(Value::as_str) {
+            obj.insert("objective_id".into(), Value::String(oid.to_string()));
+        }
+        if let Some(cd) = pkt.get("contract_digest").and_then(Value::as_str) {
+            obj.insert("contract_digest".into(), Value::String(cd.to_string()));
+        }
+        if let Some(cls) = params.classification {
+            obj.insert("classification".into(), Value::String(cls.into()));
+        }
+        if let Some(out) = params.openness {
+            obj.insert("findings".into(), json!({"openness": {"outcome": out}}));
+        }
     }
     let art_bytes = serde_json::to_vec(&art_doc)?;
     let rel_path = format!("iso/{}.json", params.art_name);

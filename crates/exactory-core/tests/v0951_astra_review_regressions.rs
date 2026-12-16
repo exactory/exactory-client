@@ -756,18 +756,29 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         .as_str()
         .ok_or("sha")?
         .to_string();
-    let ck_ce_art = write_isolated_review_artifact(
-        ws.path(),
-        &IsolatedReviewArtifactSpec {
-            rel_path: "reviews/ck-ce.json",
-            decision: "approve",
-            target_id: &ck_ce_id,
-            packet_sha256: &ck_ce_sha,
-            reviewer_id: "sub-rev-2",
-            subagent_id: "conv-2",
-            openness_outcome: Some("supported_open"),
-        },
-    )?;
+    let ck_ce_obj = ck_ce_pkt["objective_id"]
+        .as_str()
+        .ok_or("objective_id")?
+        .to_string();
+    let ck_ce_contract = ck_ce_pkt["contract_digest"]
+        .as_str()
+        .ok_or("contract_digest")?
+        .to_string();
+    fs::create_dir_all(ws.path().join("reviews"))?;
+    let ck_ce_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": ck_ce_id,
+        "objective_id": ck_ce_obj,
+        "contract_digest": ck_ce_contract,
+        "packet_sha256": ck_ce_sha,
+        "reviewer_id": "sub-rev-2",
+        "subagent_id": "conv-2",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}},
+        "notes": format!("Isolated review for {ck_ce_id}")
+    }))?;
+    fs::write(ws.path().join("reviews/ck-ce.json"), &ck_ce_bytes)?;
+    let ck_ce_art = compute_sha256_hex(&ck_ce_bytes);
     rev = run(
         "review",
         None,
@@ -1027,18 +1038,29 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         },
     )?;
     let c2_sha = c2_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
-    let c2_art = write_isolated_review_artifact(
-        ws2.path(),
-        &IsolatedReviewArtifactSpec {
-            rel_path: "r/c2.json",
-            decision: "approve",
-            target_id: &c2_id,
-            packet_sha256: &c2_sha,
-            reviewer_id: "rev-hyp-2",
-            subagent_id: "c-c2",
-            openness_outcome: Some("supported_open"),
-        },
-    )?;
+    let c2_obj = c2_pkt["objective_id"]
+        .as_str()
+        .ok_or("objective_id")?
+        .to_string();
+    let c2_contract = c2_pkt["contract_digest"]
+        .as_str()
+        .ok_or("contract_digest")?
+        .to_string();
+    fs::create_dir_all(ws2.path().join("r"))?;
+    let c2_bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "target_id": c2_id,
+        "objective_id": c2_obj,
+        "contract_digest": c2_contract,
+        "packet_sha256": c2_sha,
+        "reviewer_id": "rev-hyp-2",
+        "subagent_id": "c-c2",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}},
+        "notes": format!("Isolated review for {c2_id}")
+    }))?;
+    fs::write(ws2.path().join("r/c2.json"), &c2_bytes)?;
+    let c2_art = compute_sha256_hex(&c2_bytes);
     r2 = run2(
         "review",
         None,
@@ -1639,18 +1661,21 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
 
         // Acceptance review
         if mode == "acceptance_only_iso" {
-            let art_sha = write_isolated_review_artifact(
-                ws.path(),
-                &IsolatedReviewArtifactSpec {
-                    rel_path: "rev/acc-iso.json",
-                    decision: "approve",
-                    target_id: &ckpt_id,
-                    packet_sha256: &ckpt_sha,
-                    reviewer_id: "iso-acc-rev",
-                    subagent_id: "c-iso-acc",
-                    openness_outcome: Some("supported_open"),
-                },
-            )?;
+            fs::create_dir_all(ws.path().join("rev"))?;
+            let art_bytes = serde_json::to_vec(&json!({
+                "decision": "approve",
+                "target_id": ckpt_id,
+                "objective_id": ckpt_objective_id,
+                "contract_digest": ckpt_contract_digest,
+                "packet_sha256": ckpt_sha,
+                "reviewer_id": "iso-acc-rev",
+                "subagent_id": "c-iso-acc",
+                "blocking_objections": [],
+                "findings": {"openness": {"outcome": "supported_open"}},
+                "notes": format!("Isolated review for {ckpt_id}")
+            }))?;
+            fs::write(ws.path().join("rev/acc-iso.json"), &art_bytes)?;
+            let art_sha = compute_sha256_hex(&art_bytes);
             rev = run(
                 "review",
                 None,

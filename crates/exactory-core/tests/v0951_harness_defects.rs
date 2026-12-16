@@ -1038,10 +1038,20 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
         .as_str()
         .ok_or("ckpt_sha")?
         .to_string();
+    let ckpt_obj_id = ckpt_pkt["objective_id"]
+        .as_str()
+        .ok_or("ckpt_obj_id")?
+        .to_string();
+    let ckpt_contract_dig = ckpt_pkt["contract_digest"]
+        .as_str()
+        .ok_or("ckpt_contract_dig")?
+        .to_string();
 
     let ckpt_art_bytes = serde_json::to_vec(&json!({
         "decision": "approve",
         "target_id": ckpt_id,
+        "objective_id": ckpt_obj_id,
+        "contract_digest": ckpt_contract_dig,
         "packet_sha256": ckpt_sha,
         "reviewer_id": "sub-rev-2",
         "subagent_id": "conv-sub-2",
@@ -1091,6 +1101,8 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
     let reject_bytes = serde_json::to_vec(&json!({
         "decision": "reject",
         "target_id": ckpt_id,
+        "objective_id": ckpt_obj_id,
+        "contract_digest": ckpt_contract_dig,
         "packet_sha256": ckpt_sha,
         "reviewer_id": "sub-rev-3",
         "subagent_id": "conv-sub-3",
@@ -1157,6 +1169,8 @@ fn isolated_same_family_review_tracks_degraded_standing_and_blocks_escalation_an
     let ckpt_art2_bytes = serde_json::to_vec(&json!({
         "decision": "approve",
         "target_id": ckpt_id,
+        "objective_id": ckpt_obj_id,
+        "contract_digest": ckpt_contract_dig,
         "packet_sha256": ckpt_sha,
         "reviewer_id": "sub-rev-4",
         "subagent_id": "conv-sub-4",

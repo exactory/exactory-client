@@ -15,7 +15,9 @@ use crate::config::has_matching_origin;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
-use crate::math_search::{AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
+use crate::math_search::{
+    AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
+};
 pub use crate::review::PerformerIndependence;
 use crate::review::{
     IndependenceStanding, IsolationAssuranceTier, assess_assignment_state, assess_route_state,
@@ -597,6 +599,11 @@ fn validate_formal_acceptance(
             "{field}: formally_checked solver proof entry requires outcome 'proof'"
         )));
     }
+    if !is_native_acceptance_eligible_for_credit(parent, entry) {
+        return Err(CoreError::Validation(format!(
+            "formal_proof_ineligible: {field} solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
+        )));
+    }
     let proved_stmt = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
         CoreError::Validation(format!(
             "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
@@ -1114,11 +1121,32 @@ const AFFIRMATIVE_CLAIM_DECISIONS: &[&str] = &[
     "pass",
 ];
 
-fn is_affirmative_claim_decision(val: Option<&Value>) -> bool {
-    val.and_then(Value::as_str).is_some_and(|raw| {
-        let norm = raw.trim().to_ascii_lowercase();
-        AFFIRMATIVE_CLAIM_DECISIONS.contains(&norm.as_str())
-    })
+fn has_consistent_affirmative_claim_decision(obj: &serde_json::Map<String, Value>) -> bool {
+    let parse_opt = |key: &str| -> Result<Option<String>, ()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let norm = s.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    Err(())
+                } else {
+                    Ok(Some(norm))
+                }
+            }
+            Some(_) => Err(()),
+        }
+    };
+    let Ok(dec) = parse_opt("decision") else {
+        return false;
+    };
+    let Ok(ver) = parse_opt("verdict") else {
+        return false;
+    };
+    match (dec, ver) {
+        (Some(d), Some(v)) => d == v && AFFIRMATIVE_CLAIM_DECISIONS.contains(&d.as_str()),
+        (Some(d), None) | (None, Some(d)) => AFFIRMATIVE_CLAIM_DECISIONS.contains(&d.as_str()),
+        (None, None) => false,
+    }
 }
 
 fn has_explicit_empty_blocking_objections(obj: &serde_json::Map<String, Value>) -> bool {
@@ -1177,35 +1205,45 @@ fn is_assignment_superseded(snap: &StoreSnapshot, asg_id: &str, assignment: &Val
     })
 }
 
-fn review_entry_matches_claim_support(
-    entry: &serde_json::Map<String, Value>,
-    support_ref: &ClaimRef,
-) -> bool {
-    if let Some(raw_sr) = entry.get("support_ref")
-        && !raw_sr.is_object()
-    {
-        return false;
-    }
-    let support_obj = entry.get("support_ref").and_then(Value::as_object);
-    let read_consistent = |key: &str| -> Result<Option<&str>, ()> {
-        let from_obj = match support_obj.and_then(|o| o.get(key)) {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(())?,
-            ),
-        };
-        let from_top = match entry.get(key) {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(())?,
-            ),
-        };
+enum ParsedReviewSupportRef<'a> {
+    Reading {
+        reading_id: &'a str,
+        version_id: &'a str,
+        locator: Option<&'a str>,
+    },
+    CasArtifact {
+        sha256: &'a str,
+    },
+    Computation {
+        id: &'a str,
+    },
+    Result {
+        id: &'a str,
+    },
+}
+
+fn parse_review_entry_support_ref<'a>(
+    entry: &'a serde_json::Map<String, Value>,
+) -> Result<ParsedReviewSupportRef<'a>, ()> {
+    let support_obj = match entry.get("support_ref") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err(()),
+    };
+    let parse_opt_str = |val: Option<&'a Value>| -> Result<Option<&'a str>, ()> {
+        match val {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+    let read_consistent = |key: &str| -> Result<Option<&'a str>, ()> {
+        let from_obj = parse_opt_str(support_obj.and_then(|o| o.get(key)))?;
+        let from_top = parse_opt_str(entry.get(key))?;
         match (from_obj, from_top) {
             (Some(a), Some(b)) if a != b => Err(()),
             (Some(a), _) => Ok(Some(a)),
@@ -1213,112 +1251,162 @@ fn review_entry_matches_claim_support(
             (None, None) => Ok(None),
         }
     };
-    let kind_opt = support_obj
-        .and_then(|o| o.get("kind"))
-        .and_then(Value::as_str)
-        .map(str::trim);
-    match support_ref {
-        ClaimRef::Reading {
-            reading_id,
-            version_id,
-            locator,
-        } => {
-            if kind_opt.is_some_and(|k| k != "reading") {
-                return false;
+    let kind_opt = parse_opt_str(support_obj.and_then(|o| o.get("kind")))?;
+    if let Some(k) = kind_opt
+        && !matches!(k, "reading" | "cas_artifact" | "computation" | "result")
+    {
+        return Err(());
+    }
+    let reading_id = read_consistent("reading_id")?;
+    let version_id = read_consistent("version_id")?;
+    let locator = read_consistent("locator")?;
+    let sha256 = read_consistent("sha256")?;
+    let artifact_sha256 = read_consistent("artifact_sha256")?;
+    let resolved_sha = match (sha256, artifact_sha256) {
+        (Some(a), Some(b)) if a != b => return Err(()),
+        (Some(a), _) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let computation_id = read_consistent("computation_id")?;
+    let result_id = read_consistent("result_id")?;
+    let support_generic_id = parse_opt_str(support_obj.and_then(|o| o.get("id")))?;
+
+    let inferred_kind = match kind_opt {
+        Some(k) => k,
+        None => {
+            if support_generic_id.is_some() {
+                return Err(());
             }
-            let Ok(rid) = read_consistent("reading_id") else {
-                return false;
-            };
-            let Ok(vid) = read_consistent("version_id") else {
-                return false;
-            };
-            let Ok(loc) = read_consistent("locator") else {
-                return false;
-            };
-            if read_consistent("sha256").ok().flatten().is_some()
-                || read_consistent("artifact_sha256").ok().flatten().is_some()
-                || read_consistent("computation_id").ok().flatten().is_some()
-                || read_consistent("result_id").ok().flatten().is_some()
+            let present_kinds =
+                usize::from(reading_id.is_some() || version_id.is_some() || locator.is_some())
+                    + usize::from(resolved_sha.is_some())
+                    + usize::from(computation_id.is_some())
+                    + usize::from(result_id.is_some());
+            if present_kinds != 1 {
+                return Err(());
+            }
+            if reading_id.is_some() || version_id.is_some() || locator.is_some() {
+                "reading"
+            } else if resolved_sha.is_some() {
+                "cas_artifact"
+            } else if computation_id.is_some() {
+                "computation"
+            } else {
+                "result"
+            }
+        }
+    };
+
+    match inferred_kind {
+        "reading" => {
+            if resolved_sha.is_some()
+                || computation_id.is_some()
+                || result_id.is_some()
+                || support_generic_id.is_some()
             {
-                return false;
+                return Err(());
             }
-            if rid != Some(reading_id.trim()) || vid != Some(version_id.trim()) {
+            let (Some(rid), Some(vid)) = (reading_id, version_id) else {
+                return Err(());
+            };
+            Ok(ParsedReviewSupportRef::Reading {
+                reading_id: rid,
+                version_id: vid,
+                locator,
+            })
+        }
+        "cas_artifact" => {
+            if reading_id.is_some()
+                || version_id.is_some()
+                || locator.is_some()
+                || computation_id.is_some()
+                || result_id.is_some()
+                || support_generic_id.is_some()
+            {
+                return Err(());
+            }
+            let Some(sha) = resolved_sha else {
+                return Err(());
+            };
+            Ok(ParsedReviewSupportRef::CasArtifact { sha256: sha })
+        }
+        "computation" => {
+            if reading_id.is_some()
+                || version_id.is_some()
+                || locator.is_some()
+                || resolved_sha.is_some()
+                || result_id.is_some()
+            {
+                return Err(());
+            }
+            let id = match (computation_id, support_generic_id) {
+                (Some(a), Some(b)) if a != b => return Err(()),
+                (Some(a), _) | (None, Some(a)) => a,
+                (None, None) => return Err(()),
+            };
+            Ok(ParsedReviewSupportRef::Computation { id })
+        }
+        "result" => {
+            if reading_id.is_some()
+                || version_id.is_some()
+                || locator.is_some()
+                || resolved_sha.is_some()
+                || computation_id.is_some()
+            {
+                return Err(());
+            }
+            let id = match (result_id, support_generic_id) {
+                (Some(a), Some(b)) if a != b => return Err(()),
+                (Some(a), _) | (None, Some(a)) => a,
+                (None, None) => return Err(()),
+            };
+            Ok(ParsedReviewSupportRef::Result { id })
+        }
+        _ => Err(()),
+    }
+}
+
+fn review_entry_matches_claim_support(
+    entry: &serde_json::Map<String, Value>,
+    support_ref: &ClaimRef,
+) -> bool {
+    let Ok(parsed) = parse_review_entry_support_ref(entry) else {
+        return false;
+    };
+    match (parsed, support_ref) {
+        (
+            ParsedReviewSupportRef::Reading {
+                reading_id: got_rid,
+                version_id: got_vid,
+                locator: got_loc,
+            },
+            ClaimRef::Reading {
+                reading_id,
+                version_id,
+                locator,
+            },
+        ) => {
+            if got_rid != reading_id.trim() || got_vid != version_id.trim() {
                 return false;
             }
             let expected_loc = locator.trim();
             if expected_loc.is_empty() {
-                loc.is_none()
+                got_loc.is_none()
             } else {
-                loc == Some(expected_loc)
+                got_loc == Some(expected_loc)
             }
         }
-        ClaimRef::CasArtifact { sha256, .. } => {
-            if kind_opt.is_some_and(|k| k != "cas_artifact") {
-                return false;
-            }
-            let expected = sha256.trim();
-            let Ok(s1) = read_consistent("sha256") else {
-                return false;
-            };
-            let Ok(s2) = read_consistent("artifact_sha256") else {
-                return false;
-            };
-            if s1.is_none() && s2.is_none() {
-                return false;
-            }
-            if s1.is_some_and(|v| v != expected) || s2.is_some_and(|v| v != expected) {
-                return false;
-            }
-            read_consistent("reading_id").ok().flatten().is_none()
-                && read_consistent("computation_id").ok().flatten().is_none()
-                && read_consistent("result_id").ok().flatten().is_none()
+        (
+            ParsedReviewSupportRef::CasArtifact { sha256: got_sha },
+            ClaimRef::CasArtifact { sha256, .. },
+        ) => got_sha == sha256.trim(),
+        (ParsedReviewSupportRef::Computation { id: got_id }, ClaimRef::Computation { id }) => {
+            got_id == id.trim()
         }
-        ClaimRef::Computation { id } => {
-            if kind_opt.is_some_and(|k| k != "computation") {
-                return false;
-            }
-            let expected = id.trim();
-            let Ok(cid) = read_consistent("computation_id") else {
-                return false;
-            };
-            let Ok(obj_id) = read_consistent("id") else {
-                return false;
-            };
-            let id_matched = kind_opt == Some("computation") && obj_id == Some(expected);
-            if cid.is_some_and(|v| v != expected)
-                || (kind_opt == Some("computation") && obj_id.is_some_and(|v| v != expected))
-            {
-                return false;
-            }
-            if !(cid == Some(expected) || id_matched) {
-                return false;
-            }
-            read_consistent("reading_id").ok().flatten().is_none()
-                && read_consistent("result_id").ok().flatten().is_none()
+        (ParsedReviewSupportRef::Result { id: got_id }, ClaimRef::Result { id }) => {
+            got_id == id.trim()
         }
-        ClaimRef::Result { id } => {
-            if kind_opt.is_some_and(|k| k != "result") {
-                return false;
-            }
-            let expected = id.trim();
-            let Ok(rid) = read_consistent("result_id") else {
-                return false;
-            };
-            let Ok(obj_id) = read_consistent("id") else {
-                return false;
-            };
-            let id_matched = kind_opt == Some("result") && obj_id == Some(expected);
-            if rid.is_some_and(|v| v != expected)
-                || (kind_opt == Some("result") && obj_id.is_some_and(|v| v != expected))
-            {
-                return false;
-            }
-            if !(rid == Some(expected) || id_matched) {
-                return false;
-            }
-            read_consistent("reading_id").ok().flatten().is_none()
-                && read_consistent("computation_id").ok().flatten().is_none()
-        }
+        _ => false,
     }
 }
 
@@ -1341,7 +1429,7 @@ fn review_entry_affirmatively_approves_claim(
     if !has_explicit_empty_blocking_objections(entry) {
         return false;
     }
-    if !is_affirmative_claim_decision(entry.get("decision").or_else(|| entry.get("verdict"))) {
+    if !has_consistent_affirmative_claim_decision(entry) {
         return false;
     }
     let Some(entry_claim_id) = extract_entry_claim_id(entry) else {
@@ -1480,11 +1568,7 @@ fn has_verified_claim_bound_review(
         if !has_explicit_empty_blocking_objections(output_obj) {
             return false;
         }
-        if !is_affirmative_claim_decision(
-            output_obj
-                .get("decision")
-                .or_else(|| output_obj.get("verdict")),
-        ) {
+        if !has_consistent_affirmative_claim_decision(output_obj) {
             return false;
         }
         // Scan ALL entries addressing this claim across top-level, claims, and claim_reviews;
@@ -1627,6 +1711,11 @@ fn validate_cross_family_native_acceptance(
     if acc.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
         return Err(CoreError::Validation(format!(
             "cross_family_standing_conflict: {field_prefix} references a non-accepted solver proof entry"
+        )));
+    }
+    if !is_native_acceptance_eligible_for_credit(native, acc) {
+        return Err(CoreError::Validation(format!(
+            "cross_family_proof_ineligible: {field_prefix} native solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
         )));
     }
     let raw_standing = acc

@@ -18,7 +18,10 @@ use crate::fs_atomic::{
     compute_file_hashes, compute_sha256_hex, ensure_private_dir, read_regular_file_capped,
     write_atomic_bytes,
 };
-use crate::math_search::{STANDING_LOCAL_UNATTESTED_REVIEW, is_native_attempt_resolved};
+use crate::math_search::{
+    STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
+    is_native_attempt_resolved,
+};
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
     is_latest_openness_beta_venue_deferred,
@@ -2520,6 +2523,7 @@ pub fn record_problem_attempt(
                                 a.get("outcome").and_then(Value::as_str),
                                 Some("proof" | "reduction")
                             )
+                            && is_native_acceptance_eligible_for_credit(native, a)
                     });
                     if !valid {
                         return Err(CoreError::Validation(format!(
@@ -2540,6 +2544,7 @@ pub fn record_problem_attempt(
                                 a.get("outcome").and_then(Value::as_str),
                                 Some("obstruction" | "counterexample")
                             )
+                            && is_native_acceptance_eligible_for_credit(native, a)
                     });
                     if !valid {
                         return Err(CoreError::Validation(format!(
