@@ -20,15 +20,19 @@ use exactory_core::execution::{
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    STEP_VERIFIER_STANDING_PRODUCTION, STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest,
-    StepVerifyKind, execute_search_command, verify_attack_step,
-    verify_attack_step_with_simulated_lake,
+    LEAN_FORMAL_TARGET_FILE_NAME, STEP_VERIFIER_STANDING_PRODUCTION,
+    STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest, StepVerifyKind, execute_search_command,
+    execute_search_command_in_verifier_dir, verify_attack_step_in_verifier_dir,
+    verify_attack_step_with_simulated_lake_in_verifier_dir,
 };
 use exactory_core::problem::{
     assess_problem_post_readiness, init_problem_workspace, record_problem_attempt,
     record_problem_statement,
 };
-use exactory_core::problem_v7::{compute_auxiliary_claim_digest, validate_auxiliary_claims};
+use exactory_core::problem_v7::{
+    compute_auxiliary_claim_digest, validate_auxiliary_claims,
+    validate_auxiliary_claims_in_verifier_dir,
+};
 use exactory_core::research::{
     evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_local_artifact_with_options,
@@ -310,18 +314,46 @@ fn write_self_consistent_unregistered_lean_step(
     attack_root: &Path,
     slug: &str,
     step_name: &str,
+    claim_statement: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
     let axioms_lean_bytes = b"import Main\n#print axioms Main.r11_forged\n";
     let axioms_out_bytes = b"'Main.r11_forged' depends on axioms: [propext, Quot.sound]\n";
     let log_bytes = axioms_out_bytes.to_vec();
+    let ft_core = json!({
+        "module": "Main",
+        "declaration": "Main.r11_forged",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": []
+    });
+    let ft_digest = compute_canonical_digest(&ft_core)?;
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "Main.r11_forged",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": [],
+        "correspondence_standing": "natural_language_review_attested",
+        "formal_target_digest": ft_digest
+    });
+    let formal_target_bytes = encode_canonical_json(&formal_target)?.into_bytes();
+    let formal_target_sha = compute_sha256_hex(&formal_target_bytes);
     fs::write(step_dir.join("inspection.log"), &log_bytes)?;
     fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
     fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
+    fs::write(
+        step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        &formal_target_bytes,
+    )?;
     let log_sha = compute_sha256_hex(&log_bytes);
     let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
     let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
+    let lean_source_digests = json!({
+        "axioms-check.lean": axioms_sha,
+        "formal-target.json": compute_sha256_hex(&formal_target_bytes)
+    });
     let receipt_body = json!({
         "schema_version": 1,
         "runner": "exactory-math-verify",
@@ -341,7 +373,10 @@ fn write_self_consistent_unregistered_lean_step(
         "axioms_output_sha256": axioms_out_sha,
         "checked_declarations": ["Main.r11_forged"],
         "axioms": ["propext", "Quot.sound"],
-        "axiom_check_status": "passed_standard"
+        "axiom_check_status": "passed_standard",
+        "formal_target": formal_target,
+        "formal_target_sha256": formal_target_sha,
+        "lean_source_digests": lean_source_digests
     });
     let receipt_sha = compute_canonical_digest(&receipt_body)?;
     fs::write(
@@ -362,6 +397,9 @@ fn write_self_consistent_unregistered_lean_step(
         "axioms_output_sha256": axioms_out_sha,
         "checked_declarations": ["Main.r11_forged"],
         "axioms": ["propext", "Quot.sound"],
+        "formal_target": formal_target,
+        "formal_target_sha256": formal_target_sha,
+        "lean_source_digests": lean_source_digests,
         "verification_receipt": receipt_body,
         "receipt_sha256": receipt_sha
     });
@@ -379,12 +417,14 @@ fn write_self_consistent_unregistered_lean_step(
 async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_formal_standing()
 -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "For every integer n >= 1, authentic formal standing F_r11(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -395,6 +435,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -455,7 +496,14 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
 
     // (1) Self-consistent synthetic Lean receipt WITHOUT .search/verified-steps/ MUST fail production accept.
     let (forged_sha, forged_rcpt_sha) =
-        write_self_consistent_unregistered_lean_step(&attack_root, "n-root", "step-forged")?;
+        write_self_consistent_unregistered_lean_step(&attack_root, "n-root", "step-forged", stmt)?;
+    let forged_ft = json!({
+        "module": "Main",
+        "declaration": "Main.r11_forged",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
     let ck_forged = run(
         "checkpoint",
         Some(&nid),
@@ -464,6 +512,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
+            "formal_target": forged_ft.clone(),
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [forged_sha]
         }),
@@ -519,22 +568,34 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
         sim_dir.join("axioms-check.lean"),
         b"import Main\n#print axioms Main.r11_sim\n",
     )?;
+    let sim_ft = json!({
+        "module": "Main",
+        "declaration": "Main.r11_sim",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
+    fs::write(
+        sim_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&sim_ft)?,
+    )?;
     let fake_lake = td.path().join("sim-lake.sh");
     fs::write(
         &fake_lake,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake 5.0'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ]; then echo \"'Main.r11_sim' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nexit 1\n",
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake 5.0'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ] && [ \"$3\" = \"_exactory_target_check.lean\" ]; then echo \"'_exactory_target_check' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nif [ \"$1\" = \"env\" ]; then echo \"'Main.r11_sim' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nexit 1\n",
     )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_lake, fs::Permissions::from_mode(0o755))?;
     }
-    let sim_res = verify_attack_step_with_simulated_lake(
+    let sim_res = verify_attack_step_with_simulated_lake_in_verifier_dir(
         &attack_root,
         "n-root",
         "step-sim-lake",
         StepVerifyKind::Lean,
         &fake_lake.to_string_lossy(),
+        Some(&verifier_dir),
     )
     .await?;
     assert_eq!(sim_res["status"], json!("pass"));
@@ -555,6 +616,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
+            "formal_target": sim_ft.clone(),
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [sim_res_sha]
         }),
@@ -603,11 +665,12 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
         .join("step-cert-prod");
     fs::create_dir_all(&cert_dir)?;
     fs::write(cert_dir.join("check.sh"), b"#!/bin/sh\necho 'cert ok'\n")?;
-    let cert_res = verify_attack_step(
+    let cert_res = verify_attack_step_in_verifier_dir(
         &attack_root,
         "n-root",
         "step-cert-prod",
         StepVerifyKind::Certificate,
+        Some(&verifier_dir),
     )
     .await?;
     assert_eq!(cert_res["status"], json!("pass"));
@@ -689,6 +752,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
                     "standard": "lean-kernel",
                     "outcome": "proof",
                     "claim": stmt,
+                    "formal_target": forged_ft,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": "passed_standard",
@@ -738,6 +802,7 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
                     "standard": "lean-kernel",
                     "outcome": "proof",
                     "claim": stmt,
+                    "formal_target": sim_ft,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": "passed_standard",
@@ -771,28 +836,42 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
             "falsification_audit": null
         }])
     };
-    let err_cert_formal = validate_auxiliary_claims(&mk_formal(&acc_cert_id), &snap, &artifacts)
-        .err()
-        .ok_or("certificate acceptance must not obtain formally_checked standing")?;
+    let err_cert_formal = validate_auxiliary_claims_in_verifier_dir(
+        &mk_formal(&acc_cert_id),
+        &snap,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("certificate acceptance must not obtain formally_checked standing")?;
     assert!(
         err_cert_formal
             .to_string()
             .contains("requires standard 'lean-kernel'"),
         "expected lean-kernel refusal for certificate, got: {err_cert_formal}"
     );
-    let err_forged_formal =
-        validate_auxiliary_claims(&mk_formal("acc-forged-no-sv"), &snap, &artifacts)
-            .err()
-            .ok_or("missing native_step_verification must fail formally_checked")?;
+    let err_forged_formal = validate_auxiliary_claims_in_verifier_dir(
+        &mk_formal("acc-forged-no-sv"),
+        &snap,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("missing native_step_verification must fail formally_checked")?;
     assert!(
         err_forged_formal
             .to_string()
             .contains("evidence_verifier_record_missing"),
         "expected evidence_verifier_record_missing, got: {err_forged_formal}"
     );
-    let err_sim_formal = validate_auxiliary_claims(&mk_formal("acc-sim-sv"), &snap, &artifacts)
-        .err()
-        .ok_or("simulated_non_production native_step_verification must fail formally_checked")?;
+    let err_sim_formal = validate_auxiliary_claims_in_verifier_dir(
+        &mk_formal("acc-sim-sv"),
+        &snap,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("simulated_non_production native_step_verification must fail formally_checked")?;
     assert!(
         err_sim_formal
             .to_string()
@@ -2313,12 +2392,14 @@ async fn round11_p1_8_p1_9_probe_dir_swap_and_missing_read_outputs_record_durabl
 #[tokio::test]
 async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "For every integer n >= 1, envelope consistency E_r11(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -2329,6 +2410,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -2388,8 +2470,12 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
         .ok_or("rev")?;
     // Negative control: manually writing both a self-consistent step receipt AND an unsigned
     // .search/verified-steps/<receipt_sha>.json file MUST be refused as unauthenticated!
-    let (forged_sha, forged_receipt_sha) =
-        write_self_consistent_unregistered_lean_step(&attack_root, "n-env", "step-lean-forged")?;
+    let (forged_sha, forged_receipt_sha) = write_self_consistent_unregistered_lean_step(
+        &attack_root,
+        "n-env",
+        "step-lean-forged",
+        stmt,
+    )?;
     let reg_dir = attack_root.join(".search/verified-steps");
     fs::create_dir_all(&reg_dir)?;
     let forged_step_dir = attack_root.join("n-env/deterministic/step-lean-forged");
@@ -2418,10 +2504,20 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "checked_declarations": forged_rcpt["checked_declarations"],
             "axioms": forged_rcpt["axioms"],
             "axiom_check_status": forged_rcpt["axiom_check_status"],
+            "formal_target": forged_rcpt["formal_target"],
+            "formal_target_sha256": forged_rcpt["formal_target_sha256"],
+            "lean_source_digests": forged_rcpt["lean_source_digests"],
             "command": forged_rcpt["command"],
             "toolchain": forged_rcpt["toolchain"]
         }))?,
     )?;
+    let forged_ft = json!({
+        "module": "Main",
+        "declaration": "Main.r11_forged",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
     let ck_forged = run(
         "checkpoint",
         Some(&nid),
@@ -2430,6 +2526,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
+            "formal_target": forged_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [forged_sha]
         }),
@@ -2482,13 +2579,31 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
     )?;
     fs::write(
         step_dir.join("Main.lean"),
-        "theorem verified_prop : True := trivial\n",
+        "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
     )?;
     fs::write(
         step_dir.join("axioms-check.lean"),
         "import Main\n#print axioms verified_prop\n",
     )?;
-    let _ = verify_attack_step(&attack_root, "n-env", "step-lean", StepVerifyKind::Lean).await?;
+    let lean_ft = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
+    fs::write(
+        step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&lean_ft)?,
+    )?;
+    let _ = verify_attack_step_in_verifier_dir(
+        &attack_root,
+        "n-env",
+        "step-lean",
+        StepVerifyKind::Lean,
+        Some(&verifier_dir),
+    )
+    .await?;
     let ev_sha = compute_sha256_hex(&fs::read(step_dir.join("result.json"))?);
     let ck = run(
         "checkpoint",
@@ -2498,6 +2613,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": lean_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_sha]
         }),
@@ -2556,7 +2672,12 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
     }]);
     // Positive control passes before mutation.
     let snap_clean = store.load_snapshot()?;
-    validate_auxiliary_claims(&aux_claim, &snap_clean, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(
+        &aux_claim,
+        &snap_clean,
+        &artifacts,
+        Some(&verifier_dir),
+    )?;
 
     // (a) Mutate ONLY review_subject.subject_envelope.packet_sha256 inside the blind-packet CAS artifact
     // while keeping subject_envelope.checkpoint_sha256 and review_subject.packet_sha256 unchanged!
@@ -2613,9 +2734,14 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
         {
             rec.value["packet"] = serde_json::to_value(&forged_pkt_ref)?;
         }
-        let err_live = validate_auxiliary_claims(&aux_claim, &snap_bad_pkt, &artifacts)
-            .err()
-            .ok_or_else(|| format!("{label}: mutated blind packet must fail live validation"))?;
+        let err_live = validate_auxiliary_claims_in_verifier_dir(
+            &aux_claim,
+            &snap_bad_pkt,
+            &artifacts,
+            Some(&verifier_dir),
+        )
+        .err()
+        .ok_or_else(|| format!("{label}: mutated blind packet must fail live validation"))?;
         assert!(
             err_live
                 .to_string()

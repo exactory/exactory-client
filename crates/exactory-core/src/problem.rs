@@ -35,9 +35,9 @@ pub use crate::problem_v7::{
     verify_claim_links_against_github_links,
 };
 use crate::problem_v7::{
-    inspect_v7_auxiliary_standing, parse_stored_v7_auxiliary_claims, validate_auxiliary_claims,
-    validate_classical_contrast, validate_community_size, validate_optional_origin_mode,
-    validate_scarcity_ground_with_known,
+    inspect_v7_auxiliary_standing, parse_stored_v7_auxiliary_claims,
+    validate_auxiliary_claims_in_verifier_dir, validate_classical_contrast,
+    validate_community_size, validate_optional_origin_mode, validate_scarcity_ground_with_known,
 };
 use crate::review::{
     IndependenceStanding, ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6,
@@ -3528,6 +3528,7 @@ fn validate_v7_value_fields(
     artifacts: &ArtifactStore,
     obj: &Map<String, Value>,
     validated_accounts: &ValidatedAccountIds,
+    verifier_dir_opt: Option<&Path>,
 ) -> Result<ValidatedV7ValueFields, Vec<String>> {
     let mut errors = Vec::new();
     let require_field = |field: &str| -> CoreResult<&Value> {
@@ -3537,9 +3538,9 @@ fn validate_v7_value_fields(
             ))
         })
     };
-    let auxiliary_claims = match require_field("auxiliary_claims")
-        .and_then(|raw| validate_auxiliary_claims(raw, snap, artifacts))
-    {
+    let auxiliary_claims = match require_field("auxiliary_claims").and_then(|raw| {
+        validate_auxiliary_claims_in_verifier_dir(raw, snap, artifacts, verifier_dir_opt)
+    }) {
         Ok(val) => Some(val),
         Err(err) => {
             errors.push(err.to_string());
@@ -3699,6 +3700,7 @@ fn validate_problem_value_payload(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     payload: &Value,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<(String, Value, Option<ValidatedV7ValueFields>)> {
     let src = RecordSource::Snapshot(snap);
     let obj = require_obj(payload, "problem value payload")?;
@@ -3774,7 +3776,8 @@ fn validate_problem_value_payload(
         }
     }
     let v7_fields = if is_v7 {
-        match validate_v7_value_fields(snap, artifacts, obj, &validated_accounts) {
+        match validate_v7_value_fields(snap, artifacts, obj, &validated_accounts, verifier_dir_opt)
+        {
             Ok(fields) => Some(fields),
             Err(mut v7_errs) => {
                 errors.append(&mut v7_errs);
@@ -3801,11 +3804,19 @@ fn validate_problem_value_payload(
 }
 
 pub fn preview_problem_value(workspace: &Path, payload: &Value) -> CoreResult<Value> {
+    preview_problem_value_in_verifier_dir(workspace, payload, None)
+}
+
+pub fn preview_problem_value_in_verifier_dir(
+    workspace: &Path,
+    payload: &Value,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
     let (_id, forming_evidence, _v7_fields) =
-        validate_problem_value_payload(&snap, &artifacts, payload)?;
+        validate_problem_value_payload(&snap, &artifacts, payload, verifier_dir)?;
     Ok(json!({
         "valid": true,
         "evidence_count": forming_evidence["evidence_count"],
@@ -3820,6 +3831,16 @@ pub fn record_problem_value(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
+    record_problem_value_in_verifier_dir(workspace, payload, expected_revision, request_id, None)
+}
+
+pub fn record_problem_value_in_verifier_dir(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let artifacts = store.build_artifact_store();
     let payload_for_tx = payload.clone();
@@ -3831,7 +3852,7 @@ pub fn record_problem_value(
         |tx| {
             let snap = store.load_snapshot()?;
             let (id, forming_evidence, v7_fields) =
-                validate_problem_value_payload(&snap, &artifacts, &payload_for_tx)?;
+                validate_problem_value_payload(&snap, &artifacts, &payload_for_tx, verifier_dir)?;
             let mut rec = payload_for_tx.as_object().cloned().unwrap_or_default();
             rec.insert("accounts_version".into(), json!(2));
             if let Some(v7) = v7_fields {
@@ -4461,7 +4482,7 @@ pub fn record_problem_decision(
         let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap);
         obs.extend(evaluate_problem_reviews(&snap));
         if is_v7 {
-            let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts));
+            let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
             let verified_families = collect_verified_live_model_families(&snap);
             append_v7_auxiliary_obligations(&mut obs, &aux_status, verified_families.len());
             if verified_families.len() >= 3 {
@@ -4529,7 +4550,7 @@ pub fn record_problem_posted(
         |tx| {
             let snap = store.load_snapshot()?;
             let _ = require_problem_meta(&snap)?;
-            let readiness = compute_problem_post_readiness_with_artifacts(&snap, &artifacts)?;
+            let readiness = compute_problem_post_readiness_with_artifacts(&snap, &artifacts, None)?;
             if readiness.get("ready").and_then(Value::as_bool) != Some(true) {
                 return Err(CoreError::Validation(format!(
                     "problem_not_ready_to_post: {}",
@@ -5111,6 +5132,7 @@ fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
 fn inspect_workspace_v7_auxiliary_status(
     snap: &StoreSnapshot,
     artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
 ) -> V7AuxiliaryStatus {
     let is_v7 = snap
         .get_record("problem_meta", "workspace")
@@ -5142,9 +5164,14 @@ fn inspect_workspace_v7_auxiliary_status(
                 value_rec.get("auxiliary_claims").filter(|v| !v.is_null())
             {
                 if let Some(art_store) = artifacts {
-                    validate_auxiliary_claims(raw_claims, snap, art_store)
-                        .err()
-                        .map(|e| e.to_string())
+                    validate_auxiliary_claims_in_verifier_dir(
+                        raw_claims,
+                        snap,
+                        art_store,
+                        verifier_dir_opt,
+                    )
+                    .err()
+                    .map(|e| e.to_string())
                 } else {
                     None
                 }
@@ -5581,8 +5608,9 @@ fn build_problem_post_readiness(
 fn compute_problem_post_readiness_with_artifacts(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
-    let aux_status = inspect_workspace_v7_auxiliary_status(snap, Some(artifacts));
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, Some(artifacts), verifier_dir_opt);
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(snap, artifacts)?;
     Ok(build_problem_post_readiness(
         snap,
@@ -5595,16 +5623,23 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(
     snap: &StoreSnapshot,
     artifacts: Option<&ArtifactStore>,
 ) -> Value {
-    let aux_status = inspect_workspace_v7_auxiliary_status(snap, artifacts);
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, artifacts, None);
     build_problem_post_readiness(snap, &aux_status, None)
 }
 
 pub fn assess_problem_post_readiness(workspace: &Path) -> CoreResult<Value> {
+    assess_problem_post_readiness_in_verifier_dir(workspace, None)
+}
+
+pub fn assess_problem_post_readiness_in_verifier_dir(
+    workspace: &Path,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let artifacts = store.build_artifact_store();
     let snap = store.load_snapshot()?;
     let _ = require_problem_meta(&snap)?;
-    compute_problem_post_readiness_with_artifacts(&snap, &artifacts)
+    compute_problem_post_readiness_with_artifacts(&snap, &artifacts, verifier_dir)
 }
 
 struct ExportBindingCandidate {
@@ -7112,7 +7147,7 @@ pub fn export_problem_bundle_with_kind(
         .is_some_and(is_meta_problem_review_v7);
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
-    let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts));
+    let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
     let mut readiness =
         build_problem_post_readiness(&snap, &aux_status, is_beta_deferred.then_some(beta_items));

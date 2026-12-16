@@ -27,16 +27,18 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
-      - name: Install Lean 4 (elan) and pdfinfo for production verification tests
+      - name: Install pinned Lean 4.37.0 (elan), pdfinfo, and sandbox runtime
         shell: bash
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+            sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils bubblewrap
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+            bwrap --version
           elif [ "$RUNNER_OS" = "macOS" ]; then
             brew list poppler >/dev/null 2>&1 || brew install poppler
           fi
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/lake" --version
           "$HOME/.elan/bin/lean" --version

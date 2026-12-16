@@ -4091,12 +4091,22 @@ configuration and process identities and measured elapsed time. A later retry
 uses the terminal evidence to capture outputs, record the outcome, reconcile
 actual usage and release the reservation after verifying termination.
 
-Each invocation executes inside its own isolated run directory under
+Each invocation acquires an exclusive per-probe lock under
+`.exactory/probe-locks/ID.lock`, checks existing terminal `probe` records and
+non-terminal `probe_launch` records before reading live script files or staging
+directories, and executes fresh runs inside an isolated run directory under
 `research/probes/ID/run-<nanos>-<pid>`, verifying directory confinement and
 pinning directory device/inode identity across child execution before reading
 outputs once through confined `O_NOFOLLOW` descriptors. Repeating a terminal
-`--id` replays the committed outcome receipt without re-running the program;
-use a new `--id` for a new execution.
+`--id` with matching parameters and inputs replays the committed outcome receipt
+without re-running the program (even if the original script file was later
+deleted); changing parameters or inputs under an existing `--id` fails with
+`request_id_conflict`, and retrying an interrupted `--id` whose `probe_launch`
+has no terminal outcome fails with `probe_interrupted_recovery_required`; use a
+new `--id` for a new execution. Completion-only preplan probes (`--cycle-id`
+without `--read-output`) record `sealed_run_dir: true` in the store before
+launch alongside a `0o400` `.sealed` marker so the run directory remains sealed
+against ingestion even if `.sealed` is removed externally.
 
 Each captured stream is bounded at 32 MiB. Exceeding that bound terminates the
 process group and records `output_bound`; the bounded prefix is pinned, the raw
@@ -4124,10 +4134,10 @@ Errors include `configuration_missing`, `resource_budget_exhausted` before launc
 `probe_intent_missing` for an outcome without an intent, `invalid_input`,
 `artifact_missing`, `artifact_corrupt`, `artifact_sealed`, `unsafe_path`,
 `unsafe_probe_output_directory`, `execution_log_tampered`,
-`probe_read_output_missing`, `preplan_cycle_frozen`, `store_busy`, and normal
-immutable/revision/request conflicts. Status adds
-`probes: {count, elapsed_seconds}` when probe history exists. Probes alone never
-form a result candidate.
+`probe_read_output_missing`, `probe_interrupted_recovery_required`,
+`preplan_cycle_frozen`, `store_busy`, and normal immutable/revision/request
+conflicts (`request_id_conflict`). Status adds `probes: {count, elapsed_seconds}`
+when probe history exists. Probes alone never form a result candidate.
 
 ## Search depth, coverage and provisional questions (`search`)
 
@@ -4504,7 +4514,7 @@ Older terminal records without a worker output seal cannot establish a new manag
 
 In the standalone Rust CLI (`0.95.1`), `exactory-lab run` executes local runs only (`--backend local`). New non-local launches are refused with `unsupported_local_backend`, while retries of already committed historical non-local receipts continue to replay their stored summary. Remote Colab worker polling runs via `exactory-lab colab-serve` (`--dir` or `EXACTORY_LAB_COLAB_DIR`, with `--once` or `--poll`).
 
-Protocol 2 Colab jobs write immutable `job.json` and `READY` digests with non-empty `admission_id`, record a worker claim (`PROCESSED`) bound to the verified `job_sha256` and unique `worker_nonce`, and require a matching `GO-{nonce}` release before reserving `_work/{job_id}/{nonce}` exclusively and writing `STARTED-{nonce}`. The worker verifies `config.script` appears exactly once in `config.files`, rejects sealed artifact paths and staging/output collisions, seals all declared outputs and streams before publishing `manifest.json` and `DONE`, and refuses stale worker claims whose `job_sha256` does not match the current job digest.
+Protocol 2 Colab jobs write immutable `job.json` and `READY` digests with non-empty `admission_id`, publish `claims/{nonce}.json` before atomically publishing a fully written and synced `PROCESSED` marker bound to the verified `job_sha256` and unique `worker_nonce`, and require a matching `GO-{nonce}` release before reserving `_work/{job_id}/{nonce}` exclusively and atomically publishing `STARTED-{nonce}`. The worker inspects unclaimed `claims/` directories and validates existing `PROCESSED`, `claims/{nonce}.json`, and `STARTED-{nonce}` identities explicitly (classifying truncated, mismatched, corrupt, or orphaned markers as `operator_recovery_required` in `skipped_errors` and reporting consistent `active_reservations` independently of lexicographic job order), verifies `config.script` appears exactly once in `config.files`, rejects sealed artifact paths and staging/output collisions, seals all declared outputs and streams before publishing `manifest.json` and `DONE`, and refuses stale worker claims whose `job_sha256` does not match the current job digest.
 
 ## Planning a successor
 

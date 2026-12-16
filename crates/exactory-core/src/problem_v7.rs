@@ -16,10 +16,12 @@ use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{
-    AttestationLookup, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW,
-    STEP_VERIFIER_STANDING_PRODUCTION, compute_native_step_verification_key,
-    is_native_acceptance_eligible_for_credit, resolve_review_attestation_in_snapshot,
-    verify_authenticated_step_verification_record,
+    AttestationLookup, AxiomCheckStatus, FORMAL_CORRESPONDENCE_DIRECT,
+    FORMAL_CORRESPONDENCE_REVIEW_ATTESTED, STANDING_LOCAL_UNATTESTED_REVIEW,
+    STEP_VERIFIER_STANDING_PRODUCTION, canonicalize_formal_target,
+    compute_native_step_verification_key, is_native_acceptance_eligible_for_credit,
+    resolve_review_attestation_in_snapshot,
+    verify_authenticated_step_verification_record_in_verifier_dir,
 };
 pub use crate::review::PerformerIndependence;
 use crate::review::{
@@ -28,8 +30,8 @@ use crate::review::{
 };
 use crate::sources::{find_scholarly_source_by_prefix, match_versioned_work_id};
 use crate::store::{
-    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
-    validate_sha256_hex,
+    ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, encode_canonical_json,
+    validate_media_type, validate_sha256_hex,
 };
 use crate::validation::{
     DEFAULT_JSON_MAX_DEPTH, POSTED_LINK_MAX_UTF16_LEN, count_utf16_units, is_format_char,
@@ -229,6 +231,8 @@ pub struct AuxiliaryClaim {
     pub falsification_audit: Option<FalsificationAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumption_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_target: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1088,7 +1092,8 @@ fn validate_formal_acceptance_standing(
     parent: &Value,
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
-) -> CoreResult<()> {
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<Value> {
     if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
         return Err(CoreError::Validation(format!(
             "{field}: formally_checked solver proof entry must have status '{ACCEPTED_STATUS_VALUE}'"
@@ -1149,6 +1154,50 @@ fn validate_formal_acceptance_standing(
             ))
         })?;
     let parsed_axiom = parse_axiom_check_status_value(field, raw_axiom)?;
+    let proved_claim = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} formally_checked solver proof entry lacks a canonical proved claim statement"
+        ))
+    })?;
+    let raw_acc_ft = entry
+        .get("formal_target")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_missing: {field} formally_checked solver proof entry is missing formal_target binding declaration and proposition"
+            ))
+        })?;
+    let acc_formal_target = canonicalize_formal_target(
+        raw_acc_ft,
+        Some(&proved_claim.statement),
+        proved_claim.assumption_ids.as_ref(),
+    )?;
+    let acc_ft_json = encode_canonical_json(&acc_formal_target)?;
+    let acc_ft_decl = acc_formal_target
+        .get("declaration")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let acc_corr = acc_formal_target
+        .get("correspondence_standing")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(
+        acc_corr,
+        FORMAL_CORRESPONDENCE_DIRECT | FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
+    ) {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_target_invalid: {field} formally_checked entry has invalid correspondence_standing '{acc_corr}'"
+        )));
+    }
+    if let Some(declared_corr) = entry
+        .get("formal_correspondence_standing")
+        .and_then(Value::as_str)
+        && declared_corr != acc_corr
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_target_mismatch: {field} formal_correspondence_standing '{declared_corr}' disagrees with formal_target '{acc_corr}'"
+        )));
+    }
     let vse = entry
         .get("verified_step_evidence")
         .filter(|value| !value.is_null())
@@ -1189,6 +1238,7 @@ fn validate_formal_acceptance_standing(
     let mut has_verified_production_lean = false;
     let mut saw_non_production = false;
     let mut saw_missing_record = false;
+    let mut saw_formal_target_mismatch = false;
     let mut saw_unauthenticated: Option<String> = None;
     for item in entries {
         let Some(receipt_sha) = item
@@ -1221,11 +1271,14 @@ fn validate_formal_acceptance_standing(
             saw_non_production = true;
             continue;
         }
-        // P0-2: Authenticate issuance MAC, production Lean toolchain metadata, and authoritative
-        // host verifier ledger membership (refusing manually constructed or imported records).
-        if let Err(err) =
-            verify_authenticated_step_verification_record(step_rec, Some(attack_root), true)
-        {
+        // P0-2: Authenticate issuance MAC, OS sandbox isolation, production Lean toolchain metadata,
+        // and authoritative host verifier ledger membership.
+        if let Err(err) = verify_authenticated_step_verification_record_in_verifier_dir(
+            step_rec,
+            Some(attack_root),
+            true,
+            verifier_dir_opt,
+        ) {
             let msg = err.to_string();
             if msg.contains("evidence_verifier_non_production") {
                 saw_non_production = true;
@@ -1238,7 +1291,7 @@ fn validate_formal_acceptance_standing(
             .get("execution_id")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        let matches_lean = exec_id_ok
+        let matches_lean_base = exec_id_ok
             && step_rec.get("kind").and_then(Value::as_str) == Some("lean")
             && step_rec.get("status").and_then(Value::as_str) == Some("pass")
             && step_rec.get("exit_code").and_then(Value::as_i64) == Some(0)
@@ -1251,12 +1304,32 @@ fn validate_formal_acceptance_standing(
                     matches!(ax, "passed_zero_axioms" | "passed_standard")
                         && ax == parsed_axiom.as_str()
                 });
-        if matches_lean {
-            has_verified_production_lean = true;
-            break;
+        if !matches_lean_base {
+            continue;
         }
+        // P0-1: Require exact formal_target agreement between acceptance and authenticated Lean record.
+        let step_ft_matches = step_rec
+            .get("formal_target")
+            .and_then(|ft| canonicalize_formal_target(ft, None, None).ok())
+            .and_then(|canon| encode_canonical_json(&canon).ok())
+            .is_some_and(|s| s == acc_ft_json);
+        let decl_present = step_rec
+            .get("checked_declarations")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|d| d.as_str() == Some(acc_ft_decl)));
+        if !step_ft_matches || !decl_present {
+            saw_formal_target_mismatch = true;
+            continue;
+        }
+        has_verified_production_lean = true;
+        break;
     }
     if !has_verified_production_lean {
+        if saw_formal_target_mismatch {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} authenticated Lean step verification record disagrees with acceptance formal_target"
+            )));
+        }
         if saw_non_production {
             return Err(CoreError::Validation(format!(
                 "evidence_verifier_non_production: {field} formally_checked standing refuses non-production/simulated verifier step records"
@@ -1277,7 +1350,7 @@ fn validate_formal_acceptance_standing(
         )));
     }
     validate_live_native_acceptance_review_standing(field, snap, artifacts, parent, entry, false)?;
-    Ok(())
+    Ok(acc_formal_target)
 }
 
 fn walk_native_acceptance_dependencies<F>(
@@ -1425,8 +1498,8 @@ fn validate_formal_acceptance(
     claim: &AuxiliaryClaim,
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<()> {
-    validate_formal_acceptance_standing(field, entry, parent, snap, artifacts)?;
     let proved = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
         CoreError::Validation(format!(
             "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
@@ -1438,9 +1511,38 @@ fn validate_formal_acceptance(
             "formal_claim_mismatch: {field} solver proof statement does not match auxiliary claim statement"
         )));
     }
+    let acc_formal_target = validate_formal_acceptance_standing(
+        field,
+        entry,
+        parent,
+        snap,
+        artifacts,
+        verifier_dir_opt,
+    )?;
     validate_auxiliary_claim_assumptions(field, claim, proved.assumption_ids.as_ref())?;
-    let validate_dep = |f: &str, dep: &Value, par: &Value| {
-        validate_formal_acceptance_standing(f, dep, par, snap, artifacts)
+    if let Some(ref raw_claim_ft) = claim.formal_target {
+        let claim_assumps_opt: Option<BTreeSet<String>> =
+            claim.assumption_ids.as_ref().map(|ids| {
+                ids.iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        let expected_assumps = claim_assumps_opt
+            .as_ref()
+            .or(proved.assumption_ids.as_ref());
+        let claim_ft =
+            canonicalize_formal_target(raw_claim_ft, Some(&claim.statement), expected_assumps)?;
+        if encode_canonical_json(&claim_ft)? != encode_canonical_json(&acc_formal_target)? {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} auxiliary claim formal_target disagrees with verified solver acceptance formal_target"
+            )));
+        }
+    }
+    let validate_dep = |f: &str, dep: &Value, par: &Value| -> CoreResult<()> {
+        let _ =
+            validate_formal_acceptance_standing(f, dep, par, snap, artifacts, verifier_dir_opt)?;
+        Ok(())
     };
     walk_native_acceptance_dependencies(
         field,
@@ -1486,6 +1588,7 @@ fn validate_formally_checked_result(
     claim: &AuxiliaryClaim,
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<()> {
     let ClaimRef::Result { id } = &claim.support_ref else {
         return Err(CoreError::Validation(format!(
@@ -1518,11 +1621,26 @@ fn validate_formally_checked_result(
         }
         // Whole-attempt formal citation requires every accepted entry (and its transitive
         // dependency chain) to hold full formal standing, preventing partial proof trees.
-        let validate_dep = |f: &str, dep: &Value, par: &Value| {
-            validate_formal_acceptance_standing(f, dep, par, snap, artifacts)
+        let validate_dep = |f: &str, dep: &Value, par: &Value| -> CoreResult<()> {
+            let _ = validate_formal_acceptance_standing(
+                f,
+                dep,
+                par,
+                snap,
+                artifacts,
+                verifier_dir_opt,
+            )?;
+            Ok(())
         };
         for acc in &accepted {
-            validate_formal_acceptance_standing(field, acc, native, snap, artifacts)?;
+            let _ = validate_formal_acceptance_standing(
+                field,
+                acc,
+                native,
+                snap,
+                artifacts,
+                verifier_dir_opt,
+            )?;
             walk_native_acceptance_dependencies(
                 field,
                 acc,
@@ -1537,7 +1655,15 @@ fn validate_formally_checked_result(
         for acc in &accepted {
             match resolve_native_acceptance_proved_claim(native, acc) {
                 Ok(Some(proved)) if proved.statement == expected_stmt => {
-                    validate_formal_acceptance(field, acc, native, claim, snap, artifacts)?;
+                    validate_formal_acceptance(
+                        field,
+                        acc,
+                        native,
+                        claim,
+                        snap,
+                        artifacts,
+                        verifier_dir_opt,
+                    )?;
                     matched = true;
                     break;
                 }
@@ -1592,7 +1718,7 @@ fn validate_formally_checked_result(
         )));
     };
     validate_optional_formal_guards(field, native)?;
-    validate_formal_acceptance(field, acc, native, claim, snap, artifacts)
+    validate_formal_acceptance(field, acc, native, claim, snap, artifacts, verifier_dir_opt)
 }
 
 fn read_strict_json_file(path: &Path, max_bytes: u64) -> CoreResult<Value> {
@@ -3004,6 +3130,15 @@ pub fn validate_auxiliary_claims(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
 ) -> CoreResult<Vec<AuxiliaryClaim>> {
+    validate_auxiliary_claims_in_verifier_dir(raw, snap, artifacts, None)
+}
+
+pub fn validate_auxiliary_claims_in_verifier_dir(
+    raw: &Value,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<Vec<AuxiliaryClaim>> {
     let items = raw
         .as_array()
         .ok_or_else(|| CoreError::Validation("auxiliary_claims must be a JSON array".into()))?;
@@ -3059,7 +3194,13 @@ pub fn validate_auxiliary_claims(
         )?;
 
         if claim.verification_standing == VerificationStanding::FormallyChecked {
-            validate_formally_checked_result(&support_field, &claim, snap, artifacts)?;
+            validate_formally_checked_result(
+                &support_field,
+                &claim,
+                snap,
+                artifacts,
+                verifier_dir_opt,
+            )?;
         }
 
         if claim.strength_class == ClaimStrengthClass::StrongLocal
@@ -3998,6 +4139,13 @@ mod tests {
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
             "axiom_check_status": "passed_zero_axioms",
+            "formal_target": {
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "claim_statement": "Every valid witness satisfies the bound.",
+                "assumption_ids": []
+            },
             "verified_step_evidence": {
                 "schema_version": 1,
                 "entries": [{
@@ -4081,6 +4229,7 @@ mod tests {
             verification_standing: VerificationStanding::ExternalFulltext,
             falsification_audit: None,
             assumption_ids: None,
+            formal_target: None,
         };
         assert_eq!(
             inspect_v7_auxiliary_readiness(&[strong_external]),
@@ -4093,6 +4242,8 @@ mod tests {
     fn enforces_strict_formally_checked_acceptance_rules() -> Result<(), Box<dyn std::error::Error>>
     {
         let dir = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let att_dir = dir.path().join("attack-a");
         let step_dir = att_dir.join("main-attack/deterministic/step-lean-unit");
         fs::create_dir_all(att_dir.join(".search"))?;
@@ -4103,23 +4254,35 @@ mod tests {
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
         )?;
+        fs::write(
+            step_dir.join(crate::math_search::LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&json!({
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+                "claim_statement": "Every valid witness satisfies the bound.",
+                "assumption_ids": []
+            }))?,
+        )?;
         let att_owned = att_dir.clone();
+        let vdir_owned = verifier_dir.clone();
         let run_res: Result<(), String> = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            rt.block_on(crate::math_search::verify_attack_step(
+            rt.block_on(crate::math_search::verify_attack_step_in_verifier_dir(
                 &att_owned,
                 "main-attack",
                 "step-lean-unit",
                 crate::math_search::StepVerifyKind::Lean,
+                Some(&vdir_owned),
             ))
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -4181,12 +4344,22 @@ mod tests {
             step_rec,
         );
         assert!(
-            validate_auxiliary_claims(&make_formal_claim_json("att-current"), &snap, &artifacts)
-                .is_ok()
+            validate_auxiliary_claims_in_verifier_dir(
+                &make_formal_claim_json("att-current"),
+                &snap,
+                &artifacts,
+                Some(&verifier_dir),
+            )
+            .is_ok()
         );
         assert!(
-            validate_auxiliary_claims(&make_formal_claim_json("acc-lean"), &snap, &artifacts)
-                .is_ok()
+            validate_auxiliary_claims_in_verifier_dir(
+                &make_formal_claim_json("acc-lean"),
+                &snap,
+                &artifacts,
+                Some(&verifier_dir),
+            )
+            .is_ok()
         );
 
         let mut mixed_snap = snap.clone();
@@ -4214,18 +4387,20 @@ mod tests {
             }),
         );
         assert!(
-            validate_auxiliary_claims(
+            validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("att-current"),
                 &mixed_snap,
-                &artifacts
+                &artifacts,
+                Some(&verifier_dir),
             )
             .is_err()
         );
         assert!(
-            validate_auxiliary_claims(
+            validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("acc-informal"),
                 &mixed_snap,
-                &artifacts
+                &artifacts,
+                Some(&verifier_dir),
             )
             .is_err()
         );
@@ -4252,10 +4427,11 @@ mod tests {
             }),
         );
         assert!(
-            validate_auxiliary_claims(
+            validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("acc-missing-axiom"),
                 &inherit_snap,
-                &artifacts
+                &artifacts,
+                Some(&verifier_dir),
             )
             .is_err()
         );
@@ -4273,18 +4449,20 @@ mod tests {
             }),
         );
         assert!(
-            validate_auxiliary_claims(
+            validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("att-current"),
                 &bad_parent_tier_snap,
-                &artifacts
+                &artifacts,
+                Some(&verifier_dir),
             )
             .is_err()
         );
         assert!(
-            validate_auxiliary_claims(
+            validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("acc-lean"),
                 &bad_parent_tier_snap,
-                &artifacts
+                &artifacts,
+                Some(&verifier_dir),
             )
             .is_err()
         );
@@ -4300,18 +4478,20 @@ mod tests {
                 "acceptances": [make_attested_acceptance("acc-old-only", &res_sha, &receipt_sha)]
             }),
         );
-        let old_attempt_err = validate_auxiliary_claims(
+        let old_attempt_err = validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim_json("att-old"),
             &superseded_snap,
             &artifacts,
+            Some(&verifier_dir),
         );
         assert!(
             old_attempt_err.is_err_and(|e| e.to_string().contains("problem_attempt_superseded"))
         );
-        let old_acc_err = validate_auxiliary_claims(
+        let old_acc_err = validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim_json("acc-old-only"),
             &superseded_snap,
             &artifacts,
+            Some(&verifier_dir),
         );
         assert!(old_acc_err.is_err_and(|e| e.to_string().contains("problem_attempt_superseded")));
 
@@ -4327,10 +4507,11 @@ mod tests {
             }),
         );
         assert!(
-            validate_auxiliary_claims(
+            validate_auxiliary_claims_in_verifier_dir(
                 &make_formal_claim_json("acc-lean"),
                 &ambiguous_snap,
-                &artifacts
+                &artifacts,
+                Some(&verifier_dir),
             )
             .is_err()
         );
@@ -4434,6 +4615,7 @@ mod tests {
             verification_standing: VerificationStanding::UnrefereedSessionOnly,
             falsification_audit: Some(refuted_audit.clone()),
             assumption_ids: None,
+            formal_target: None,
         };
         let refuted_formal = AuxiliaryClaim {
             id: "c-formal".into(),
@@ -4447,6 +4629,7 @@ mod tests {
             verification_standing: VerificationStanding::FormallyChecked,
             falsification_audit: Some(refuted_audit),
             assumption_ids: None,
+            formal_target: None,
         };
         assert_eq!(
             inspect_v7_auxiliary_readiness(&[refuted_comp]),

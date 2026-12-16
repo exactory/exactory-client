@@ -1005,6 +1005,8 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
         json!(true)
     );
 
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let att_dir = root.join("alpha10-att");
     let step_dir = att_dir.join("main/deterministic/step-lean");
     fs::create_dir_all(att_dir.join(".search"))?;
@@ -1015,24 +1017,39 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
     )?;
     fs::write(
         step_dir.join("Main.lean"),
-        "theorem verified_prop : True := trivial\n",
+        "theorem verified_prop : ∀ n : Nat, n ≥ 2 → n * n ≥ n * n := by\n  intro n _\n  exact Nat.le_refl (n * n)\n",
     )?;
     fs::write(
         step_dir.join("axioms-check.lean"),
         "import Main\n#print axioms verified_prop\n",
     )?;
+    let alpha10_ft = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
+        "claim_statement": "For every integer n >= 2, B(n) >= n^2.",
+        "assumption_ids": []
+    });
+    fs::write(
+        step_dir.join(exactory_core::math_search::LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&alpha10_ft)?,
+    )?;
     let att_owned = att_dir.clone();
+    let vdir_owned = verifier_dir.clone();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &att_owned,
-            "main",
-            "step-lean",
-            exactory_core::math_search::StepVerifyKind::Lean,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &att_owned,
+                "main",
+                "step-lean",
+                exactory_core::math_search::StepVerifyKind::Lean,
+                Some(&vdir_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
@@ -1123,6 +1140,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "isolation_assurance_tier": "harness_constructed_http_wire",
                         "independence_standing": "cross_family_attested",
                         "axiom_check_status": att_ax,
+                        "formal_target": alpha10_ft,
                         "verified_step_evidence": {
                             "schema_version": 1,
                             "entries": [{
@@ -1164,7 +1182,11 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
             json!([formal_claim]),
             json!([]),
         )?;
-        let res = preview_problem_value(root, &value_payload);
+        let res = exactory_core::problem::preview_problem_value_in_verifier_dir(
+            root,
+            &value_payload,
+            Some(&verifier_dir),
+        );
         if let Some(fragment) = expected_err {
             assert_err_contains(res, fragment, native_id)?;
         } else {

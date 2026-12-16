@@ -15,12 +15,18 @@ use exactory_core::execution::{
 use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate_with_plugin_root};
 use exactory_core::lab::init_study_workspace;
-use exactory_core::math_search::{SearchCommandRequest, execute_search_command};
-use exactory_core::problem::{
-    assess_problem_post_readiness, init_problem_workspace, record_problem_attempt,
-    record_problem_decision, record_problem_statement,
+use exactory_core::math_search::{
+    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, execute_search_command,
+    execute_search_command_in_verifier_dir,
 };
-use exactory_core::problem_v7::validate_auxiliary_claims;
+use exactory_core::problem::{
+    assess_problem_post_readiness, assess_problem_post_readiness_in_verifier_dir,
+    init_problem_workspace, record_problem_attempt, record_problem_decision,
+    record_problem_statement,
+};
+use exactory_core::problem_v7::{
+    validate_auxiliary_claims, validate_auxiliary_claims_in_verifier_dir,
+};
 use exactory_core::research::{
     compute_next_action, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result,
@@ -97,9 +103,18 @@ fn write_step_evidence(
     step_name: &str,
     kind: &str,
     status: &str,
-) -> Result<String, Box<dyn Error>> {
+    (claim_statement, assumption_ids): (&str, &[&str]),
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     if status != "pass" {
         let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
         fs::write(step_dir.join("inspection.log"), &log_bytes)?;
@@ -112,7 +127,7 @@ fn write_step_evidence(
         });
         let res_bytes = serde_json::to_vec(&res)?;
         fs::write(step_dir.join("result.json"), &res_bytes)?;
-        return Ok(compute_sha256_hex(&res_bytes));
+        return Ok((compute_sha256_hex(&res_bytes), formal_target));
     }
     let verify_kind = if kind == "lean" {
         fs::write(
@@ -121,11 +136,15 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
+        )?;
+        fs::write(
+            step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&formal_target)?,
         )?;
         exactory_core::math_search::StepVerifyKind::Lean
     } else {
@@ -138,24 +157,31 @@ fn write_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step_name.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            verify_kind,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                verify_kind,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 struct AuthenticatedLeanStepRecord {
@@ -163,6 +189,7 @@ struct AuthenticatedLeanStepRecord {
     result_sha: String,
     receipt_sha: String,
     axiom_status: String,
+    formal_target: Value,
     step_record: Value,
 }
 
@@ -170,9 +197,19 @@ fn build_authenticated_lean_step_record(
     att_dir: &Path,
     objective_id: &str,
     step_name: &str,
+    claim_statement: &str,
+    verifier_dir: &Path,
 ) -> Result<AuthenticatedLeanStepRecord, Box<dyn Error>> {
     fs::create_dir_all(att_dir.join(".search"))?;
-    let res_sha = write_step_evidence(att_dir, "main", step_name, "lean", "pass")?;
+    let (res_sha, _) = write_step_evidence(
+        att_dir,
+        "main",
+        step_name,
+        "lean",
+        "pass",
+        (claim_statement, &[]),
+        verifier_dir,
+    )?;
     let canon_root = fs::canonicalize(att_dir)?.to_string_lossy().into_owned();
     let res_doc: Value = serde_json::from_slice(&fs::read(
         att_dir
@@ -188,6 +225,7 @@ fn build_authenticated_lean_step_record(
         .as_str()
         .ok_or("axiom_check_status")?
         .to_string();
+    let formal_target = res_doc["formal_target"].clone();
     let mut step_rec: Value = serde_json::from_slice(&fs::read(
         att_dir
             .join(".search/verified-steps")
@@ -202,6 +240,7 @@ fn build_authenticated_lean_step_record(
         result_sha: res_sha,
         receipt_sha,
         axiom_status,
+        formal_target,
         step_record: step_rec,
     })
 }
@@ -389,6 +428,8 @@ fn attest_workspace_review(
 #[test]
 fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let att = td.path().join("attack");
     let root_stmt = "For every positive integer n >= 1, property P0A(n) holds.";
@@ -396,7 +437,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     let mut ws_rev = init_problem_with_openai_route(&ws, root_stmt)?;
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: cmd,
@@ -407,10 +448,11 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let read = |cmd: &str, target: Option<&str>| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: cmd,
@@ -421,6 +463,7 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
                 request_id: None,
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -582,7 +625,15 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_weak = write_step_evidence(&att, "n-prem", "step-weak", "certificate", "evidence")?;
+    let (ev_weak, _) = write_step_evidence(
+        &att,
+        "n-prem",
+        "step-weak",
+        "certificate",
+        "evidence",
+        (prem_stmt, &[]),
+        &verifier_dir,
+    )?;
     let ck_weak = run(
         "checkpoint",
         Some(&nid_prem),
@@ -667,7 +718,15 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_red = write_step_evidence(&att, "n-root", "step-red", "certificate", "pass")?;
+    let (ev_red, _) = write_step_evidence(
+        &att,
+        "n-root",
+        "step-red",
+        "certificate",
+        "pass",
+        (root_stmt, &[]),
+        &verifier_dir,
+    )?;
     let ck_red = run(
         "checkpoint",
         Some(&nid_root),
@@ -824,7 +883,15 @@ fn round8_p0_a_open_route_inherited_certificate_policy_parity() -> TestResult {
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_cert = write_step_evidence(&att, "n-prem", "step-cert", "certificate", "pass")?;
+    let (ev_cert, _) = write_step_evidence(
+        &att,
+        "n-prem",
+        "step-cert",
+        "certificate",
+        "pass",
+        (prem_stmt, &[]),
+        &verifier_dir,
+    )?;
     let ck_cert = run(
         "checkpoint",
         Some(&nid_prem),
@@ -1158,16 +1225,21 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     );
 
     // Part B (P1-A): Stored v7 formally_checked auxiliary_claims must be live-revalidated at readiness/decision!
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let aux_stmt = "Every prime p >= 2 divides p! exactly once.";
     let aux_step = build_authenticated_lean_step_record(
         &td.path().join("r8-aux-lean"),
         "obj-aux",
         "step-aux-lean",
+        aux_stmt,
+        &verifier_dir,
     )?;
     let aux_attack_root = aux_step.canon_root;
     let aux_res_sha = aux_step.result_sha;
     let aux_rcpt = aux_step.receipt_sha;
     let aux_ax = aux_step.axiom_status;
+    let aux_ft = aux_step.formal_target;
     let aux_step_rec = aux_step.step_record;
     let aux_ptr_key = compute_canonical_digest(&json!({
         "attack_root": aux_attack_root,
@@ -1190,6 +1262,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
             "standard": "lean-kernel",
             "outcome": "proof",
             "claim": {"statement": aux_stmt},
+            "formal_target": aux_ft,
             "axiom_check_status": aux_ax,
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
@@ -1251,7 +1324,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     })?;
 
     // Initially valid -> no problem_auxiliary_claims_stale blocker!
-    let r_aux_ok = assess_problem_post_readiness(&ws)?;
+    let r_aux_ok = assess_problem_post_readiness_in_verifier_dir(&ws, Some(&verifier_dir))?;
     assert!(
         !has_blocker(&r_aux_ok, "problem_auxiliary_claims_stale"),
         "valid auxiliary claim must not trigger stale blocker: {r_aux_ok}"
@@ -1274,7 +1347,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         .as_u64()
         .ok_or("rev")?;
 
-    let r_aux_stale = assess_problem_post_readiness(&ws)?;
+    let r_aux_stale = assess_problem_post_readiness_in_verifier_dir(&ws, Some(&verifier_dir))?;
     assert!(
         has_blocker(&r_aux_stale, "problem_auxiliary_claims_stale"),
         "superseded native_attempt behind stored auxiliary_claim must block readiness: {r_aux_stale}"
@@ -1312,6 +1385,8 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
 #[test]
 fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "Every bounded lattice L has a unique bottom element.";
     let _ws_rev = init_problem_with_openai_route(&ws, stmt)?;
@@ -1322,22 +1397,40 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         &td.path().join("att-mixed"),
         "obj-mixed",
         "step-lean",
+        stmt,
+        &verifier_dir,
     )?;
-    let mixed_root = mixed_step.canon_root;
-    let mixed_res_sha = mixed_step.result_sha;
-    let mixed_rcpt_sha = mixed_step.receipt_sha;
-    let mixed_ax = mixed_step.axiom_status;
-    let mixed_step_rec = mixed_step.step_record;
-    let diamond_step = build_authenticated_lean_step_record(
-        &td.path().join("att-diamond"),
+    let mixed_root = mixed_step.canon_root.clone();
+    let diamond_dir = td.path().join("att-diamond");
+    let diamond_base = build_authenticated_lean_step_record(
+        &diamond_dir,
         "obj-diamond",
-        "step-lean",
+        "step-base",
+        "Base lemma B.",
+        &verifier_dir,
     )?;
-    let diamond_root = diamond_step.canon_root;
-    let diamond_res_sha = diamond_step.result_sha;
-    let diamond_rcpt_sha = diamond_step.receipt_sha;
-    let diamond_ax = diamond_step.axiom_status;
-    let diamond_step_rec = diamond_step.step_record;
+    let diamond_left = build_authenticated_lean_step_record(
+        &diamond_dir,
+        "obj-diamond",
+        "step-left",
+        "Left lemma L.",
+        &verifier_dir,
+    )?;
+    let diamond_right = build_authenticated_lean_step_record(
+        &diamond_dir,
+        "obj-diamond",
+        "step-right",
+        "Right lemma R.",
+        &verifier_dir,
+    )?;
+    let diamond_top = build_authenticated_lean_step_record(
+        &diamond_dir,
+        "obj-diamond",
+        "step-top",
+        stmt,
+        &verifier_dir,
+    )?;
+    let diamond_root = diamond_top.canon_root.clone();
     let ptr_bad = compute_canonical_digest(&json!({
         "attack_root": mixed_root,
         "objective_id": "obj-mixed"
@@ -1351,32 +1444,36 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "objective_id": "obj-xf"
     }))?;
 
-    let mk_lean =
-        |id: &str, claim_stmt: &str, deps: Value, res_sha: &str, rcpt_sha: &str, ax: &str| {
-            json!({
-                "id": id,
-                "status": "accepted",
-                "standard": "lean-kernel",
-                "outcome": "proof",
-                "claim": {"statement": claim_stmt},
-                "axiom_check_status": ax,
-                "isolation_assurance_tier": "observed_runtime_rollout",
-                "independence_standing": "cross_family_attested",
-                "dependency_ids": deps,
-                "verified_step_evidence": {
-                    "schema_version": 1,
-                    "entries": [{
-                        "step": "step-lean",
-                        "kind": "lean",
-                        "status": "pass",
-                        "exit_code": 0,
-                        "result_sha256": res_sha,
-                        "receipt_sha256": rcpt_sha,
-                        "axiom_check_status": ax
-                    }]
-                }
-            })
-        };
+    let mk_lean = |id: &str,
+                   claim_stmt: &str,
+                   step_name: &str,
+                   deps: Value,
+                   step: &AuthenticatedLeanStepRecord| {
+        json!({
+            "id": id,
+            "status": "accepted",
+            "standard": "lean-kernel",
+            "outcome": "proof",
+            "claim": {"statement": claim_stmt},
+            "formal_target": step.formal_target,
+            "axiom_check_status": step.axiom_status,
+            "isolation_assurance_tier": "observed_runtime_rollout",
+            "independence_standing": "cross_family_attested",
+            "dependency_ids": deps,
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": step_name,
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": step.result_sha,
+                    "receipt_sha256": step.receipt_sha,
+                    "axiom_check_status": step.axiom_status
+                }]
+            }
+        })
+    };
 
     // Mixed attempt: acc-lean (lean-kernel) depends on acc-reviewed (reviewed-only)!
     let att_mixed = json!({
@@ -1384,7 +1481,7 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "objective_id": "obj-mixed",
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
-        "axiom_check_status": mixed_ax,
+        "axiom_check_status": mixed_step.axiom_status,
         "acceptances": [
             {
                 "id": "acc-reviewed",
@@ -1396,7 +1493,7 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
                 "independence_standing": "cross_family_attested",
                 "dependency_ids": []
             },
-            mk_lean("acc-lean", stmt, json!(["acc-reviewed"]), &mixed_res_sha, &mixed_rcpt_sha, &mixed_ax)
+            mk_lean("acc-lean", stmt, "step-lean", json!(["acc-reviewed"]), &mixed_step)
         ]
     });
 
@@ -1406,12 +1503,12 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "objective_id": "obj-diamond",
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
-        "axiom_check_status": diamond_ax,
+        "axiom_check_status": diamond_top.axiom_status,
         "acceptances": [
-            mk_lean("acc-base", "Base lemma B.", json!([]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax),
-            mk_lean("acc-left", "Left lemma L.", json!(["acc-base"]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax),
-            mk_lean("acc-right", "Right lemma R.", json!(["acc-base"]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax),
-            mk_lean("acc-top", stmt, json!(["acc-left", "acc-right"]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax)
+            mk_lean("acc-base", "Base lemma B.", "step-base", json!([]), &diamond_base),
+            mk_lean("acc-left", "Left lemma L.", "step-left", json!(["acc-base"]), &diamond_left),
+            mk_lean("acc-right", "Right lemma R.", "step-right", json!(["acc-base"]), &diamond_right),
+            mk_lean("acc-top", stmt, "step-top", json!(["acc-left", "acc-right"]), &diamond_top)
         ]
     });
 
@@ -1446,21 +1543,23 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
     });
 
     let _ = store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
-        for (ar, oid, rcpt_sha, srec) in [
-            (&mixed_root, "obj-mixed", &mixed_rcpt_sha, &mixed_step_rec),
-            (
-                &diamond_root,
-                "obj-diamond",
-                &diamond_rcpt_sha,
-                &diamond_step_rec,
-            ),
+        for (ar, oid, step) in [
+            (&mixed_root, "obj-mixed", &mixed_step),
+            (&diamond_root, "obj-diamond", &diamond_base),
+            (&diamond_root, "obj-diamond", &diamond_left),
+            (&diamond_root, "obj-diamond", &diamond_right),
+            (&diamond_root, "obj-diamond", &diamond_top),
         ] {
             let sv_key = compute_canonical_digest(&json!({
                 "attack_root": ar,
                 "objective_id": oid,
-                "receipt_sha256": rcpt_sha
+                "receipt_sha256": step.receipt_sha
             }))?;
-            tx.put_record("native_step_verification", &sv_key, srec.clone())?;
+            tx.put_record(
+                "native_step_verification",
+                &sv_key,
+                step.step_record.clone(),
+            )?;
         }
         tx.put_record("native_attempt", "att-mixed", att_mixed)?;
         tx.put_record(
@@ -1501,34 +1600,47 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
 
     // Mixed dependency MUST FAIL for BOTH whole-attempt AND direct acceptance ID!
     assert!(
-        validate_auxiliary_claims(
+        validate_auxiliary_claims_in_verifier_dir(
             &mk_claim("formally_checked", "att-mixed"),
             &snap,
-            &artifacts
+            &artifacts,
+            Some(&verifier_dir),
         )
         .is_err(),
         "whole-attempt reference with reviewed-only dependency must fail formally_checked"
     );
     assert!(
-        validate_auxiliary_claims(&mk_claim("formally_checked", "acc-lean"), &snap, &artifacts)
-            .is_err(),
+        validate_auxiliary_claims_in_verifier_dir(
+            &mk_claim("formally_checked", "acc-lean"),
+            &snap,
+            &artifacts,
+            Some(&verifier_dir),
+        )
+        .is_err(),
         "direct acceptance reference depending on reviewed-only proof must fail formally_checked"
     );
 
     // Full Lean diamond MUST PASS for BOTH whole-attempt AND direct acceptance ID!
-    validate_auxiliary_claims(
+    validate_auxiliary_claims_in_verifier_dir(
         &mk_claim("formally_checked", "att-diamond"),
         &snap,
         &artifacts,
+        Some(&verifier_dir),
     )?;
-    validate_auxiliary_claims(&mk_claim("formally_checked", "acc-top"), &snap, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(
+        &mk_claim("formally_checked", "acc-top"),
+        &snap,
+        &artifacts,
+        Some(&verifier_dir),
+    )?;
 
     // Cross-family transitive dependency standing: degraded leaf MUST FAIL direct citation!
     assert!(
-        validate_auxiliary_claims(
+        validate_auxiliary_claims_in_verifier_dir(
             &mk_claim("cross_family_attested", "acc-xf-top"),
             &snap,
-            &artifacts
+            &artifacts,
+            Some(&verifier_dir),
         )
         .is_err(),
         "cross_family_attested acceptance depending on single_family_degraded leaf must fail"

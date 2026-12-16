@@ -17,14 +17,15 @@ use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate_with_plugin_root};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    AttestationLookup, AttestationResolver, SearchCommandRequest, WorkspaceAttestationResolver,
-    execute_search_command, execute_search_command_with_delivery_hook,
+    AttestationLookup, AttestationResolver, LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest,
+    WorkspaceAttestationResolver, execute_search_command, execute_search_command_in_verifier_dir,
+    execute_search_command_with_delivery_hook_in_verifier_dir,
     is_native_acceptance_eligible_for_credit, is_native_attempt_resolved,
 };
 use exactory_core::problem::{
     init_problem_workspace, record_problem_attempt, record_problem_statement,
 };
-use exactory_core::problem_v7::validate_auxiliary_claims;
+use exactory_core::problem_v7::validate_auxiliary_claims_in_verifier_dir;
 use exactory_core::research::{
     evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result,
@@ -98,42 +99,71 @@ fn write_lean_step_evidence(
     attack_root: &Path,
     slug: &str,
     step_name: &str,
-) -> Result<String, Box<dyn Error>> {
+    claim: &Value,
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
+    let claim_statement = claim
+        .get("statement")
+        .and_then(Value::as_str)
+        .or_else(|| claim.as_str())
+        .unwrap_or("");
+    let assumption_ids = claim
+        .get("assumption_ids")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     fs::write(
         step_dir.join("lakefile.toml"),
         "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
     )?;
     fs::write(
         step_dir.join("Main.lean"),
-        "theorem verified_prop : True := trivial\n",
+        "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
     )?;
     fs::write(
         step_dir.join("axioms-check.lean"),
         "import Main\n#print axioms verified_prop\n",
     )?;
+    fs::write(
+        step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&formal_target)?,
+    )?;
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step_name.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            exactory_core::math_search::StepVerifyKind::Lean,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                exactory_core::math_search::StepVerifyKind::Lean,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -518,6 +548,8 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
     // --- Subcase A: Open attempt with opposing root proof + counterexample ---
     {
         let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws");
         let att = td.path().join("att");
         let mut prob_rev = init_problem_with_openai_route(&ws, stmt)?;
@@ -529,8 +561,9 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             stmt,
             "lean-kernel",
         )?;
-        let dig_s1 = write_lean_step_evidence(&att, "root-a", "s1")?;
-        let ck1 = execute_search_command(
+        let (dig_s1, ft_s1) =
+            write_lean_step_evidence(&att, "root-a", "s1", &root_claim, &verifier_dir)?;
+        let ck1 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -539,6 +572,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
+                    "formal_target": ft_s1,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -551,6 +585,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("ck1"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck1["revision"].as_u64().ok_or("rev")?;
         let ck1_id = ck1["result"]["checkpoint_id"]
@@ -570,7 +605,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             rev,
         )?;
         rev = r3;
-        let acc1 = execute_search_command(
+        let acc1 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -581,6 +616,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("acc1"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = acc1["revision"].as_u64().ok_or("rev")?;
         let acc1_id = acc1["result"]["acceptance_id"]
@@ -589,7 +625,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             .to_string();
 
         // Passing control BEFORE conflict: deliver open attempt -> eligible for resolved, foothold, and formally_checked!
-        let del_ok = execute_search_command(
+        let del_ok = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
@@ -600,6 +636,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("del-ok"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = del_ok["revision"].as_u64().ok_or("rev")?;
         let dig_ok = del_ok["result"]["native_attempt_digest"]
@@ -648,11 +685,17 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             "verification_standing": "formally_checked",
             "falsification_audit": null
         }]);
-        validate_auxiliary_claims(&aux_claim, &store.load_snapshot()?, &artifacts)?;
+        validate_auxiliary_claims_in_verifier_dir(
+            &aux_claim,
+            &store.load_snapshot()?,
+            &artifacts,
+            Some(&verifier_dir),
+        )?;
 
         // Now accept a counterexample on the SAME root obligation -> root is CONFLICTED!
-        let dig_s2 = write_lean_step_evidence(&att, "root-a", "s2")?;
-        let ck2 = execute_search_command(
+        let (dig_s2, ft_s2) =
+            write_lean_step_evidence(&att, "root-a", "s2", &root_claim, &verifier_dir)?;
+        let ck2 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -661,6 +704,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
+                    "formal_target": ft_s2,
                     "origin": {"kind": "journal_move", "move": 2},
                     "outcome": "counterexample",
                     "standard": "lean-kernel",
@@ -673,6 +717,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("ck2"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck2["revision"].as_u64().ok_or("rev")?;
         let ck2_id = ck2["result"]["checkpoint_id"]
@@ -692,7 +737,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             rev,
         )?;
         rev = r5;
-        rev = execute_search_command(
+        rev = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -703,11 +748,12 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("acc2"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
 
-        let del_conf = execute_search_command(
+        let del_conf = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
@@ -718,6 +764,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("del-conf"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         let dig_conf = del_conf["result"]["native_attempt_digest"]
             .as_str()
@@ -806,9 +853,14 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 "verification_standing": "formally_checked",
                 "falsification_audit": null
             }]);
-            let err = validate_auxiliary_claims(&bad_aux, &snap_after, &artifacts)
-                .err()
-                .ok_or("conflicted acceptance must not pass formally_checked")?;
+            let err = validate_auxiliary_claims_in_verifier_dir(
+                &bad_aux,
+                &snap_after,
+                &artifacts,
+                Some(&verifier_dir),
+            )
+            .err()
+            .ok_or("conflicted acceptance must not pass formally_checked")?;
             assert!(
                 err.to_string().contains("formal_proof_ineligible"),
                 "expected formal_proof_ineligible for {sup_id}, got: {err}"
@@ -819,6 +871,8 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
     // --- Subcase B: Root proof depending on lemma whose obligation is later disproved ---
     {
         let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws");
         let att = td.path().join("att");
         let mut prob_rev = init_problem_with_openai_route(&ws, stmt)?;
@@ -917,8 +971,9 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let dig_slem = write_lean_step_evidence(&att, "lem-l", "slem")?;
-        let ck_lem = execute_search_command(
+        let (dig_slem, ft_slem) =
+            write_lean_step_evidence(&att, "lem-l", "slem", &lem_claim, &verifier_dir)?;
+        let ck_lem = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -927,6 +982,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "kind": "proof",
                     "obligation_id": lem_ob_id,
                     "claim": lem_claim,
+                    "formal_target": ft_slem,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -939,6 +995,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("ck-lem"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck_lem["revision"].as_u64().ok_or("rev")?;
         let ck_lem_id = ck_lem["result"]["checkpoint_id"]
@@ -958,7 +1015,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             rev,
         )?;
         rev = r3;
-        let acc_lem = execute_search_command(
+        let acc_lem = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -969,6 +1026,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("acc-lem"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = acc_lem["revision"].as_u64().ok_or("rev")?;
         let acc_lem_id = acc_lem["result"]["acceptance_id"]
@@ -1052,8 +1110,9 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let dig_srt = write_lean_step_evidence(&att, "root-b2", "srt")?;
-        let ck_rt = execute_search_command(
+        let (dig_srt, ft_srt) =
+            write_lean_step_evidence(&att, "root-b2", "srt", &root_claim, &verifier_dir)?;
+        let ck_rt = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -1062,6 +1121,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
+                    "formal_target": ft_srt,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -1075,6 +1135,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("ck-rt"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck_rt["revision"].as_u64().ok_or("rev")?;
         let ck_rt_id = ck_rt["result"]["checkpoint_id"]
@@ -1094,7 +1155,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             rev,
         )?;
         rev = r5;
-        let acc_rt = execute_search_command(
+        let acc_rt = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -1110,6 +1171,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("acc-rt"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = acc_rt["revision"].as_u64().ok_or("rev")?;
         let acc_rt_id = acc_rt["result"]["acceptance_id"]
@@ -1118,7 +1180,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             .to_string();
 
         // Passing control: root proof with clean dependency IS eligible!
-        let del1 = execute_search_command(
+        let del1 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
@@ -1129,6 +1191,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("del-b1"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = del1["revision"].as_u64().ok_or("rev")?;
         let dig1 = del1["result"]["native_attempt_digest"]
@@ -1218,8 +1281,9 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let dig_slcex = write_lean_step_evidence(&att, "lem-l-cex", "slcex")?;
-        let ck_lcex = execute_search_command(
+        let (dig_slcex, ft_slcex) =
+            write_lean_step_evidence(&att, "lem-l-cex", "slcex", &lem_claim, &verifier_dir)?;
+        let ck_lcex = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -1228,6 +1292,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                     "kind": "proof",
                     "obligation_id": lem_ob_id,
                     "claim": lem_claim,
+                    "formal_target": ft_slcex,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "counterexample",
                     "standard": "lean-kernel",
@@ -1240,6 +1305,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("ck-lcex"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck_lcex["revision"].as_u64().ok_or("rev")?;
         let ck_lcex_id = ck_lcex["result"]["checkpoint_id"]
@@ -1259,7 +1325,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             rev,
         )?;
         rev = r7;
-        let acc_lcex = execute_search_command(
+        let acc_lcex = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -1270,6 +1336,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("acc-lcex"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = acc_lcex["revision"].as_u64().ok_or("rev")?;
         let acc_lcex_id = acc_lcex["result"]["acceptance_id"]
@@ -1277,7 +1344,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             .ok_or("acc_lcex")?
             .to_string();
 
-        let del2 = execute_search_command(
+        let del2 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
@@ -1288,6 +1355,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 request_id: Some("del-b2"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         let dig2 = del2["result"]["native_attempt_digest"]
             .as_str()
@@ -2109,8 +2177,11 @@ fn round7_p1_7_p1_8_v1_review_provenance_legacy_string_claim_and_v1_digest_tampe
             .as_str()
             .ok_or("slug")?
             .to_string();
-        let dig_sv2 = write_lean_step_evidence(&att, &slug, "sv2")?;
-        let ck_v2 = execute_search_command(
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
+        let (dig_sv2, ft_sv2) =
+            write_lean_step_evidence(&att, &slug, "sv2", &orig_claim, &verifier_dir)?;
+        let ck_v2 = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -2119,6 +2190,7 @@ fn round7_p1_7_p1_8_v1_review_provenance_legacy_string_claim_and_v1_digest_tampe
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": orig_claim,
+                    "formal_target": ft_sv2,
                     "origin": {"kind": "journal_move", "move": 2},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -2131,6 +2203,7 @@ fn round7_p1_7_p1_8_v1_review_provenance_legacy_string_claim_and_v1_digest_tampe
                 request_id: Some("ck-v2"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck_v2["revision"].as_u64().ok_or("rev")?;
         let ck_v2_id = ck_v2["result"]["checkpoint_id"]
@@ -2150,7 +2223,7 @@ fn round7_p1_7_p1_8_v1_review_provenance_legacy_string_claim_and_v1_digest_tampe
             rev,
         )?;
         rev = r3;
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -2161,6 +2234,7 @@ fn round7_p1_7_p1_8_v1_review_provenance_legacy_string_claim_and_v1_digest_tampe
                 request_id: Some("acc-v2"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         let st_after = execute_search_command(
             &att,
@@ -2236,14 +2310,17 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
     // --- P1-9: Isolated checkpoint review contract_digest & packet alias conflict ---
     {
         let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let att_a = td.path().join("att-a");
         let att_b = td.path().join("att-b");
         let stmt_a = "For every positive integer n >= 1, property PA(n) holds strictly.";
         let stmt_b = "For every positive integer n >= 1, property PB(n) holds strictly.";
         let (mut rev_a, nid_a, claim_a) =
             init_attack_with_root_node(&att_a, None, None, "slug-a", stmt_a, "lean-kernel")?;
-        let dig_sa = write_lean_step_evidence(&att_a, "slug-a", "sa")?;
-        let ck_a = execute_search_command(
+        let (dig_sa, ft_sa) =
+            write_lean_step_evidence(&att_a, "slug-a", "sa", &claim_a, &verifier_dir)?;
+        let ck_a = execute_search_command_in_verifier_dir(
             &att_a,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -2252,6 +2329,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": claim_a,
+                    "formal_target": ft_sa,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -2264,6 +2342,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("cka"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev_a = ck_a["revision"].as_u64().ok_or("rev")?;
         let ck_a_id = ck_a["result"]["checkpoint_id"]
@@ -2294,8 +2373,9 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
         // Build Tree B with DIFFERENT contract_digest!
         let (mut rev_b, nid_b, claim_b) =
             init_attack_with_root_node(&att_b, None, None, "slug-b", stmt_b, "lean-kernel")?;
-        let dig_sb = write_lean_step_evidence(&att_b, "slug-b", "sb")?;
-        let ck_b = execute_search_command(
+        let (dig_sb, ft_sb) =
+            write_lean_step_evidence(&att_b, "slug-b", "sb", &claim_b, &verifier_dir)?;
+        let ck_b = execute_search_command_in_verifier_dir(
             &att_b,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -2304,6 +2384,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": claim_b,
+                    "formal_target": ft_sb,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -2316,6 +2397,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("ckb"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev_b = ck_b["revision"].as_u64().ok_or("rev")?;
         let ck_b_id = ck_b["result"]["checkpoint_id"]
@@ -2516,13 +2598,15 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
     // --- P1-10: Stale local unattested objective review cannot authorize complete ---
     {
         let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let att = td.path().join("att");
         let stmt = "For every positive integer n >= 1, property P10(n) holds strictly.";
         let (mut rev, nid, root_claim) =
             init_attack_with_root_node(&att, None, None, "slug-p10", stmt, "lean-kernel")?;
 
         // Record a local unattested objective review BEFORE any proof checkpoint is accepted!
-        rev = execute_search_command(
+        rev = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "review",
@@ -2540,12 +2624,14 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("rv-early"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
 
-        let dig_s1 = write_lean_step_evidence(&att, "slug-p10", "s1")?;
-        let ck = execute_search_command(
+        let (dig_s1, ft_s1) =
+            write_lean_step_evidence(&att, "slug-p10", "s1", &root_claim, &verifier_dir)?;
+        let ck = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "checkpoint",
@@ -2554,6 +2640,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                     "kind": "proof",
                     "obligation_id": "obligation-000001",
                     "claim": root_claim,
+                    "formal_target": ft_s1,
                     "origin": {"kind": "journal_move", "move": 1},
                     "outcome": "proof",
                     "standard": "lean-kernel",
@@ -2566,13 +2653,14 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("ck1"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         rev = ck["revision"].as_u64().ok_or("rev")?;
         let ck_id = ck["result"]["checkpoint_id"]
             .as_str()
             .ok_or("ck")?
             .to_string();
-        rev = execute_search_command(
+        rev = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "review",
@@ -2590,10 +2678,11 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("rv-ck"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        rev = execute_search_command(
+        rev = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "accept",
@@ -2604,10 +2693,11 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("acc1"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        rev = execute_search_command(
+        rev = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "focus",
@@ -2618,12 +2708,13 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("foc-p10"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
 
         // Attempting `complete` using ONLY the pre-proof local objective review MUST fail with closure_review_stale!
-        let err_stale = execute_search_command(
+        let err_stale = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "complete",
@@ -2634,6 +2725,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("comp-stale"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
         .err()
         .ok_or("stale local objective review must not authorize complete")?;
@@ -2643,7 +2735,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
         );
 
         // Recording a FRESH local objective review AFTER the proof witness exists allows complete to succeed!
-        rev = execute_search_command(
+        rev = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "review",
@@ -2661,10 +2753,11 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("rv-fresh"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let comp_ok = execute_search_command(
+        let comp_ok = execute_search_command_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "complete",
@@ -2675,6 +2768,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
                 request_id: Some("comp-ok"),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         assert_eq!(comp_ok["result"]["proof_status"], json!("proved"));
     }
@@ -2875,6 +2969,8 @@ fn round7_p1_11_exact_executable_identity_and_posix_path_semantics() -> TestResu
 fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
     let stmt = "For every positive integer n >= 1, property P12(n) holds strictly.";
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let att = td.path().join("att");
     let mut prob_rev = init_problem_with_openai_route(&ws, stmt)?;
@@ -2886,8 +2982,9 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
         stmt,
         "lean-kernel",
     )?;
-    let dig_s1 = write_lean_step_evidence(&att, "slug-p12", "s1")?;
-    let ck = execute_search_command(
+    let (dig_s1, ft_s1) =
+        write_lean_step_evidence(&att, "slug-p12", "s1", &root_claim, &verifier_dir)?;
+    let ck = execute_search_command_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "checkpoint",
@@ -2896,6 +2993,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
                 "kind": "proof",
                 "obligation_id": "obligation-000001",
                 "claim": root_claim,
+                "formal_target": ft_s1,
                 "origin": {"kind": "journal_move", "move": 1},
                 "outcome": "proof",
                 "standard": "lean-kernel",
@@ -2908,6 +3006,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             request_id: Some("ck1"),
             is_check: false,
         },
+        Some(&verifier_dir),
     )?;
     rev = ck["revision"].as_u64().ok_or("rev")?;
     let ck_id = ck["result"]["checkpoint_id"]
@@ -2927,7 +3026,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
         rev,
     )?;
     rev = r3;
-    rev = execute_search_command(
+    rev = execute_search_command_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "accept",
@@ -2938,6 +3037,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             request_id: Some("acc1"),
             is_check: false,
         },
+        Some(&verifier_dir),
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
@@ -2954,7 +3054,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
         rev,
     )?;
     rev = r4;
-    rev = execute_search_command(
+    rev = execute_search_command_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "focus",
@@ -2965,10 +3065,11 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             request_id: Some("foc-p12"),
             is_check: false,
         },
+        Some(&verifier_dir),
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    rev = execute_search_command(
+    rev = execute_search_command_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "complete",
@@ -2979,6 +3080,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             request_id: Some("comp1"),
             is_check: false,
         },
+        Some(&verifier_dir),
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
@@ -3052,7 +3154,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             }
             Ok(())
         };
-        let cls_err = execute_search_command_with_delivery_hook(
+        let cls_err = execute_search_command_with_delivery_hook_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-closure",
@@ -3065,6 +3167,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             },
             None,
             Some(&hook),
+            Some(&verifier_dir),
         )
         .err()
         .ok_or(
@@ -3129,7 +3232,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             }
             Ok(())
         };
-        let cls_ok = execute_search_command_with_delivery_hook(
+        let cls_ok = execute_search_command_with_delivery_hook_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-closure",
@@ -3142,6 +3245,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             },
             None,
             Some(&hook),
+            Some(&verifier_dir),
         )?;
         rev = cls_ok["revision"].as_u64().ok_or("rev")?;
         assert_eq!(
@@ -3184,7 +3288,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             }
             Ok(())
         };
-        let del_err = execute_search_command_with_delivery_hook(
+        let del_err = execute_search_command_with_delivery_hook_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
@@ -3197,6 +3301,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             },
             None,
             Some(&hook),
+            Some(&verifier_dir),
         )
         .err()
         .ok_or(
@@ -3253,7 +3358,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             }
             Ok(())
         };
-        let _att_ok = execute_search_command_with_delivery_hook(
+        let _att_ok = execute_search_command_with_delivery_hook_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "deliver-attempt",
@@ -3266,6 +3371,7 @@ fn round7_p1_12_atomic_revision_checked_destination_delivery() -> TestResult {
             },
             None,
             Some(&hook),
+            Some(&verifier_dir),
         )?;
         assert_eq!(
             *seen_revs.lock().map_err(|_| "mutex")?,

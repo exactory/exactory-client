@@ -2444,12 +2444,6 @@ pub fn record_cycle_assessment(
                         let declared_exec_ids = collect_declared_execution_ids(&obj);
                         let plans = tx.list_kind("cycle_plan");
                         let admissions = tx.list_kind("execution_admission");
-                        let planned_reqs = build_planned_requirements_index(
-                            &cycle_id,
-                            tx.get_record("cycle", &cycle_id),
-                            &plans,
-                            &admissions,
-                        );
                         let mut missing_ids: Vec<String> = Vec::new();
                         for (idx, chk) in checks.iter().enumerate() {
                             if let Some(chk_obj) = chk.as_object()
@@ -2458,7 +2452,8 @@ pub fn record_cycle_assessment(
                                     chk_obj,
                                     &cycle_id,
                                     &declared_exec_ids,
-                                    &planned_reqs,
+                                    &plans,
+                                    &admissions,
                                     &artifacts,
                                     &mut |kind, key| tx.get_record(kind, key),
                                 )
@@ -2479,17 +2474,12 @@ pub fn record_cycle_assessment(
                             let declared_exec_ids = collect_declared_execution_ids(&obj);
                             let plans = tx.list_kind("cycle_plan");
                             let admissions = tx.list_kind("execution_admission");
-                            let planned_reqs = build_planned_requirements_index(
-                                &cycle_id,
-                                tx.get_record("cycle", &cycle_id),
-                                &plans,
-                                &admissions,
-                            );
                             if !is_positive_validity_check_object_with_lookup(
                                 chk_obj,
                                 &cycle_id,
                                 &declared_exec_ids,
-                                &planned_reqs,
+                                &plans,
+                                &admissions,
                                 &artifacts,
                                 &mut |kind, key| tx.get_record(kind, key),
                             ) {
@@ -3421,11 +3411,13 @@ enum ResolvedArtifactData {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedExecutionOutput {
+struct ResolvedExecutionOutput<'a> {
     output_key: String,
     artifact: ArtifactRef,
     requirement_id: Option<String>,
+    requirement_contradicted: bool,
     bytes: Vec<u8>,
+    execution_record: &'a Value,
 }
 
 #[derive(Default, Debug)]
@@ -3492,22 +3484,43 @@ fn collect_requirements_from_value(val: &Value, index: &mut PlannedRequirementsI
     }
 }
 
-fn build_planned_requirements_index(
+fn value_declares_requirements(val: &Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        [
+            "evidence_requirements",
+            "requirements",
+            "validation_requirements",
+        ]
+        .iter()
+        .any(|field| obj.get(*field).is_some_and(|v| !v.is_null()))
+    })
+}
+
+/// Resolves the prospective validation requirements strictly for the governing `cycle_plan`
+/// of a specific cited execution (P1-2). Rejects contradictory or ambiguous plans rather
+/// than unioning across unrelated plans.
+fn resolve_planned_requirements_for_execution(
     cycle_id: &str,
     cycle: Option<&Value>,
     plans: &BTreeMap<String, Value>,
     admissions: &BTreeMap<String, Value>,
-) -> PlannedRequirementsIndex {
+    exec_rec: &Value,
+) -> Option<PlannedRequirementsIndex> {
+    let governing_plan = crate::execution::resolve_governing_cycle_plan_for_execution(
+        plans, admissions, cycle_id, exec_rec,
+    )
+    .ok()?;
     let mut index = PlannedRequirementsIndex::default();
-    if let Some(cyc) = cycle {
+    if let Some((_plan_id, plan_val)) = governing_plan {
+        if value_declares_requirements(&plan_val) {
+            collect_requirements_from_value(&plan_val, &mut index);
+        } else if let Some(cyc) = cycle {
+            collect_requirements_from_value(cyc, &mut index);
+        }
+    } else if let Some(cyc) = cycle {
         collect_requirements_from_value(cyc, &mut index);
     }
-    for (plan_id, plan) in plans {
-        if crate::execution::cycle_plan_owns_cycle(plan_id, plan, cycle_id, admissions) {
-            collect_requirements_from_value(plan, &mut index);
-        }
-    }
-    index
+    Some(index)
 }
 
 fn collect_declared_execution_ids(assessment_obj: &Map<String, Value>) -> BTreeSet<String> {
@@ -3598,19 +3611,32 @@ fn resolve_cited_execution_record<'a>(
     lookup_record("execution_result", eid)
 }
 
+enum BindingOutputRequirementLookup {
+    NoBindingOutputs,
+    MatchedOutput(Option<String>),
+    UnmatchedOutput,
+}
+
 fn lookup_binding_output_requirement_id<'a>(
     exec_rec: &Value,
     output_key: &str,
     declared_path: Option<&str>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> Option<String> {
-    let adm_id = exec_rec
+) -> BindingOutputRequirementLookup {
+    let Some(adm_id) = exec_rec
         .get("admission_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let binding = lookup_record("execution_binding", adm_id)?;
-    let outputs = binding.get("outputs").and_then(Value::as_array)?;
+        .filter(|s| !s.is_empty())
+    else {
+        return BindingOutputRequirementLookup::NoBindingOutputs;
+    };
+    let Some(binding) = lookup_record("execution_binding", adm_id) else {
+        return BindingOutputRequirementLookup::NoBindingOutputs;
+    };
+    let Some(outputs) = binding.get("outputs").and_then(Value::as_array) else {
+        return BindingOutputRequirementLookup::NoBindingOutputs;
+    };
     for entry in outputs {
         let Some(obj) = entry.as_object() else {
             continue;
@@ -3629,15 +3655,39 @@ fn lookup_binding_output_requirement_id<'a>(
         if effective_key == Some(output_key)
             || (declared_path.is_some() && entry_path == declared_path)
         {
-            return obj
+            let req = obj
                 .get("requirement_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            return BindingOutputRequirementLookup::MatchedOutput(req);
         }
     }
-    None
+    BindingOutputRequirementLookup::UnmatchedOutput
+}
+
+fn resolve_authoritative_output_requirement_id<'a>(
+    exec_rec: &Value,
+    output_key: &str,
+    declared_path: Option<&str>,
+    recorded_req: Option<String>,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> (Option<String>, bool) {
+    match lookup_binding_output_requirement_id(exec_rec, output_key, declared_path, lookup_record) {
+        BindingOutputRequirementLookup::NoBindingOutputs => (recorded_req, false),
+        BindingOutputRequirementLookup::MatchedOutput(binding_req) => {
+            if recorded_req.is_some() && recorded_req != binding_req {
+                // Reject post-hoc requirement substitution that contradicts the immutable binding.
+                return (None, true);
+            }
+            (binding_req, false)
+        }
+        BindingOutputRequirementLookup::UnmatchedOutput => {
+            // An output absent from the immutable binding cannot acquire a post-hoc requirement.
+            (None, recorded_req.is_some())
+        }
+    }
 }
 
 fn parse_execution_output_descriptor(
@@ -3665,21 +3715,20 @@ fn parse_execution_output_descriptor(
 fn collect_execution_recorded_outputs<'a>(
     exec_rec: &Value,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> Vec<(String, ArtifactRef, Option<String>)> {
+) -> Vec<(String, ArtifactRef, Option<String>, bool)> {
     let mut out = Vec::new();
     match exec_rec.get("outputs") {
         Some(Value::Object(map)) => {
             for (key, val) in map {
                 if let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(val) {
-                    let req_id = req_opt.or_else(|| {
-                        lookup_binding_output_requirement_id(
-                            exec_rec,
-                            key,
-                            decl_path.as_deref(),
-                            lookup_record,
-                        )
-                    });
-                    out.push((key.clone(), aref, req_id));
+                    let (req_id, contradicted) = resolve_authoritative_output_requirement_id(
+                        exec_rec,
+                        key,
+                        decl_path.as_deref(),
+                        req_opt,
+                        lookup_record,
+                    );
+                    out.push((key.clone(), aref, req_id, contradicted));
                 }
             }
         }
@@ -3704,15 +3753,14 @@ fn collect_execution_recorded_outputs<'a>(
                     continue;
                 };
                 if let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(entry) {
-                    let req_id = req_opt.or_else(|| {
-                        lookup_binding_output_requirement_id(
-                            exec_rec,
-                            output_key,
-                            decl_path.as_deref(),
-                            lookup_record,
-                        )
-                    });
-                    out.push((output_key.to_string(), aref, req_id));
+                    let (req_id, contradicted) = resolve_authoritative_output_requirement_id(
+                        exec_rec,
+                        output_key,
+                        decl_path.as_deref(),
+                        req_opt,
+                        lookup_record,
+                    );
+                    out.push((output_key.to_string(), aref, req_id, contradicted));
                 }
             }
         }
@@ -3728,13 +3776,78 @@ fn resolve_execution_log_artifact(exec_rec: &Value) -> Option<ArtifactRef> {
         .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
 }
 
+/// Executes a subprocess under one shared deadline covering BOTH process exit and bounded
+/// stdout drainage (P2-1), ensuring an inherited open stdout descriptor cannot hang the caller.
+pub fn run_command_with_bounded_stdout_deadline(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut ok = true;
+        loop {
+            match stdout_pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_stdout_bytes {
+                        ok = false;
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(ok.then_some(out));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(st) => break st,
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = rx.recv_timeout(remaining).ok().flatten()?;
+    Some((status, stdout_bytes))
+}
+
 fn count_pdf_pages_via_pdfinfo(bytes: &[u8]) -> Option<u64> {
     use std::collections::hash_map::RandomState;
     use std::hash::BuildHasher;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::process::Command;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const PDFINFO_TIMEOUT_SECS: u64 = 30;
     const PDFINFO_MAX_STDOUT_BYTES: usize = 64 * 1024;
@@ -3767,47 +3880,13 @@ fn count_pdf_pages_via_pdfinfo(bytes: &[u8]) -> Option<u64> {
     tmp_file.flush().ok()?;
     drop(tmp_file);
 
-    let mut child = Command::new("pdfinfo")
-        .arg(&tmp_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout_pipe = child.stdout.take()?;
-    let reader_handle = std::thread::spawn(move || -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match stdout_pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if out.len().saturating_add(n) > PDFINFO_MAX_STDOUT_BYTES {
-                        return None;
-                    }
-                    out.extend_from_slice(&buf[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        Some(out)
-    });
-    let deadline = Instant::now() + Duration::from_secs(PDFINFO_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait().ok()? {
-            Some(st) => break st,
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    };
-    let stdout_bytes = reader_handle.join().ok().flatten()?;
+    let mut cmd = Command::new("pdfinfo");
+    cmd.arg(&tmp_path);
+    let (status, stdout_bytes) = run_command_with_bounded_stdout_deadline(
+        &mut cmd,
+        Duration::from_secs(PDFINFO_TIMEOUT_SECS),
+        PDFINFO_MAX_STDOUT_BYTES,
+    )?;
     if !status.success() {
         return None;
     }
@@ -3979,8 +4058,86 @@ fn validate_evidence_locator(loc_obj: &Map<String, Value>, target: (Option<&str>
     }
 }
 
-struct ValidatedEvidenceBinding {
-    bound_execution_output: Option<ResolvedExecutionOutput>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructuredEvidenceKind {
+    Result,
+    Source,
+    Reading,
+    Artifact,
+}
+
+fn parse_structured_evidence_kind(
+    item_obj: &Map<String, Value>,
+) -> Result<Option<StructuredEvidenceKind>, ()> {
+    let Some(kind_val) = item_obj.get("kind") else {
+        return Ok(None);
+    };
+    let Some(raw) = kind_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(());
+    };
+    match raw {
+        "result" => Ok(Some(StructuredEvidenceKind::Result)),
+        "source" => Ok(Some(StructuredEvidenceKind::Source)),
+        "reading" => Ok(Some(StructuredEvidenceKind::Reading)),
+        "artifact" => Ok(Some(StructuredEvidenceKind::Artifact)),
+        _ => Err(()),
+    }
+}
+
+struct ValidatedEvidenceBinding<'a> {
+    bound_execution_output: Option<ResolvedExecutionOutput<'a>>,
+}
+
+fn validate_source_link_evidence<'a>(
+    item_obj: &Map<String, Value>,
+    link_obj: &Map<String, Value>,
+    artifacts: &ArtifactStore,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Option<()> {
+    let source_id = link_obj
+        .get("source_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let version_id = link_obj
+        .get("version_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if source_id.is_none() && version_id.is_none() {
+        return None;
+    }
+    let source_record_exists = source_id
+        .and_then(|sid| lookup_record("source", sid))
+        .or_else(|| version_id.and_then(|vid| lookup_record("source", vid)))
+        .or_else(|| version_id.and_then(|vid| lookup_record("fulltext_capture", vid)))
+        .or_else(|| source_id.and_then(|sid| lookup_record("fulltext_capture", sid)))
+        .or_else(|| source_id.and_then(|sid| lookup_record("reading", sid)))
+        .is_some();
+    if !source_record_exists {
+        return None;
+    }
+    let art_val = link_obj.get("artifact").filter(|v| v.is_object())?;
+    let aref = serde_json::from_value::<ArtifactRef>(art_val.clone()).ok()?;
+    if crate::store::validate_sha256_hex(&aref.sha256).is_err()
+        || crate::store::is_sealed_source_rel_path(&aref.path)
+    {
+        return None;
+    }
+    let bytes = artifacts.read_verified(&aref).ok()?;
+    if let Some(loc_val) = link_obj.get("locator") {
+        let loc_obj = loc_val.as_object()?;
+        if !validate_evidence_locator(loc_obj, (Some(aref.media_type.as_str()), bytes.as_slice())) {
+            return None;
+        }
+    }
+    if let Some(top_loc) = item_obj.get("locator") {
+        let loc_obj = top_loc.as_object()?;
+        if !validate_evidence_locator(loc_obj, (Some(aref.media_type.as_str()), bytes.as_slice())) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn validate_structured_evidence_item<'a>(
@@ -3989,25 +4146,77 @@ fn validate_structured_evidence_item<'a>(
     declared_exec_ids: &BTreeSet<String>,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> Option<ValidatedEvidenceBinding> {
-    let item_signals = inspect_evidence_object_signals(item_obj)?;
-    let declared_kind = if let Some(kind_val) = item_obj.get("kind") {
-        let k = kind_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        Some(k)
-    } else {
-        None
-    };
-    let is_result_evidence = declared_kind == Some("result");
-    if is_result_evidence
-        && (!item_obj.contains_key("execution_id")
-            || !item_obj.contains_key("output_id")
-            || !item_obj.get("artifact").is_some_and(Value::is_object)
-            || !item_obj.get("locator").is_some_and(Value::is_object))
-    {
-        return None;
+) -> Option<ValidatedEvidenceBinding<'a>> {
+    let _item_signals = inspect_evidence_object_signals(item_obj)?;
+    let declared_kind = parse_structured_evidence_kind(item_obj).ok()?;
+
+    // Enforce closed-kind dispatch, required fields, and forbidden aliases (P1-3).
+    match declared_kind {
+        Some(StructuredEvidenceKind::Result) => {
+            for forbidden in ["reading_id", "link", "source_id", "version_id"] {
+                if item_obj.contains_key(forbidden) {
+                    return None;
+                }
+            }
+            if !item_obj.contains_key("execution_id")
+                || !item_obj.contains_key("output_id")
+                || !item_obj.get("artifact").is_some_and(Value::is_object)
+                || !item_obj.get("locator").is_some_and(Value::is_object)
+            {
+                return None;
+            }
+        }
+        Some(StructuredEvidenceKind::Source) => {
+            for forbidden in ["execution_id", "output_id"] {
+                if item_obj.contains_key(forbidden) {
+                    return None;
+                }
+            }
+            if let Some(link_val) = item_obj.get("link") {
+                let link_obj = link_val.as_object()?;
+                validate_source_link_evidence(item_obj, link_obj, artifacts, lookup_record)?;
+                return Some(ValidatedEvidenceBinding {
+                    bound_execution_output: None,
+                });
+            }
+            if !item_obj.contains_key("reading_id") {
+                return None;
+            }
+        }
+        Some(StructuredEvidenceKind::Reading) => {
+            for forbidden in ["execution_id", "output_id", "link"] {
+                if item_obj.contains_key(forbidden) {
+                    return None;
+                }
+            }
+            if !item_obj.contains_key("reading_id") {
+                return None;
+            }
+        }
+        Some(StructuredEvidenceKind::Artifact) => {
+            for forbidden in ["execution_id", "output_id", "reading_id", "link"] {
+                if item_obj.contains_key(forbidden) {
+                    return None;
+                }
+            }
+            if !item_obj.contains_key("artifact_id")
+                && !item_obj.contains_key("artifact")
+                && !item_obj.contains_key("sha256")
+            {
+                return None;
+            }
+        }
+        None => {
+            // Untagged legacy compatibility path: still requires an actual verified record or
+            // CAS artifact binding (never bare numeric measurement alone).
+            if item_obj.contains_key("link") {
+                return None;
+            }
+        }
     }
 
-    let mut has_verified_binding = !is_result_evidence && item_signals.has_numeric_measurement;
+    let is_result_evidence = declared_kind == Some(StructuredEvidenceKind::Result);
+    let mut has_verified_binding = false;
     let mut resolved_exec: Option<&'a Value> = None;
 
     if let Some(exec_val) = item_obj.get("execution_id") {
@@ -4027,7 +4236,7 @@ fn validate_structured_evidence_item<'a>(
         }
     }
 
-    let mut resolved_output: Option<ResolvedExecutionOutput> = None;
+    let mut resolved_output: Option<ResolvedExecutionOutput<'a>> = None;
     if item_obj.contains_key("output_id") {
         let oid = item_obj
             .get("output_id")
@@ -4036,8 +4245,8 @@ fn validate_structured_evidence_item<'a>(
             .filter(|s| !s.is_empty())?;
         let exec_rec = resolved_exec?;
         let recorded_outputs = collect_execution_recorded_outputs(exec_rec, lookup_record);
-        let (out_key, out_aref, req_id) =
-            recorded_outputs.into_iter().find(|(k, _, _)| k == oid)?;
+        let (out_key, out_aref, req_id, req_contradicted) =
+            recorded_outputs.into_iter().find(|(k, _, _, _)| k == oid)?;
         if crate::store::validate_sha256_hex(&out_aref.sha256).is_err()
             || crate::store::is_sealed_source_rel_path(&out_aref.path)
         {
@@ -4048,7 +4257,9 @@ fn validate_structured_evidence_item<'a>(
             output_key: out_key,
             artifact: out_aref,
             requirement_id: req_id,
+            requirement_contradicted: req_contradicted,
             bytes,
+            execution_record: exec_rec,
         });
         has_verified_binding = true;
     }
@@ -4162,7 +4373,7 @@ fn validate_structured_evidence_item<'a>(
     }
 
     // Bind cited execution outputs strictly to the cited execution record (P1-3).
-    let mut bound_execution_output: Option<ResolvedExecutionOutput> = None;
+    let mut bound_execution_output: Option<ResolvedExecutionOutput<'a>> = None;
     if let Some(out) = resolved_output {
         if let Some((exp_aref, _)) = explicit_artifact_ref.as_ref()
             && *exp_aref != out.artifact
@@ -4180,15 +4391,17 @@ fn validate_structured_evidence_item<'a>(
         let recorded_outputs = collect_execution_recorded_outputs(exec_rec, lookup_record);
         let log_aref = resolve_execution_log_artifact(exec_rec);
         if let Some((exp_aref, exp_bytes)) = explicit_artifact_ref.as_ref() {
-            if let Some((out_key, out_aref, req_id)) = recorded_outputs
+            if let Some((out_key, out_aref, req_id, req_contradicted)) = recorded_outputs
                 .iter()
-                .find(|(_, aref, _)| aref == exp_aref)
+                .find(|(_, aref, _, _)| aref == exp_aref)
             {
                 bound_execution_output = Some(ResolvedExecutionOutput {
                     output_key: out_key.clone(),
                     artifact: out_aref.clone(),
                     requirement_id: req_id.clone(),
+                    requirement_contradicted: *req_contradicted,
                     bytes: exp_bytes.clone(),
+                    execution_record: exec_rec,
                 });
             } else if log_aref.as_ref() != Some(exp_aref) {
                 return None;
@@ -4196,15 +4409,17 @@ fn validate_structured_evidence_item<'a>(
         } else if let Some(res_aid) = resolved_artifact_id.as_ref() {
             match res_aid {
                 ResolvedArtifactData::Single(aid_aref, aid_bytes) => {
-                    if let Some((out_key, out_aref, req_id)) = recorded_outputs
+                    if let Some((out_key, out_aref, req_id, req_contradicted)) = recorded_outputs
                         .iter()
-                        .find(|(_, aref, _)| aref == aid_aref)
+                        .find(|(_, aref, _, _)| aref == aid_aref)
                     {
                         bound_execution_output = Some(ResolvedExecutionOutput {
                             output_key: out_key.clone(),
                             artifact: out_aref.clone(),
                             requirement_id: req_id.clone(),
+                            requirement_contradicted: *req_contradicted,
                             bytes: aid_bytes.clone(),
+                            execution_record: exec_rec,
                         });
                     } else if log_aref.as_ref() != Some(aid_aref) {
                         return None;
@@ -4213,16 +4428,18 @@ fn validate_structured_evidence_item<'a>(
                 ResolvedArtifactData::Multiple => return None,
             }
         } else if let Some(ref sha) = bare_sha256 {
-            if let Some((out_key, out_aref, req_id)) = recorded_outputs
+            if let Some((out_key, out_aref, req_id, req_contradicted)) = recorded_outputs
                 .iter()
-                .find(|(_, aref, _)| aref.sha256 == *sha)
+                .find(|(_, aref, _, _)| aref.sha256 == *sha)
             {
                 let bytes = artifacts.read_verified(out_aref).ok()?;
                 bound_execution_output = Some(ResolvedExecutionOutput {
                     output_key: out_key.clone(),
                     artifact: out_aref.clone(),
                     requirement_id: req_id.clone(),
+                    requirement_contradicted: *req_contradicted,
                     bytes,
+                    execution_record: exec_rec,
                 });
             } else if log_aref.as_ref().map(|a| a.sha256.as_str()) != Some(sha.as_str()) {
                 return None;
@@ -4267,17 +4484,6 @@ fn validate_structured_evidence_item<'a>(
         }
     }
 
-    if !is_result_evidence {
-        for num_key in ["value", "metric", "score"] {
-            if let Some(v) = item_obj.get(num_key)
-                && v.as_f64().is_some_and(f64::is_finite)
-            {
-                has_verified_binding = true;
-                break;
-            }
-        }
-    }
-
     let _ = bound_execution_output.as_ref().map(|o| &o.output_key);
     has_verified_binding.then_some(ValidatedEvidenceBinding {
         bound_execution_output,
@@ -4290,7 +4496,7 @@ fn validate_structured_evidence_array<'a>(
     declared_exec_ids: &BTreeSet<String>,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> Option<Vec<ValidatedEvidenceBinding>> {
+) -> Option<Vec<ValidatedEvidenceBinding<'a>>> {
     if arr.is_empty() {
         return None;
     }
@@ -4533,15 +4739,12 @@ fn is_positive_validity_check_object_with_lookup<'a>(
     chk_obj: &Map<String, Value>,
     expected_cycle_id: &str,
     declared_exec_ids: &BTreeSet<String>,
-    planned_reqs: &PlannedRequirementsIndex,
+    plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     if !is_validity_check_claiming_passed(chk_obj) {
-        return false;
-    }
-    // P1-4: Require positive membership in a prospective planned validation requirement.
-    if planned_reqs.validation_ids.is_empty() {
         return false;
     }
     let declared_req_id = if chk_obj.contains_key("requirement_id") {
@@ -4553,15 +4756,12 @@ fn is_positive_validity_check_object_with_lookup<'a>(
         else {
             return false;
         };
-        if !planned_reqs.is_unambiguous_validation_id(rid) {
-            return false;
-        }
         Some(rid)
     } else {
         None
     };
 
-    let mut bound_outputs: Vec<ResolvedExecutionOutput> = Vec::new();
+    let mut bound_outputs: Vec<ResolvedExecutionOutput<'a>> = Vec::new();
     if let Some(ev_val) = chk_obj.get("evidence").filter(|v| !v.is_null()) {
         if let Some(arr) = ev_val.as_array() {
             let Some(bindings) = validate_structured_evidence_array(
@@ -4615,18 +4815,33 @@ fn is_positive_validity_check_object_with_lookup<'a>(
         return false;
     }
 
-    // Reject contradictory or non-validation requirement bindings on any cited output, and
-    // require at least one cited output positively bound to a planned validation requirement.
+    // P1-2: Resolve the authoritative governing prospective plan per cited execution,
+    // rejecting contradictory ownership, ambiguity, and post-hoc requirement substitution.
+    let cycle_rec = lookup_record("cycle", expected_cycle_id);
     let mut has_matching_validation_output = false;
     for out in &bound_outputs {
+        if out.requirement_contradicted {
+            return false;
+        }
         let Some(out_req_id) = out.requirement_id.as_deref() else {
             return false;
         };
-        if !planned_reqs.is_unambiguous_validation_id(out_req_id) {
-            return false;
-        }
         if let Some(req_id) = declared_req_id
             && out_req_id != req_id
+        {
+            return false;
+        }
+        let Some(exec_planned_reqs) = resolve_planned_requirements_for_execution(
+            expected_cycle_id,
+            cycle_rec,
+            plans,
+            admissions,
+            out.execution_record,
+        ) else {
+            return false;
+        };
+        if exec_planned_reqs.validation_ids.is_empty()
+            || !exec_planned_reqs.is_unambiguous_validation_id(out_req_id)
         {
             return false;
         }
@@ -4711,12 +4926,6 @@ fn is_valid_positive_assessment_with_lookup<'a>(
         }
         has_positive_result = true;
     }
-    let planned_reqs = build_planned_requirements_index(
-        expected_cycle_id,
-        lookup_record("cycle", expected_cycle_id),
-        plans,
-        admissions,
-    );
     let mut has_positive_validity = false;
     if let Some(vc_val) = assessment.get("validity_checks").filter(|v| !v.is_null()) {
         if let Some(checks) = vc_val.as_array() {
@@ -4731,7 +4940,8 @@ fn is_valid_positive_assessment_with_lookup<'a>(
                     chk_obj,
                     expected_cycle_id,
                     &declared_exec_ids,
-                    &planned_reqs,
+                    plans,
+                    admissions,
                     artifacts,
                     &mut lookup_record,
                 ) {
@@ -4744,7 +4954,8 @@ fn is_valid_positive_assessment_with_lookup<'a>(
                 vc_obj,
                 expected_cycle_id,
                 &declared_exec_ids,
-                &planned_reqs,
+                plans,
+                admissions,
                 artifacts,
                 &mut lookup_record,
             ) {

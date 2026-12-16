@@ -14,12 +14,17 @@ use exactory_core::execution::{
 };
 use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use exactory_core::lab::init_study_workspace;
-use exactory_core::math_search::{SearchCommandRequest, execute_search_command};
-use exactory_core::problem::{
-    assess_problem_post_readiness, export_problem_bundle_with_kind, init_problem_workspace,
-    record_problem_attempt, record_problem_decision, record_problem_statement,
+use exactory_core::math_search::{
+    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, execute_search_command_in_verifier_dir,
 };
-use exactory_core::problem_v7::validate_auxiliary_claims;
+use exactory_core::problem::{
+    assess_problem_post_readiness_in_verifier_dir, export_problem_bundle_with_kind,
+    init_problem_workspace, record_problem_attempt, record_problem_decision,
+    record_problem_statement,
+};
+use exactory_core::problem_v7::{
+    validate_auxiliary_claims, validate_auxiliary_claims_in_verifier_dir,
+};
 use exactory_core::research::{
     evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result,
@@ -97,9 +102,18 @@ fn write_step_evidence(
     step_name: &str,
     kind: &str,
     status: &str,
-) -> Result<String, Box<dyn Error>> {
+    (claim_statement, assumption_ids): (&str, &[&str]),
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     if status != "pass" {
         let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
         let log_path = step_dir.join("inspection.log");
@@ -123,7 +137,7 @@ fn write_step_evidence(
         });
         let res_bytes = serde_json::to_vec(&res)?;
         fs::write(&res_path, &res_bytes)?;
-        return Ok(compute_sha256_hex(&res_bytes));
+        return Ok((compute_sha256_hex(&res_bytes), formal_target));
     }
     let verify_kind = if kind == "lean" {
         fs::write(
@@ -132,11 +146,15 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
+        )?;
+        fs::write(
+            step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&formal_target)?,
         )?;
         exactory_core::math_search::StepVerifyKind::Lean
     } else {
@@ -149,24 +167,31 @@ fn write_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step_name.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            verify_kind,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                verify_kind,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -829,13 +854,15 @@ async fn round9_p0_a_p1_c_p1_d_historical_standing_metrics_and_binding_replay() 
 #[test]
 fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "For every positive integer n >= 1, upgraded proof property P0B(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack-p0b");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -846,10 +873,11 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let read = |cmd: &str, target: Option<&str>| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -860,6 +888,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
                 request_id: None,
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1006,12 +1035,17 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_dep_weak = write_step_evidence(
+    let (ev_dep_weak, _) = write_step_evidence(
         &attack_root,
         "n-dep",
         "step-weak",
         "certificate",
         "evidence",
+        (
+            "Auxiliary analytical lemma D(n) holds for all n >= 1.",
+            &["A1"],
+        ),
+        &verifier_dir,
     )?;
     let ck_dep_weak = run(
         "checkpoint",
@@ -1099,8 +1133,15 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_root_cert =
-        write_step_evidence(&attack_root, "n-root", "step-cert", "certificate", "pass")?;
+    let (ev_root_cert, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-cert",
+        "certificate",
+        "pass",
+        (stmt, &["A1"]),
+        &verifier_dir,
+    )?;
     let ck_root_1 = run(
         "checkpoint",
         Some(&nid_root),
@@ -1156,7 +1197,15 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
 
     // Section 6.2 end-to-end `accept` assertion: attempting `standard: "lean-kernel"` depending on
     // reviewed `aid_dep_weak` MUST be rejected at `accept` admission time!
-    let ev_root_lean = write_step_evidence(&attack_root, "n-root", "step-lean", "lean", "pass")?;
+    let (ev_root_lean, ft_root_lean) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-lean",
+        "lean",
+        "pass",
+        (stmt, &["A1"]),
+        &verifier_dir,
+    )?;
     let ck_root_lean = run(
         "checkpoint",
         Some(&nid_root),
@@ -1165,6 +1214,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "standard": "lean-kernel",
+            "formal_target": ft_root_lean,
             "classification": "analytical",
             "dependency_ids": [aid_dep_weak],
             "origin": {"kind": "journal_move", "move": 1},
@@ -1330,7 +1380,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     // proving ALL FOUR consumers (complete, deliver-closure, deliver-attempt, audit) succeed!
     let attack_ok = td.path().join("attack-p0b-upgraded");
     let run_ok = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_ok,
             &SearchCommandRequest {
                 command: cmd,
@@ -1341,10 +1391,11 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let read_ok = |cmd: &str, target: Option<&str>| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_ok,
             &SearchCommandRequest {
                 command: cmd,
@@ -1355,6 +1406,7 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
                 request_id: None,
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let init2 = run_ok(
@@ -1482,7 +1534,18 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     )?["revision"]
         .as_u64()
         .ok_or("r2")?;
-    let ev_d2 = write_step_evidence(&attack_ok, "n-dep", "step-cert-pass", "certificate", "pass")?;
+    let (ev_d2, _) = write_step_evidence(
+        &attack_ok,
+        "n-dep",
+        "step-cert-pass",
+        "certificate",
+        "pass",
+        (
+            "Auxiliary analytical lemma D(n) holds for all n >= 1.",
+            &["A1"],
+        ),
+        &verifier_dir,
+    )?;
     let ck_d2 = run_ok(
         "checkpoint",
         Some(&nid_d2),
@@ -1568,7 +1631,15 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
     )?["revision"]
         .as_u64()
         .ok_or("r2")?;
-    let ev_r2 = write_step_evidence(&attack_ok, "n-root", "step-cert", "certificate", "pass")?;
+    let (ev_r2, _) = write_step_evidence(
+        &attack_ok,
+        "n-root",
+        "step-cert",
+        "certificate",
+        "pass",
+        (stmt, &["A1"]),
+        &verifier_dir,
+    )?;
     let ck_r2 = run_ok(
         "checkpoint",
         Some(&nid_r2),
@@ -1710,6 +1781,11 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
         "step-cert-pass",
         "certificate",
         "evidence",
+        (
+            "Auxiliary analytical lemma D(n) holds for all n >= 1.",
+            &["A1"],
+        ),
+        &verifier_dir,
     )?;
     let del_cls_drift = run_ok(
         "deliver-closure",
@@ -1745,13 +1821,15 @@ fn round9_p0_b_upgraded_root_standard_four_consumer_parity_and_lean_accept() -> 
 #[test]
 fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "For every positive integer n >= 1, live review property P0C(n) holds.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack-p0c");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1762,10 +1840,11 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let read = |cmd: &str, target: Option<&str>| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1776,6 +1855,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
                 request_id: None,
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1913,7 +1993,15 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_d = write_step_evidence(&attack_root, "n-dep", "step-lean", "lean", "pass")?;
+    let (ev_d, ft_d) = write_step_evidence(
+        &attack_root,
+        "n-dep",
+        "step-lean",
+        "lean",
+        "pass",
+        ("Auxiliary lemma C_dep(n) holds for every n >= 1.", &[]),
+        &verifier_dir,
+    )?;
     let ck_d = run(
         "checkpoint",
         Some(&nid_d),
@@ -1921,6 +2009,8 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
             "kind": "proof",
             "obligation_id": "obligation-000002",
             "claim": claim_dep,
+            "standard": "lean-kernel",
+            "formal_target": ft_d,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_d]
         }),
@@ -2000,7 +2090,15 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_r = write_step_evidence(&attack_root, "n-root", "step-lean", "lean", "pass")?;
+    let (ev_r, ft_r) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-lean",
+        "lean",
+        "pass",
+        (stmt, &[]),
+        &verifier_dir,
+    )?;
     let ck_r = run(
         "checkpoint",
         Some(&nid_r),
@@ -2009,6 +2107,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
             "obligation_id": "obligation-000001",
             "claim": claim_root,
             "standard": "lean-kernel",
+            "formal_target": ft_r,
             "classification": "analytical",
             "dependency_ids": [aid_d],
             "origin": {"kind": "journal_move", "move": 1},
@@ -2115,7 +2214,12 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     }]);
 
     let snap_clean = store.load_snapshot()?;
-    validate_auxiliary_claims(&aux_formal, &snap_clean, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(
+        &aux_formal,
+        &snap_clean,
+        &artifacts,
+        Some(&verifier_dir),
+    )?;
 
     // Synthetic validator control (P2-2): production single-reviewer native acceptances retain
     // conservative `single_family_degraded` standing (supporting `formally_checked` when
@@ -2155,7 +2259,12 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
             "outcome": "survived"
         }
     }]);
-    validate_auxiliary_claims(&aux_xf, &snap_xf_clean, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(
+        &aux_xf,
+        &snap_xf_clean,
+        &artifacts,
+        Some(&verifier_dir),
+    )?;
 
     // If current statement author family overlaps live route-openai (`openai`), cross_family_attested MUST fail!
     let mut snap_xf_overlap = snap_xf_clean.clone();
@@ -2167,9 +2276,14 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
         stmt_rec.value["authoring_provenance"] =
             json!([{"model_family": "openai", "serving_provider": "openai"}]);
     }
-    let err_overlap = validate_auxiliary_claims(&aux_xf, &snap_xf_overlap, &artifacts)
-        .err()
-        .ok_or("overlapping live route family must fail cross_family_attested validation")?;
+    let err_overlap = validate_auxiliary_claims_in_verifier_dir(
+        &aux_xf,
+        &snap_xf_overlap,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("overlapping live route family must fail cross_family_attested validation")?;
     assert!(
         err_overlap
             .to_string()
@@ -2192,7 +2306,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     })?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ready_before = assess_problem_post_readiness(&ws)?;
+    let ready_before = assess_problem_post_readiness_in_verifier_dir(&ws, Some(&verifier_dir))?;
     assert!(
         !ready_before["obligations"]
             .as_array()
@@ -2222,9 +2336,14 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
         .ok_or("rev")?;
 
     let snap_contam = store.load_snapshot()?;
-    let err_formal = validate_auxiliary_claims(&aux_formal, &snap_contam, &artifacts)
-        .err()
-        .ok_or("contaminated dependency assignment must fail formally_checked validation")?;
+    let err_formal = validate_auxiliary_claims_in_verifier_dir(
+        &aux_formal,
+        &snap_contam,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("contaminated dependency assignment must fail formally_checked validation")?;
     assert!(
         err_formal
             .to_string()
@@ -2239,9 +2358,14 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     {
         rec.value = xf_native;
     }
-    let err_xf = validate_auxiliary_claims(&aux_xf, &snap_xf_contam, &artifacts)
-        .err()
-        .ok_or("contaminated dependency assignment must fail cross_family_attested validation")?;
+    let err_xf = validate_auxiliary_claims_in_verifier_dir(
+        &aux_xf,
+        &snap_xf_contam,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("contaminated dependency assignment must fail cross_family_attested validation")?;
     assert!(
         err_xf
             .to_string()
@@ -2250,7 +2374,7 @@ fn round9_p0_c_p2_b_live_native_assignment_contamination_and_null_aliases() -> T
     );
 
     // Readiness, decision("post"), AND ordinary export("--kind problem") MUST ALL reject stale standing!
-    let ready_after = assess_problem_post_readiness(&ws)?;
+    let ready_after = assess_problem_post_readiness_in_verifier_dir(&ws, Some(&verifier_dir))?;
     assert_eq!(ready_after["ready"], json!(false));
     assert!(
         ready_after["obligations"]

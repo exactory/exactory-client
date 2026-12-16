@@ -22,8 +22,10 @@ use exactory_core::gates::{
 };
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, WorkspaceAttestationResolver, check_attack_unit, compute_attack_status,
-    execute_search_command, execute_search_command_with_resolver, finish_attack,
+    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, WorkspaceAttestationResolver,
+    check_attack_unit, compute_attack_status, execute_search_command,
+    execute_search_command_in_verifier_dir, execute_search_command_with_resolver,
+    execute_search_command_with_resolver_in_verifier_dir, finish_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -194,9 +196,28 @@ fn write_step_evidence(
     slug: &str,
     step: &str,
     kind: &str,
-) -> Result<String, Box<dyn Error>> {
+    claim_opt: Option<&Value>,
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
+    let claim_statement = claim_opt
+        .and_then(|c| {
+            c.get("statement")
+                .and_then(Value::as_str)
+                .or_else(|| c.as_str())
+        })
+        .unwrap_or("For every positive integer n >= 1, n + 0 = n.");
+    let assumption_ids = claim_opt
+        .and_then(|c| c.get("assumption_ids").cloned())
+        .unwrap_or_else(|| json!([]));
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     let verify_kind = if kind == "lean" {
         fs::write(
             step_dir.join("lakefile.toml"),
@@ -204,11 +225,15 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
+        )?;
+        fs::write(
+            step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&formal_target)?,
         )?;
         exactory_core::math_search::StepVerifyKind::Lean
     } else {
@@ -221,24 +246,31 @@ fn write_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            verify_kind,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                verify_kind,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 struct IsoReviewParams<'a> {
@@ -941,6 +973,8 @@ async fn round4_reg02_p0_b_staged_input_collision_on_implicit_metric_path() -> T
 fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_and_closure()
 -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
@@ -951,7 +985,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     );
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -962,6 +996,7 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1051,8 +1086,22 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
         .ok_or("nid")?
         .to_string();
 
-    let ev_dep = write_step_evidence(&attack_root, "n-dep", "step-1", "certificate")?;
-    let ev_root = write_step_evidence(&attack_root, "n-root", "step-1", "certificate")?;
+    let (ev_dep, _) = write_step_evidence(
+        &attack_root,
+        "n-dep",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
+    let (ev_root, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
 
     // Prove helper ob2 -> acceptance-000001.
     rev = run(
@@ -1249,7 +1298,14 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_cex = write_step_evidence(&attack_root, "n-dep", "step-2", "certificate")?;
+    let (ev_cex, _) = write_step_evidence(
+        &attack_root,
+        "n-dep",
+        "step-2",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_cex = run(
         "checkpoint",
         Some(&n_dep),
@@ -1340,6 +1396,8 @@ fn round4_reg03_p0_c_explicit_proof_dependency_conflicted_invalidates_witness_an
 #[test]
 fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise() -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "lean-kernel");
     let claim_root = contract["original_claim"].clone();
@@ -1350,7 +1408,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     );
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1361,6 +1419,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1469,7 +1528,14 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     )?;
 
     // Prove ob2 with standard: "lean-kernel" (strong premise, weak route_review!).
-    let ev_sub_lean = write_step_evidence(&attack_root, "n-sub", "step-1", "lean")?;
+    let (ev_sub_lean, ft_sub_lean) = write_step_evidence(
+        &attack_root,
+        "n-sub",
+        "step-1",
+        "lean",
+        Some(&claim_sub),
+        &verifier_dir,
+    )?;
     rev = run(
         "begin",
         Some(&n_sub),
@@ -1486,6 +1552,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
             "kind": "proof",
             "obligation_id": "obligation-000002",
             "claim": claim_sub,
+            "formal_target": ft_sub_lean,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_sub_lean],
             "standard": "lean-kernel"
@@ -1553,7 +1620,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     let contract2 = build_contract("n-comp", "certificate");
     let claim2 = contract2["original_claim"].clone();
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, r: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &ar2,
             &SearchCommandRequest {
                 command: cmd,
@@ -1564,6 +1631,7 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let mut r2 = run2("init", None, contract2, 0, "init")?["revision"]
@@ -1616,7 +1684,8 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev2 = write_step_evidence(&ar2, "n-comp", "step-1", "certificate")?;
+    let (ev2, _) =
+        write_step_evidence(&ar2, "n-comp", "step-1", "certificate", None, &verifier_dir)?;
     let ck2 = run2(
         "checkpoint",
         Some(&n2),
@@ -1680,6 +1749,8 @@ fn round4_reg04_p0_d_strict_policy_conclusion_refuses_weaker_route_and_premise()
 #[test]
 fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
@@ -1690,7 +1761,7 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
     );
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1701,6 +1772,7 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1771,7 +1843,14 @@ fn round4_reg05_p0_e_checkpoint_outcome_and_candidate_binding_refuses_reuse() ->
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev = write_step_evidence(&attack_root, "n-root", "step-1", "certificate")?;
+    let (ev, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
 
     // (a) Reduction checkpoint with claim != route conclusion claim MUST be rejected!
     let bad_red_claim = run(
@@ -2329,6 +2408,8 @@ async fn round4_reg07_p1_a_crash_after_terminal_seal_and_before_summary_recovers
 fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidated_summary()
 -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "reviewed");
@@ -2342,7 +2423,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         let store = ResearchStore::open(ws.path(), false)?;
         let resolver = WorkspaceAttestationResolver::new(&store);
-        execute_search_command_with_resolver(
+        execute_search_command_with_resolver_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -2354,6 +2435,7 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         )
     };
 
@@ -2413,7 +2495,14 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_root = write_step_evidence(&attack_root, "n-root", "step-1", "certificate")?;
+    let (ev_root, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_root = run(
         "checkpoint",
         Some(&n_root),
@@ -2520,7 +2609,14 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_side = write_step_evidence(&attack_root, "n-side", "step-1", "certificate")?;
+    let (ev_side, _) = write_step_evidence(
+        &attack_root,
+        "n-side",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_side = run(
         "checkpoint",
         Some(&n_side),
@@ -2671,7 +2767,14 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_cex = write_step_evidence(&attack_root, "n-root", "step-2", "certificate")?;
+    let (ev_cex, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-2",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_cex = run(
         "checkpoint",
         Some(&n_root),
@@ -2746,6 +2849,8 @@ fn round4_reg09_p1_c_closure_delivery_exact_lineage_live_evidence_and_invalidate
 #[test]
 fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_review() -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "reviewed");
     let claim_root = contract["original_claim"].clone();
@@ -2756,7 +2861,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
     );
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -2767,6 +2872,7 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -2865,7 +2971,14 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_red = write_step_evidence(&attack_root, "n-root", "step-1", "certificate")?;
+    let (ev_red, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_red = run(
         "checkpoint",
         Some(&n_root),
@@ -2964,7 +3077,14 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_sub = write_step_evidence(&attack_root, "n-sub", "step-1", "certificate")?;
+    let (ev_sub, _) = write_step_evidence(
+        &attack_root,
+        "n-sub",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_sub = run(
         "checkpoint",
         Some(&n_sub),
@@ -3056,6 +3176,8 @@ fn round4_reg10_p1_d_invalidating_old_reduction_preserves_independent_route_revi
 fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_reclosure_audit()
 -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "reviewed");
@@ -3064,7 +3186,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         let store = ResearchStore::open(ws.path(), false)?;
         let resolver = WorkspaceAttestationResolver::new(&store);
-        execute_search_command_with_resolver(
+        execute_search_command_with_resolver_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -3076,6 +3198,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         )
     };
 
@@ -3133,7 +3256,14 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev1 = write_step_evidence(&attack_root, "n-root", "step-1", "certificate")?;
+    let (ev1, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck1 = run(
         "checkpoint",
         Some(&n_root),
@@ -3223,7 +3353,14 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev2 = write_step_evidence(&attack_root, "n-root", "step-2", "certificate")?;
+    let (ev2, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-2",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck2 = run(
         "checkpoint",
         Some(&n_root),
@@ -3304,7 +3441,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
     // Historical review #1 checked against its persisted reviewed_packet_sha256 -> audit MUST be clean!
     let store = ResearchStore::open(ws.path(), false)?;
     let resolver = WorkspaceAttestationResolver::new(&store);
-    let audit_reclosed = execute_search_command_with_resolver(
+    let audit_reclosed = execute_search_command_with_resolver_in_verifier_dir(
         &attack_root,
         &SearchCommandRequest {
             command: "audit",
@@ -3316,6 +3453,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     assert_eq!(
         audit_reclosed["ok"],
@@ -3330,7 +3468,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
         let mut doc: Value = serde_json::from_slice(&clean_tree)?;
         mutate(&mut doc);
         write_atomic_bytes(&tree_path, &serde_json::to_vec_pretty(&doc)?, false)?;
-        let res = execute_search_command_with_resolver(
+        let res = execute_search_command_with_resolver_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: "audit",
@@ -3342,6 +3480,7 @@ fn round4_reg11_p1_e_p1_f_policy_downgrade_contract_tamper_output_digest_and_rec
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         );
         write_atomic_bytes(&tree_path, &clean_tree, false)?;
         match res {

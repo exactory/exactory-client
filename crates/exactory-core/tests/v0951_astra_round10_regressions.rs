@@ -18,11 +18,12 @@ use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest, StepVerifyKind, execute_search_command,
-    verify_attack_step, verify_attack_step_with_simulated_lake,
+    LEAN_FORMAL_TARGET_FILE_NAME, STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest,
+    StepVerifyKind, execute_search_command, execute_search_command_in_verifier_dir,
+    verify_attack_step_in_verifier_dir, verify_attack_step_with_simulated_lake_in_verifier_dir,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
-use exactory_core::problem_v7::validate_auxiliary_claims;
+use exactory_core::problem_v7::validate_auxiliary_claims_in_verifier_dir;
 use exactory_core::research::{
     evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result, record_local_artifact_with_options,
@@ -220,9 +221,18 @@ fn write_receipt_step_evidence(
     step_name: &str,
     kind: &str,
     status: &str,
-) -> Result<String, Box<dyn Error>> {
+    (claim_statement, assumption_ids): (&str, &[&str]),
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     if status != "pass" {
         let log_bytes = format!("{kind} step ({status})\n").into_bytes();
         fs::write(step_dir.join("inspection.log"), &log_bytes)?;
@@ -235,7 +245,7 @@ fn write_receipt_step_evidence(
         });
         let res_bytes = serde_json::to_vec(&res)?;
         fs::write(step_dir.join("result.json"), &res_bytes)?;
-        return Ok(compute_sha256_hex(&res_bytes));
+        return Ok((compute_sha256_hex(&res_bytes), formal_target));
     }
     let verify_kind = if kind == "lean" {
         fs::write(
@@ -244,11 +254,15 @@ fn write_receipt_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
+        )?;
+        fs::write(
+            step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&formal_target)?,
         )?;
         StepVerifyKind::Lean
     } else {
@@ -261,16 +275,18 @@ fn write_receipt_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step_name.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(verify_attack_step(
+        rt.block_on(verify_attack_step_in_verifier_dir(
             &root_owned,
             &slug_owned,
             &step_owned,
             verify_kind,
+            Some(&verifier_owned),
         ))
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -278,7 +294,10 @@ fn write_receipt_step_evidence(
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 fn record_attested_review(
@@ -390,13 +409,15 @@ fn record_attested_review(
 #[tokio::test]
 async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "For every integer n >= 1, the verified kernel theorem P_r10(n) holds without extra axioms.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack");
 
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -407,6 +428,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -485,6 +507,13 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
     }))?;
     fs::write(bad_lean_dir.join("result.json"), &fake_res_bytes)?;
     let fake_lean_sha = compute_sha256_hex(&fake_res_bytes);
+    let fake_ft = json!({
+        "module": "Main",
+        "declaration": "Main.fake",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
     let ck_bad = run(
         "checkpoint",
         Some(&nid),
@@ -493,6 +522,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": fake_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [fake_lean_sha]
         }),
@@ -552,6 +582,13 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         "axiom_check_status": "passed_standard"
     }))?;
     fs::write(no_rcpt_dir.join("result.json"), &no_rcpt_bytes)?;
+    let sim_ft = json!({
+        "module": "Main",
+        "declaration": "Main.r10_thm",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
     let ck_norcpt = run(
         "checkpoint",
         Some(&nid),
@@ -560,6 +597,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": sim_ft.clone(),
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [compute_sha256_hex(&no_rcpt_bytes)]
         }),
@@ -606,11 +644,12 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         cert_step_dir.join("check.sh"),
         b"#!/bin/sh\necho 'certificate ok'\n",
     )?;
-    let cert_res = verify_attack_step(
+    let cert_res = verify_attack_step_in_verifier_dir(
         &attack_root,
         "n-root",
         "step-cert-prod",
         StepVerifyKind::Certificate,
+        Some(&verifier_dir),
     )
     .await?;
     assert_eq!(cert_res["status"], json!("pass"));
@@ -627,10 +666,14 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         lean_step_dir.join("axioms-check.lean"),
         b"import Main\n#print axioms Main.r10_thm\n",
     )?;
+    fs::write(
+        lean_step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&sim_ft)?,
+    )?;
     let fake_lake = td.path().join("fake-lake.sh");
     fs::write(
         &fake_lake,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'Lake version 5.0.0-r10'\n  exit 0\nfi\nif [ \"$1\" = \"build\" ]; then\n  echo '[1/2] Building Main'\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ] && [ \"$3\" = \"axioms-check.lean\" ]; then\n  echo \"'Main.r10_thm' depends on axioms: [propext, Quot.sound]\"\n  exit 0\nfi\nexit 1\n",
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'Lake version 5.0.0-r10'\n  exit 0\nfi\nif [ \"$1\" = \"build\" ]; then\n  echo '[1/2] Building Main'\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ] && [ \"$3\" = \"_exactory_target_check.lean\" ]; then\n  echo \"'_exactory_target_check' depends on axioms: [propext, Quot.sound]\"\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ] && [ \"$3\" = \"axioms-check.lean\" ]; then\n  echo \"'Main.r10_thm' depends on axioms: [propext, Quot.sound]\"\n  exit 0\nfi\nexit 1\n",
     )?;
     #[cfg(unix)]
     {
@@ -659,12 +702,13 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
 
     // (c2) Simulated Lake verifier stamps verifier_standing=simulated_non_production and is refused
     //      for production lean-kernel acceptance!
-    let lean_sim_res = verify_attack_step_with_simulated_lake(
+    let lean_sim_res = verify_attack_step_with_simulated_lake_in_verifier_dir(
         &attack_root,
         "n-root",
         "step-lean-prod",
         StepVerifyKind::Lean,
         &fake_lake.to_string_lossy(),
+        Some(&verifier_dir),
     )
     .await?;
     assert_eq!(lean_sim_res["status"], json!("pass"));
@@ -689,6 +733,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
+            "formal_target": sim_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [lean_sim_result_sha]
         }),
@@ -735,12 +780,14 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         .join("n-root")
         .join("deterministic")
         .join("step-lean-registered");
-    let lean_prod_sha = write_receipt_step_evidence(
+    let (lean_prod_sha, lean_prod_ft) = write_receipt_step_evidence(
         &attack_root,
         "n-root",
         "step-lean-registered",
         "lean",
         "pass",
+        (stmt, &[]),
+        &verifier_dir,
     )?;
     let ck_prod = run(
         "checkpoint",
@@ -750,6 +797,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": lean_prod_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [lean_prod_sha]
         }),
@@ -807,7 +855,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
         "verification_standing": "formally_checked",
         "falsification_audit": null
     }]);
-    validate_auxiliary_claims(&aux_formal, &snap, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(&aux_formal, &snap, &artifacts, Some(&verifier_dir))?;
 
     // (d1) Independent post-receipt mutation of axioms-check.stdout must break live delivery!
     let axioms_stdout_path = prod_step_dir.join("axioms-check.stdout");
@@ -868,13 +916,15 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
 #[test]
 fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt =
         "For every integer n >= 1, unconditional theorem U_r10(n) holds without extra hypotheses.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -885,6 +935,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -958,7 +1009,16 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_c = write_receipt_step_evidence(&attack_root, "n-cond", "step-lean", "lean", "pass")?;
+    let cond_stmt = "For every integer n >= 1, conditional lemma C_r10(n) holds under RH.";
+    let (ev_c, ft_c) = write_receipt_step_evidence(
+        &attack_root,
+        "n-cond",
+        "step-lean",
+        "lean",
+        "pass",
+        (cond_stmt, &["RH"]),
+        &verifier_dir,
+    )?;
     let ck_c = run(
         "checkpoint",
         Some(&nid_c),
@@ -967,6 +1027,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
             "standard": "lean-kernel",
             "obligation_id": ob_cond,
             "claim": claim_cond,
+            "formal_target": ft_c,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_c]
         }),
@@ -1081,7 +1142,15 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_r = write_receipt_step_evidence(&attack_root, "n-root", "step-lean", "lean", "pass")?;
+    let (ev_r, ft_r) = write_receipt_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-lean",
+        "lean",
+        "pass",
+        (stmt, &[]),
+        &verifier_dir,
+    )?;
     let direct_err = run(
         "checkpoint",
         Some(&nid_r),
@@ -1090,6 +1159,7 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": ft_r,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_r],
             "dependency_ids": [acc_c_id]
@@ -1129,11 +1199,14 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
         "verification_standing": "formally_checked",
         "falsification_audit": null
     }]);
-    let parent_err = validate_auxiliary_claims(&aux_unconditional, &snap, &artifacts)
-        .err()
-        .ok_or(
-            "conditional native acceptance must not grant unconditional auxiliary claim credit",
-        )?;
+    let parent_err = validate_auxiliary_claims_in_verifier_dir(
+        &aux_unconditional,
+        &snap,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("conditional native acceptance must not grant unconditional auxiliary claim credit")?;
     assert!(
         parent_err
             .to_string()
@@ -1152,7 +1225,12 @@ fn round10_p0_2_dependency_assumption_context_containment_and_parent_credit() ->
         "falsification_audit": null,
         "assumption_ids": ["RH"]
     }]);
-    validate_auxiliary_claims(&aux_conditional, &snap, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(
+        &aux_conditional,
+        &snap,
+        &artifacts,
+        Some(&verifier_dir),
+    )?;
     Ok(())
 }
 
@@ -1179,12 +1257,14 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         ),
     ] {
         let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let ws = td.path().join("ws");
         let stmt = format!("For every integer n >= 1, reduction upgrade target {label}(n) holds.");
         let mut ws_rev = init_problem_with_openai_route(&ws, &stmt)?;
         let attack_root = td.path().join("attack");
         let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-            execute_search_command(
+            execute_search_command_in_verifier_dir(
                 &attack_root,
                 &SearchCommandRequest {
                     command: cmd,
@@ -1195,6 +1275,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
                     request_id: Some(req),
                     is_check: false,
                 },
+                Some(&verifier_dir),
             )
         };
 
@@ -1312,29 +1393,29 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let ev_red = write_receipt_step_evidence(
+        let (ev_red, ft_red) = write_receipt_step_evidence(
             &attack_root,
             "n-root",
             "step-red",
             strong_prem_kind,
             "pass",
+            (&stmt, &[]),
+            &verifier_dir,
         )?;
-        let ck_r = run(
-            "checkpoint",
-            Some(&nid_r),
-            json!({
-                "kind": "reduction",
-                "standard": red_std,
-                "obligation_id": "obligation-000001",
-                "route_id": route_id,
-                "claim": claim_root,
-                "origin": {"kind": "journal_move", "move": 1},
-                "evidence_digests": [ev_red],
-                "dependency_ids": []
-            }),
-            rev,
-            "ck-r",
-        )?;
+        let mut ck_r_spec = json!({
+            "kind": "reduction",
+            "standard": red_std,
+            "obligation_id": "obligation-000001",
+            "route_id": route_id,
+            "claim": claim_root,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [ev_red],
+            "dependency_ids": []
+        });
+        if red_std == "lean-kernel" {
+            ck_r_spec["formal_target"] = ft_red;
+        }
+        let ck_r = run("checkpoint", Some(&nid_r), ck_r_spec, rev, "ck-r")?;
         rev = ck_r["revision"].as_u64().ok_or("rev")?;
         let ck_r_id = ck_r["result"]["checkpoint_id"]
             .as_str()
@@ -1396,12 +1477,15 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         } else {
             "pass"
         };
-        let ev_p_weak = write_receipt_step_evidence(
+        let prem_stmt = claim_prem["statement"].as_str().unwrap_or("").to_string();
+        let (ev_p_weak, _) = write_receipt_step_evidence(
             &attack_root,
             "n-prem",
             "step-weak",
             "certificate",
             weak_status,
+            (&prem_stmt, &[]),
+            &verifier_dir,
         )?;
         let ck_p_weak = run(
             "checkpoint",
@@ -1459,7 +1543,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         //   `deliver-attempt`, and `complete` all enforce inherited `certificate` policy and reject!
         // - For `lean_upgrade` (`certificate` premise): witness solver rejects `lean-kernel` directly,
         //   so `deliver-attempt` marks `root_resolution_eligible == false` and `complete` rejects!
-        let audit_weak = execute_search_command(
+        let audit_weak = execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: "audit",
@@ -1470,6 +1554,7 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
                 request_id: None,
                 is_check: false,
             },
+            Some(&verifier_dir),
         )?;
         let del_weak = run(
             "deliver-attempt",
@@ -1527,28 +1612,28 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         );
 
         // Positive control: upgrade premise to matching strict standard -> complete succeeds!
-        let ev_p_strong = write_receipt_step_evidence(
+        let (ev_p_strong, ft_p_strong) = write_receipt_step_evidence(
             &attack_root,
             "n-prem",
             "step-strong",
             strong_prem_kind,
             "pass",
+            (&prem_stmt, &[]),
+            &verifier_dir,
         )?;
-        let ck_ps = run(
-            "checkpoint",
-            Some(&nid_p),
-            json!({
-                "kind": "proof",
-                "standard": strong_prem_std,
-                "obligation_id": ob_p,
-                "claim": claim_prem,
-                "origin": {"kind": "journal_move", "move": 1},
-                "evidence_digests": [ev_p_strong],
-                "dependency_ids": []
-            }),
-            rev,
-            "ck-ps",
-        )?;
+        let mut ck_ps_spec = json!({
+            "kind": "proof",
+            "standard": strong_prem_std,
+            "obligation_id": ob_p,
+            "claim": claim_prem,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [ev_p_strong],
+            "dependency_ids": []
+        });
+        if strong_prem_std == "lean-kernel" {
+            ck_ps_spec["formal_target"] = ft_p_strong;
+        }
+        let ck_ps = run("checkpoint", Some(&nid_p), ck_ps_spec, rev, "ck-ps")?;
         rev = ck_ps["revision"].as_u64().ok_or("rev")?;
         let ck_ps_id = ck_ps["result"]["checkpoint_id"]
             .as_str()
@@ -1808,12 +1893,14 @@ fn round10_p1_2_structured_evidence_domain_validation_and_consistency() -> TestR
 #[test]
 fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
     let stmt = "For every integer n >= 1, live blind-packet property B_r10(n) holds uniformly.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1824,6 +1911,7 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1882,7 +1970,15 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev = write_receipt_step_evidence(&attack_root, "n-root", "step-lean", "lean", "pass")?;
+    let (ev, ft) = write_receipt_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-lean",
+        "lean",
+        "pass",
+        (stmt, &[]),
+        &verifier_dir,
+    )?;
     let ck = run(
         "checkpoint",
         Some(&nid),
@@ -1891,6 +1987,7 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev]
         }),
@@ -1955,7 +2052,7 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
         "verification_standing": "formally_checked",
         "falsification_audit": null
     }]);
-    validate_auxiliary_claims(&aux, &snap_clean, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(&aux, &snap_clean, &artifacts, Some(&verifier_dir))?;
 
     // (a) Replacing assignment.packet with a valid CAS artifact carrying a mutated subject_envelope.contract_digest must fail!
     let asg_rec = snap_clean
@@ -1977,9 +2074,14 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
     {
         rec.value["packet"] = serde_json::to_value(&forged_pkt_ref)?;
     }
-    let err_env = validate_auxiliary_claims(&aux, &snap_bad_env, &artifacts)
-        .err()
-        .ok_or("altered blind-packet subject_envelope must invalidate standing")?;
+    let err_env = validate_auxiliary_claims_in_verifier_dir(
+        &aux,
+        &snap_bad_env,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("altered blind-packet subject_envelope must invalidate standing")?;
     assert!(
         err_env
             .to_string()
@@ -2003,9 +2105,14 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
     {
         rec.value["packet"] = serde_json::to_value(&forged_pkt_sha_ref)?;
     }
-    let err_pkt_sha = validate_auxiliary_claims(&aux, &snap_bad_pkt_sha, &artifacts)
-        .err()
-        .ok_or("packet_sha256-only mutation in subject_envelope must invalidate standing")?;
+    let err_pkt_sha = validate_auxiliary_claims_in_verifier_dir(
+        &aux,
+        &snap_bad_pkt_sha,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("packet_sha256-only mutation in subject_envelope must invalidate standing")?;
     assert!(
         err_pkt_sha
             .to_string()
@@ -2022,9 +2129,14 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
     {
         rec.value["acceptances"][0]["attestation_output_digest"] = json!("c".repeat(64));
     }
-    let err_out = validate_auxiliary_claims(&aux, &snap_bad_out, &artifacts)
-        .err()
-        .ok_or("mismatched attestation_output_digest must fail")?;
+    let err_out = validate_auxiliary_claims_in_verifier_dir(
+        &aux,
+        &snap_bad_out,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("mismatched attestation_output_digest must fail")?;
     assert!(
         err_out
             .to_string()
@@ -2040,9 +2152,14 @@ fn round10_p1_3_live_native_blind_packet_and_subject_envelope_revalidation() -> 
         fs::set_permissions(&pkt_disk, fs::Permissions::from_mode(0o644))?;
     }
     fs::write(&pkt_disk, b"corrupted packet bytes")?;
-    let err_corrupt = validate_auxiliary_claims(&aux, &snap_clean, &artifacts)
-        .err()
-        .ok_or("corrupted blind-packet CAS blob must invalidate standing")?;
+    let err_corrupt = validate_auxiliary_claims_in_verifier_dir(
+        &aux,
+        &snap_clean,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("corrupted blind-packet CAS blob must invalidate standing")?;
     assert!(
         err_corrupt
             .to_string()

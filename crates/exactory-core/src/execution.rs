@@ -2549,13 +2549,12 @@ pub(crate) fn cycle_plan_owns_cycle(
     cycle_id: &str,
     admissions: &BTreeMap<String, Value>,
 ) -> bool {
-    if plan_id == cycle_id
-        || plan_val
-            .get("cycle_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            == Some(cycle_id)
-    {
+    // P1-2: An explicit contradictory or malformed cycle_id on the plan ALWAYS disqualifies
+    // ownership, regardless of plan key or admission references.
+    if let Some(cycle_val) = plan_val.get("cycle_id").filter(|v| !v.is_null()) {
+        return cycle_val.as_str().map(str::trim).filter(|s| !s.is_empty()) == Some(cycle_id);
+    }
+    if plan_id == cycle_id {
         return true;
     }
     if let Some(adm_arr) = plan_val.get("admissions").and_then(Value::as_array) {
@@ -2576,6 +2575,84 @@ pub(crate) fn cycle_plan_owns_cycle(
         adm.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id)
             && adm.get("plan_id").and_then(Value::as_str).map(str::trim) == Some(plan_id)
     })
+}
+
+/// Resolves the single authoritative governing `cycle_plan` for a cited execution (P1-2),
+/// reusing the same admission/plan validation contract as execution launch.
+pub(crate) fn resolve_governing_cycle_plan_for_execution(
+    plans: &BTreeMap<String, Value>,
+    admissions: &BTreeMap<String, Value>,
+    cycle_id: &str,
+    exec_rec: &Value,
+) -> CoreResult<Option<(String, Value)>> {
+    if let Some(admission_id) = exec_rec
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let admission = admissions.get(admission_id).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "execution_admission_missing: execution references unknown admission '{admission_id}'"
+            ))
+        })?;
+        let adm_cycle = admission
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !adm_cycle.is_empty() && adm_cycle != cycle_id {
+            return Err(CoreError::Validation(format!(
+                "execution_cycle_mismatch: admission '{admission_id}' belongs to cycle '{adm_cycle}', not '{cycle_id}'"
+            )));
+        }
+        let resolved = resolve_committed_cycle_plan(plans, admission, cycle_id, admission_id)?;
+        if let (Some((_, plan_val)), Some(digest_val)) = (
+            resolved.as_ref(),
+            admission.get("plan_digest").filter(|v| !v.is_null()),
+        ) {
+            let adm_plan_digest = digest_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "execution_admission_invalid: execution_admission '{admission_id}' plan_digest must be a non-empty string"
+                    ))
+                })?;
+            let canonical_plan_digest = compute_canonical_digest(plan_val)?;
+            if canonical_plan_digest != adm_plan_digest {
+                return Err(CoreError::Validation(format!(
+                    "plan_digest_mismatch: execution_admission '{admission_id}' plan_digest '{adm_plan_digest}' does not match committed cycle_plan canonical digest '{canonical_plan_digest}'"
+                )));
+            }
+        }
+        return Ok(resolved);
+    }
+
+    // Imported execution without an admission_id: resolve a unique non-contradictory cycle plan.
+    // Also fail closed if a plan whose key equals cycle_id carries a contradictory explicit cycle_id.
+    if let Some(keyed_plan) = plans.get(cycle_id)
+        && let Some(cycle_val) = keyed_plan.get("cycle_id").filter(|v| !v.is_null())
+        && cycle_val.as_str().map(str::trim).filter(|s| !s.is_empty()) != Some(cycle_id)
+    {
+        return Err(CoreError::Validation(format!(
+            "cycle_plan_mismatch: cycle_plan '{cycle_id}' carries a contradictory explicit cycle_id"
+        )));
+    }
+    let mut matching: Vec<(String, Value)> = Vec::new();
+    for (pid, pval) in plans {
+        if cycle_plan_owns_cycle(pid, pval, cycle_id, admissions) {
+            matching.push((pid.clone(), pval.clone()));
+        }
+    }
+    match matching.len() {
+        0 => Ok(None),
+        1 => Ok(matching.into_iter().next()),
+        _ => Err(CoreError::Validation(format!(
+            "cycle_plan_ambiguous: multiple cycle_plan records match cycle '{cycle_id}' for imported execution without admission_id"
+        ))),
+    }
 }
 
 fn resolve_committed_cycle_plan(
@@ -2604,12 +2681,22 @@ fn resolve_committed_cycle_plan(
     }
     let mut matches: Vec<(String, Value)> = Vec::new();
     for (key, val) in plans {
+        // Explicit contradictory or malformed cycle_id on a plan disqualifies it even if key == cycle_id
+        // or admissions lists admission_id, and fails closed when the plan directly claims this key/admission (P1-2).
+        if let Some(cycle_val) = val.get("cycle_id").filter(|v| !v.is_null()) {
+            let explicit_cycle = cycle_val.as_str().map(str::trim).filter(|s| !s.is_empty());
+            if explicit_cycle == Some(cycle_id) {
+                matches.push((key.clone(), val.clone()));
+            } else if key == cycle_id || plan_admits_admission_id(val, admission_id) {
+                return Err(CoreError::Validation(format!(
+                    "cycle_plan_mismatch: cycle_plan '{key}' carries contradictory explicit cycle_id for cycle '{cycle_id}' / admission '{admission_id}'"
+                )));
+            }
+            continue;
+        }
         let matches_id = key == cycle_id;
-        let matches_cycle =
-            val.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id);
-        let matches_membership = val.get("cycle_id").is_none_or(Value::is_null)
-            && plan_admits_admission_id(val, admission_id);
-        if matches_id || matches_cycle || matches_membership {
+        let matches_membership = plan_admits_admission_id(val, admission_id);
+        if matches_id || matches_membership {
             matches.push((key.clone(), val.clone()));
         }
     }
@@ -4875,19 +4962,99 @@ fn write_canonical_json_file(path: &Path, value: &Value, is_writable: bool) -> C
 }
 
 fn create_exclusive_private_file(path: &Path, bytes: &[u8]) -> CoreResult<bool> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    match opts.open(path) {
-        Ok(mut file) => {
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, fsync, linkat, openat, unlinkat};
+        use rustix::io::Errno;
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        // P1-7: Write and sync a private sibling temp file, then publish via atomic no-replace
+        // linkat so an interrupted write can never leave an empty or partial marker at `path`.
+        let parent = path
+            .parent()
+            .ok_or_else(|| CoreError::Usage(format!("invalid marker path: {}", path.display())))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| CoreError::Usage(format!("invalid marker name: {}", path.display())))?;
+        let dir_fd = openat(
+            rustix::fs::CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "unsafe_run_directory: marker parent '{}' is not a confined directory: {err}",
+                parent.display()
+            ))
+        })?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(nanos);
+        let tmp_name = format!(
+            ".{file_name}.tmp-{}-{:016x}",
+            std::process::id(),
+            hasher.finish()
+        );
+        let tmp_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|err| {
+            CoreError::format_io(path, io::Error::from_raw_os_error(err.raw_os_error()))
+        })?;
+        let write_res: CoreResult<()> = (|| {
+            let mut file = File::from(tmp_fd);
             file.write_all(bytes)
                 .map_err(|e| CoreError::format_io(path, e))?;
             file.sync_all().map_err(|e| CoreError::format_io(path, e))?;
-            Ok(true)
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+            return Err(err);
         }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(CoreError::format_io(path, err)),
+        let link_res = linkat(
+            &dir_fd,
+            tmp_name.as_str(),
+            &dir_fd,
+            file_name,
+            AtFlags::empty(),
+        );
+        let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+        match link_res {
+            Ok(()) => {
+                let _ = fsync(&dir_fd);
+                Ok(true)
+            }
+            Err(Errno::EXIST) => Ok(false),
+            Err(err) => Err(CoreError::format_io(
+                path,
+                io::Error::from_raw_os_error(err.raw_os_error()),
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        match opts.open(path) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|e| CoreError::format_io(path, e))?;
+                file.sync_all().map_err(|e| CoreError::format_io(path, e))?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(CoreError::format_io(path, err)),
+        }
     }
 }
 
@@ -6620,6 +6787,110 @@ pub async fn run_exploratory_probe(workspace: &Path, options: &ProbeOptions) -> 
     run_exploratory_probe_with_launch_hook(workspace, options, None::<fn() -> CoreResult<()>>).await
 }
 
+fn acquire_probe_lock_blocking(workspace: &Path, probe_id: &str) -> CoreResult<File> {
+    let locks_dir = ensure_confined_dir_chain(workspace, &[".exactory", "probe-locks"])?;
+    let lock_path = locks_dir.join(format!("{probe_id}.lock"));
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| CoreError::format_io(&lock_path, e))?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| CoreError::format_io(&lock_path, std::io::Error::from(e)))?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn capture_confined_dir_identity(
+    workspace: &Path,
+    components: &[&str],
+) -> CoreResult<(i128, i128)> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+
+    let mut fd = openat(
+        rustix::fs::CWD,
+        workspace,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| CoreError::Validation(format!("unsafe_probe_output_directory: {e}")))?;
+    for comp in components {
+        fd = openat(
+            &fd,
+            *comp,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            CoreError::Validation(format!(
+                "unsafe_probe_output_directory: confined component '{comp}' failed: {e}"
+            ))
+        })?;
+    }
+    let st = fstat(&fd)
+        .map_err(|e| CoreError::Validation(format!("unsafe_probe_output_directory: {e}")))?;
+    Ok((i128::from(st.st_dev), i128::from(st.st_ino)))
+}
+
+#[cfg(not(unix))]
+fn capture_confined_dir_identity(
+    _workspace: &Path,
+    _components: &[&str],
+) -> CoreResult<(i128, i128)> {
+    Ok((0, 0))
+}
+
+fn remove_confined_probe_run_file(
+    workspace: &Path,
+    run_components: &[&str],
+    pinned_run_identity: (i128, i128),
+    file_name: &str,
+) {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, statat, unlinkat};
+        let Ok(mut fd) = openat(
+            rustix::fs::CWD,
+            workspace,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return;
+        };
+        for comp in run_components {
+            let Ok(next) = openat(
+                &fd,
+                *comp,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                return;
+            };
+            fd = next;
+        }
+        let Ok(st) = fstat(&fd) else {
+            return;
+        };
+        if (i128::from(st.st_dev), i128::from(st.st_ino)) != pinned_run_identity {
+            return;
+        }
+        let Ok(file_st) = statat(&fd, file_name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return;
+        };
+        if (u32::from(file_st.st_mode) & 0o170000) != 0o100000 {
+            return;
+        }
+        let _ = unlinkat(&fd, file_name, AtFlags::empty());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace, run_components, pinned_run_identity, file_name);
+    }
+}
+
 pub async fn run_exploratory_probe_with_launch_hook<F>(
     workspace: &Path,
     options: &ProbeOptions,
@@ -6680,8 +6951,137 @@ where
 
     let validated_read_outputs = normalize_probe_read_outputs(&options.read_outputs)?;
 
+    // P1-5: Serialize sequential and concurrent invocations of the same logical probe ID
+    // before checking terminal replay or creating any staged run directory.
+    let ws_lock = workspace.to_path_buf();
+    let id_lock = options.id.clone();
+    let _probe_lock =
+        tokio::task::spawn_blocking(move || acquire_probe_lock_blocking(&ws_lock, &id_lock))
+            .await
+            .map_err(|e| CoreError::Validation(format!("probe lock worker panicked: {e}")))??;
+
     let store = ResearchStore::open(workspace, false)?;
     let snapshot = store.load_snapshot()?;
+    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+
+    // Check existing terminal probe replay / conflict BEFORE reading potentially deleted scripts
+    // or staging a new run directory (P1-5).
+    if let Some(existing_probe) = snapshot.get_record("probe", &options.id) {
+        let saved_id = existing_probe.get("request_identity");
+        let saved_script_name = saved_id
+            .and_then(|v| v.get("script_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let saved_script_sha = saved_id
+            .and_then(|v| v.get("script_sha256"))
+            .and_then(Value::as_str);
+        let saved_input_shas: Vec<String> = saved_id
+            .and_then(|v| v.get("input_sha256s"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req_script_name = options
+            .script
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let base_matches = existing_probe.get("question").and_then(Value::as_str)
+            == Some(options.question.as_str())
+            && existing_probe.get("observation").and_then(Value::as_str)
+                == Some(options.observation.as_str())
+            && existing_probe.get("cycle_id").and_then(Value::as_str)
+                == validated_cycle_id.as_deref()
+            && existing_probe.get("program_path").and_then(Value::as_str)
+                == validated_program_path.as_deref()
+            && saved_id
+                .and_then(|v| v.get("output_dir"))
+                .and_then(Value::as_str)
+                == Some(output_dir_rel.as_str())
+            && saved_id
+                .and_then(|v| v.get("timeout_seconds"))
+                .and_then(Value::as_f64)
+                .map(f64::to_bits)
+                == Some(options.timeout_seconds.to_bits())
+            && saved_id.and_then(|v| v.get("read_outputs")) == Some(&json!(validated_read_outputs))
+            && saved_script_name == req_script_name
+            && saved_input_shas.len() == options.inputs.len();
+        let files_match = if !base_matches {
+            false
+        } else {
+            let script_ok = match read_non_sealed_regular_file(
+                workspace,
+                &cwd,
+                &options.script,
+                "probe script",
+            ) {
+                Ok((_, bytes)) => {
+                    saved_script_sha.is_some_and(|sha| compute_sha256_hex(&bytes) == sha)
+                }
+                Err(CoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    true
+                }
+                Err(err) => return Err(err),
+            };
+            let mut inputs_ok = script_ok;
+            if inputs_ok {
+                for (idx, input_path) in options.inputs.iter().enumerate() {
+                    match read_non_sealed_regular_file(workspace, &cwd, input_path, "probe input") {
+                        Ok((_, bytes)) => {
+                            if compute_sha256_hex(&bytes) != saved_input_shas[idx] {
+                                inputs_ok = false;
+                                break;
+                            }
+                        }
+                        Err(CoreError::Io { source, .. })
+                            if source.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            inputs_ok
+        };
+        if !files_match {
+            return Err(CoreError::Validation(format!(
+                "request_id_conflict: probe '{}' already exists with different parameters or inputs",
+                options.id
+            )));
+        }
+        if let Some(term_err) = existing_probe
+            .get("terminal_error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(CoreError::Validation(term_err.to_string()));
+        }
+        let finish_req = format!("probe:{}", options.id);
+        if let Some(receipt) = snapshot.receipts.get(&finish_req) {
+            return Ok(receipt.response.clone());
+        }
+        return Ok(json!({
+            "revision": snapshot.revision,
+            "result": existing_probe.clone(),
+        }));
+    }
+    // Check for an existing non-terminal launch reservation under the same logical probe ID (P1-5).
+    if snapshot
+        .list_kind("probe_launch")
+        .into_iter()
+        .any(|(_k, rec)| {
+            rec.get("id").and_then(Value::as_str) == Some(options.id.as_str())
+                || rec.get("probe_id").and_then(Value::as_str) == Some(options.id.as_str())
+        })
+    {
+        return Err(CoreError::Validation(format!(
+            "probe_interrupted_recovery_required: probe '{}' already has an unfinished launch without a terminal outcome; use a new --id",
+            options.id
+        )));
+    }
+
     if let Some(cycle_id) = validated_cycle_id.as_deref() {
         ensure_preplan_cycle_unfrozen(
             cycle_id,
@@ -6692,9 +7092,9 @@ where
 
     // Resolve probe script and inputs ONCE against process cwd (matching documented CLI contract)
     // and enforce the sealed-artifact guard through the common guarded reader (P1-6).
-    let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
     let (resolved_script, script_bytes) =
         read_non_sealed_regular_file(workspace, &cwd, &options.script, "probe script")?;
+    let script_sha256 = compute_sha256_hex(&script_bytes);
     let script_name = resolved_script
         .file_name()
         .and_then(|s| s.to_str())
@@ -6707,6 +7107,7 @@ where
         .to_string();
 
     let mut staged_inputs: Vec<(String, Vec<u8>)> = Vec::with_capacity(options.inputs.len());
+    let mut input_sha256s: Vec<String> = Vec::with_capacity(options.inputs.len());
     for (idx, input_path) in options.inputs.iter().enumerate() {
         let (resolved_input, bytes) =
             read_non_sealed_regular_file(workspace, &cwd, input_path, "probe input")?;
@@ -6719,8 +7120,22 @@ where
                     input_path.display()
                 ))
             })?;
+        input_sha256s.push(compute_sha256_hex(&bytes));
         staged_inputs.push((format!("inputs/{idx}/{name}"), bytes));
     }
+    let request_identity = json!({
+        "id": options.id,
+        "question": options.question,
+        "observation": options.observation,
+        "output_dir": output_dir_rel,
+        "timeout_seconds": options.timeout_seconds,
+        "cycle_id": validated_cycle_id,
+        "program_path": validated_program_path,
+        "read_outputs": validated_read_outputs,
+        "script_name": script_name,
+        "script_sha256": script_sha256,
+        "input_sha256s": input_sha256s,
+    });
 
     let now_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -6729,8 +7144,9 @@ where
     let run_tag = format!("run-{now_nanos}-{pid}");
     let run_key = format!("{}:{run_tag}", options.id);
     let outputs_unread = validated_cycle_id.is_some() && validated_read_outputs.is_empty();
-    let run_dir =
-        ensure_confined_dir_chain(workspace, &["research", "probes", &options.id, &run_tag])?;
+    let run_dir_components = ["research", "probes", options.id.as_str(), run_tag.as_str()];
+    let run_dir = ensure_confined_dir_chain(workspace, &run_dir_components)?;
+    let pinned_run_dir_identity = capture_confined_dir_identity(workspace, &run_dir_components)?;
     // P1-5: Persist the sealed-run marker BEFORE child launch so interrupted or failed
     // completion-only probes can never leave readable plaintext under an unmarked directory.
     if outputs_unread {
@@ -6790,12 +7206,27 @@ where
         hook()?;
     }
 
-    let intent_req = format!("probe:{run_key}:intent");
+    // Commit durable probe_intent and probe_launch BEFORE spawning child using deterministic
+    // managed request IDs (probe-launch:<id>) keyed by logical probe ID (P1-5, P1-6).
+    let launch_req = format!("probe-launch:{}", options.id);
     let _ = store.mutate_serialized(
         "probe.launch",
-        json!({"id": options.id, "run_tag": run_tag, "config_sha256": config_sha256}),
-        &intent_req,
+        json!({
+            "id": options.id,
+            "run_tag": run_tag,
+            "config_sha256": config_sha256,
+            "request_identity": request_identity,
+        }),
+        &launch_req,
         |tx, _| {
+            if tx.get_record("probe", &options.id).is_some()
+                || tx.get_record("probe_launch", &options.id).is_some()
+            {
+                return Err(CoreError::Validation(format!(
+                    "request_id_conflict: probe '{}' was already launched concurrently",
+                    options.id
+                )));
+            }
             if let Some(cycle_id) = validated_cycle_id.as_deref() {
                 ensure_preplan_cycle_unfrozen(
                     cycle_id,
@@ -6805,29 +7236,33 @@ where
             }
             tx.put_record(
                 "probe_intent",
-                &run_key,
+                &options.id,
                 json!({
-                    "id": run_key,
+                    "id": options.id,
+                    "run_key": run_key,
                     "probe_id": options.id,
                     "question": options.question,
                     "cycle_id": validated_cycle_id,
                     "program_path": validated_program_path,
                     "outputs_unread": outputs_unread,
+                    "request_identity": request_identity,
                 }),
             )?;
             tx.put_record(
                 "probe_launch",
-                &run_key,
+                &options.id,
                 json!({
-                    "id": run_key,
+                    "id": options.id,
+                    "run_key": run_key,
                     "probe_id": options.id,
                     "config_sha256": config_sha256,
                     "run_dir": format!("research/probes/{}/{run_tag}", options.id),
                     "outputs_unread": outputs_unread,
                     "sealed_run_dir": outputs_unread,
+                    "request_identity": request_identity,
                 }),
             )?;
-            Ok(json!({"run_key": run_key}))
+            Ok(json!({"id": options.id, "run_key": run_key}))
         },
     )?;
 
@@ -6996,10 +7431,21 @@ where
                 }
             }
 
-            // Purge plaintext copies for completion-only probes on both success and failure.
+            // Purge plaintext copies for completion-only probes through pinned confined
+            // descriptors on both success and failure (P1-6).
             if outputs_unread {
-                let _ = fs::remove_file(&stdout_path);
-                let _ = fs::remove_file(&stderr_path);
+                remove_confined_probe_run_file(
+                    workspace,
+                    &run_dir_components,
+                    pinned_run_dir_identity,
+                    "stdout",
+                );
+                remove_confined_probe_run_file(
+                    workspace,
+                    &run_dir_components,
+                    pinned_run_dir_identity,
+                    "stderr",
+                );
                 if tree_capture_ok {
                     for rel in &captured_output_rels {
                         remove_confined_probe_output_file(
@@ -7018,8 +7464,18 @@ where
             capture_failure = Some(msg);
             post_launch_errors.push(exec_err);
             if outputs_unread {
-                let _ = fs::remove_file(&stdout_path);
-                let _ = fs::remove_file(&stderr_path);
+                remove_confined_probe_run_file(
+                    workspace,
+                    &run_dir_components,
+                    pinned_run_dir_identity,
+                    "stdout",
+                );
+                remove_confined_probe_run_file(
+                    workspace,
+                    &run_dir_components,
+                    pinned_run_dir_identity,
+                    "stderr",
+                );
             }
         }
     }
@@ -7100,9 +7556,11 @@ where
         let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false);
     }
 
+    let terminal_error_str = primary_post_launch_error.as_ref().map(ToString::to_string);
     let probe_record = json!({
         "id": options.id,
         "run_key": run_key,
+        "run_dir": format!("research/probes/{}/{run_tag}", options.id),
         "question": options.question,
         "observation": options.observation,
         "cycle_id": validated_cycle_id,
@@ -7122,20 +7580,24 @@ where
         "capture_failure": capture_failure,
         "diagnostics": diagnostics,
         "diagnostic": diagnostic,
+        "terminal_error": terminal_error_str,
+        "request_identity": request_identity,
     });
 
-    let finish_req = format!("probe:{run_key}:record");
+    let finish_req = format!("probe:{}", options.id);
     let committed = store.mutate_serialized(
         "probe.record",
-        json!({"id": options.id, "run_key": run_key}),
+        json!({"id": options.id, "run_key": run_key, "request_identity": request_identity}),
         &finish_req,
         |tx, _| {
             tx.put_record(
                 "probe_artifact",
-                &run_key,
+                &options.id,
                 json!({
-                    "id": run_key,
+                    "id": options.id,
+                    "run_key": run_key,
                     "probe_id": options.id,
+                    "run_dir": format!("research/probes/{}/{run_tag}", options.id),
                     "sealed": outputs_unread,
                     "artifacts": artifact_entries,
                 }),
@@ -7225,6 +7687,69 @@ enum ColabReleaseOutcome {
     ActiveReservation(Value),
 }
 
+fn inspect_existing_colab_reservation(
+    sync_root: &Path,
+    job_dir: &Path,
+    job_id: &str,
+    job_sha: &str,
+    nonce: &str,
+) -> CoreResult<Option<Value>> {
+    let started_path = job_dir.join(format!("STARTED-{nonce}"));
+    match fs::symlink_metadata(&started_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: STARTED-{nonce} for colab job '{job_id}' must be a regular non-symlink file"
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: failed to inspect STARTED-{nonce} for colab job '{job_id}': {err}"
+            )));
+        }
+    }
+    // P1-7: Validate STARTED-<nonce> marker identity against expected job_sha256 and worker_nonce.
+    let started_bytes = read_regular_file(&started_path).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: failed to read STARTED-{nonce} for colab job '{job_id}': {err}"
+        ))
+    })?;
+    let started_raw = String::from_utf8(started_bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: STARTED-{nonce} for colab job '{job_id}' is not valid UTF-8: {err}"
+        ))
+    })?;
+    let started_doc = parse_strict_json(&started_raw, 16).map_err(|err| {
+        CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: STARTED-{nonce} for colab job '{job_id}' contains invalid JSON: {err}"
+        ))
+    })?;
+    if started_doc.get("job_sha256").and_then(Value::as_str) != Some(job_sha)
+        || started_doc.get("worker_nonce").and_then(Value::as_str) != Some(nonce)
+    {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: STARTED-{nonce} for colab job '{job_id}' has mismatched job_sha256 or worker_nonce"
+        )));
+    }
+    let work_check = verify_existing_confined_dir_chain(sync_root, &["_work", job_id, nonce]);
+    match work_check {
+        Ok(Some(work_path)) => Ok(Some(json!({
+            "job_id": job_id,
+            "worker_nonce": nonce,
+            "classification": "active_reservation",
+            "work_dir": work_path.display().to_string(),
+        }))),
+        Ok(None) => Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: STARTED-{nonce} exists for colab job '{job_id}' without its confined _work reservation directory"
+        ))),
+        Err(err) => Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: STARTED-{nonce} reservation for colab job '{job_id}' failed confinement verification: {err}"
+        ))),
+    }
+}
+
 async fn execute_released_colab_job(
     ctx: &ColabReleaseContext<'_>,
 ) -> CoreResult<ColabReleaseOutcome> {
@@ -7234,26 +7759,14 @@ async fn execute_released_colab_job(
     if result_dir.join("DONE").exists() {
         return Ok(ColabReleaseOutcome::NotReady);
     }
-    // P2-2: Classify existing STARTED reservations consistently before returning early.
-    if started_path.exists() {
-        let work_check =
-            verify_existing_confined_dir_chain(ctx.sync_root, &["_work", ctx.job_id, ctx.nonce]);
-        return match work_check {
-            Ok(Some(work_path)) => Ok(ColabReleaseOutcome::ActiveReservation(json!({
-                "job_id": ctx.job_id,
-                "worker_nonce": ctx.nonce,
-                "classification": "active_reservation",
-                "work_dir": work_path.display().to_string(),
-            }))),
-            Ok(None) => Err(CoreError::Validation(format!(
-                "colab_workspace_operator_recovery_required: STARTED-{} exists for colab job '{}' without its confined _work reservation directory",
-                ctx.nonce, ctx.job_id
-            ))),
-            Err(err) => Err(CoreError::Validation(format!(
-                "colab_workspace_operator_recovery_required: STARTED-{} reservation for colab job '{}' failed confinement verification: {err}",
-                ctx.nonce, ctx.job_id
-            ))),
-        };
+    if let Some(active_diag) = inspect_existing_colab_reservation(
+        ctx.sync_root,
+        ctx.job_dir,
+        ctx.job_id,
+        ctx.job_sha,
+        ctx.nonce,
+    )? {
+        return Ok(ColabReleaseOutcome::ActiveReservation(active_diag));
     }
     if !go_path.is_file() {
         return Ok(ColabReleaseOutcome::NotReady);
@@ -7569,6 +8082,69 @@ fn classify_colab_job_error(err: &CoreError) -> &'static str {
     }
 }
 
+fn verify_unclaimed_colab_claims_dir(
+    sync_root: &Path,
+    job_id: &str,
+    job_sha: &str,
+) -> CoreResult<()> {
+    let Some(claims_dir) =
+        verify_existing_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?
+    else {
+        return Ok(());
+    };
+    if let Some(entry) = fs::read_dir(&claims_dir)
+        .map_err(|e| CoreError::format_io(&claims_dir, e))?
+        .next()
+    {
+        let entry = entry.map_err(|e| CoreError::format_io(&claims_dir, e))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| CoreError::format_io(&path, e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: unclaimed colab job '{job_id}' has non-regular claim entry '{}'",
+                path.display()
+            )));
+        }
+        let claim_bytes = read_regular_file(&path).map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: failed to read unclaimed colab claim '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let claim_raw = String::from_utf8(claim_bytes).map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: unclaimed colab claim '{}' is not valid UTF-8: {err}",
+                path.display()
+            ))
+        })?;
+        let claim_doc = parse_strict_json(&claim_raw, 32).map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: unclaimed colab claim '{}' contains invalid JSON: {err}",
+                path.display()
+            ))
+        })?;
+        let expected_name = claim_doc
+            .get("worker_nonce")
+            .and_then(Value::as_str)
+            .map(|n| format!("{n}.json"));
+        let actual_name = entry.file_name().to_string_lossy().to_string();
+        if expected_name.as_deref() != Some(actual_name.as_str())
+            || claim_doc.get("job_sha256").and_then(Value::as_str) != Some(job_sha)
+            || !claim_doc.get("runtime").is_some_and(Value::is_object)
+        {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: unclaimed colab claim '{}' has invalid or mismatched worker identity",
+                path.display()
+            )));
+        }
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: unclaimed colab job '{job_id}' has pre-existing orphaned claim '{}' without PROCESSED",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub async fn serve_colab_once(
     sync_root: &Path,
     stream_limit_bytes: u64,
@@ -7668,6 +8244,14 @@ pub async fn serve_colab_once(
             }
         };
         if !processed_present {
+            if let Err(err) = verify_unclaimed_colab_claims_dir(sync_root, job_id, &job_sha) {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
             let nonce = generate_worker_nonce(job_id, idx);
             let worker = json!({
                 "worker_nonce": nonce,
@@ -7701,93 +8285,179 @@ pub async fn serve_colab_once(
             continue;
         }
 
-        if let Ok(proc_bytes) = read_regular_file(&processed_path)
-            && let Ok(proc_raw) = String::from_utf8(proc_bytes)
-            && let Ok(worker) = parse_strict_json(&proc_raw, 32)
-            && worker.get("job_sha256").and_then(Value::as_str) == Some(job_sha.as_str())
-            && worker.get("runtime").is_some_and(Value::is_object)
-            && let Some(nonce) = worker.get("worker_nonce").and_then(Value::as_str)
-            && validate_identifier_token("worker_nonce", nonce).is_ok()
-        {
-            // P1-7: Detect and repair incomplete initial claims (PROCESSED exists without
-            // claims/<nonce>.json) only after verifying worker identity and job_sha256.
-            let result_done =
-                match verify_existing_confined_dir_chain(sync_root, &["results", job_id]) {
-                    Ok(Some(res_dir)) => res_dir.join("DONE").is_file(),
-                    Ok(None) => false,
-                    Err(err) => {
-                        skipped_errors.push(json!({
-                            "job_id": job_id,
-                            "classification": classify_colab_job_error(&err),
-                            "error": err.to_string(),
-                        }));
-                        continue;
-                    }
-                };
-            if !result_done {
-                let claim_repair_res: CoreResult<bool> = (|| {
-                    let claims_dir =
-                        ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
-                    let claim_file = claims_dir.join(format!("{nonce}.json"));
-                    match fs::symlink_metadata(&claim_file) {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink() || !meta.is_file() {
-                                return Err(CoreError::Validation(format!(
-                                    "unsafe_run_directory: colab claim '{}' must be a regular non-symlink file",
-                                    claim_file.display()
-                                )));
-                            }
-                            Ok(false)
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            let canonical_worker = encode_canonical_json(&worker)?;
-                            write_atomic_bytes(&claim_file, canonical_worker.as_bytes(), false)?;
-                            Ok(true)
-                        }
-                        Err(err) => Err(CoreError::format_io(&claim_file, err)),
-                    }
-                })();
-                match claim_repair_res {
-                    Ok(true) => claimed.push(job_id.clone()),
-                    Ok(false) => {}
-                    Err(err) => {
-                        skipped_errors.push(json!({
-                            "job_id": job_id,
-                            "classification": classify_colab_job_error(&err),
-                            "error": err.to_string(),
-                        }));
-                        continue;
-                    }
-                }
+        // P1-7: Parse PROCESSED explicitly and surface malformed/partial/mismatched markers as
+        // operator_recovery_required instead of silently skipping stranded jobs.
+        let parsed_processed: CoreResult<(Value, String)> = (|| {
+            let proc_bytes = read_regular_file(&processed_path).map_err(|err| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: failed to read PROCESSED for colab job '{job_id}': {err}"
+                ))
+            })?;
+            let proc_raw = String::from_utf8(proc_bytes).map_err(|err| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: PROCESSED for colab job '{job_id}' is not valid UTF-8: {err}"
+                ))
+            })?;
+            let worker = parse_strict_json(&proc_raw, 32).map_err(|err| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: PROCESSED for colab job '{job_id}' contains invalid or partial JSON: {err}"
+                ))
+            })?;
+            if worker.get("job_sha256").and_then(Value::as_str) != Some(job_sha.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: PROCESSED for colab job '{job_id}' has mismatched job_sha256"
+                )));
             }
-            if executed.is_none() {
-                match execute_released_colab_job(&ColabReleaseContext {
-                    sync_root,
-                    job_dir: &job_dir,
-                    job_id,
-                    job_doc: &job_doc,
-                    job_sha: &job_sha,
-                    config_sha: &config_sha,
-                    worker: &worker,
-                    nonce,
-                    stream_limit_bytes,
-                })
-                .await
-                {
-                    Ok(ColabReleaseOutcome::Executed) => {
-                        executed = Some(job_id.clone());
+            if !worker.get("runtime").is_some_and(Value::is_object) {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: PROCESSED for colab job '{job_id}' is missing worker runtime metadata"
+                )));
+            }
+            let nonce = worker
+                .get("worker_nonce")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "colab_workspace_operator_recovery_required: PROCESSED for colab job '{job_id}' is missing worker_nonce"
+                    ))
+                })?;
+            validate_identifier_token("worker_nonce", nonce).map_err(|err| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: PROCESSED for colab job '{job_id}' has invalid worker_nonce: {err}"
+                ))
+            })?;
+            let nonce_owned = nonce.to_string();
+            Ok((worker, nonce_owned))
+        })();
+        let (worker, nonce) = match parsed_processed {
+            Ok(pair) => pair,
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        };
+
+        let result_done = match verify_existing_confined_dir_chain(sync_root, &["results", job_id])
+        {
+            Ok(Some(res_dir)) => res_dir.join("DONE").is_file(),
+            Ok(None) => false,
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        };
+        if result_done {
+            continue;
+        }
+
+        // P1-7: Verify existing claims/<nonce>.json contents match verified PROCESSED worker
+        // identity, or repair missing claims/<nonce>.json atomically.
+        let claim_repair_res: CoreResult<bool> = (|| {
+            let claims_dir = ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
+            let claim_file = claims_dir.join(format!("{nonce}.json"));
+            let canonical_worker = encode_canonical_json(&worker)?;
+            match fs::symlink_metadata(&claim_file) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(CoreError::Validation(format!(
+                            "unsafe_run_directory: colab claim '{}' must be a regular non-symlink file",
+                            claim_file.display()
+                        )));
                     }
-                    Ok(ColabReleaseOutcome::ActiveReservation(diag)) => {
-                        active_reservations.push(diag);
+                    let claim_bytes = read_regular_file(&claim_file)?;
+                    let claim_raw = String::from_utf8(claim_bytes).map_err(|err| {
+                        CoreError::Validation(format!(
+                            "colab_workspace_operator_recovery_required: colab claim '{}' is not valid UTF-8: {err}",
+                            claim_file.display()
+                        ))
+                    })?;
+                    let claim_doc = parse_strict_json(&claim_raw, 32).map_err(|err| {
+                        CoreError::Validation(format!(
+                            "colab_workspace_operator_recovery_required: colab claim '{}' contains invalid JSON: {err}",
+                            claim_file.display()
+                        ))
+                    })?;
+                    if encode_canonical_json(&claim_doc)? != canonical_worker {
+                        return Err(CoreError::Validation(format!(
+                            "colab_workspace_operator_recovery_required: colab claim '{}' disagrees with verified PROCESSED worker identity",
+                            claim_file.display()
+                        )));
                     }
-                    Ok(ColabReleaseOutcome::NotReady) => {}
-                    Err(err) => {
-                        skipped_errors.push(json!({
-                            "job_id": job_id,
-                            "classification": classify_colab_job_error(&err),
-                            "error": err.to_string(),
-                        }));
-                    }
+                    Ok(false)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    write_atomic_bytes(&claim_file, canonical_worker.as_bytes(), false)?;
+                    Ok(true)
+                }
+                Err(err) => Err(CoreError::format_io(&claim_file, err)),
+            }
+        })();
+        match claim_repair_res {
+            Ok(true) => claimed.push(job_id.clone()),
+            Ok(false) => {}
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        }
+
+        // P2-2: Always inspect existing STARTED reservations independently of whether an earlier
+        // job already consumed this scan's single execution slot.
+        match inspect_existing_colab_reservation(sync_root, &job_dir, job_id, &job_sha, &nonce) {
+            Ok(Some(diag)) => {
+                active_reservations.push(diag);
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        }
+
+        if executed.is_none() {
+            match execute_released_colab_job(&ColabReleaseContext {
+                sync_root,
+                job_dir: &job_dir,
+                job_id,
+                job_doc: &job_doc,
+                job_sha: &job_sha,
+                config_sha: &config_sha,
+                worker: &worker,
+                nonce: &nonce,
+                stream_limit_bytes,
+            })
+            .await
+            {
+                Ok(ColabReleaseOutcome::Executed) => {
+                    executed = Some(job_id.clone());
+                }
+                Ok(ColabReleaseOutcome::ActiveReservation(diag)) => {
+                    active_reservations.push(diag);
+                }
+                Ok(ColabReleaseOutcome::NotReady) => {}
+                Err(err) => {
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
                 }
             }
         }

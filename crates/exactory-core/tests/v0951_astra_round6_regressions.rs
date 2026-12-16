@@ -14,11 +14,14 @@ use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate_with_plugin_root};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, WorkspaceAttestationResolver, check_attack_unit, compute_attack_status,
-    execute_search_command, execute_search_command_with_resolver,
+    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, WorkspaceAttestationResolver,
+    check_attack_unit, compute_attack_status, execute_search_command,
+    execute_search_command_with_resolver, execute_search_command_with_resolver_in_verifier_dir,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
-use exactory_core::problem_v7::validate_auxiliary_claims;
+use exactory_core::problem_v7::{
+    validate_auxiliary_claims, validate_auxiliary_claims_in_verifier_dir,
+};
 use exactory_core::research::{
     evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result,
@@ -110,10 +113,28 @@ fn write_step_evidence(
     step_name: &str,
     kind: &str,
     status: &str,
-    _extra_fields: Option<Value>,
-) -> Result<String, Box<dyn Error>> {
+    claim_opt: Option<&Value>,
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
+    let claim_statement = claim_opt
+        .and_then(|c| {
+            c.get("statement")
+                .and_then(Value::as_str)
+                .or_else(|| c.as_str())
+        })
+        .unwrap_or("For every positive integer n >= 1, n + 0 = n.");
+    let assumption_ids = claim_opt
+        .and_then(|c| c.get("assumption_ids").cloned())
+        .unwrap_or_else(|| json!([]));
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     if status != "pass" {
         let log_bytes = format!("{kind} step evidence ({status})\n").into_bytes();
         fs::write(step_dir.join("inspection.log"), &log_bytes)?;
@@ -126,7 +147,7 @@ fn write_step_evidence(
         });
         let res_bytes = serde_json::to_vec(&res)?;
         fs::write(step_dir.join("result.json"), &res_bytes)?;
-        return Ok(compute_sha256_hex(&res_bytes));
+        return Ok((compute_sha256_hex(&res_bytes), formal_target));
     }
     let verify_kind = if kind == "lean" {
         fs::write(
@@ -135,11 +156,15 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
+        )?;
+        fs::write(
+            step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&formal_target)?,
         )?;
         exactory_core::math_search::StepVerifyKind::Lean
     } else {
@@ -152,24 +177,31 @@ fn write_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step_name.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            verify_kind,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                verify_kind,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -653,10 +685,20 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     let store = ResearchStore::open(ws.path(), false)?;
     let target_stmt = "Every balanced graph G has chromatic index at most Delta(G) + 1.";
 
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let auth_att_dir = ws.path().join("r6-p0a-attack");
     fs::create_dir_all(auth_att_dir.join(".search"))?;
-    let auth_res_sha =
-        write_step_evidence(&auth_att_dir, "main", "step-lean-p0a", "lean", "pass", None)?;
+    let target_claim_val = json!({"statement": target_stmt, "assumption_ids": []});
+    let (auth_res_sha, _) = write_step_evidence(
+        &auth_att_dir,
+        "main",
+        "step-lean-p0a",
+        "lean",
+        "pass",
+        Some(&target_claim_val),
+        &verifier_dir,
+    )?;
     let auth_canon_root = fs::canonicalize(&auth_att_dir)?
         .to_string_lossy()
         .into_owned();
@@ -671,6 +713,51 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         .as_str()
         .ok_or("axiom_check_status")?
         .to_string();
+    let auth_formal_target = auth_res_doc["formal_target"].clone();
+    let unrelated_stmt = "For all x, x + 0 = x.";
+    let unrelated_claim_val = json!({"statement": unrelated_stmt, "assumption_ids": []});
+    let (unrel_res_sha, _) = write_step_evidence(
+        &auth_att_dir,
+        "main",
+        "step-lean-unrelated",
+        "lean",
+        "pass",
+        Some(&unrelated_claim_val),
+        &verifier_dir,
+    )?;
+    let unrel_res_doc: Value = serde_json::from_slice(&fs::read(
+        auth_att_dir.join("main/deterministic/step-lean-unrelated/result.json"),
+    )?)?;
+    let unrel_receipt_sha = unrel_res_doc["receipt_sha256"]
+        .as_str()
+        .ok_or("receipt_sha256")?
+        .to_string();
+    let unrel_axiom_status = unrel_res_doc["axiom_check_status"]
+        .as_str()
+        .ok_or("axiom_check_status")?
+        .to_string();
+    let unrel_formal_target = unrel_res_doc["formal_target"].clone();
+    let mut unrel_step_rec: Value = serde_json::from_slice(&fs::read(
+        auth_att_dir
+            .join(".search/verified-steps")
+            .join(format!("{unrel_receipt_sha}.json")),
+    )?)?;
+    if let Some(obj) = unrel_step_rec.as_object_mut() {
+        obj.insert("attack_root".into(), json!(auth_canon_root));
+        obj.insert("objective_id".into(), json!("obj-r6-p0a"));
+    }
+    let unrel_step_ev = json!({
+        "schema_version": 1,
+        "entries": [{
+            "step": "step-lean-unrelated",
+            "kind": "lean",
+            "status": "pass",
+            "exit_code": 0,
+            "result_sha256": unrel_res_sha,
+            "receipt_sha256": unrel_receipt_sha,
+            "axiom_check_status": unrel_axiom_status
+        }]
+    });
     let mut auth_step_rec: Value = serde_json::from_slice(&fs::read(
         auth_att_dir
             .join(".search/verified-steps")
@@ -699,6 +786,16 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "receipt_sha256": auth_receipt_sha
         }))?;
         tx.put_record("native_step_verification", &sv_key, auth_step_rec.clone())?;
+        let unrel_sv_key = compute_canonical_digest(&json!({
+            "attack_root": auth_canon_root,
+            "objective_id": "obj-r6-p0a",
+            "receipt_sha256": unrel_receipt_sha
+        }))?;
+        tx.put_record(
+            "native_step_verification",
+            &unrel_sv_key,
+            unrel_step_rec.clone(),
+        )?;
         // Unrelated Lean proof
         tx.put_record(
             "native_attempt",
@@ -712,11 +809,12 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "status": "accepted",
                     "standard": "lean-kernel",
                     "outcome": "proof",
-                    "claim": "For all x, x + 0 = x.",
+                    "claim": unrelated_stmt,
+                    "formal_target": unrel_formal_target,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": auth_axiom_status,
-                    "verified_step_evidence": real_step_ev
+                    "axiom_check_status": unrel_axiom_status,
+                    "verified_step_evidence": unrel_step_ev
                 }]
             }),
         )?;
@@ -807,6 +905,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "standard": "lean-kernel",
                     "outcome": "proof",
                     "claim": target_stmt,
+                    "formal_target": auth_formal_target,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": auth_axiom_status,
@@ -885,9 +984,14 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
 
     // Unrelated Lean proof (both whole-attempt and direct acceptance) rejected.
     for id in ["na-unrelated", "acc-unrelated"] {
-        let err = validate_auxiliary_claims(&make_formal_claim(id), &snap, &artifacts)
-            .err()
-            .ok_or("unrelated Lean proof must be rejected")?;
+        let err = validate_auxiliary_claims_in_verifier_dir(
+            &make_formal_claim(id),
+            &snap,
+            &artifacts,
+            Some(&verifier_dir),
+        )
+        .err()
+        .ok_or("unrelated Lean proof must be rejected")?;
         assert!(
             err.to_string().contains("formal_claim_mismatch"),
             "id '{id}' expected formal_claim_mismatch, got: {err}"
@@ -895,9 +999,14 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     }
     // Lean counterexample and Lean reduction rejected (both whole-attempt and direct acceptance).
     for id in ["na-cex", "acc-cex", "na-red", "acc-red"] {
-        let err = validate_auxiliary_claims(&make_formal_claim(id), &snap, &artifacts)
-            .err()
-            .ok_or("negative/non-proof formal outcome must be rejected")?;
+        let err = validate_auxiliary_claims_in_verifier_dir(
+            &make_formal_claim(id),
+            &snap,
+            &artifacts,
+            Some(&verifier_dir),
+        )
+        .err()
+        .ok_or("negative/non-proof formal outcome must be rejected")?;
         let msg = err.to_string();
         assert!(
             msg.contains("requires outcome 'proof'") || msg.contains("formal_claim_mismatch"),
@@ -906,9 +1015,14 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     }
     // Contradictory claim between acceptance and obligation rejected.
     for id in ["na-conflict", "acc-conflict"] {
-        let err = validate_auxiliary_claims(&make_formal_claim(id), &snap, &artifacts)
-            .err()
-            .ok_or("conflicting native claim must be rejected")?;
+        let err = validate_auxiliary_claims_in_verifier_dir(
+            &make_formal_claim(id),
+            &snap,
+            &artifacts,
+            Some(&verifier_dir),
+        )
+        .err()
+        .ok_or("conflicting native claim must be rejected")?;
         assert!(
             err.to_string().contains("native_claim_conflict"),
             "id '{id}' expected native_claim_conflict, got: {err}"
@@ -916,7 +1030,12 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     }
     // Exact matching Lean proof passes for both whole-attempt and direct acceptance!
     for id in ["na-exact", "acc-exact"] {
-        validate_auxiliary_claims(&make_formal_claim(id), &snap, &artifacts)?;
+        validate_auxiliary_claims_in_verifier_dir(
+            &make_formal_claim(id),
+            &snap,
+            &artifacts,
+            Some(&verifier_dir),
+        )?;
     }
 
     // P0-6 / P1-6 (Round 6 Section 4A): Start from a PASSING cross_family_attested fixture
@@ -1273,7 +1392,17 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
     );
 
     // (b) New v2 checkpoint referencing historical v1 acceptance-000001 in dependency_ids MUST FAIL!
-    let ev_sha = write_step_evidence(&att, "root-v1", "step-v2", "certificate", "pass", None)?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
+    let (ev_sha, _) = write_step_evidence(
+        &att,
+        "root-v1",
+        "step-v2",
+        "certificate",
+        "pass",
+        None,
+        &verifier_dir,
+    )?;
     let root_claim = tree_val["contract"]["original_claim"].clone();
     let dep_ckpt_err = execute_search_command_with_resolver(
         &att,
@@ -1303,7 +1432,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
     );
 
     // (c) Clean migration: create a new v2 checkpoint (no v1 dependency), review, accept, and complete!
-    let ck_v2 = execute_search_command_with_resolver(
+    let ck_v2 = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "checkpoint",
@@ -1321,6 +1450,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     let rev2 = ck_v2["revision"].as_u64().ok_or("rev")?;
     let ck_v2_id = ck_v2["result"]["checkpoint_id"]
@@ -1343,7 +1473,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
         },
         rev2,
     )?;
-    let acc_v2 = execute_search_command_with_resolver(
+    let acc_v2 = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "accept",
@@ -1360,6 +1490,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     let rev4 = acc_v2["revision"].as_u64().ok_or("rev")?;
     let acc_v2_id = acc_v2["result"]["acceptance_id"]
@@ -1382,7 +1513,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
         },
         rev4,
     )?;
-    let comp_ok = execute_search_command_with_resolver(
+    let comp_ok = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "complete",
@@ -1397,6 +1528,7 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     );
     assert!(
         comp_ok.is_ok(),
@@ -1697,6 +1829,8 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
     // must fail closed across deliver-closure, deliver-attempt, AND audit!
     {
         let ws = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let mut prob_rev = init_problem_with_openai_route(ws.path())?;
         let att = ws.path().join("attack");
         let contract = build_contract("n-sub-root", "reviewed");
@@ -1705,7 +1839,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         let store = ResearchStore::open(ws.path(), false)?;
         let resolver = WorkspaceAttestationResolver::new(&store);
         let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-            execute_search_command_with_resolver(
+            execute_search_command_with_resolver_in_verifier_dir(
                 &att,
                 &SearchCommandRequest {
                     command: cmd,
@@ -1717,6 +1851,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
                     is_check: false,
                 },
                 Some(&resolver),
+                Some(&verifier_dir),
             )
         };
         let mut rev = run("init", None, contract, 0, "i")?["revision"]
@@ -1775,7 +1910,15 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         )?["revision"]
             .as_u64()
             .ok_or("r")?;
-        let ev_p = write_step_evidence(&att, "n-sub-prem", "step-1", "certificate", "pass", None)?;
+        let (ev_p, _) = write_step_evidence(
+            &att,
+            "n-sub-prem",
+            "step-1",
+            "certificate",
+            "pass",
+            None,
+            &verifier_dir,
+        )?;
         let ck_p = run(
             "checkpoint",
             Some(&nid_p),
@@ -1866,7 +2009,15 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
         )?["revision"]
             .as_u64()
             .ok_or("r")?;
-        let ev_r = write_step_evidence(&att, "n-sub-root", "step-1", "certificate", "pass", None)?;
+        let (ev_r, _) = write_step_evidence(
+            &att,
+            "n-sub-root",
+            "step-1",
+            "certificate",
+            "pass",
+            None,
+            &verifier_dir,
+        )?;
         let ck_r = run(
             "checkpoint",
             Some(&nid_r),
@@ -2076,7 +2227,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
             &serde_json::to_vec_pretty(&tv_full)?,
             false,
         )?;
-        let aud_full = execute_search_command_with_resolver(
+        let aud_full = execute_search_command_with_resolver_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: "audit",
@@ -2088,6 +2239,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         )?;
         assert_eq!(
             aud_full["ok"],
@@ -3101,6 +3253,8 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
 fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_identity() -> TestResult
 {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path())?;
     let att = ws.path().join("attack");
     let contract = build_contract("n-root", "certificate");
@@ -3260,7 +3414,15 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_red = write_step_evidence(&att, "n-root", "step-1", "certificate", "pass", None)?;
+    let (ev_red, _) = write_step_evidence(
+        &att,
+        "n-root",
+        "step-1",
+        "certificate",
+        "pass",
+        None,
+        &verifier_dir,
+    )?;
     let ck_red = run(
         "checkpoint",
         Some(&n_root),
@@ -3299,7 +3461,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     )?;
     let store = ResearchStore::open(ws.path(), false)?;
     let resolver = WorkspaceAttestationResolver::new(&store);
-    let acc_red = execute_search_command_with_resolver(
+    let acc_red = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "accept",
@@ -3316,6 +3478,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     rev = acc_red["revision"].as_u64().ok_or("rev")?;
     let acc_red_id = acc_red["result"]["acceptance_id"]
@@ -3364,7 +3527,15 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_prem = write_step_evidence(&att, "n-prem", "step-1", "certificate", "pass", None)?;
+    let (ev_prem, _) = write_step_evidence(
+        &att,
+        "n-prem",
+        "step-1",
+        "certificate",
+        "pass",
+        None,
+        &verifier_dir,
+    )?;
     let ck_prem = run(
         "checkpoint",
         Some(&n_prem),
@@ -3400,7 +3571,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
         },
         rev,
     )?;
-    let acc_prem = execute_search_command_with_resolver(
+    let acc_prem = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "accept",
@@ -3417,6 +3588,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     rev = acc_prem["revision"].as_u64().ok_or("rev")?;
     let acc_prem_id = acc_prem["result"]["acceptance_id"]
@@ -3441,7 +3613,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
         },
         rev,
     )?;
-    rev = execute_search_command_with_resolver(
+    rev = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "complete",
@@ -3456,6 +3628,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
@@ -3479,7 +3652,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
     )?;
     let st_after_rereview = run("status", None, json!({}), rev, "st-ignored")?;
     assert_eq!(st_after_rereview["proof_status"], json!("proved"));
-    let audit_after_rereview = execute_search_command_with_resolver(
+    let audit_after_rereview = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "audit",
@@ -3491,6 +3664,7 @@ fn round6_p1_e_p1_f_isolated_classification_and_immutable_reduction_review_ident
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     assert_eq!(
         audit_after_rereview["ok"],
@@ -4274,6 +4448,8 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
 #[test]
 fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies() -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path())?;
     let att = ws.path().join("attack");
     // Root requires 'lean-kernel'; premise locally requires only 'reviewed'.
@@ -4284,7 +4460,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     let store = ResearchStore::open(ws.path(), false)?;
     let resolver = WorkspaceAttestationResolver::new(&store);
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command_with_resolver(
+        execute_search_command_with_resolver_in_verifier_dir(
             &att,
             &SearchCommandRequest {
                 command: cmd,
@@ -4296,6 +4472,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         )
     };
 
@@ -4361,7 +4538,15 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
         .as_u64()
         .ok_or("rev")?;
     // Premise uses ONLY kind="certificate" and standard="reviewed" (NO lean, NO axiom_check_status).
-    let ev_prem = write_step_evidence(&att, "n-prem", "step-1", "certificate", "pass", None)?;
+    let (ev_prem, _) = write_step_evidence(
+        &att,
+        "n-prem",
+        "step-1",
+        "certificate",
+        "pass",
+        None,
+        &verifier_dir,
+    )?;
     let ck_prem = run(
         "checkpoint",
         Some(&n_prem),
@@ -4426,7 +4611,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
 
     // PASSING LOCAL-POLICY CONTROL: under premise's own 'reviewed' policy, both audit and
     // deliver-attempt MUST succeed cleanly with zero errors!
-    let aud_ctrl = execute_search_command_with_resolver(
+    let aud_ctrl = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "audit",
@@ -4438,6 +4623,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     assert_eq!(
         aud_ctrl["ok"],
@@ -4500,13 +4686,14 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_root = write_step_evidence(
+    let (ev_root, ft_root) = write_step_evidence(
         &att,
         "n-root",
         "step-1",
         "lean",
         "pass",
-        Some(json!({"axioms": ["propext"]})),
+        Some(&root_claim),
+        &verifier_dir,
     )?;
     let ck_root = run(
         "checkpoint",
@@ -4515,6 +4702,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
             "kind": "proof",
             "obligation_id": "obligation-000001",
             "claim": root_claim,
+            "formal_target": ft_root,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_root],
             "standard": "lean-kernel",
@@ -4775,7 +4963,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     )?;
     let rev_closed = rev + 2;
 
-    let aud = execute_search_command_with_resolver(
+    let aud = execute_search_command_with_resolver_in_verifier_dir(
         &att,
         &SearchCommandRequest {
             command: "audit",
@@ -4787,6 +4975,7 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     assert_eq!(
         aud["ok"],

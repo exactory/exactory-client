@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -59,12 +59,77 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 
 pub const SEALED_PROBE_MARKER_FILE_NAME: &str = ".sealed";
 
+fn is_probe_marker_present_or_unreadable(marker: &Path) -> bool {
+    match fs::symlink_metadata(marker) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        // Fail closed on any I/O or permission error inspecting the sealed marker (P1-6).
+        Err(_) => true,
+    }
+}
+
+fn is_probe_run_sealed_in_store(workspace: &Path, probe_id: &str, run_tag: &str) -> bool {
+    let store_path = workspace.join(".exactory").join("store-v2.json");
+    match fs::symlink_metadata(&store_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return true;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    let Ok(store) = ResearchStore::open(workspace, false) else {
+        return true;
+    };
+    let Ok(snap) = store.load_snapshot() else {
+        return true;
+    };
+    let expected_run_dir = format!("research/probes/{probe_id}/{run_tag}");
+    let run_key = format!("{probe_id}:{run_tag}");
+    let mut confirmed_unsealed_launch = false;
+    for kind in ["probe_launch", "probe_intent", "probe", "probe_artifact"] {
+        for (_rec_key, rec) in snap.list_kind(kind) {
+            let rec_id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+            let rec_probe_id = rec.get("probe_id").and_then(Value::as_str).unwrap_or("");
+            let rec_run_dir = rec.get("run_dir").and_then(Value::as_str).unwrap_or("");
+            let rec_run_key = rec.get("run_key").and_then(Value::as_str).unwrap_or("");
+            let matches_run = rec_run_dir == expected_run_dir
+                || rec_id == run_key
+                || rec_run_key == run_key
+                || (rec_run_dir.is_empty() && (rec_id == probe_id || rec_probe_id == probe_id));
+            if !matches_run {
+                continue;
+            }
+            if rec.get("outputs_unread").and_then(Value::as_bool) == Some(true)
+                || rec.get("sealed_run_dir").and_then(Value::as_bool) == Some(true)
+                || rec.get("sealed").and_then(Value::as_bool) == Some(true)
+            {
+                return true;
+            }
+            if kind == "probe_launch"
+                && rec_run_dir == expected_run_dir
+                && rec.get("outputs_unread").and_then(Value::as_bool) == Some(false)
+                && rec.get("sealed_run_dir").and_then(Value::as_bool) == Some(false)
+            {
+                confirmed_unsealed_launch = true;
+            }
+        }
+    }
+    // Fail closed unless a committed probe_launch affirmatively classifies this exact run directory
+    // as non-sealed (outputs_unread=false, sealed_run_dir=false) (P1-6).
+    !confirmed_unsealed_launch
+}
+
 fn has_sealed_path_components(path: &Path) -> bool {
     let mut prefix = PathBuf::new();
+    let mut ancestor_prefixes: Vec<PathBuf> = Vec::new();
     let mut comps: Vec<String> = Vec::new();
     for comp in path.components() {
+        let before_comp = prefix.clone();
         prefix.push(comp.as_os_str());
         if let std::path::Component::Normal(os) = comp {
+            ancestor_prefixes.push(before_comp);
             comps.push(os.to_string_lossy().to_string());
             let len = comps.len();
             if len >= 3
@@ -76,7 +141,11 @@ fn has_sealed_path_components(path: &Path) -> bool {
             }
             if len >= 4 && comps[len - 4] == "research" && comps[len - 3] == "probes" {
                 let marker = prefix.join(SEALED_PROBE_MARKER_FILE_NAME);
-                if fs::symlink_metadata(&marker).is_ok() {
+                if is_probe_marker_present_or_unreadable(&marker) {
+                    return true;
+                }
+                let ws_root = &ancestor_prefixes[len - 4];
+                if is_probe_run_sealed_in_store(ws_root, &comps[len - 2], &comps[len - 1]) {
                     return true;
                 }
             }
@@ -100,7 +169,8 @@ fn is_inside_sealed_probe_run_dir(root: &Path, rel_path: &str) -> bool {
         .join(probe_id)
         .join(run_tag)
         .join(SEALED_PROBE_MARKER_FILE_NAME);
-    fs::symlink_metadata(&marker).is_ok()
+    is_probe_marker_present_or_unreadable(&marker)
+        || is_probe_run_sealed_in_store(root, probe_id, run_tag)
 }
 
 pub fn reject_sealed_path_with_base(
@@ -637,39 +707,227 @@ impl ArtifactStore {
         self.verify_stream(artifact, prefix)
     }
 
+    #[cfg(unix)]
+    fn open_or_create_confined_cas_dir(
+        &self,
+        expected_dir: &str,
+    ) -> CoreResult<rustix::fd::OwnedFd> {
+        use rustix::fs::{Mode, OFlags, fchmod, mkdirat, openat};
+        use rustix::io::Errno;
+
+        let dir_mode = Mode::from_raw_mode(0o700);
+        let mut dir_fd = openat(
+            rustix::fs::CWD,
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "artifact_corrupt: unsafe CAS root '{}': {err}",
+                self.root.display()
+            ))
+        })?;
+        for comp in expected_dir.split('/').filter(|s| !s.is_empty()) {
+            match mkdirat(&dir_fd, comp, dir_mode) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(err) => {
+                    return Err(CoreError::Validation(format!(
+                        "artifact_corrupt: failed to create confined CAS directory '{comp}' in '{expected_dir}': {err}"
+                    )));
+                }
+            }
+            dir_fd = openat(
+                &dir_fd,
+                comp,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                if err == Errno::LOOP || err == Errno::NOTDIR {
+                    CoreError::Validation(format!(
+                        "artifact_corrupt: unsafe CAS ancestor directory '{comp}' in '{expected_dir}'"
+                    ))
+                } else {
+                    CoreError::Validation(format!(
+                        "artifact_corrupt: failed to traverse confined CAS ancestor '{comp}' for '{expected_dir}': {err}"
+                    ))
+                }
+            })?;
+            let _ = fchmod(&dir_fd, dir_mode);
+        }
+        Ok(dir_fd)
+    }
+
     fn store_blob(&self, bytes: &[u8], media_type: &str, dir_rel: &str) -> CoreResult<ArtifactRef> {
         validate_media_type(media_type)?;
         let sha = compute_sha256_hex(bytes);
-        let dir = self.root.join(dir_rel);
-        ensure_private_dir(&dir)?;
-        let target = dir.join(&sha);
         let rel_path = format!("{dir_rel}/{sha}");
 
-        if fs::symlink_metadata(&target).is_ok() {
-            let mut existing_file =
-                self.open_confined_cas_object_file(dir_rel, &sha)
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fsync, linkat, openat, unlinkat};
+            use rustix::io::Errno;
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            use std::io::Write;
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            // P1-4: Descriptor-relative confined CAS creation, verification, and publication.
+            let dir_fd = self.open_or_create_confined_cas_dir(dir_rel)?;
+            match openat(
+                &dir_fd,
+                sha.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(existing_fd) => {
+                    let mut existing_file = File::from(existing_fd);
+                    let meta = existing_file.metadata().map_err(|_| {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: existing object at {rel_path} failed digest check"
+                        ))
+                    })?;
+                    if !meta.is_file() {
+                        return Err(CoreError::Validation(format!(
+                            "artifact_corrupt: existing object at {rel_path} is not a regular file"
+                        )));
+                    }
+                    let existing = read_open_file_capped(
+                        &mut existing_file,
+                        &rel_path,
+                        Some(bytes.len() as u64),
+                    )
                     .map_err(|_| {
                         CoreError::Validation(format!(
                             "artifact_corrupt: existing object at {rel_path} failed digest check"
                         ))
                     })?;
-            let existing =
-                read_open_file_capped(&mut existing_file, &rel_path, Some(bytes.len() as u64))
-                    .map_err(|_| {
-                        CoreError::Validation(format!(
+                    if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha {
+                        return Err(CoreError::Validation(format!(
                             "artifact_corrupt: existing object at {rel_path} failed digest check"
+                        )));
+                    }
+                }
+                Err(Errno::NOENT) => {
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos());
+                    let mut hasher = RandomState::new().build_hasher();
+                    hasher.write_u32(std::process::id());
+                    hasher.write_u128(nanos);
+                    let salt = hasher.finish();
+                    let tmp_name = format!(".tmp-{}-{salt:016x}", std::process::id());
+                    let tmp_fd = openat(
+                        &dir_fd,
+                        tmp_name.as_str(),
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o600),
+                    )
+                    .map_err(|err| {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: failed to stage CAS object '{rel_path}': {err}"
                         ))
                     })?;
-            if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha {
-                return Err(CoreError::Validation(format!(
-                    "artifact_corrupt: existing object at {rel_path} failed digest check"
-                )));
+                    let write_res: CoreResult<()> = (|| {
+                        let mut tmp_file = File::from(tmp_fd);
+                        tmp_file.write_all(bytes).map_err(|e| {
+                            CoreError::Validation(format!(
+                                "artifact_corrupt: failed to write CAS object '{rel_path}': {e}"
+                            ))
+                        })?;
+                        tmp_file.sync_all().map_err(|e| {
+                            CoreError::Validation(format!(
+                                "artifact_corrupt: failed to sync CAS object '{rel_path}': {e}"
+                            ))
+                        })?;
+                        let _ = fchmod(&tmp_file, Mode::from_raw_mode(0o444));
+                        Ok(())
+                    })();
+                    if let Err(err) = write_res {
+                        let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+                        return Err(err);
+                    }
+                    let link_res = linkat(
+                        &dir_fd,
+                        tmp_name.as_str(),
+                        &dir_fd,
+                        sha.as_str(),
+                        AtFlags::empty(),
+                    );
+                    let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+                    match link_res {
+                        Ok(()) => {
+                            let _ = fsync(&dir_fd);
+                        }
+                        Err(Errno::EXIST) => {
+                            let mut existing_file =
+                                self.open_confined_cas_object_file(dir_rel, &sha)?;
+                            let existing = read_open_file_capped(
+                                &mut existing_file,
+                                &rel_path,
+                                Some(bytes.len() as u64),
+                            )?;
+                            if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha
+                            {
+                                return Err(CoreError::Validation(format!(
+                                    "artifact_corrupt: existing object at {rel_path} failed digest check"
+                                )));
+                            }
+                        }
+                        Err(err) => {
+                            return Err(CoreError::Validation(format!(
+                                "artifact_corrupt: failed to publish CAS object '{rel_path}': {err}"
+                            )));
+                        }
+                    }
+                }
+                Err(Errno::LOOP) => {
+                    return Err(CoreError::Validation(format!(
+                        "artifact_corrupt: CAS object '{rel_path}' is a symlink"
+                    )));
+                }
+                Err(err) => {
+                    return Err(CoreError::Validation(format!(
+                        "artifact_corrupt: failed to open CAS object '{rel_path}': {err}"
+                    )));
+                }
             }
-        } else {
-            write_atomic_bytes(&target, bytes, false)?;
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o444));
+        }
+        #[cfg(not(unix))]
+        {
+            let dir = self.root.join(dir_rel);
+            ensure_private_dir(&dir)?;
+            let target = dir.join(&sha);
+            if fs::symlink_metadata(&target).is_ok() {
+                let mut existing_file = self.open_confined_cas_object_file(dir_rel, &sha).map_err(
+                    |_| {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: existing object at {rel_path} failed digest check"
+                        ))
+                    },
+                )?;
+                let existing = read_open_file_capped(
+                    &mut existing_file,
+                    &rel_path,
+                    Some(bytes.len() as u64),
+                )
+                .map_err(|_| {
+                    CoreError::Validation(format!(
+                        "artifact_corrupt: existing object at {rel_path} failed digest check"
+                    ))
+                })?;
+                if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha {
+                    return Err(CoreError::Validation(format!(
+                        "artifact_corrupt: existing object at {rel_path} failed digest check"
+                    )));
+                }
+            } else {
+                write_atomic_bytes(&target, bytes, false)?;
             }
         }
 
@@ -1421,6 +1679,8 @@ pub fn format_io_not_found_err(path: &Path) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     #[test]

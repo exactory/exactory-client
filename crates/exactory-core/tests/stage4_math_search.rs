@@ -3,7 +3,7 @@ use exactory_core::math_search::{
     SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
     classify_lean_axioms, compute_attack_budget, compute_attack_status, compute_claim_identity,
     execute_search_command, finish_attack, init_attack, is_native_attempt_resolved,
-    manage_attack_task, plan_attack, rank_attack, stall_attack, verify_attack_step,
+    manage_attack_task, plan_attack, rank_attack, stall_attack, verify_attack_step_in_verifier_dir,
 };
 use exactory_core::problem::{
     init_problem_workspace, record_problem_attempt, record_problem_statement,
@@ -189,7 +189,16 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
     let step_dir = root_dir.join("deterministic/step-1");
     std::fs::create_dir_all(&step_dir)?;
     std::fs::write(step_dir.join("check.sh"), "#!/bin/sh\necho verified\n")?;
-    let ver = verify_attack_step(&root, "root-prob", "step-1", StepVerifyKind::Certificate).await?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
+    let ver = verify_attack_step_in_verifier_dir(
+        &root,
+        "root-prob",
+        "step-1",
+        StepVerifyKind::Certificate,
+        Some(&verifier_dir),
+    )
+    .await?;
     assert_eq!(ver["status"], "pass");
 
     // Append valid 14-key journal move with closes=true.

@@ -13,7 +13,8 @@ use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, compute_attack_status, execute_search_command, finish_attack,
+    SearchCommandRequest, compute_attack_status, execute_search_command,
+    execute_search_command_in_verifier_dir, finish_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -220,6 +221,7 @@ fn write_pass_step_evidence(
     attack_root: &Path,
     slug: &str,
     step: &str,
+    verifier_dir: &Path,
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
@@ -230,17 +232,21 @@ fn write_pass_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            exactory_core::math_search::StepVerifyKind::Certificate,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                exactory_core::math_search::StepVerifyKind::Certificate,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
@@ -555,11 +561,13 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
 #[test]
 fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     let contract = build_contract("main-root");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -570,6 +578,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
                 request_id: Some(req_id),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -685,7 +694,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
         .as_u64()
         .ok_or("rev")?;
 
-    let ev_sha = write_pass_step_evidence(&attack_root, "sub-node", "step-1")?;
+    let ev_sha = write_pass_step_evidence(&attack_root, "sub-node", "step-1", &verifier_dir)?;
 
     // P0-2: node owning obligation-000002 MUST NOT credit obligation-000001 directly.
     let bad_ob_err = run(
@@ -911,7 +920,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     let ws2 = tempdir()?;
     let attack2 = ws2.path().join("attack");
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, r: u64, id: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack2,
             &SearchCommandRequest {
                 command: cmd,
@@ -922,6 +931,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
                 request_id: Some(id),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let mut r2 = run2("init", None, contract, 0, "i1")?["revision"]
@@ -1021,7 +1031,7 @@ fn criterion2_claim_ownership_hypothesis_routes_and_counterexamples_soundness() 
     )?["revision"]
         .as_u64()
         .ok_or("r")?;
-    let ev2 = write_pass_step_evidence(&attack2, "sub-hyp", "step-1")?;
+    let ev2 = write_pass_step_evidence(&attack2, "sub-hyp", "step-1", &verifier_dir)?;
     let c2 = run2(
         "checkpoint",
         Some(&n2),
@@ -1434,12 +1444,14 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
         "superseded_iso_ok",
     ] {
         let ws = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let mut p_rev = setup_parent_problem_store_with_verified_route(ws.path())?;
         let attack_root = ws.path().join("attack");
         let contract = build_contract("main-root");
 
         let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
-            execute_search_command(
+            execute_search_command_in_verifier_dir(
                 &attack_root,
                 &SearchCommandRequest {
                     command: cmd,
@@ -1450,6 +1462,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     request_id: Some(req_id),
                     is_check: false,
                 },
+                Some(&verifier_dir),
             )
         };
 
@@ -1630,7 +1643,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let ev_sha = write_pass_step_evidence(&attack_root, "n1", "step-1")?;
+        let ev_sha = write_pass_step_evidence(&attack_root, "n1", "step-1", &verifier_dir)?;
         let ckpt = run(
             "checkpoint",
             Some(&node_id),

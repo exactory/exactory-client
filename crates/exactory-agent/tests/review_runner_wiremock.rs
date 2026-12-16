@@ -551,17 +551,20 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let step_dir = attack_root.join("main-root/deterministic/step-1");
     fs::create_dir_all(&step_dir)?;
     fs::write(
         step_dir.join("check.sh"),
         b"#!/bin/sh\necho 'proof check passed'\n",
     )?;
-    let _ = exactory_core::math_search::verify_attack_step(
+    let _ = exactory_core::math_search::verify_attack_step_in_verifier_dir(
         &attack_root,
         "main-root",
         "step-1",
         exactory_core::math_search::StepVerifyKind::Certificate,
+        Some(&verifier_dir),
     )
     .await?;
     let ev_sha = compute_sha256_hex(&fs::read(step_dir.join("result.json"))?);
@@ -704,7 +707,7 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let acc = execute_search_command_with_resolver(
+    let acc = exactory_core::math_search::execute_search_command_with_resolver_in_verifier_dir(
         &attack_root,
         &SearchCommandRequest {
             command: "accept",
@@ -721,9 +724,10 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     assert_eq!(acc["result"]["acceptance_id"], json!("acceptance-000001"));
-    let audit = execute_search_command_with_resolver(
+    let audit = exactory_core::math_search::execute_search_command_with_resolver_in_verifier_dir(
         &attack_root,
         &SearchCommandRequest {
             command: "audit",
@@ -735,6 +739,7 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
             is_check: false,
         },
         Some(&resolver),
+        Some(&verifier_dir),
     )?;
     assert_eq!(
         audit["ok"],

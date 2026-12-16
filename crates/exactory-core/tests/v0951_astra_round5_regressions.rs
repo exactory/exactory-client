@@ -18,8 +18,10 @@ use exactory_core::gates::{
 };
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, WorkspaceAttestationResolver, check_attack_unit, compute_attack_status,
-    execute_search_command, execute_search_command_with_resolver, finish_attack,
+    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, WorkspaceAttestationResolver,
+    check_attack_unit, compute_attack_status, execute_search_command,
+    execute_search_command_in_verifier_dir, execute_search_command_with_resolver,
+    execute_search_command_with_resolver_in_verifier_dir, finish_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -195,9 +197,28 @@ fn write_step_evidence(
     slug: &str,
     step: &str,
     kind: &str,
-) -> Result<String, Box<dyn Error>> {
+    claim_opt: Option<&Value>,
+    verifier_dir: &Path,
+) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
+    let claim_statement = claim_opt
+        .and_then(|c| {
+            c.get("statement")
+                .and_then(Value::as_str)
+                .or_else(|| c.as_str())
+        })
+        .unwrap_or("For every positive integer n >= 1, n + 0 = n.");
+    let assumption_ids = claim_opt
+        .and_then(|c| c.get("assumption_ids").cloned())
+        .unwrap_or_else(|| json!([]));
+    let formal_target = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_statement,
+        "assumption_ids": assumption_ids
+    });
     let verify_kind = if kind == "lean" {
         fs::write(
             step_dir.join("lakefile.toml"),
@@ -205,11 +226,15 @@ fn write_step_evidence(
         )?;
         fs::write(
             step_dir.join("Main.lean"),
-            "theorem verified_prop : True := trivial\n",
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
         )?;
         fs::write(
             step_dir.join("axioms-check.lean"),
             "import Main\n#print axioms verified_prop\n",
+        )?;
+        fs::write(
+            step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+            serde_json::to_vec(&formal_target)?,
         )?;
         exactory_core::math_search::StepVerifyKind::Lean
     } else {
@@ -222,24 +247,31 @@ fn write_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            verify_kind,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                verify_kind,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
     .join()
     .map_err(|_| "verifier thread panicked".to_string())?;
     run_res.map_err(std::io::Error::other)?;
-    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+    Ok((
+        compute_sha256_hex(&fs::read(step_dir.join("result.json"))?),
+        formal_target,
+    ))
 }
 
 struct ReviewParams<'a> {
@@ -759,6 +791,8 @@ fn round5_p0_1_p0_2_unsealed_terminal_refused_and_spawn_marker_identity_enforced
 fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_invalidation()
 -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     // Root obligation A is "reviewed", B is "lean-kernel", C is "reviewed", D is "reviewed".
     let contract = build_contract("n-a", "reviewed");
@@ -770,7 +804,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
     let claim_f = build_claim("Lemma F(n) holds.", "claim_f", "reviewed");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -781,6 +815,7 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let mut rev = run("init", None, contract, 0, "init")?["revision"]
@@ -867,19 +902,30 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let ev = write_step_evidence(&attack_root, slug, &format!("step-{tag}"), step_kind)?;
+        let (ev, ft) = write_step_evidence(
+            &attack_root,
+            slug,
+            &format!("step-{tag}"),
+            step_kind,
+            Some(&claim),
+            &verifier_dir,
+        )?;
+        let mut ck_spec = json!({
+            "kind": "proof",
+            "standard": std_name,
+            "dependency_ids": deps,
+            "obligation_id": obligations[node_idx],
+            "claim": claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [ev]
+        });
+        if std_name == "lean-kernel" {
+            ck_spec["formal_target"] = ft;
+        }
         let ck = run(
             "checkpoint",
             Some(&nodes[node_idx]),
-            json!({
-                "kind": "proof",
-                "standard": std_name,
-                "dependency_ids": deps,
-                "obligation_id": obligations[node_idx],
-                "claim": claim,
-                "origin": {"kind": "journal_move", "move": 1},
-                "evidence_digests": [ev]
-            }),
+            ck_spec,
             *rev_cur,
             &format!("ck-{tag}"),
         )?;
@@ -1059,7 +1105,14 @@ fn round5_p0_3_transitive_policy_four_level_chain_diamond_and_isolated_accept_in
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_f_cex = write_step_evidence(&attack_root, "n-f", "step-f-cex", "certificate")?;
+    let (ev_f_cex, _) = write_step_evidence(
+        &attack_root,
+        "n-f",
+        "step-f-cex",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck_f_cex = run(
         "checkpoint",
         Some(&nodes[5]),
@@ -1223,9 +1276,11 @@ fn round5_p0_4_mixed_version_migration_from_genuine_v0950_golden_refuses_legacy_
     )?;
 
     let store = ResearchStore::open(&ws, false)?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let resolver = WorkspaceAttestationResolver::new(&store);
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command_with_resolver(
+        execute_search_command_with_resolver_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1237,6 +1292,7 @@ fn round5_p0_4_mixed_version_migration_from_genuine_v0950_golden_refuses_legacy_
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         )
     };
 
@@ -1273,7 +1329,14 @@ fn round5_p0_4_mixed_version_migration_from_genuine_v0950_golden_refuses_legacy_
 
     // Re-checkpointing under v2 with authentic v2 step evidence (exit_code: 0 + verification-receipt.json),
     // reviewing, and accepting SUCCEEDS!
-    let step2_sha = write_step_evidence(&attack_root, "root-v1", "step-2", "certificate")?;
+    let (step2_sha, _) = write_step_evidence(
+        &attack_root,
+        "root-v1",
+        "step-2",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck2 = run(
         "checkpoint",
         Some("node-000001"),
@@ -1674,11 +1737,13 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
         (Some("analytical"), Some("analytical"), true),
     ] {
         let ws = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
         let attack_root = ws.path().join("attack");
         let contract = build_contract("n-root", "certificate");
         let claim_sub = build_claim("Sublemma Q(n) holds.", "sub_q", "certificate");
         let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-            execute_search_command(
+            execute_search_command_in_verifier_dir(
                 &attack_root,
                 &SearchCommandRequest {
                     command: cmd,
@@ -1689,6 +1754,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
                     request_id: Some(req),
                     is_check: false,
                 },
+                Some(&verifier_dir),
             )
         };
         let mut rev = run("init", None, contract, 0, "init")?["revision"]
@@ -1749,7 +1815,14 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        let ev = write_step_evidence(&attack_root, "n-sub", "step-1", "certificate")?;
+        let (ev, _) = write_step_evidence(
+            &attack_root,
+            "n-sub",
+            "step-1",
+            "certificate",
+            None,
+            &verifier_dir,
+        )?;
         let ck = run(
             "checkpoint",
             Some(&nid),
@@ -1847,12 +1920,14 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     // Part B (P1-2): Closing via reduction_acceptance, then adding an approving route_review
     // changes route authorization and MUST immediately invalidate active closure!
     let ws2 = tempdir()?;
+    let verifier2_td = tempdir()?;
+    let verifier2_dir = verifier2_td.path().join("verifier");
     let attack_root2 = ws2.path().join("attack");
     let contract2 = build_contract("n-root", "reviewed");
     let claim_root2 = contract2["original_claim"].clone();
     let claim_sub2 = build_claim("Sublemma R(n) holds.", "sub_r", "reviewed");
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root2,
             &SearchCommandRequest {
                 command: cmd,
@@ -1863,6 +1938,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier2_dir),
         )
     };
     let mut rev2 = run2("init", None, contract2, 0, "init")?["revision"]
@@ -1941,7 +2017,14 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_r = write_step_evidence(&attack_root2, "n-root", "step-1", "lean")?;
+    let (ev_r, ft_r) = write_step_evidence(
+        &attack_root2,
+        "n-root",
+        "step-1",
+        "lean",
+        Some(&claim_root2),
+        &verifier2_dir,
+    )?;
     let ck_r = run2(
         "checkpoint",
         Some(&nr_id),
@@ -1951,6 +2034,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
             "obligation_id": "obligation-000001",
             "route_id": "route-000001",
             "claim": claim_root2,
+            "formal_target": ft_r,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_r]
         }),
@@ -1980,7 +2064,14 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev_s = write_step_evidence(&attack_root2, "n-sub", "step-1", "lean")?;
+    let (ev_s, ft_s) = write_step_evidence(
+        &attack_root2,
+        "n-sub",
+        "step-1",
+        "lean",
+        Some(&claim_sub2),
+        &verifier2_dir,
+    )?;
     let ck_s = run2(
         "checkpoint",
         Some(&ns_id),
@@ -1989,6 +2080,7 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
             "standard": "lean-kernel",
             "obligation_id": "obligation-000002",
             "claim": claim_sub2,
+            "formal_target": ft_s,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_s]
         }),
@@ -2123,6 +2215,8 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
 fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift() -> TestResult {
     // Part A: Clean workspace-attested root acceptance + proposal-only isolated side node -> deliver-attempt refuses!
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let mut prob_rev = init_problem_with_openai_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
     let contract = build_contract("n-root", "reviewed");
@@ -2131,7 +2225,7 @@ fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         let store = ResearchStore::open(ws.path(), false)?;
         let resolver = WorkspaceAttestationResolver::new(&store);
-        execute_search_command_with_resolver(
+        execute_search_command_with_resolver_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -2143,6 +2237,7 @@ fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift
                 is_check: false,
             },
             Some(&resolver),
+            Some(&verifier_dir),
         )
     };
     let mut rev = run("init", None, contract, 0, "init")?["revision"]
@@ -2191,7 +2286,14 @@ fn round5_p1_3_proposal_only_isolated_node_and_historical_v1_live_evidence_drift
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let ev = write_step_evidence(&attack_root, "n-root", "step-1", "certificate")?;
+    let (ev, _) = write_step_evidence(
+        &attack_root,
+        "n-root",
+        "step-1",
+        "certificate",
+        None,
+        &verifier_dir,
+    )?;
     let ck = run(
         "checkpoint",
         Some(&n_root_id),

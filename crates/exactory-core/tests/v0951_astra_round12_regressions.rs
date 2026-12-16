@@ -7,7 +7,6 @@ use std::path::Path;
 use exactory_core::acquisition::{
     FulltextImportOptions, FulltextOrigin, import_fulltext_file_with_options,
 };
-use exactory_core::config::{resolve_home_dir, resolve_state_dir};
 use exactory_core::error::CoreError;
 use exactory_core::execution::{
     DEFAULT_STREAM_LIMIT_BYTES, ProbeOptions, RunExperimentOptions, record_cycle_plan,
@@ -18,15 +17,16 @@ use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    STEP_VERIFIER_STANDING_PRODUCTION, STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest,
-    StepVerifyKind, execute_search_command, verify_attack_step,
-    verify_attack_step_with_simulated_lake,
+    LEAN_FORMAL_TARGET_FILE_NAME, STEP_VERIFIER_STANDING_PRODUCTION,
+    STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest, StepVerifyKind, execute_search_command,
+    execute_search_command_in_verifier_dir, verify_attack_step_in_verifier_dir,
+    verify_attack_step_with_simulated_lake_in_verifier_dir,
 };
 use exactory_core::problem::{
     assess_problem_post_readiness, init_problem_workspace, record_problem_attempt,
     record_problem_statement,
 };
-use exactory_core::problem_v7::validate_auxiliary_claims;
+use exactory_core::problem_v7::validate_auxiliary_claims_in_verifier_dir;
 use exactory_core::research::{
     evaluate_research_gate, record_checkpoint, record_cycle, record_cycle_assessment,
     record_execution_result, record_local_artifact_with_options,
@@ -302,7 +302,11 @@ fn record_attested_review(
     Ok(pkt_sha)
 }
 
-fn write_minimal_lean_step_inputs(step_dir: &Path) -> Result<(), Box<dyn Error>> {
+fn write_minimal_lean_step_inputs(
+    step_dir: &Path,
+    claim_stmt: &str,
+    assumption_ids: &[&str],
+) -> Result<Value, Box<dyn Error>> {
     fs::create_dir_all(step_dir)?;
     fs::write(
         step_dir.join("lakefile.toml"),
@@ -310,13 +314,24 @@ fn write_minimal_lean_step_inputs(step_dir: &Path) -> Result<(), Box<dyn Error>>
     )?;
     fs::write(
         step_dir.join("Main.lean"),
-        "theorem verified_prop : True := trivial\n",
+        "theorem verified_prop : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
     )?;
     fs::write(
         step_dir.join("axioms-check.lean"),
         "import Main\n#print axioms verified_prop\n",
     )?;
-    Ok(())
+    let ft = json!({
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": claim_stmt,
+        "assumption_ids": assumption_ids
+    });
+    fs::write(
+        step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&ft)?,
+    )?;
+    Ok(ft)
 }
 
 fn build_valid_single_page_pdf_bytes() -> Vec<u8> {
@@ -392,12 +407,15 @@ fn create_colab_job(
 async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_everywhere()
 -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
-    let stmt = "For every integer n >= 1, authentic registry standing R12(n) holds.";
+    let stmt =
+        "For every positive integer n >= 1, the right additive identity n + 0 = n holds in Nat.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -408,10 +426,11 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let read_cmd = |cmd: &'static str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -422,6 +441,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
                 request_id: None,
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -488,22 +508,34 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
         sim_dir.join("axioms-check.lean"),
         b"import Main\n#print axioms Main.r12_sim\n",
     )?;
+    let sim_ft = json!({
+        "module": "Main",
+        "declaration": "Main.r12_sim",
+        "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
+        "claim_statement": stmt,
+        "assumption_ids": []
+    });
+    fs::write(
+        sim_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&sim_ft)?,
+    )?;
     let fake_lake = td.path().join("sim-lake.sh");
     fs::write(
         &fake_lake,
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake version 5.0 (Lean version 4.37.0)'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ]; then echo \"'Main.r12_sim' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nexit 1\n",
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Lake version 5.0 (Lean version 4.37.0)'; exit 0; fi\nif [ \"$1\" = \"build\" ]; then echo 'ok'; exit 0; fi\nif [ \"$1\" = \"env\" ] && [ \"$3\" = \"_exactory_target_check.lean\" ]; then echo \"'_exactory_target_check' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nif [ \"$1\" = \"env\" ]; then echo \"'Main.r12_sim' depends on axioms: [propext, Quot.sound]\"; exit 0; fi\nexit 1\n",
     )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_lake, fs::Permissions::from_mode(0o755))?;
     }
-    let sim_res = verify_attack_step_with_simulated_lake(
+    let sim_res = verify_attack_step_with_simulated_lake_in_verifier_dir(
         &attack_root,
         "n-root",
         "step-sim",
         StepVerifyKind::Lean,
         &fake_lake.to_string_lossy(),
+        Some(&verifier_dir),
     )
     .await?;
     assert_eq!(
@@ -523,6 +555,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root.clone(),
+            "formal_target": sim_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [sim_res_sha]
         }),
@@ -599,9 +632,15 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
     // Now test post-accept registry mutation across audit, complete, and deliver-attempt using a
     // REAL production Lean 4 step, plus conflicting pre-existing store-pinned native_step_verification!
     let prod_dir = attack_root.join("n-root/deterministic/step-prod");
-    write_minimal_lean_step_inputs(&prod_dir)?;
-    let prod_res =
-        verify_attack_step(&attack_root, "n-root", "step-prod", StepVerifyKind::Lean).await?;
+    let prod_ft = write_minimal_lean_step_inputs(&prod_dir, stmt, &[])?;
+    let prod_res = verify_attack_step_in_verifier_dir(
+        &attack_root,
+        "n-root",
+        "step-prod",
+        StepVerifyKind::Lean,
+        Some(&verifier_dir),
+    )
+    .await?;
     let prod_rcpt_sha = prod_res["receipt_sha256"]
         .as_str()
         .ok_or("prod_rcpt")?
@@ -615,6 +654,7 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": prod_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [prod_res_sha]
         }),
@@ -756,12 +796,15 @@ async fn round12_p0_1_registry_standing_and_execution_id_disagreement_rejected_e
 #[tokio::test]
 async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusal() -> TestResult {
     let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let ws = td.path().join("ws");
-    let stmt = "For every integer n >= 1, authenticated Lean 4 theorem L12(n) holds.";
+    let stmt =
+        "For every positive integer n >= 1, the right additive identity n + 0 = n holds in Nat.";
     let mut ws_rev = init_problem_with_openai_route(&ws, stmt, None)?;
     let attack_root = td.path().join("attack");
     let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -772,6 +815,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
                 request_id: Some(req),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -830,11 +874,17 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         .as_u64()
         .ok_or("rev")?;
 
-    // Real production Lean 4 step verification.
+    // Real production Lean 4 step verification under isolated OS sandbox authority dir.
     let step_dir = attack_root.join("n-prod/deterministic/step-lean");
-    write_minimal_lean_step_inputs(&step_dir)?;
-    let lean_out =
-        verify_attack_step(&attack_root, "n-prod", "step-lean", StepVerifyKind::Lean).await?;
+    let prod_ft = write_minimal_lean_step_inputs(&step_dir, stmt, &[])?;
+    let lean_out = verify_attack_step_in_verifier_dir(
+        &attack_root,
+        "n-prod",
+        "step-lean",
+        StepVerifyKind::Lean,
+        Some(&verifier_dir),
+    )
+    .await?;
     assert_eq!(lean_out["status"], json!("pass"));
     assert_eq!(
         lean_out["verifier_standing"],
@@ -859,6 +909,16 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         Some(64)
     );
     assert_eq!(
+        rcpt["toolchain"]["lean_program_sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+    assert_eq!(
+        rcpt["toolchain"]["verifier_isolation"],
+        json!("os_filesystem_sandbox")
+    );
+    assert_eq!(
         rcpt["toolchain"]["verifier_binary_sha256"]
             .as_str()
             .map(str::len),
@@ -878,10 +938,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         Some(64)
     );
 
-    // Confirm authoritative external host verifier ledger entry exists outside attack_root & ws.
-    let xdg_state = std::env::var("XDG_STATE_HOME").ok();
-    let state_base = resolve_state_dir(xdg_state.as_deref(), resolve_home_dir().as_deref())?;
-    let verifier_dir = state_base.join("verifier");
+    // Confirm authoritative external host verifier ledger entry exists in isolated verifier_dir outside attack_root & ws.
     let canon_root = fs::canonicalize(&attack_root)?
         .to_string_lossy()
         .into_owned();
@@ -908,6 +965,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
             "standard": "lean-kernel",
             "obligation_id": "obligation-000001",
             "claim": claim_root,
+            "formal_target": prod_ft,
             "origin": {"kind": "journal_move", "move": 1},
             "evidence_digests": [ev_sha]
         }),
@@ -999,7 +1057,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         "verification_standing": "formally_checked",
         "falsification_audit": null
     }]);
-    validate_auxiliary_claims(&aux_claim, &snap, &artifacts)?;
+    validate_auxiliary_claims_in_verifier_dir(&aux_claim, &snap, &artifacts, Some(&verifier_dir))?;
 
     // Negative control: forged native_step_verification with bogus MAC in store-v2.json is refused!
     let forged_rcpt = "1".repeat(64);
@@ -1030,6 +1088,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
                     "standard": "lean-kernel",
                     "outcome": "proof",
                     "claim": stmt,
+                    "formal_target": prod_ft,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
                     "axiom_check_status": "passed_zero_axioms",
@@ -1060,9 +1119,14 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         "verification_standing": "formally_checked",
         "falsification_audit": null
     }]);
-    let forged_err = validate_auxiliary_claims(&forged_aux, &snap_forged, &artifacts)
-        .err()
-        .ok_or("forged store-pinned native_step_verification must be refused")?;
+    let forged_err = validate_auxiliary_claims_in_verifier_dir(
+        &forged_aux,
+        &snap_forged,
+        &artifacts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("forged store-pinned native_step_verification must be refused")?;
     assert!(
         forged_err
             .to_string()
@@ -2682,33 +2746,29 @@ async fn round12_p2_3_authentic_v0950_non_local_execution_schema_replay_and_drif
         "output_seal": {"schema_version": 1, "origin": "worker", "files": []}
     });
 
-    // Seed exact 2a9b4dd3 records + committed {req}:prelaunch and 2-field {req}:observe events!
-    rev = store.mutate(
-        "execution.bind",
-        json!({"admission_id": admission_id}),
-        rev,
-        "bind-v0950-1",
-        |tx| {
-            tx.put_record(
-                "execution_admission",
-                admission_id,
-                json!({
-                    "id": admission_id,
-                    "admission_id": admission_id,
-                    "cycle_id": "cyc-1",
-                    "script": "remote_job.py",
-                    "backend": "colab",
-                    "binding_digest": binding_digest
-                }),
-            )?;
-            tx.put_record(
-                "execution_binding",
-                admission_id,
-                Value::Object(binding_rec),
-            )?;
-            Ok(json!({"binding_digest": binding_digest}))
-        },
-    )?["revision"]
+    // Seed exact 2a9b4dd3 records + committed {req}:prelaunch and 2-field {req}:observe events
+    // matching exact 2a9b4dd3 execution.rs:646-663 & 773-795 payloads and returned results (P2-3)!
+    let binding_record_val = Value::Object(binding_rec);
+    rev = store.mutate("execution.bind", binding_core, rev, "bind-v0950-1", |tx| {
+        tx.put_record(
+            "execution_admission",
+            admission_id,
+            json!({
+                "id": admission_id,
+                "admission_id": admission_id,
+                "cycle_id": "cyc-1",
+                "script": "remote_job.py",
+                "backend": "colab",
+                "binding_digest": binding_digest
+            }),
+        )?;
+        tx.put_record(
+            "execution_binding",
+            admission_id,
+            binding_record_val.clone(),
+        )?;
+        Ok(binding_record_val)
+    })?["revision"]
         .as_u64()
         .ok_or("rev")?;
 
@@ -2732,7 +2792,7 @@ async fn round12_p2_3_authentic_v0950_non_local_execution_schema_replay_and_drif
                 admission_id,
                 prelaunch_payload.clone(),
             )?;
-            Ok(json!({"run_id": run_id}))
+            Ok(prelaunch_payload)
         },
     )?["revision"]
         .as_u64()

@@ -16,7 +16,7 @@ use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate}
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
     SearchCommandRequest, add_journal_move, check_attack_unit, execute_search_command,
-    finish_attack, plan_attack, rank_attack,
+    execute_search_command_in_verifier_dir, finish_attack, plan_attack, rank_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -271,6 +271,7 @@ fn write_step_evidence(
     attack_root: &Path,
     slug: &str,
     step: &str,
+    verifier_dir: &Path,
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
@@ -281,17 +282,21 @@ fn write_step_evidence(
     let root_owned = attack_root.to_path_buf();
     let slug_owned = slug.to_string();
     let step_owned = step.to_string();
+    let verifier_owned = verifier_dir.to_path_buf();
     let run_res: Result<(), String> = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(exactory_core::math_search::verify_attack_step(
-            &root_owned,
-            &slug_owned,
-            &step_owned,
-            exactory_core::math_search::StepVerifyKind::Certificate,
-        ))
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &root_owned,
+                &slug_owned,
+                &step_owned,
+                exactory_core::math_search::StepVerifyKind::Certificate,
+                Some(&verifier_owned),
+            ),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
     })
@@ -920,11 +925,13 @@ async fn round3_req2_normal_vs_recovered_finalization_parity_and_tamper_rejectio
 #[test]
 fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() -> TestResult {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let attack_root = ws.path().join("attack");
     let contract = build_contract("main-root");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -935,6 +942,7 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
                 request_id: Some(req_id),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let iso_review = |target_id: &str,
@@ -1213,9 +1221,9 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
         .ok_or("nid")?
         .to_string();
 
-    let ev_root = write_step_evidence(&attack_root, "n-root", "step-1")?;
-    let ev_a = write_step_evidence(&attack_root, "n-a", "step-1")?;
-    let ev_d = write_step_evidence(&attack_root, "n-d", "step-1")?;
+    let ev_root = write_step_evidence(&attack_root, "n-root", "step-1", &verifier_dir)?;
+    let ev_a = write_step_evidence(&attack_root, "n-a", "step-1", &verifier_dir)?;
+    let ev_d = write_step_evidence(&attack_root, "n-d", "step-1", &verifier_dir)?;
 
     // (b) Routeless reduction checkpoint must be rejected.
     let no_route_err = run(
@@ -1559,12 +1567,14 @@ fn round3_req3_authoritative_proof_witness_reduction_matrix_and_diamond_dag() ->
 fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stability() -> TestResult
 {
     let ws = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
     let mut p_rev = setup_problem_store_with_verified_route(ws.path(), None)?;
     let attack_root = ws.path().join("attack");
     let contract = build_contract("main-root");
 
     let run = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req_id: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &attack_root,
             &SearchCommandRequest {
                 command: cmd,
@@ -1575,6 +1585,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
                 request_id: Some(req_id),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
 
@@ -1664,7 +1675,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         .as_u64()
         .ok_or("rev")?;
 
-    let ev_sub = write_step_evidence(&attack_root, "n-sub", "step-1")?;
+    let ev_sub = write_step_evidence(&attack_root, "n-sub", "step-1", &verifier_dir)?;
     let ck_sub = run(
         "checkpoint",
         Some(&n_sub),
@@ -1833,7 +1844,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         .ok_or("rev")?;
 
     // Audit MUST pass cleanly (verifying P1-6 route packet digest stability end-to-end).
-    let audit = execute_search_command(
+    let audit = execute_search_command_in_verifier_dir(
         &attack_root,
         &SearchCommandRequest {
             command: "audit",
@@ -1844,6 +1855,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
             request_id: None,
             is_check: false,
         },
+        Some(&verifier_dir),
     )?;
     assert_eq!(
         audit["ok"],
@@ -1884,7 +1896,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     let mut p_rev2 = setup_problem_store_with_verified_route(ws2.path(), None)?;
     let ar2 = ws2.path().join("attack");
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, r: u64, req_id: &str| {
-        execute_search_command(
+        execute_search_command_in_verifier_dir(
             &ar2,
             &SearchCommandRequest {
                 command: cmd,
@@ -1895,6 +1907,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
                 request_id: Some(req_id),
                 is_check: false,
             },
+            Some(&verifier_dir),
         )
     };
     let mut r2 = run2("init", None, contract.clone(), 0, "i2")?["revision"]
@@ -1992,8 +2005,8 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     )?["revision"]
         .as_u64()
         .ok_or("r")?;
-    let ev_r = write_step_evidence(&ar2, "n-root", "step-1")?;
-    let ev_s = write_step_evidence(&ar2, "n-sub", "step-1")?;
+    let ev_r = write_step_evidence(&ar2, "n-root", "step-1", &verifier_dir)?;
+    let ev_s = write_step_evidence(&ar2, "n-sub", "step-1", &verifier_dir)?;
     let ck_r = run2(
         "checkpoint",
         Some(&nid_r),
