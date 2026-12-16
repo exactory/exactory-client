@@ -603,6 +603,45 @@ fn matches_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
         && crate::acquisition::extract_normalized_doi(trimmed_candidate) == target_doi
 }
 
+fn matches_exact_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
+    let trimmed_candidate = candidate.trim();
+    let trimmed_version = version_id.trim();
+    if trimmed_candidate.is_empty() || trimmed_version.is_empty() {
+        return false;
+    }
+    if trimmed_candidate == trimmed_version {
+        return true;
+    }
+    if let (Some((cand_spec, _)), Some((target_spec, _))) = (
+        sources::find_scholarly_source_by_prefix(trimmed_candidate),
+        sources::find_scholarly_source_by_prefix(trimmed_version),
+    ) && cand_spec.source_id == target_spec.source_id
+        && sources::match_exact_evidence_version_id(cand_spec, trimmed_candidate, trimmed_version)
+    {
+        return true;
+    }
+    let target_doi = crate::acquisition::extract_normalized_doi(trimmed_version);
+    target_doi.is_some()
+        && crate::acquisition::extract_normalized_doi(trimmed_candidate) == target_doi
+}
+
+fn matches_exact_evidence_version_id(record: &Value, version_id: &str) -> bool {
+    if let Some(rec_ver) = record
+        .get("version_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return matches_exact_identifier_or_doi(rec_ver, version_id);
+    }
+    record
+        .get("requested_identifier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|cand| matches_exact_identifier_or_doi(cand, version_id))
+}
+
 fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
     record
         .get("requested_identifier")
@@ -3130,11 +3169,13 @@ fn is_managed_execution_observation_successful<'a>(
     obs: &'a Value,
     expected_cycle_id: Option<&str>,
     expected_execution_id: Option<&str>,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     // Unified four-way managed execution validator shared by direct gate readiness and
-    // cited assessment execution validation (P1-4, P0-A): requires consistent cycle, admission,
-    // authenticated completed execution, and successful observation records.
+    // cited assessment execution validation (P1-4, P0-A, P1-6): requires consistent cycle,
+    // admission, authenticated completed execution, CAS-verified terminal_receipt agreement,
+    // and successful observation records.
     if has_unverified_historical_recovery_standing(obs) {
         return false;
     }
@@ -3188,6 +3229,11 @@ fn is_managed_execution_observation_successful<'a>(
         return false;
     };
     if has_unverified_historical_recovery_standing(exec_rec) {
+        return false;
+    }
+    if lookup_record("execution_binding", obs_adm).is_some()
+        && !verify_managed_v2_execution_against_terminal_receipt(exec_rec, artifacts, lookup_record)
+    {
         return false;
     }
     exec_rec
@@ -3251,7 +3297,7 @@ fn is_legacy_historical_observation_successful<'a>(
     lookup_record("cycle", cycle_id).is_some_and(is_valid_cycle_record)
 }
 
-fn has_successful_observation(snap: &StoreSnapshot) -> bool {
+fn has_successful_observation(snap: &StoreSnapshot, artifacts: &ArtifactStore) -> bool {
     let mut lookup = |kind: &str, id: &str| snap.get_record(kind, id);
     snap.records
         .get("execution_observation")
@@ -3262,6 +3308,7 @@ fn has_successful_observation(snap: &StoreSnapshot) -> bool {
                     &obs.value,
                     None,
                     None,
+                    artifacts,
                     &mut lookup,
                 ) || is_legacy_historical_observation_successful(obs_key, &obs.value, &mut lookup)
             })
@@ -3327,6 +3374,7 @@ const NON_POSITIVE_OBJECTIVE_STATUSES: &[&str] = &[
 fn is_managed_execution_successful<'a>(
     expected_cycle_id: &str,
     trimmed: &str,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<bool> {
     if let Some(exec_rec) = lookup_record("execution", trimmed) {
@@ -3346,6 +3394,7 @@ fn is_managed_execution_successful<'a>(
             obs,
             Some(expected_cycle_id),
             Some(trimmed),
+            artifacts,
             lookup_record,
         ));
     }
@@ -3355,6 +3404,7 @@ fn is_managed_execution_successful<'a>(
             obs,
             Some(expected_cycle_id),
             None,
+            artifacts,
             lookup_record,
         ));
     }
@@ -3529,7 +3579,7 @@ fn parse_pinned_requirement_id_list(obj: &Value, field: &str) -> Option<BTreeSet
     Some(set)
 }
 
-fn is_historical_v1_runtime_version(ver: &str) -> bool {
+pub(crate) fn is_historical_v1_runtime_version(ver: &str) -> bool {
     let trimmed = ver.trim();
     if trimmed.is_empty() {
         return false;
@@ -3551,12 +3601,13 @@ fn is_historical_v1_runtime_version(ver: &str) -> bool {
 struct AuthenticatedManagedExecution<'a> {
     binding: &'a Value,
     prelaunch: Option<&'a Value>,
+    binding_digest: String,
     is_v2: bool,
 }
 
 /// Recomputes and authenticates the immutable `execution_binding` digest against committed
 /// admission, prelaunch, and terminal records, and classifies whether a managed execution
-/// uses protocol v2 (`0.95.1+`) versus a positively identified historical `0.95.0` record (P1-4, P1-5).
+/// uses protocol v2 (`0.95.1+`) versus a positively identified historical `0.95.0` record (P1-4, P1-5, P1-6).
 fn authenticate_managed_execution_binding_and_protocol<'a>(
     exec_rec: &Value,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
@@ -3567,6 +3618,14 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let binding = lookup_record("execution_binding", adm_id)?;
+    if binding
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(adm_id)
+    {
+        return None;
+    }
     let binding_digest = crate::execution::verify_execution_binding_digest(binding).ok()?;
     let admission = lookup_record("execution_admission", adm_id);
     if let Some(adm_rec) = admission
@@ -3577,13 +3636,6 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
     let prelaunch = lookup_record("execution_prelaunch", adm_id);
     if let Some(pre_rec) = prelaunch
         && pre_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str())
-    {
-        return None;
-    }
-    if let Some(term_dig) = exec_rec
-        .pointer("/terminal/binding_digest")
-        .filter(|v| !v.is_null())
-        && term_dig.as_str() != Some(binding_digest.as_str())
     {
         return None;
     }
@@ -3625,11 +3677,301 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
         && !has_v2_prelaunch_marker
         && !has_v2_exec_marker
         && !has_v2_binding_marker;
+    let is_v2 = !is_positive_historical_v1;
+
+    if is_v2 {
+        // P1-6: Managed v2 executions MUST carry a present, matching terminal.binding_digest
+        // and consistent execution identity fields (never skipping missing fields).
+        if exec_rec
+            .pointer("/terminal/binding_digest")
+            .and_then(Value::as_str)
+            != Some(binding_digest.as_str())
+        {
+            return None;
+        }
+        let pre_rec = prelaunch?;
+        let exec_cycle = exec_rec
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if binding
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(exec_cycle)
+        {
+            return None;
+        }
+        if let Some(pre_cycle) = pre_rec
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && pre_cycle != exec_cycle
+        {
+            return None;
+        }
+        let exec_run_id = exec_rec
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if pre_rec.get("run_id").and_then(Value::as_str).map(str::trim) != Some(exec_run_id) {
+            return None;
+        }
+        if let Some(pre_gen) = pre_rec
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(exec_gen) = exec_rec
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && exec_gen != pre_gen
+        {
+            return None;
+        }
+    } else if let Some(term_dig) = exec_rec
+        .pointer("/terminal/binding_digest")
+        .filter(|v| !v.is_null())
+        && term_dig.as_str() != Some(binding_digest.as_str())
+    {
+        return None;
+    }
+
     Some(AuthenticatedManagedExecution {
         binding,
         prelaunch,
-        is_v2: !is_positive_historical_v1,
+        binding_digest,
+        is_v2,
     })
+}
+
+/// Resolves and authenticates the prelaunch-pinned CAS `terminal_receipt` for a managed v2
+/// execution (P1-6), verifying binding digest, execution identity fields, and terminal completion.
+fn load_authenticated_managed_v2_terminal_receipt<'a>(
+    exec_rec: &Value,
+    artifacts: &ArtifactStore,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Result<Option<Value>, ()> {
+    let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
+        || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
+    if is_imported {
+        return Ok(None);
+    }
+    let auth =
+        authenticate_managed_execution_binding_and_protocol(exec_rec, lookup_record).ok_or(())?;
+    if !auth.is_v2 {
+        return Ok(None);
+    }
+    let prelaunch = auth.prelaunch.ok_or(())?;
+    let receipt_val = prelaunch
+        .get("terminal_receipt")
+        .filter(|v| v.is_object())
+        .ok_or(())?;
+    let receipt_ref: ArtifactRef = serde_json::from_value(receipt_val.clone()).map_err(|_| ())?;
+    if crate::store::validate_sha256_hex(&receipt_ref.sha256).is_err()
+        || crate::store::is_sealed_source_rel_path(&receipt_ref.path)
+    {
+        return Err(());
+    }
+    if let Some(term_art_val) = exec_rec
+        .pointer("/terminal/receipt_artifact")
+        .filter(|v| !v.is_null())
+    {
+        let term_art_ref: ArtifactRef =
+            serde_json::from_value(term_art_val.clone()).map_err(|_| ())?;
+        if term_art_ref != receipt_ref {
+            return Err(());
+        }
+    }
+    let receipt_bytes = artifacts.read_verified(&receipt_ref).map_err(|_| ())?;
+    let receipt_doc: Value = serde_json::from_slice(&receipt_bytes).map_err(|_| ())?;
+    if !receipt_doc.is_object() {
+        return Err(());
+    }
+    let exec_adm = exec_rec
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(())?;
+    let exec_cycle = exec_rec
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(())?;
+    let exec_run_id = exec_rec
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(())?;
+    if receipt_doc.get("binding_digest").and_then(Value::as_str)
+        != Some(auth.binding_digest.as_str())
+        || receipt_doc
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(exec_adm)
+        || receipt_doc
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(exec_cycle)
+        || receipt_doc
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(exec_run_id)
+        || receipt_doc
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some("completed")
+        || receipt_doc.get("exit_code").and_then(Value::as_i64) != Some(0)
+    {
+        return Err(());
+    }
+    if let Some(expected_gen) = prelaunch
+        .get("generation_id")
+        .or_else(|| exec_rec.get("generation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && receipt_doc
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_gen)
+    {
+        return Err(());
+    }
+    Ok(Some(receipt_doc))
+}
+
+fn verify_output_descriptor_against_terminal_receipt(
+    receipt_doc: &Value,
+    output_key: &str,
+    output_aref: &ArtifactRef,
+    declared_path: Option<&str>,
+    authoritative_req_id: Option<&str>,
+) -> bool {
+    let Some(receipt_outputs) = receipt_doc.get("outputs").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(receipt_out_val) = receipt_outputs.get(output_key) else {
+        return false;
+    };
+    let Some((receipt_aref, receipt_req_id, receipt_decl_path)) =
+        parse_execution_output_descriptor(receipt_out_val)
+    else {
+        return false;
+    };
+    if receipt_aref != *output_aref {
+        return false;
+    }
+    if let Some(dp) = declared_path
+        && receipt_decl_path.as_deref() != Some(dp)
+    {
+        return false;
+    }
+    if receipt_req_id.as_deref() != authoritative_req_id {
+        return false;
+    }
+    let Some(seal_decl) = receipt_decl_path.as_deref().or(declared_path) else {
+        return false;
+    };
+    let expected_seal_path = if seal_decl == "stdout" || seal_decl == "stderr" {
+        seal_decl.to_string()
+    } else {
+        format!("work/{seal_decl}")
+    };
+    let Some(seal_files) = receipt_doc
+        .pointer("/output_seal/files")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    seal_files.iter().any(|entry| {
+        entry.get("path").and_then(Value::as_str) == Some(expected_seal_path.as_str())
+            && entry.get("sha256").and_then(Value::as_str) == Some(output_aref.sha256.as_str())
+            && entry.get("size").and_then(Value::as_u64) == Some(output_aref.size)
+    })
+}
+
+/// Verifies that every stored output and log artifact on a managed v2 `execution` record agrees
+/// identically with its prelaunch-pinned CAS `terminal_receipt` (P1-6).
+fn verify_managed_v2_execution_against_terminal_receipt<'a>(
+    exec_rec: &Value,
+    artifacts: &ArtifactStore,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    let Ok(receipt_opt) =
+        load_authenticated_managed_v2_terminal_receipt(exec_rec, artifacts, lookup_record)
+    else {
+        return false;
+    };
+    let Some(receipt_doc) = receipt_opt else {
+        return true;
+    };
+    if let Some(exec_log_val) = exec_rec.get("log_artifact").filter(|v| !v.is_null()) {
+        let Ok(exec_log) = serde_json::from_value::<ArtifactRef>(exec_log_val.clone()) else {
+            return false;
+        };
+        let Some(rec_log) = receipt_doc
+            .get("log_artifact")
+            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
+        else {
+            return false;
+        };
+        if exec_log != rec_log {
+            return false;
+        }
+    }
+    let receipt_outputs_len = receipt_doc
+        .get("outputs")
+        .and_then(Value::as_object)
+        .map(Map::len)
+        .unwrap_or(0);
+    match exec_rec.get("outputs").filter(|v| !v.is_null()) {
+        None => receipt_outputs_len == 0,
+        Some(Value::Object(map)) => {
+            if map.len() != receipt_outputs_len {
+                return false;
+            }
+            for (key, val) in map {
+                let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(val)
+                else {
+                    return false;
+                };
+                let (req_id, contradicted) = resolve_authoritative_output_requirement_id(
+                    exec_rec,
+                    key,
+                    decl_path.as_deref(),
+                    req_opt,
+                    lookup_record,
+                );
+                if contradicted
+                    || !verify_output_descriptor_against_terminal_receipt(
+                        &receipt_doc,
+                        key,
+                        &aref,
+                        decl_path.as_deref(),
+                        req_id.as_deref(),
+                    )
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(_) => false,
+    }
 }
 
 fn parse_optional_strict_non_empty_str<'a>(
@@ -4003,8 +4345,14 @@ fn parse_execution_output_descriptor(
 
 fn collect_execution_recorded_outputs<'a>(
     exec_rec: &Value,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Vec<(String, ArtifactRef, Option<String>, bool)> {
+    let Ok(v2_receipt_opt) =
+        load_authenticated_managed_v2_terminal_receipt(exec_rec, artifacts, lookup_record)
+    else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     match exec_rec.get("outputs") {
         Some(Value::Object(map)) => {
@@ -4017,6 +4365,17 @@ fn collect_execution_recorded_outputs<'a>(
                         req_opt,
                         lookup_record,
                     );
+                    if let Some(ref receipt_doc) = v2_receipt_opt
+                        && !verify_output_descriptor_against_terminal_receipt(
+                            receipt_doc,
+                            key,
+                            &aref,
+                            decl_path.as_deref(),
+                            req_id.as_deref(),
+                        )
+                    {
+                        continue;
+                    }
                     out.push((key.clone(), aref, req_id, contradicted));
                 }
             }
@@ -4049,6 +4408,17 @@ fn collect_execution_recorded_outputs<'a>(
                         req_opt,
                         lookup_record,
                     );
+                    if let Some(ref receipt_doc) = v2_receipt_opt
+                        && !verify_output_descriptor_against_terminal_receipt(
+                            receipt_doc,
+                            output_key,
+                            &aref,
+                            decl_path.as_deref(),
+                            req_id.as_deref(),
+                        )
+                    {
+                        continue;
+                    }
                     out.push((output_key.to_string(), aref, req_id, contradicted));
                 }
             }
@@ -4058,11 +4428,26 @@ fn collect_execution_recorded_outputs<'a>(
     out
 }
 
-fn resolve_execution_log_artifact(exec_rec: &Value) -> Option<ArtifactRef> {
-    exec_rec
+fn resolve_execution_log_artifact<'a>(
+    exec_rec: &Value,
+    artifacts: &ArtifactStore,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Option<ArtifactRef> {
+    let aref = exec_rec
         .get("log_artifact")
         .or_else(|| exec_rec.pointer("/summary/log_artifact"))
-        .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
+        .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
+    if let Ok(Some(receipt_doc)) =
+        load_authenticated_managed_v2_terminal_receipt(exec_rec, artifacts, lookup_record)
+    {
+        let receipt_log = receipt_doc
+            .get("log_artifact")
+            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
+        if receipt_log != aref {
+            return None;
+        }
+    }
+    Some(aref)
 }
 
 fn kill_child_process_group_and_reap(child: &mut std::process::Child) {
@@ -4079,8 +4464,9 @@ fn kill_child_process_group_and_reap(child: &mut std::process::Child) {
 }
 
 /// Executes a subprocess in its own process group under one shared deadline covering BOTH process
-/// exit and bounded stdout drainage (P2-1), terminating the entire process group on timeout or
-/// overflow and joining the reader thread cleanly without leaking descendants or threads.
+/// exit and bounded stdout drainage (P2-1, P2-2), terminating the entire process group on timeout
+/// or overflow and using non-blocking cancellable reads so detached descendants retaining stdout
+/// can never block cleanup past the deadline.
 pub fn run_command_with_bounded_stdout_deadline(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
@@ -4088,6 +4474,8 @@ pub fn run_command_with_bounded_stdout_deadline(
 ) -> Option<(std::process::ExitStatus, Vec<u8>)> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -4104,12 +4492,28 @@ pub fn run_command_with_bounded_stdout_deadline(
         .spawn()
         .ok()?;
     let mut stdout_pipe = child.stdout.take()?;
+    #[cfg(unix)]
+    {
+        if let Ok(flags) = rustix::fs::fcntl_getfl(&stdout_pipe)
+            && rustix::fs::fcntl_setfl(&stdout_pipe, flags | rustix::fs::OFlags::NONBLOCK).is_err()
+        {
+            kill_child_process_group_and_reap(&mut child);
+            return None;
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let stop_reader_flag = Arc::clone(&stop_reader);
     let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
     let reader_handle = std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let mut ok = true;
         loop {
+            if stop_reader_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                ok = false;
+                break;
+            }
             match stdout_pipe.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -4120,6 +4524,14 @@ pub fn run_command_with_bounded_stdout_deadline(
                     out.extend_from_slice(&buf[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if stop_reader_flag.load(Ordering::Acquire) || rem.is_zero() {
+                        ok = false;
+                        break;
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(5)));
+                }
                 Err(_) => {
                     ok = false;
                     break;
@@ -4130,7 +4542,6 @@ pub fn run_command_with_bounded_stdout_deadline(
         let _ = tx.send(ok.then_some(out));
     });
 
-    let deadline = Instant::now() + timeout;
     let mut reader_result: Option<Vec<u8>> = None;
     let status = loop {
         // P2-2: Monitor reader completion and overflow concurrently with child status so stdout
@@ -4141,6 +4552,7 @@ pub fn run_command_with_bounded_stdout_deadline(
                     reader_result = Some(bytes);
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    stop_reader.store(true, Ordering::Release);
                     kill_child_process_group_and_reap(&mut child);
                     let _ = reader_handle.join();
                     return None;
@@ -4153,6 +4565,7 @@ pub fn run_command_with_bounded_stdout_deadline(
             None => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    stop_reader.store(true, Ordering::Release);
                     kill_child_process_group_and_reap(&mut child);
                     let _ = reader_handle.join();
                     return None;
@@ -4163,6 +4576,7 @@ pub fn run_command_with_bounded_stdout_deadline(
                             reader_result = Some(bytes);
                         }
                         Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            stop_reader.store(true, Ordering::Release);
                             kill_child_process_group_and_reap(&mut child);
                             let _ = reader_handle.join();
                             return None;
@@ -4187,6 +4601,7 @@ pub fn run_command_with_bounded_stdout_deadline(
             Some((status, stdout_bytes))
         }
         Ok(None) | Err(_) => {
+            stop_reader.store(true, Ordering::Release);
             kill_child_process_group_and_reap(&mut child);
             let _ = reader_handle.join();
             None
@@ -4481,13 +4896,13 @@ fn validate_source_link_evidence<'a>(
         return None;
     }
 
-    // P1-5, P1-6: Resolve one authoritative source/version record, enforce source_id/version_id
-    // agreement (including version identity when only version_id is supplied), and verify
-    // link.artifact matches an authoritative artifact recorded on that exact source/capture record.
+    // P1-5, P1-6, P1-7: Resolve one authoritative source/version record, enforce exact
+    // revision agreement (preserving explicit v1/v2 suffixes), and verify link.artifact
+    // matches an authoritative artifact recorded on that exact source/capture record.
     let authoritative_record: &'a Value = match (source_id, version_id) {
         (Some(sid), Some(vid)) => {
             let src_rec = lookup_record("source", sid)?;
-            if !matches_capture_version_id(src_rec, vid) {
+            if !matches_exact_evidence_version_id(src_rec, vid) {
                 return None;
             }
             if let Some(cap_rec) = lookup_record("fulltext_capture", vid)
@@ -4505,13 +4920,13 @@ fn validate_source_link_evidence<'a>(
         (Some(sid), None) => lookup_record("source", sid)?,
         (None, Some(vid)) => {
             if let Some(cap_rec) = lookup_record("fulltext_capture", vid) {
-                if !matches_capture_version_id(cap_rec, vid) {
+                if !matches_exact_evidence_version_id(cap_rec, vid) {
                     return None;
                 }
                 cap_rec
             } else {
                 let src_rec = lookup_record("source", vid)?;
-                if !matches_capture_version_id(src_rec, vid) {
+                if !matches_exact_evidence_version_id(src_rec, vid) {
                     return None;
                 }
                 src_rec
@@ -4628,7 +5043,7 @@ fn validate_structured_evidence_item<'a>(
 
     if let Some(exec_val) = item_obj.get("execution_id") {
         let eid = exec_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        match classify_cited_execution(expected_cycle_id, eid, lookup_record) {
+        match classify_cited_execution(expected_cycle_id, eid, artifacts, lookup_record) {
             CitedExecutionStanding::ManagedSuccess | CitedExecutionStanding::ImportedSuccess => {
                 if !declared_exec_ids.is_empty() && !declared_exec_ids.contains(eid) {
                     return None;
@@ -4651,7 +5066,8 @@ fn validate_structured_evidence_item<'a>(
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
         let exec_rec = resolved_exec?;
-        let recorded_outputs = collect_execution_recorded_outputs(exec_rec, lookup_record);
+        let recorded_outputs =
+            collect_execution_recorded_outputs(exec_rec, artifacts, lookup_record);
         let (out_key, out_aref, req_id, req_contradicted) =
             recorded_outputs.into_iter().find(|(k, _, _, _)| k == oid)?;
         if crate::store::validate_sha256_hex(&out_aref.sha256).is_err()
@@ -4675,7 +5091,7 @@ fn validate_structured_evidence_item<'a>(
         let rid = read_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
         let reading = lookup_record("reading", rid)?;
         if let Some(vid) = parse_optional_strict_non_empty_str(item_obj, "version_id").ok()?
-            && !matches_capture_version_id(reading, vid)
+            && !matches_exact_evidence_version_id(reading, vid)
         {
             return None;
         }
@@ -4686,7 +5102,7 @@ fn validate_structured_evidence_item<'a>(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
-            if !matches_capture_version_id(src_rec, read_vid) {
+            if !matches_exact_evidence_version_id(src_rec, read_vid) {
                 return None;
             }
         }
@@ -4799,8 +5215,9 @@ fn validate_structured_evidence_item<'a>(
         }
         bound_execution_output = Some(out);
     } else if let Some(exec_rec) = resolved_exec {
-        let recorded_outputs = collect_execution_recorded_outputs(exec_rec, lookup_record);
-        let log_aref = resolve_execution_log_artifact(exec_rec);
+        let recorded_outputs =
+            collect_execution_recorded_outputs(exec_rec, artifacts, lookup_record);
+        let log_aref = resolve_execution_log_artifact(exec_rec, artifacts, lookup_record);
         if let Some((exp_aref, exp_bytes)) = explicit_artifact_ref.as_ref() {
             if let Some((out_key, out_aref, req_id, req_contradicted)) = recorded_outputs
                 .iter()
@@ -5111,13 +5528,16 @@ enum CitedExecutionStanding {
 fn classify_cited_execution<'a>(
     expected_cycle_id: &str,
     eid: &str,
+    artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> CitedExecutionStanding {
     let trimmed = eid.trim();
     if trimmed.is_empty() {
         return CitedExecutionStanding::InvalidOrFailed;
     }
-    if let Some(ok) = is_managed_execution_successful(expected_cycle_id, trimmed, lookup_record) {
+    if let Some(ok) =
+        is_managed_execution_successful(expected_cycle_id, trimmed, artifacts, lookup_record)
+    {
         return if ok {
             CitedExecutionStanding::ManagedSuccess
         } else {
@@ -5308,7 +5728,7 @@ fn is_valid_positive_assessment_with_lookup<'a>(
             let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
-            match classify_cited_execution(expected_cycle_id, eid, &mut lookup_record) {
+            match classify_cited_execution(expected_cycle_id, eid, artifacts, &mut lookup_record) {
                 CitedExecutionStanding::ManagedSuccess => {
                     has_verified_managed_execution = true;
                     declared_exec_ids.insert(eid.to_string());
@@ -5860,10 +6280,10 @@ pub fn record_bundle_selection(
 pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
+    let artifacts = store.build_artifact_store();
     let has = |kind: &str| snap.records.get(kind).is_some_and(|m| !m.is_empty());
     let has_problem_meta = crate::problem::has_problem_workspace(&snap);
     if has_problem_meta || crate::problem::find_authoritative_problem_post(&snap).is_some() {
-        let artifacts = store.build_artifact_store();
         return Ok(compute_problem_next_action(
             &snap,
             &artifacts,
@@ -5890,7 +6310,7 @@ pub fn compute_next_action(workspace: &Path) -> CoreResult<Value> {
             "bind_run",
             "bind an experiment script and outputs with `research bind-run`",
         )
-    } else if !has_successful_observation(&snap) {
+    } else if !has_successful_observation(&snap, &artifacts) {
         (
             "run_experiment",
             "execute a bound experiment with `lab run`",
@@ -5955,7 +6375,9 @@ pub fn evaluate_research_gate(workspace: &Path, action: &str) -> CoreResult<Valu
             }
         }
         "verification" | "readiness" | "round" => {
-            if !has_successful_observation(&snap) && !has_valid_checkpoint(&snap, &artifacts) {
+            if !has_successful_observation(&snap, &artifacts)
+                && !has_valid_checkpoint(&snap, &artifacts)
+            {
                 reasons.push(
                     "missing successful execution_observation or valid checkpoint record".into(),
                 );

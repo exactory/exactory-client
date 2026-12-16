@@ -77,6 +77,7 @@ const RESERVED_EXTERNAL_SPEC_KEYS: &[&str] = &[
     "_provenance",
     "_isolated_subagent_verified",
     "_formal_target",
+    "formal_semantics",
     "formal_correspondence_standing",
     "standing",
     "independence_standing",
@@ -156,6 +157,7 @@ const ACCEPT_ADMISSION_FIELD_KEYS: &[&str] = &[
     "reviewed_packet_sha256",
     "axiom_check_status",
     "formal_target",
+    "formal_semantics",
     "formal_correspondence_standing",
     "formal_correspondence_attestation_digest",
     "standing",
@@ -3851,6 +3853,7 @@ fn build_expected_step_verification_core(
             "formal_target_sha256",
             "target_check_decl",
             "target_check_source_sha256",
+            "formal_semantics",
             "lean_source_digests",
         ] {
             let val = receipt_obj.get(key).ok_or_else(|| {
@@ -3909,6 +3912,7 @@ fn extract_signed_step_verification_core(record: &Value) -> CoreResult<Value> {
             "formal_target_sha256",
             "target_check_decl",
             "target_check_source_sha256",
+            "formal_semantics",
             "lean_source_digests",
         ] {
             let val = obj.get(key).ok_or_else(|| {
@@ -4191,6 +4195,31 @@ pub(crate) fn verify_authenticated_step_verification_record_in_verifier_dir(
                 )
             })?;
         validate_sha256_hex(tc_src_sha)?;
+        let expected_prem_count = core
+            .pointer("/formal_target/premise_targets")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let expected_lean_sha = core
+            .pointer("/toolchain/lean_program_sha256")
+            .and_then(Value::as_str);
+        let is_passing_production_lean = standing == STEP_VERIFIER_STANDING_PRODUCTION
+            && core.get("status").and_then(Value::as_str) == Some("pass");
+        match core.get("formal_semantics") {
+            Some(Value::Null) if !is_passing_production_lean => {}
+            Some(fs_val) => {
+                let _ = validate_formal_semantics_value(
+                    fs_val,
+                    expected_lean_sha,
+                    Some(expected_prem_count),
+                )?;
+            }
+            None => {
+                return Err(CoreError::Validation(
+                    "evidence_formal_semantics_missing: lean verifier record missing formal_semantics".into(),
+                ));
+            }
+        }
         let src_digests = core
             .get("lean_source_digests")
             .and_then(Value::as_object)
@@ -5057,10 +5086,14 @@ fn validate_embedded_step_verification_receipt(
         if receipt_body.get("formal_target").is_none()
             || receipt_body.get("formal_target") != res.get("formal_target")
             || receipt_body.get("formal_target_sha256") != res.get("formal_target_sha256")
+            || receipt_body.get("target_check_decl") != res.get("target_check_decl")
+            || receipt_body.get("target_check_source_sha256")
+                != res.get("target_check_source_sha256")
+            || receipt_body.get("formal_semantics") != res.get("formal_semantics")
             || receipt_body.get("lean_source_digests") != res.get("lean_source_digests")
         {
             return Err(CoreError::Validation(format!(
-                "evidence_receipt_mismatch: lean step '{step_name}' verification_receipt formal_target or lean_source_digests missing or disagrees with step result"
+                "evidence_receipt_mismatch: lean step '{step_name}' verification_receipt formal_target, target_check, formal_semantics, or lean_source_digests missing or disagrees with step result"
             )));
         }
         let ft_sha = receipt_body
@@ -5320,6 +5353,159 @@ fn validate_step_evidence_against_policy(
         ));
     }
     Ok(strictest_axiom_status)
+}
+
+pub(crate) fn validate_formal_semantics_value(
+    raw: &Value,
+    expected_lean_program_sha256: Option<&str>,
+    expected_premise_count: Option<usize>,
+) -> CoreResult<Value> {
+    let obj = raw.as_object().ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_formal_semantics_invalid: formal_semantics must be a JSON object".into(),
+        )
+    })?;
+    if obj.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return Err(CoreError::Validation(
+            "evidence_formal_semantics_invalid: formal_semantics.schema_version must equal 1"
+                .into(),
+        ));
+    }
+    let lean_sha = obj
+        .get("lean_program_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: formal_semantics missing lean_program_sha256"
+                    .into(),
+            )
+        })?;
+    validate_sha256_hex(lean_sha)?;
+    if let Some(exp_lean) = expected_lean_program_sha256
+        && lean_sha != exp_lean
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_semantics_mismatch: formal_semantics.lean_program_sha256 '{lean_sha}' disagrees with toolchain '{exp_lean}'"
+        )));
+    }
+    let concl_dig = obj
+        .get("conclusion_semantic_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: formal_semantics missing conclusion_semantic_digest"
+                    .into(),
+            )
+        })?;
+    validate_sha256_hex(concl_dig)?;
+    let prem_arr = obj
+        .get("premise_semantic_digests")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: formal_semantics missing premise_semantic_digests array"
+                    .into(),
+            )
+        })?;
+    let mut prem_digs = Vec::with_capacity(prem_arr.len());
+    for (idx, item) in prem_arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: formal_semantics.premise_semantic_digests[{idx}] must be a SHA-256 hex string"
+            ))
+        })?;
+        validate_sha256_hex(s)?;
+        prem_digs.push(s.to_string());
+    }
+    if let Some(exp_count) = expected_premise_count
+        && prem_digs.len() != exp_count
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_semantics_mismatch: formal_semantics.premise_semantic_digests count {} disagrees with expected premise count {exp_count}",
+            prem_digs.len()
+        )));
+    }
+    Ok(json!({
+        "schema_version": 1,
+        "lean_program_sha256": lean_sha,
+        "conclusion_semantic_digest": concl_dig,
+        "premise_semantic_digests": prem_digs,
+    }))
+}
+
+fn extract_matching_lean_step_formal_semantics(
+    outcomes: &[VerifiedStepOutcome],
+    expected_formal_target: Option<&Value>,
+) -> CoreResult<Option<Value>> {
+    let Some(raw_ft) = expected_formal_target else {
+        return Ok(None);
+    };
+    let canon_ft = canonicalize_formal_target_with_options(
+        raw_ft,
+        FormalTargetCheckOptions {
+            expected_claim_statement: None,
+            expected_assumptions: None,
+            expected_outcome: None,
+            expected_route_premises: None,
+            allow_promoted_correspondence: true,
+        },
+    )?;
+    let exp_ft_dig = canon_ft
+        .get("formal_target_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let exp_prem_count = canon_ft
+        .get("premise_targets")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    for outcome in outcomes {
+        let res = &outcome.result;
+        if res.get("kind").and_then(Value::as_str) != Some("lean")
+            || res.get("status").and_then(Value::as_str) != Some("pass")
+        {
+            continue;
+        }
+        let step_ft_val = outcome
+            .registry_record
+            .as_ref()
+            .and_then(|reg| reg.get("formal_target"))
+            .or_else(|| res.get("formal_target"));
+        let Some(step_ft) = step_ft_val else {
+            continue;
+        };
+        if let Ok(canon_step_ft) = canonicalize_formal_target(step_ft, None, None)
+            && canon_step_ft
+                .get("formal_target_digest")
+                .and_then(Value::as_str)
+                == Some(exp_ft_dig)
+        {
+            let sem_val = outcome
+                .registry_record
+                .as_ref()
+                .and_then(|reg| reg.get("formal_semantics"))
+                .or_else(|| res.get("formal_semantics"))
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "evidence_formal_semantics_missing: authenticated passing Lean step lacks formal_semantics"
+                            .into(),
+                    )
+                })?;
+            let exp_lean_sha = outcome
+                .registry_record
+                .as_ref()
+                .and_then(|reg| reg.pointer("/toolchain/lean_program_sha256"))
+                .or_else(|| res.pointer("/verification_receipt/toolchain/lean_program_sha256"))
+                .and_then(Value::as_str);
+            return Ok(Some(validate_formal_semantics_value(
+                sem_val,
+                exp_lean_sha,
+                Some(exp_prem_count),
+            )?));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -6368,8 +6554,9 @@ pub fn is_native_attempt_resolved(native: &Value) -> bool {
     if conflicted_obs.contains(root_ob) {
         return false;
     }
-    // Honor authoritative controller root_resolution_eligible when present on v2 deliveries (P0-1, P0-2),
-    // while refusing tampered summaries whose only root acceptances lack settled formal correspondence.
+    // Honor authoritative controller root_resolution_eligible when present on v2 deliveries (P0-1, P0-2, P1-2).
+    // When state.root_witness_acceptance_ids is exported, validate EVERY acceptance in that exact selected
+    // root witness instead of letting unrelated pending direct root acceptances suppress a valid route proof.
     if let Some(elig_val) = native
         .pointer("/state/root_resolution_eligible")
         .filter(|v| !v.is_null())
@@ -6377,24 +6564,49 @@ pub fn is_native_attempt_resolved(native: &Value) -> bool {
         if elig_val.as_bool() != Some(true) {
             return false;
         }
-        let direct_root: Vec<&Value> = native
+        let all_accs = native
             .get("acceptances")
             .and_then(Value::as_array)
-            .map(|accs| {
-                accs.iter()
-                    .filter(|a| {
-                        a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("proof" | "counterexample")
-                            )
-                    })
-                    .collect()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(witness_ids_val) = native.pointer("/state/root_witness_acceptance_ids") {
+            let Some(witness_ids) = witness_ids_val.as_array() else {
+                return false;
+            };
+            if witness_ids.is_empty() {
+                return false;
+            }
+            for id_val in witness_ids {
+                let Some(aid) = id_val.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return false;
+                };
+                let Some(acc) = all_accs
+                    .iter()
+                    .find(|a| a.get("id").and_then(Value::as_str) == Some(aid))
+                else {
+                    return false;
+                };
+                if !is_native_acceptance_eligible_for_credit(native, acc) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Fallback for summaries without explicit root_witness_acceptance_ids: accept if any
+        // direct root proof/counterexample OR root reduction acceptance is eligible for credit.
+        let root_candidates: Vec<&Value> = all_accs
+            .iter()
+            .filter(|a| {
+                a.get("status").and_then(Value::as_str) == Some("accepted")
+                    && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
+                    && matches!(
+                        a.get("outcome").and_then(Value::as_str),
+                        Some("proof" | "counterexample" | "reduction")
+                    )
             })
-            .unwrap_or_default();
-        if !direct_root.is_empty()
-            && !direct_root
+            .collect();
+        if !root_candidates.is_empty()
+            && !root_candidates
                 .iter()
                 .any(|a| is_native_acceptance_eligible_for_credit(native, a))
         {
@@ -8013,8 +8225,372 @@ fn is_clean_zero_exit(out: &StepProcessOutput) -> bool {
         && !out.is_stderr_truncated
 }
 
+const SANDBOX_PROBE_SAFE_PATH: &str = "/usr/bin:/bin";
+
 fn evaluate_sandbox_probe_token(out: &StepProcessOutput, expected_token: &str) -> bool {
     is_clean_zero_exit(out) && String::from_utf8_lossy(&out.stdout).trim() == expected_token
+}
+
+fn evaluate_sandbox_denial_probe(
+    out: &StepProcessOutput,
+    expected_prefix: &str,
+    allowed_err_tokens: &[&str],
+) -> bool {
+    if !is_clean_zero_exit(out) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    let Some(detail) = trimmed.strip_prefix(expected_prefix) else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains("not found")
+        || lower.contains("syntax error")
+        || lower.contains("infra_")
+        || lower.contains("allowed")
+    {
+        return false;
+    }
+    allowed_err_tokens
+        .iter()
+        .any(|tok| lower.contains(&tok.to_ascii_lowercase()))
+}
+
+const LEAN_KERNEL_SEMANTICS_INSPECTOR_SRC: &str = r#"import Lean
+open Lean
+
+def serBinderInfo : BinderInfo → String
+  | .default => "d"
+  | .implicit => "i"
+  | .strictImplicit => "s"
+  | .instImplicit => "c"
+
+def serSafety : DefinitionSafety → String
+  | .unsafe => "u"
+  | .safe => "s"
+  | .partial => "p"
+
+def serQuotKind : QuotKind → String
+  | .type => "t"
+  | .ctor => "c"
+  | .lift => "l"
+  | .ind => "i"
+
+partial def serLevel : Level → String
+  | .zero => "Z"
+  | .succ l => s!"S({serLevel l})"
+  | .max a b => s!"M({serLevel a},{serLevel b})"
+  | .imax a b => s!"I({serLevel a},{serLevel b})"
+  | .param n => s!"P({n})"
+  | .mvar _ => "MV"
+
+partial def serExpr : Expr → String
+  | .bvar i => s!"B({i})"
+  | .fvar n => s!"F({n.name})"
+  | .mvar n => s!"MV({n.name})"
+  | .sort l => s!"U({serLevel l})"
+  | .const n ls =>
+    let lstr := ",".intercalate (ls.map serLevel)
+    s!"C({n}[{lstr}])"
+  | .app f a => s!"A({serExpr f},{serExpr a})"
+  | .lam _ t b bi => s!"L({serBinderInfo bi},{serExpr t},{serExpr b})"
+  | .forallE _ t b bi => s!"Q({serBinderInfo bi},{serExpr t},{serExpr b})"
+  | .letE _ t v b nd => s!"E({nd},{serExpr t},{serExpr v},{serExpr b})"
+  | .lit (.natVal n) => s!"LN({n})"
+  | .lit (.strVal s) => s!"LS({reprStr s})"
+  | .mdata _ e => serExpr e
+  | .proj t i s => s!"J({t},{i},{serExpr s})"
+
+partial def collectConstsExpr (e : Expr) (acc : NameSet) : NameSet :=
+  match e with
+  | .const n _ => acc.insert n
+  | .app f a => collectConstsExpr a (collectConstsExpr f acc)
+  | .lam _ t b _ => collectConstsExpr b (collectConstsExpr t acc)
+  | .forallE _ t b _ => collectConstsExpr b (collectConstsExpr t acc)
+  | .letE _ t v b _ => collectConstsExpr b (collectConstsExpr v (collectConstsExpr t acc))
+  | .mdata _ inner => collectConstsExpr inner acc
+  | .proj t _ s => collectConstsExpr s (acc.insert t)
+  | _ => acc
+
+def collectDeclAxioms (env : Environment) (root : Name) : List String := Id.run do
+  let mut visited : NameSet := {}
+  let mut axioms : Array String := #[]
+  let mut queue : List Name := [root]
+  while !queue.isEmpty do
+    match queue with
+    | [] => break
+    | n :: rest =>
+      queue := rest
+      if visited.contains n then continue
+      visited := visited.insert n
+      match env.find? n with
+      | some (.axiomInfo _) => axioms := axioms.push (toString n)
+      | some (.thmInfo v) =>
+        let refs := collectConstsExpr v.value (collectConstsExpr v.type {})
+        for r in refs.toList do if !visited.contains r then queue := r :: queue
+      | some (.defnInfo v) =>
+        let refs := collectConstsExpr v.value (collectConstsExpr v.type {})
+        for r in refs.toList do if !visited.contains r then queue := r :: queue
+      | some (.opaqueInfo v) =>
+        let refs := collectConstsExpr v.value (collectConstsExpr v.type {})
+        for r in refs.toList do if !visited.contains r then queue := r :: queue
+      | some (.inductInfo v) =>
+        let refs := (v.ctors ++ v.all).foldl (fun s x => s.insert x) (collectConstsExpr v.type {})
+        for r in refs.toList do if !visited.contains r then queue := r :: queue
+      | some (.ctorInfo v) =>
+        let refs := (collectConstsExpr v.type {}).insert v.induct
+        for r in refs.toList do if !visited.contains r then queue := r :: queue
+      | some (.recInfo v) =>
+        let refs1 := v.all.foldl (fun s x => s.insert x) (collectConstsExpr v.type {})
+        let refs2 := v.rules.foldl (fun s r => collectConstsExpr r.rhs (s.insert r.ctor)) refs1
+        for r in refs2.toList do if !visited.contains r then queue := r :: queue
+      | _ => pure ()
+  (axioms.qsort (· < ·)).toList
+
+def serConstInfo (ci : ConstantInfo) : String × NameSet :=
+  let lp := ",".intercalate (ci.levelParams.map toString)
+  let ty := ci.type
+  let refs0 := collectConstsExpr ty {}
+  match ci with
+  | .axiomInfo v =>
+    (s!"AX({v.name}[{lp}]:{serExpr ty}:u={v.isUnsafe})", refs0)
+  | .defnInfo v =>
+    (s!"DF({v.name}[{lp}]:{serExpr ty}:={serExpr v.value}:s={serSafety v.safety})", collectConstsExpr v.value refs0)
+  | .thmInfo v =>
+    (s!"TH({v.name}[{lp}]:{serExpr ty})", refs0)
+  | .opaqueInfo v =>
+    (s!"OP({v.name}[{lp}]:{serExpr ty}:={serExpr v.value}:u={v.isUnsafe})", collectConstsExpr v.value refs0)
+  | .quotInfo v =>
+    (s!"QT({v.name}[{lp}]:{serExpr ty}:k={serQuotKind v.kind})", refs0)
+  | .inductInfo v =>
+    let ctors := ",".intercalate (v.ctors.map toString)
+    let all := ",".intercalate (v.all.map toString)
+    let refs := (v.ctors ++ v.all).foldl (fun s n => s.insert n) refs0
+    (s!"IN({v.name}[{lp}]:{serExpr ty}:p={v.numParams}:i={v.numIndices}:all=[{all}]:ctors=[{ctors}]:rec={v.isRec}:u={v.isUnsafe}:refl={v.isReflexive})", refs)
+  | .ctorInfo v =>
+    (s!"CT({v.name}[{lp}]:{serExpr ty}:ind={v.induct}:cidx={v.cidx}:p={v.numParams}:f={v.numFields}:u={v.isUnsafe})", refs0.insert v.induct)
+  | .recInfo v =>
+    let all := ",".intercalate (v.all.map toString)
+    let rules := v.rules.map fun r => s!"{r.ctor}/{r.nfields}={serExpr r.rhs}"
+    let refs1 := v.all.foldl (fun s n => s.insert n) refs0
+    let refs2 := v.rules.foldl (fun s r => collectConstsExpr r.rhs (s.insert r.ctor)) refs1
+    (s!"RC({v.name}[{lp}]:{serExpr ty}:all=[{all}]:p={v.numParams}:i={v.numIndices}:m={v.numMotives}:n={v.numMinors}:k={v.k}:u={v.isUnsafe}:rules=[{";".intercalate rules}])", refs2)
+
+def fingerprintExpr (env : Environment) (sysrootMods : NameSet) (root : Expr) : Except String String := Id.run do
+  let mut visited : NameSet := {}
+  let mut queue : List Name := (collectConstsExpr root {}).toList
+  let mut entries : Array (String × String) := #[]
+  while !queue.isEmpty do
+    match queue with
+    | [] => break
+    | n :: rest =>
+      queue := rest
+      if visited.contains n then
+        continue
+      visited := visited.insert n
+      let modNameOpt := env.getModuleIdxFor? n |>.bind fun idx => env.header.moduleNames[idx.toNat]?
+      match modNameOpt with
+      | some mName =>
+        if sysrootMods.contains mName then
+          entries := entries.push (toString n, s!"SYS({mName}:{n})")
+          continue
+      | none => pure ()
+      match env.find? n with
+      | some ci =>
+        let (desc, refs) := serConstInfo ci
+        entries := entries.push (toString n, desc)
+        for r in refs.toList do
+          if !visited.contains r then
+            queue := r :: queue
+      | none =>
+        return .error s!"missing constant {n}"
+  let sorted := entries.qsort (fun a b => a.1 < b.1)
+  let body := "\n".intercalate (sorted.toList.map (fun p => p.2))
+  return .ok s!"EXPR={serExpr root}\nDEFS:\n{body}"
+
+def peelArrows (k : Nat) (e : Expr) : Except String (List Expr × Expr) :=
+  match k with
+  | 0 => .ok ([], e)
+  | k' + 1 =>
+    match e.consumeMData with
+    | .forallE _ dom body _ =>
+      if body.hasLooseBVars then
+        .error "dependent premise arrow is not supported for non-dependent reduction"
+      else do
+        let (rest, concl) ← peelArrows k' body
+        .ok (dom :: rest, concl)
+    | other => .error s!"expected non-dependent arrow, got {serExpr other}"
+
+def main (args : List String) : IO Unit := do
+  let modName := args[0]!.toName
+  let declName := args[1]!.toName
+  let premCount := args[2]!.toNat!
+  let sysroot := System.FilePath.mk args[3]!
+  let oleanDir := System.FilePath.mk args[4]!
+  let nonce := args[5]!
+  let extraDirs := (args.drop 6).map System.FilePath.mk
+  let sysrootReal ← IO.FS.realPath sysroot
+  let sysrootLib := sysrootReal / "lib" / "lean"
+  let sysrootPrefix := sysrootLib.toString ++ System.FilePath.pathSeparator.toString
+  initSearchPath sysroot
+  let curPath ← searchPathRef.get
+  searchPathRef.set (oleanDir :: (extraDirs ++ curPath))
+  let env ← importModules #[{ module := modName }] {}
+  let mut sysrootMods : NameSet := {}
+  for mName in env.header.moduleNames do
+    try
+      let oleanPath ← findOLean mName
+      let realOlean ← IO.FS.realPath oleanPath
+      if realOlean.toString.startsWith sysrootPrefix then
+        sysrootMods := sysrootMods.insert mName
+    catch _ =>
+      pure ()
+  match env.find? declName with
+  | none => throw <| IO.userError s!"missing decl {declName}"
+  | some (.thmInfo v) =>
+    if v.type.hasMVar || v.type.hasFVar then
+      throw <| IO.userError "target declaration type contains free or metavariables"
+    let axNames := collectDeclAxioms env declName
+    match peelArrows premCount v.type with
+    | .error err => throw <| IO.userError err
+    | .ok (prems, concl) =>
+      let mut premTexts : Array String := #[]
+      for p in prems do
+        match fingerprintExpr env sysrootMods p with
+        | .error err => throw <| IO.userError err
+        | .ok txt => premTexts := premTexts.push txt
+      match fingerprintExpr env sysrootMods concl with
+      | .error err => throw <| IO.userError err
+      | .ok conclTxt =>
+        IO.println s!"===EXACTORY_KERNEL_SEMANTICS_BEGIN:{nonce}==="
+        IO.println s!"===AXIOMS==={",".intercalate axNames}"
+        for (pt, idx) in premTexts.toList.zipIdx do
+          IO.println s!"===PREMISE_{idx}_BEGIN==="
+          IO.println pt
+          IO.println s!"===PREMISE_{idx}_END==="
+        IO.println "===CONCLUSION_BEGIN==="
+        IO.println conclTxt
+        IO.println "===CONCLUSION_END==="
+        IO.println s!"===EXACTORY_KERNEL_SEMANTICS_END:{nonce}==="
+  | some _ =>
+    throw <| IO.userError s!"target declaration {declName} is not a theorem"
+"#;
+
+fn compute_lean_kernel_semantic_digest(lean_program_sha256: &str, canonical_text: &str) -> String {
+    let mut payload = Vec::with_capacity(34 + lean_program_sha256.len() + 1 + canonical_text.len());
+    payload.extend_from_slice(b"exactory-lean-kernel-semantics-v1\0");
+    payload.extend_from_slice(lean_program_sha256.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(canonical_text.as_bytes());
+    compute_sha256_hex(&payload)
+}
+
+fn parse_lean_kernel_semantics_output(
+    stdout: &str,
+    lean_program_sha256: &str,
+    expected_premises: usize,
+    expected_nonce: &str,
+) -> CoreResult<(Value, Vec<String>)> {
+    let begin_marker = format!("===EXACTORY_KERNEL_SEMANTICS_BEGIN:{expected_nonce}===\n");
+    let end_marker = format!("\n===EXACTORY_KERNEL_SEMANTICS_END:{expected_nonce}===");
+    let start_idx = stdout.find(&begin_marker).ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_formal_semantics_invalid: missing kernel semantics begin marker".into(),
+        )
+    })?;
+    let after_begin = &stdout[start_idx + begin_marker.len()..];
+    let end_idx = after_begin.find(&end_marker).ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_formal_semantics_invalid: missing kernel semantics end marker".into(),
+        )
+    })?;
+    let block = &after_begin[..end_idx];
+    let mut lines = block.lines();
+    let ax_line = lines.next().ok_or_else(|| {
+        CoreError::Validation("evidence_formal_semantics_invalid: missing axioms line".into())
+    })?;
+    let ax_raw = ax_line.strip_prefix("===AXIOMS===").ok_or_else(|| {
+        CoreError::Validation("evidence_formal_semantics_invalid: malformed axioms line".into())
+    })?;
+    let axioms: Vec<String> = ax_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut rest = block
+        .strip_prefix(ax_line)
+        .and_then(|s| s.strip_prefix('\n'))
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_semantics_invalid: truncated kernel semantics block".into(),
+            )
+        })?;
+    let mut premise_digests = Vec::with_capacity(expected_premises);
+    for idx in 0..expected_premises {
+        let p_begin = format!("===PREMISE_{idx}_BEGIN===\n");
+        let p_end = format!("\n===PREMISE_{idx}_END===\n");
+        let after_p_begin = rest.strip_prefix(&p_begin).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: missing premise {idx} begin marker"
+            ))
+        })?;
+        let p_end_pos = after_p_begin.find(&p_end).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: missing premise {idx} end marker"
+            ))
+        })?;
+        let prem_body = &after_p_begin[..p_end_pos];
+        if prem_body.trim().is_empty() {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_semantics_invalid: empty premise {idx} semantics payload"
+            )));
+        }
+        premise_digests.push(compute_lean_kernel_semantic_digest(
+            lean_program_sha256,
+            prem_body,
+        ));
+        rest = &after_p_begin[p_end_pos + p_end.len()..];
+    }
+    let c_begin = "===CONCLUSION_BEGIN===\n";
+    let c_end = "\n===CONCLUSION_END===";
+    let after_c_begin = rest.strip_prefix(c_begin).ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_formal_semantics_invalid: missing conclusion begin marker".into(),
+        )
+    })?;
+    let c_end_pos = after_c_begin.find(c_end).ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_formal_semantics_invalid: missing conclusion end marker".into(),
+        )
+    })?;
+    let concl_body = &after_c_begin[..c_end_pos];
+    if concl_body.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_formal_semantics_invalid: empty conclusion semantics payload".into(),
+        ));
+    }
+    let trailing = &after_c_begin[c_end_pos + c_end.len()..];
+    if !trailing.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "evidence_formal_semantics_invalid: unexpected trailing content in kernel semantics block"
+                .into(),
+        ));
+    }
+    let concl_digest = compute_lean_kernel_semantic_digest(lean_program_sha256, concl_body);
+    let sem_val = validate_formal_semantics_value(
+        &json!({
+            "schema_version": 1,
+            "lean_program_sha256": lean_program_sha256,
+            "conclusion_semantic_digest": concl_digest,
+            "premise_semantic_digests": premise_digests,
+        }),
+        Some(lean_program_sha256),
+        Some(expected_premises),
+    )?;
+    Ok((sem_val, axioms))
 }
 
 struct OwnedImmutableTempDirGuard(PathBuf);
@@ -8212,7 +8788,9 @@ async fn run_sanitized_step_with_path_and_sandbox(
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("OMP_NUM_THREADS", "1")
         .env("OPENBLAS_NUM_THREADS", "1")
-        .env("MKL_NUM_THREADS", "1");
+        .env("MKL_NUM_THREADS", "1")
+        .env("LC_ALL", "C")
+        .env("LANG", "C");
     if let Some(sb) = sandbox {
         cmd.env("TMPDIR", &sb.private_tmp_dir)
             .env("TEMP", &sb.private_tmp_dir)
@@ -8451,49 +9029,73 @@ async fn probe_and_build_verifier_sandbox(
         return Ok(None);
     };
 
-    // Self-probe 1 (P1-2): Positive read + write control proving `sh` and `cat` execute
-    // cleanly on a readable control file and write/read/remove inside private_tmp_dir.
+    // P1-4: Every sandbox self-probe uses POSIX /bin/sh built-ins (no external `cat` or `rm`
+    // child that could fail silently), runs under an explicit controlled PATH and LC_ALL=C,
+    // verifies a readable positive control in the SAME invocation, and asserts a backend-specific
+    // OS filesystem denial diagnostic so inner helper/infrastructure failures never look like denials.
+    let read_denial_err_tokens: &[&str] = match candidate.backend {
+        SANDBOX_BACKEND_MACOS => &["operation not permitted", "permission denied"],
+        SANDBOX_BACKEND_LINUX_BWRAP => &[
+            "no such file",
+            "permission denied",
+            "operation not permitted",
+        ],
+        _ => &["operation not permitted", "permission denied"],
+    };
+    let write_denial_err_tokens: &[&str] = &[
+        "operation not permitted",
+        "permission denied",
+        "read-only file system",
+    ];
+
+    // Self-probe 1 (P1-2, P1-4): Positive read + write control using shell built-ins inside
+    // private_tmp_dir with explicit controlled PATH.
     let expected_control_token = format!("CONTROL_OK:{read_nonce}");
     let benign = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "val=\"$(cat \"$1\" 2>/dev/null)\" && [ \"$val\" = \"$2\" ] && printf '%s' \"$2\" > \"$3\" && out=\"$(cat \"$3\" 2>/dev/null)\" && rm -f \"$3\" && printf 'CONTROL_OK:%s' \"$out\"",
+            "IFS= read -r val < \"$1\" || [ -n \"$val\" ] || { printf 'INFRA_CTRL_READ_FAILED'; exit 2; }; [ \"$val\" = \"$2\" ] || { printf 'INFRA_CTRL_MISMATCH'; exit 2; }; printf '%s\\n' \"$2\" > \"$3\" || { printf 'INFRA_TMP_WRITE_FAILED'; exit 2; }; IFS= read -r out < \"$3\" || [ -n \"$out\" ] || { printf 'INFRA_TMP_READ_FAILED'; exit 2; }; printf 'CONTROL_OK:%s' \"$out\"",
             "_",
             &read_control_str,
             &read_nonce,
             &tmp_write_str,
         ],
         step_dir,
-        None,
+        Some(SANDBOX_PROBE_SAFE_PATH),
         Some(&candidate),
     )
     .await
     {
         Ok(out) => out,
         Err(_) => {
+            let _ = fs::remove_file(&tmp_write_probe);
             let _ = fs::remove_file(&immutable_read_probe);
             return Ok(None);
         }
     };
+    let _ = fs::remove_file(&tmp_write_probe);
     if !evaluate_sandbox_probe_token(&benign, &expected_control_token) {
         let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     }
 
-    // Self-probe 2 (P1-2): Reading denied authority sentinel (and existing verifier key) MUST
-    // return an explicit clean zero-exit "READ_DENIED" token, distinguishing expected access
-    // denial from timeouts, signals, or helper execution failures.
+    // Self-probe 2 (P1-2, P1-4): Reading denied authority sentinel (and existing verifier key)
+    // via shell builtin `exec 3<` MUST confirm the readable positive control in the SAME shell
+    // and return clean zero-exit "READ_DENIED:<os-err>" matching backend-specific OS denial.
+    let read_denial_script = "IFS= read -r val < \"$1\" || [ -n \"$val\" ] || { printf 'INFRA_CTRL_FAILED'; exit 2; }; [ \"$val\" = \"$2\" ] || { printf 'INFRA_CTRL_MISMATCH'; exit 2; }; err=$( (exec 3< \"$3\") 2>&1 ); rc=$?; if [ \"$rc\" -eq 0 ]; then printf 'READ_ALLOWED'; else printf 'READ_DENIED:%s' \"$err\"; fi";
     let sentinel_read = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "if cat \"$1\" >/dev/null 2>&1; then printf 'READ_ALLOWED'; else printf 'READ_DENIED'; fi",
+            read_denial_script,
             "_",
+            &read_control_str,
+            &read_nonce,
             &sentinel_secret_str,
         ],
         step_dir,
-        None,
+        Some(SANDBOX_PROBE_SAFE_PATH),
         Some(&candidate),
     )
     .await
@@ -8504,7 +9106,7 @@ async fn probe_and_build_verifier_sandbox(
             return Ok(None);
         }
     };
-    if !evaluate_sandbox_probe_token(&sentinel_read, "READ_DENIED") {
+    if !evaluate_sandbox_denial_probe(&sentinel_read, "READ_DENIED:", read_denial_err_tokens) {
         let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     }
@@ -8513,12 +9115,14 @@ async fn probe_and_build_verifier_sandbox(
             &sh_prog,
             &[
                 "-c",
-                "if cat \"$1\" >/dev/null 2>&1; then printf 'READ_ALLOWED'; else printf 'READ_DENIED'; fi",
+                read_denial_script,
                 "_",
+                &read_control_str,
+                &read_nonce,
                 &key_path_str,
             ],
             step_dir,
-            None,
+            Some(SANDBOX_PROBE_SAFE_PATH),
             Some(&candidate),
         )
         .await
@@ -8529,26 +9133,29 @@ async fn probe_and_build_verifier_sandbox(
                 return Ok(None);
             }
         };
-        if !evaluate_sandbox_probe_token(&key_read, "READ_DENIED") {
+        if !evaluate_sandbox_denial_probe(&key_read, "READ_DENIED:", read_denial_err_tokens) {
             let _ = fs::remove_file(&immutable_read_probe);
             return Ok(None);
         }
     }
 
-    // Self-probe 3 (P1-2): Writing into verifier authority directory MUST emit clean
-    // "WRITE_DENIED" and leave no file on host.
+    // Self-probe 3 (P1-2, P1-4): Writing into verifier authority directory via shell builtin
+    // `exec 3>` MUST confirm positive control and emit "WRITE_DENIED:<os-err>" with no host file.
+    let write_denial_script = "IFS= read -r val < \"$1\" || [ -n \"$val\" ] || { printf 'INFRA_CTRL_FAILED'; exit 2; }; [ \"$val\" = \"$2\" ] || { printf 'INFRA_CTRL_MISMATCH'; exit 2; }; err=$( (exec 3> \"$3\") 2>&1 ); rc=$?; if [ \"$rc\" -eq 0 ]; then printf 'WRITE_ALLOWED'; else printf 'WRITE_DENIED:%s' \"$err\"; fi";
     if canon_verifier_dir.is_dir() {
         let _ = fs::remove_file(&verifier_write_probe);
         let ver_write = match run_sanitized_step_with_path_and_sandbox(
             &sh_prog,
             &[
                 "-c",
-                "if (printf 'probe' > \"$1\") 2>/dev/null; then printf 'WRITE_ALLOWED'; else printf 'WRITE_DENIED'; fi",
+                write_denial_script,
                 "_",
+                &read_control_str,
+                &read_nonce,
                 &verifier_write_str,
             ],
             step_dir,
-            None,
+            Some(SANDBOX_PROBE_SAFE_PATH),
             Some(&candidate),
         )
         .await
@@ -8559,7 +9166,7 @@ async fn probe_and_build_verifier_sandbox(
                 return Ok(None);
             }
         };
-        if !evaluate_sandbox_probe_token(&ver_write, "WRITE_DENIED")
+        if !evaluate_sandbox_denial_probe(&ver_write, "WRITE_DENIED:", write_denial_err_tokens)
             || fs::symlink_metadata(&verifier_write_probe).is_ok()
         {
             let _ = fs::remove_file(&verifier_write_probe);
@@ -8568,18 +9175,20 @@ async fn probe_and_build_verifier_sandbox(
         }
     }
 
-    // Self-probe 4 (P1-2): Writing into an unrelated host directory OUTSIDE step_dir and
-    // private_tmp_dir MUST emit clean "WRITE_DENIED" and never persist on host.
+    // Self-probe 4 (P1-2, P1-4): Writing into an unrelated host directory OUTSIDE step_dir and
+    // private_tmp_dir MUST emit "WRITE_DENIED:<os-err>" and never persist on host.
     let outside_write = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "if (printf 'probe' > \"$1\") 2>/dev/null; then printf 'WRITE_ALLOWED'; else printf 'WRITE_DENIED'; fi",
+            write_denial_script,
             "_",
+            &read_control_str,
+            &read_nonce,
             &outside_write_str,
         ],
         step_dir,
-        None,
+        Some(SANDBOX_PROBE_SAFE_PATH),
         Some(&candidate),
     )
     .await
@@ -8590,7 +9199,7 @@ async fn probe_and_build_verifier_sandbox(
             return Ok(None);
         }
     };
-    if !evaluate_sandbox_probe_token(&outside_write, "WRITE_DENIED")
+    if !evaluate_sandbox_denial_probe(&outside_write, "WRITE_DENIED:", write_denial_err_tokens)
         || fs::symlink_metadata(&outside_write_target).is_ok()
     {
         let _ = fs::remove_file(&outside_write_target);
@@ -8598,20 +9207,20 @@ async fn probe_and_build_verifier_sandbox(
         return Ok(None);
     }
 
-    // Self-probe 5 (P0-3, P1-2): Verifier-owned immutable input directory MUST be readable
-    // AND non-writable inside the OS sandbox (even before POSIX 0o500 defense-in-depth).
+    // Self-probe 5 (P0-3, P1-2, P1-4): Verifier-owned immutable input directory MUST be readable
+    // AND non-writable via shell built-ins inside the OS sandbox.
     let immutable_probe = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "val=\"$(cat \"$1\" 2>/dev/null)\" || { printf 'READ_FAILED'; exit 0; }; if [ \"$val\" != \"$2\" ]; then printf 'READ_MISMATCH'; exit 0; fi; if (printf 'x' > \"$3\") 2>/dev/null; then printf 'WRITE_ALLOWED'; else printf 'IMMUTABLE_OK'; fi",
+            "IFS= read -r val < \"$1\" || [ -n \"$val\" ] || { printf 'INFRA_IMMUT_READ_FAILED'; exit 2; }; [ \"$val\" = \"$2\" ] || { printf 'INFRA_IMMUT_MISMATCH'; exit 2; }; err=$( (exec 3> \"$3\") 2>&1 ); rc=$?; if [ \"$rc\" -eq 0 ]; then printf 'WRITE_ALLOWED'; else printf 'IMMUTABLE_OK:%s' \"$err\"; fi",
             "_",
             &immutable_read_str,
             &immutable_nonce,
             &immutable_write_str,
         ],
         step_dir,
-        None,
+        Some(SANDBOX_PROBE_SAFE_PATH),
         Some(&candidate),
     )
     .await
@@ -8623,7 +9232,7 @@ async fn probe_and_build_verifier_sandbox(
         }
     };
     let _ = fs::remove_file(&immutable_read_probe);
-    if !evaluate_sandbox_probe_token(&immutable_probe, "IMMUTABLE_OK")
+    if !evaluate_sandbox_denial_probe(&immutable_probe, "IMMUTABLE_OK:", write_denial_err_tokens)
         || fs::symlink_metadata(&immutable_write_probe).is_ok()
     {
         let _ = fs::remove_file(&immutable_write_probe);
@@ -9264,6 +9873,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         formal_target_sha256: String,
         target_check_decl: String,
         target_check_source_sha256: String,
+        formal_semantics: Value,
         lean_source_digests: BTreeMap<String, String>,
     }
     struct VerifiedStepRunArtifacts {
@@ -9431,9 +10041,10 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     Some(prod.lean_version),
                 )
             };
-            // P0-3: Write the verifier-generated Lean obligation check BEFORE invoking any
-            // controlled workload, strictly inside `immutable_input_guard` (NOT in sandbox
-            // `writable_paths` and NOT in TMPDIR), then mark the file 0o400 and directory 0o500.
+            // P0-3, P0-1: Write BOTH the verifier-generated Lean obligation check and the
+            // pure-data kernel semantics inspector BEFORE invoking any controlled workload,
+            // strictly inside `immutable_input_guard` (NOT in sandbox `writable_paths` and NOT
+            // in TMPDIR), then mark both files 0o400 and the directory 0o500.
             let check_salt = RandomState::new().hash_one((
                 std::process::id(),
                 SystemTime::now()
@@ -9450,54 +10061,82 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 "import {target_module}\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\ntheorem {target_check_decl} : (\n  {target_obligation_expr}\n) := (@{target_decl})\n#print axioms {target_check_decl}\n"
             );
             let target_check_source_sha256 = compute_sha256_hex(target_check_src.as_bytes());
-            {
+            let kernel_inspect_file_name =
+                format!("exactory_kernel_inspect_{check_salt:016x}.lean");
+            let kernel_inspect_path = immutable_input_guard.0.join(&kernel_inspect_file_name);
+            let kernel_inspect_path_str = kernel_inspect_path.display().to_string();
+            let kernel_inspect_source_sha256 =
+                compute_sha256_hex(LEAN_KERNEL_SEMANTICS_INSPECTOR_SRC.as_bytes());
+            let expected_premise_count = formal_target
+                .get("premise_targets")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            for (path, bytes) in [
+                (&target_check_path, target_check_src.as_bytes()),
+                (
+                    &kernel_inspect_path,
+                    LEAN_KERNEL_SEMANTICS_INSPECTOR_SRC.as_bytes(),
+                ),
+            ] {
                 let mut opts = OpenOptions::new();
                 opts.write(true).create_new(true);
                 #[cfg(unix)]
                 opts.mode(0o600);
-                let mut f = opts
-                    .open(&target_check_path)
-                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                io::Write::write_all(&mut f, target_check_src.as_bytes())
-                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                f.sync_all()
-                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                let mut f = opts.open(path).map_err(|e| CoreError::format_io(path, e))?;
+                io::Write::write_all(&mut f, bytes).map_err(|e| CoreError::format_io(path, e))?;
+                f.sync_all().map_err(|e| CoreError::format_io(path, e))?;
+                #[cfg(unix)]
+                fs::set_permissions(path, fs::Permissions::from_mode(0o400))
+                    .map_err(|e| CoreError::format_io(path, e))?;
             }
             #[cfg(unix)]
-            {
-                fs::set_permissions(&target_check_path, fs::Permissions::from_mode(0o400))
-                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                fs::set_permissions(&immutable_input_guard.0, fs::Permissions::from_mode(0o500))
-                    .map_err(|e| CoreError::format_io(&immutable_input_guard.0, e))?;
-            }
-            let pre_target_identity = {
-                let meta = fs::symlink_metadata(&target_check_path)
-                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+            fs::set_permissions(&immutable_input_guard.0, fs::Permissions::from_mode(0o500))
+                .map_err(|e| CoreError::format_io(&immutable_input_guard.0, e))?;
+            let read_file_identity = |p: &Path| -> CoreResult<(u64, u64)> {
+                let meta = fs::symlink_metadata(p).map_err(|e| CoreError::format_io(p, e))?;
                 #[cfg(unix)]
                 let id = (meta.dev(), meta.ino());
                 #[cfg(not(unix))]
                 let id = (0u64, 0u64);
-                id
+                Ok(id)
             };
+            let pre_target_identity = read_file_identity(&target_check_path)?;
+            let pre_inspect_identity = read_file_identity(&kernel_inspect_path)?;
             let verify_immutable_target_and_toolchain = || -> CoreResult<()> {
-                let post_meta = fs::symlink_metadata(&target_check_path)
-                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
-                    return Err(CoreError::Validation(
-                        "evidence_toctou_mismatch: verifier-generated Lean target file was replaced with a non-regular entry".into(),
-                    ));
-                }
-                #[cfg(unix)]
-                if (post_meta.dev(), post_meta.ino()) != pre_target_identity {
-                    return Err(CoreError::Validation(
-                        "evidence_toctou_mismatch: verifier-generated Lean target file inode changed during verification".into(),
-                    ));
-                }
-                let live_bytes = read_regular_file(&target_check_path)?;
-                if compute_sha256_hex(&live_bytes) != target_check_source_sha256 {
-                    return Err(CoreError::Validation(
-                        "evidence_toctou_mismatch: verifier-generated Lean target file contents changed during verification".into(),
-                    ));
+                for (path, expected_id, expected_sha, label) in [
+                    (
+                        &target_check_path,
+                        pre_target_identity,
+                        target_check_source_sha256.as_str(),
+                        "verifier-generated Lean target file",
+                    ),
+                    (
+                        &kernel_inspect_path,
+                        pre_inspect_identity,
+                        kernel_inspect_source_sha256.as_str(),
+                        "verifier-generated Lean kernel inspector file",
+                    ),
+                ] {
+                    let post_meta =
+                        fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
+                    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+                        return Err(CoreError::Validation(format!(
+                            "evidence_toctou_mismatch: {label} was replaced with a non-regular entry"
+                        )));
+                    }
+                    #[cfg(unix)]
+                    if (post_meta.dev(), post_meta.ino()) != expected_id {
+                        return Err(CoreError::Validation(format!(
+                            "evidence_toctou_mismatch: {label} inode changed during verification"
+                        )));
+                    }
+                    let live_bytes = read_regular_file(path)?;
+                    if compute_sha256_hex(&live_bytes) != expected_sha {
+                        return Err(CoreError::Validation(format!(
+                            "evidence_toctou_mismatch: {label} contents changed during verification"
+                        )));
+                    }
                 }
                 if let (Some(lp), Some(lsha)) =
                     (lean_prog_opt.as_deref(), lean_prog_sha_opt.as_deref())
@@ -9529,6 +10168,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             .await?;
             let mut log = build_out.combined_log;
             let mut final_source_digests = pre_source_digests.clone();
+            let mut formal_semantics_val = Value::Null;
             let (step_status, axiom_status, final_code, parsed, ax_stdout_bytes) = if build_out
                 .timed_out
                 || build_out.terminated_by_signal
@@ -9543,14 +10183,45 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 )
             } else {
                 verify_immutable_target_and_toolchain()?;
-                let target_out = run_sanitized_step_with_path_and_sandbox(
-                    &exec_prog,
-                    &["env", lean_cmd_arg, &target_check_path_str],
-                    &dir,
-                    safe_path_opt.as_deref(),
-                    sandbox.as_ref(),
-                )
-                .await?;
+                let immutable_root_str = immutable_input_guard.0.display().to_string();
+                let olean_out_path_opt = if let (Some(_), Some(sb)) =
+                    (lean_prog_opt.as_deref(), sandbox.as_ref())
+                {
+                    let olean_tmp_dir = sb.private_tmp_dir.join(format!("olean-{check_salt:016x}"));
+                    fs::create_dir(&olean_tmp_dir)
+                        .map_err(|e| CoreError::format_io(&olean_tmp_dir, e))?;
+                    Some(olean_tmp_dir.join(format!("{target_check_decl}.olean")))
+                } else {
+                    None
+                };
+                let target_out = if let Some(ref olean_out_path) = olean_out_path_opt {
+                    let olean_out_str = olean_out_path.display().to_string();
+                    run_sanitized_step_with_path_and_sandbox(
+                        &exec_prog,
+                        &[
+                            "env",
+                            lean_cmd_arg,
+                            "-R",
+                            &immutable_root_str,
+                            "-o",
+                            &olean_out_str,
+                            &target_check_path_str,
+                        ],
+                        &dir,
+                        safe_path_opt.as_deref(),
+                        sandbox.as_ref(),
+                    )
+                    .await?
+                } else {
+                    run_sanitized_step_with_path_and_sandbox(
+                        &exec_prog,
+                        &["env", lean_cmd_arg, &target_check_path_str],
+                        &dir,
+                        safe_path_opt.as_deref(),
+                        sandbox.as_ref(),
+                    )
+                    .await?
+                };
                 log.extend_from_slice(b"\n--- FORMAL TARGET CHECK ---\n");
                 log.extend_from_slice(&target_out.combined_log);
 
@@ -9563,10 +10234,186 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     .checked_declarations
                     .iter()
                     .any(|d| d == &target_check_decl);
-                let target_check_ok = is_clean_zero_exit(&target_out)
+                let mut target_check_ok = is_clean_zero_exit(&target_out)
                     && !has_lean_stderr_error(&target_out.stderr)
                     && target_stderr_clean
                     && target_decl_printed;
+                let mut kernel_axioms_extra_disallowed = false;
+
+                // P0-1: In production Lean runs, inspect the compiled `.olean` directly via
+                // pure-data `Lean.importModules` (never importing untrusted user syntax/macros)
+                // to extract kernel-elaborated Expr + transitive ConstantInfo semantic digests
+                // and independently verify kernel axioms.
+                if target_check_ok
+                    && let (Some(olean_out_path), Some(lean_prog), Some(lean_sha)) = (
+                        olean_out_path_opt.as_ref(),
+                        lean_prog_opt.as_deref(),
+                        lean_prog_sha_opt.as_deref(),
+                    )
+                {
+                    let olean_bytes = read_regular_file(olean_out_path)?;
+                    let olean_immutable_guard =
+                        create_exclusive_immutable_temp_dir("exactory-verify-olean-")?;
+                    let olean_imm_file = olean_immutable_guard
+                        .0
+                        .join(format!("{target_check_decl}.olean"));
+                    fs::write(&olean_imm_file, &olean_bytes)
+                        .map_err(|e| CoreError::format_io(&olean_imm_file, e))?;
+                    #[cfg(unix)]
+                    {
+                        fs::set_permissions(&olean_imm_file, fs::Permissions::from_mode(0o400))
+                            .map_err(|e| CoreError::format_io(&olean_imm_file, e))?;
+                        fs::set_permissions(
+                            &olean_immutable_guard.0,
+                            fs::Permissions::from_mode(0o500),
+                        )
+                        .map_err(|e| CoreError::format_io(&olean_immutable_guard.0, e))?;
+                    }
+                    let mut sysroot_path = Path::new(lean_prog)
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "verifier_toolchain_untrusted: cannot derive Lean sysroot from '{lean_prog}'"
+                            ))
+                        })?;
+                    if !sysroot_path.join("lib").join("lean").is_dir() {
+                        let prefix_out = run_sanitized_step_with_path_and_sandbox(
+                            lean_prog,
+                            &["--print-prefix"],
+                            &olean_immutable_guard.0,
+                            safe_path_opt.as_deref(),
+                            sandbox.as_ref(),
+                        )
+                        .await?;
+                        let prefix_str = String::from_utf8_lossy(&prefix_out.stdout)
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !is_clean_zero_exit(&prefix_out) || prefix_str.is_empty() {
+                            return Err(CoreError::Validation(format!(
+                                "verifier_toolchain_untrusted: failed to resolve Lean sysroot prefix from '{lean_prog}'"
+                            )));
+                        }
+                        sysroot_path = PathBuf::from(prefix_str);
+                    }
+                    let sysroot_str = sysroot_path.display().to_string();
+                    let olean_imm_dir_str = olean_immutable_guard.0.display().to_string();
+                    let prem_count_str = expected_premise_count.to_string();
+                    let inspect_nonce_val = RandomState::new().hash_one((
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos()),
+                        &target_check_decl,
+                        &olean_imm_dir_str,
+                    ));
+                    let inspect_nonce = format!("{inspect_nonce_val:016x}");
+                    let mut extra_lib_dirs: Vec<String> = Vec::new();
+                    for rel_lib in [
+                        ".lake/build/lib/lean",
+                        ".lake/build/lib",
+                        "build/lib/lean",
+                        "build/lib",
+                    ] {
+                        let cand = dir.join(rel_lib);
+                        if cand.is_dir()
+                            && let Ok(canon) = fs::canonicalize(&cand)
+                            && canon.starts_with(&dir)
+                        {
+                            let s = canon.display().to_string();
+                            if !extra_lib_dirs.contains(&s) {
+                                extra_lib_dirs.push(s);
+                            }
+                        }
+                    }
+                    let packages_dir = dir.join(".lake").join("packages");
+                    if packages_dir.is_dir()
+                        && let Ok(entries) = fs::read_dir(&packages_dir)
+                    {
+                        let mut pkg_paths: Vec<PathBuf> =
+                            entries.flatten().map(|e| e.path()).collect();
+                        pkg_paths.sort();
+                        for pkg_path in pkg_paths {
+                            for rel_lib in [
+                                ".lake/build/lib/lean",
+                                ".lake/build/lib",
+                                "build/lib/lean",
+                                "build/lib",
+                            ] {
+                                let cand = pkg_path.join(rel_lib);
+                                if cand.is_dir()
+                                    && let Ok(canon) = fs::canonicalize(&cand)
+                                    && canon.starts_with(&dir)
+                                {
+                                    let s = canon.display().to_string();
+                                    if !extra_lib_dirs.contains(&s) {
+                                        extra_lib_dirs.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Run the trusted canonical `lean` binary DIRECTLY (never `lake env`, never
+                    // evaluating untrusted `lakefile.lean`) from the read-only `.olean` directory.
+                    let mut inspect_args: Vec<&str> = vec![
+                        "--run",
+                        &kernel_inspect_path_str,
+                        &target_check_decl,
+                        &target_check_decl,
+                        &prem_count_str,
+                        &sysroot_str,
+                        &olean_imm_dir_str,
+                        &inspect_nonce,
+                    ];
+                    for lib_dir in &extra_lib_dirs {
+                        inspect_args.push(lib_dir.as_str());
+                    }
+                    let inspect_out = run_sanitized_step_with_path_and_sandbox(
+                        lean_prog,
+                        &inspect_args,
+                        &olean_immutable_guard.0,
+                        safe_path_opt.as_deref(),
+                        sandbox.as_ref(),
+                    )
+                    .await?;
+                    log.extend_from_slice(b"\n--- KERNEL SEMANTICS INSPECT ---\n");
+                    log.extend_from_slice(&inspect_out.combined_log);
+                    let inspect_stderr_clean = String::from_utf8_lossy(&inspect_out.stderr)
+                        .trim()
+                        .is_empty();
+                    if !is_clean_zero_exit(&inspect_out)
+                        || has_lean_stderr_error(&inspect_out.stderr)
+                        || !inspect_stderr_clean
+                    {
+                        target_check_ok = false;
+                    } else {
+                        let inspect_stdout = String::from_utf8_lossy(&inspect_out.stdout);
+                        match parse_lean_kernel_semantics_output(
+                            &inspect_stdout,
+                            lean_sha,
+                            expected_premise_count,
+                            &inspect_nonce,
+                        ) {
+                            Ok((sem_val, kernel_axioms)) => {
+                                let allowed_std = ["propext", "Classical.choice", "Quot.sound"];
+                                if kernel_axioms
+                                    .iter()
+                                    .any(|ax| !allowed_std.contains(&ax.as_str()))
+                                {
+                                    kernel_axioms_extra_disallowed = true;
+                                }
+                                formal_semantics_val = sem_val;
+                            }
+                            Err(_) => {
+                                target_check_ok = false;
+                            }
+                        }
+                    }
+                }
 
                 let ax_out = run_sanitized_step_with_path_and_sandbox(
                     &exec_prog,
@@ -9600,6 +10447,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 final_source_digests = post_source_digests;
                 log.extend_from_slice(&ax_out.combined_log);
                 if !target_check_ok {
+                    formal_semantics_val = Value::Null;
                     let fail_code = if target_out.exit_code != 0 {
                         target_out.exit_code
                     } else {
@@ -9610,6 +10458,21 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         AxiomCheckStatus::FailedExecution,
                         fail_code,
                         build_empty_parsed_lean_axioms(),
+                        ax_out.stdout,
+                    )
+                } else if kernel_axioms_extra_disallowed {
+                    formal_semantics_val = Value::Null;
+                    let ax_stdout_text = String::from_utf8_lossy(&ax_out.stdout);
+                    let parsed = parse_lean_axiom_output(&ax_stdout_text);
+                    (
+                        StepVerificationStatus::Fail,
+                        AxiomCheckStatus::DisallowedAxiom,
+                        if ax_out.exit_code != 0 {
+                            ax_out.exit_code
+                        } else {
+                            1
+                        },
+                        parsed,
                         ax_out.stdout,
                     )
                 } else if ax_out.timed_out
@@ -9737,6 +10600,11 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     formal_target_sha256,
                     target_check_decl,
                     target_check_source_sha256,
+                    formal_semantics: if step_status == StepVerificationStatus::Pass {
+                        formal_semantics_val
+                    } else {
+                        Value::Null
+                    },
                     lean_source_digests: final_source_digests,
                 }),
             }
@@ -9789,6 +10657,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         formal_target_sha256,
         target_check_decl,
         target_check_source_sha256,
+        formal_semantics,
         lean_source_digests,
     }) = run_artifacts.lean_metadata
     {
@@ -9826,6 +10695,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 "target_check_source_sha256".into(),
                 Value::String(target_check_source_sha256.clone()),
             );
+            receipt_obj.insert("formal_semantics".into(), formal_semantics.clone());
             receipt_obj.insert("lean_source_digests".into(), source_digests_val.clone());
         }
         if let Some(result_obj) = result.as_object_mut() {
@@ -9843,6 +10713,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 "target_check_source_sha256".into(),
                 Value::String(target_check_source_sha256),
             );
+            result_obj.insert("formal_semantics".into(), formal_semantics);
             result_obj.insert("lean_source_digests".into(), source_digests_val);
         }
     }
@@ -10793,18 +11664,27 @@ fn collect_valid_acceptance_dependencies(
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RequiredLeanSemantics {
+    proposition_norm: String,
+    lean_program_sha256: String,
+    conclusion_semantic_digest: String,
+}
+
 struct WitnessSolverContext<'a> {
     direct_proofs: &'a BTreeMap<String, Vec<String>>,
     disproved_obs: &'a BTreeSet<String>,
     valid_routes_by_concl: &'a BTreeMap<String, Vec<(Vec<String>, RouteAuthorization)>>,
     mode: WitnessEligibilityMode,
-    visiting: BTreeSet<(String, String, Option<String>)>,
-    memo: BTreeMap<(String, String, Option<String>), Option<ObligationProofWitness>>,
+    visiting: BTreeSet<(String, String, Option<RequiredLeanSemantics>)>,
+    memo: BTreeMap<(String, String, Option<RequiredLeanSemantics>), Option<ObligationProofWitness>>,
 }
 
 struct LeanReductionFormalBinding {
     conclusion_proposition_norm: String,
-    premise_propositions_by_ob: BTreeMap<String, String>,
+    lean_program_sha256: String,
+    conclusion_semantic_digest: String,
+    premise_bindings_by_ob: BTreeMap<String, RequiredLeanSemantics>,
 }
 
 fn extract_validated_lean_reduction_binding(
@@ -10830,15 +11710,41 @@ fn extract_validated_lean_reduction_binding(
     .flatten()?;
     let concl_prop = ft.get("proposition").and_then(Value::as_str)?;
     let premise_targets = ft.get("premise_targets").and_then(Value::as_array)?;
-    let mut premise_propositions_by_ob = BTreeMap::new();
-    for item in premise_targets {
+    let sem_val = acc.get("formal_semantics").filter(|v| !v.is_null())?;
+    let sem = validate_formal_semantics_value(sem_val, None, Some(premise_targets.len())).ok()?;
+    let lean_sha = sem
+        .get("lean_program_sha256")
+        .and_then(Value::as_str)?
+        .to_string();
+    let concl_sem_dig = sem
+        .get("conclusion_semantic_digest")
+        .and_then(Value::as_str)?
+        .to_string();
+    let prem_sem_digs = sem
+        .get("premise_semantic_digests")
+        .and_then(Value::as_array)?;
+    if prem_sem_digs.len() != premise_targets.len() {
+        return None;
+    }
+    let mut premise_bindings_by_ob = BTreeMap::new();
+    for (item, prem_dig_val) in premise_targets.iter().zip(prem_sem_digs.iter()) {
         let oid = item.get("obligation_id").and_then(Value::as_str)?;
         let prop = item.get("proposition").and_then(Value::as_str)?;
-        premise_propositions_by_ob.insert(oid.to_string(), collapse_whitespace_str(prop));
+        let prem_sem_dig = prem_dig_val.as_str()?;
+        premise_bindings_by_ob.insert(
+            oid.to_string(),
+            RequiredLeanSemantics {
+                proposition_norm: collapse_whitespace_str(prop),
+                lean_program_sha256: lean_sha.clone(),
+                conclusion_semantic_digest: prem_sem_dig.to_string(),
+            },
+        );
     }
     Some(LeanReductionFormalBinding {
         conclusion_proposition_norm: collapse_whitespace_str(concl_prop),
-        premise_propositions_by_ob,
+        lean_program_sha256: lean_sha,
+        conclusion_semantic_digest: concl_sem_dig,
+        premise_bindings_by_ob,
     })
 }
 
@@ -10857,7 +11763,7 @@ fn solve_positive_obligation_witness(
     state: &ControllerState,
     obligation_id: &str,
     required_policy: &str,
-    required_lean_proposition: Option<&str>,
+    required_lean_semantics: Option<&RequiredLeanSemantics>,
     ctx: &mut WitnessSolverContext<'_>,
 ) -> CoreResult<Option<ObligationProofWitness>> {
     if ctx.disproved_obs.contains(obligation_id) {
@@ -10865,11 +11771,10 @@ fn solve_positive_obligation_witness(
     }
     let local_policy = resolve_obligation_policy(state, obligation_id);
     let effective_policy = select_stricter_proof_policy(required_policy, local_policy);
-    let req_prop_norm = required_lean_proposition.map(collapse_whitespace_str);
     let memo_key = (
         obligation_id.to_string(),
         effective_policy.to_string(),
-        req_prop_norm.clone(),
+        required_lean_semantics.cloned(),
     );
     if let Some(cached) = ctx.memo.get(&memo_key) {
         return Ok(cached.clone());
@@ -10911,15 +11816,34 @@ fn solve_positive_obligation_witness(
         });
         for aid in ordered_accs {
             // P0-1: When discharging a Lean reduction premise, the premise acceptance's verified
-            // Lean proposition MUST match the exact proposition bound in the reduction theorem.
-            if let Some(ref expected_prop) = req_prop_norm {
-                let actual_prop = state
-                    .acceptances
-                    .get(aid)
-                    .and_then(|v| v.pointer("/formal_target/proposition"))
+            // Lean proposition AND kernel-elaborated semantic fingerprint (same Lean binary +
+            // identical kernel Expr & transitive ConstantInfo closure) MUST match the reduction.
+            if let Some(expected_sem) = required_lean_semantics {
+                let Some(acc) = state.acceptances.get(aid) else {
+                    continue;
+                };
+                let actual_prop = acc
+                    .pointer("/formal_target/proposition")
                     .and_then(Value::as_str)
                     .map(collapse_whitespace_str);
-                if actual_prop.as_deref() != Some(expected_prop.as_str()) {
+                if actual_prop.as_deref() != Some(expected_sem.proposition_norm.as_str()) {
+                    continue;
+                }
+                let Some(acc_sem_val) = acc.get("formal_semantics").filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                let Ok(acc_sem) = validate_formal_semantics_value(
+                    acc_sem_val,
+                    Some(expected_sem.lean_program_sha256.as_str()),
+                    Some(0),
+                ) else {
+                    continue;
+                };
+                if acc_sem
+                    .get("conclusion_semantic_digest")
+                    .and_then(Value::as_str)
+                    != Some(expected_sem.conclusion_semantic_digest.as_str())
+                {
                     continue;
                 }
             }
@@ -10949,7 +11873,7 @@ fn solve_positive_obligation_witness(
         for (premises, auth) in routes {
             // Propagate reduction acceptance standard into premises BEFORE solving them (P1-1),
             // require every premise's assumption set to stay contained in the conclusion's (P0-2),
-            // and bind Lean reduction premises 1-to-1 to the exact formal propositions discharged (P0-1).
+            // and bind Lean reduction premises 1-to-1 to exact kernel semantic digests (P0-1).
             let route_effective_policy =
                 resolve_route_effective_policy(state, auth, effective_policy);
             if !route_authorization_satisfies_policy(state, auth, route_effective_policy) {
@@ -10958,33 +11882,36 @@ fn solve_positive_obligation_witness(
             if !route_premises_respect_assumptions(state, obligation_id, premises)? {
                 continue;
             }
-            let lean_binding = if route_effective_policy == "lean-kernel" || req_prop_norm.is_some()
-            {
-                let Some(binding) =
-                    extract_validated_lean_reduction_binding(state, obligation_id, auth)
-                else {
-                    continue;
+            let lean_binding =
+                if route_effective_policy == "lean-kernel" || required_lean_semantics.is_some() {
+                    let Some(binding) =
+                        extract_validated_lean_reduction_binding(state, obligation_id, auth)
+                    else {
+                        continue;
+                    };
+                    if let Some(expected_sem) = required_lean_semantics
+                        && (binding.conclusion_proposition_norm != expected_sem.proposition_norm
+                            || binding.lean_program_sha256 != expected_sem.lean_program_sha256
+                            || binding.conclusion_semantic_digest
+                                != expected_sem.conclusion_semantic_digest)
+                    {
+                        continue;
+                    }
+                    Some(binding)
+                } else {
+                    None
                 };
-                if let Some(ref expected_prop) = req_prop_norm
-                    && binding.conclusion_proposition_norm != *expected_prop
-                {
-                    continue;
-                }
-                Some(binding)
-            } else {
-                None
-            };
             let mut combined_policies: BTreeMap<String, String> = BTreeMap::new();
             let mut combined_routes = BTreeSet::new();
             let mut combined_auths = BTreeMap::new();
             let mut all_ok = true;
             for p in premises {
-                let prem_req_prop = if let Some(ref lb) = lean_binding {
-                    let Some(prop) = lb.premise_propositions_by_ob.get(p) else {
+                let prem_req_sem = if let Some(ref lb) = lean_binding {
+                    let Some(req_sem) = lb.premise_bindings_by_ob.get(p) else {
                         all_ok = false;
                         break;
                     };
-                    Some(prop.as_str())
+                    Some(req_sem)
                 } else {
                     None
                 };
@@ -10992,7 +11919,7 @@ fn solve_positive_obligation_witness(
                     state,
                     p,
                     route_effective_policy,
-                    prem_req_prop,
+                    prem_req_sem,
                     ctx,
                 )? {
                     Some(pw) if !pw.acceptance_ids.is_empty() => {
@@ -11154,9 +12081,9 @@ fn compute_obligation_witnesses_with_mode(
                     None
                 };
                 premises.iter().all(|p| {
-                    let prem_req_prop = match lean_binding.as_ref() {
-                        Some(lb) => match lb.premise_propositions_by_ob.get(p) {
-                            Some(prop) => Some(prop.as_str()),
+                    let prem_req_sem = match lean_binding.as_ref() {
+                        Some(lb) => match lb.premise_bindings_by_ob.get(p) {
+                            Some(req_sem) => Some(req_sem),
                             None => return false,
                         },
                         None => None,
@@ -11165,7 +12092,7 @@ fn compute_obligation_witnesses_with_mode(
                         state,
                         p,
                         route_effective_policy,
-                        prem_req_prop,
+                        prem_req_sem,
                         &mut solver_ctx,
                     )
                     .ok()
@@ -13290,7 +14217,16 @@ fn apply_operation(
                     Value::String("verified".into()),
                 );
             }
+            // P1-2: Do not overwrite an existing eligible route establishment with an unsettled
+            // reduction acceptance (requires_correspondence_review). Only settled reductions may
+            // replace route establishment.
+            let ob_policy = resolve_obligation_policy(state, ob_id);
+            let acc_settled = state
+                .acceptances
+                .get(&acc_id)
+                .is_some_and(|acc| is_acceptance_formal_correspondence_settled(acc, ob_policy));
             if let Some(route_id) = verified_reduction_route_id
+                && acc_settled
                 && let Some(route_obj) = state
                     .routes
                     .get_mut(&route_id)
@@ -14191,26 +15127,35 @@ fn build_attempt_summary_with_root_str(
         let root_witness = compute_root_proof_witness_with_mode(state, witness_mode)
             .ok()
             .flatten();
-        let root_witness_ok = root_witness.is_some();
-        let active_closure_outcome = resolve_active_closure(state).and_then(|cls| {
-            validate_active_closure_witness(state, cls)
-                .ok()
-                .map(|w| w.outcome)
-        });
-        let active_closure_ok = active_closure_outcome.is_some();
+        let active_closure_witness = resolve_active_closure(state)
+            .and_then(|cls| validate_active_closure_witness(state, cls).ok());
+        let selected_root_witness = active_closure_witness.as_ref().or(root_witness.as_ref());
         let root_resolution_eligible = state.proof_status != "invalidated"
             && !table.conflicted_obs.contains("obligation-000001")
-            && (active_closure_ok || root_witness_ok);
-        let root_resolution_outcome = if root_resolution_eligible {
-            active_closure_outcome.or_else(|| root_witness.as_ref().map(|w| w.outcome))
-        } else {
-            None
-        };
+            && selected_root_witness.is_some();
+        let (root_resolution_outcome, root_witness_acceptance_ids, root_witness_kind) =
+            if root_resolution_eligible && let Some(w) = selected_root_witness {
+                let mut acc_ids = w.acceptance_ids.clone();
+                acc_ids.sort();
+                acc_ids.dedup();
+                let kind = if w.outcome == "counterexample" {
+                    "direct_counterexample"
+                } else if !w.route_ids.is_empty() {
+                    "reduction_proof"
+                } else {
+                    "direct_proof"
+                };
+                (Some(w.outcome), acc_ids, Some(kind))
+            } else {
+                (None, Vec::new(), None)
+            };
         Some((
             witness_mode,
             table,
             root_resolution_eligible,
             root_resolution_outcome,
+            root_witness_acceptance_ids,
+            root_witness_kind,
         ))
     } else {
         None
@@ -14240,6 +15185,7 @@ fn build_attempt_summary_with_root_str(
             "attestation_invocation_id",
             "axiom_check_status",
             "formal_target",
+            "formal_semantics",
             "formal_correspondence_standing",
             "formal_correspondence_attestation_digest",
             "verified_step_evidence",
@@ -14250,9 +15196,12 @@ fn build_attempt_summary_with_root_str(
                 entry.insert(opt_key.to_string(), val.clone());
             }
         }
-        if let Some((witness_mode, ref table, _, _)) = v2_eligibility {
+        if let Some((witness_mode, ref table, _, _, _, _)) = v2_eligibility {
             if let Some(out_dig) = a.get("attestation_output_digest").filter(|v| !v.is_null()) {
                 entry.insert("attestation_output_digest".into(), out_dig.clone());
+            }
+            if let Some(route_id) = a.get("route_id").filter(|v| !v.is_null()) {
+                entry.insert("route_id".into(), route_id.clone());
             }
             let is_v2_acc = state
                 .acceptance_policy_versions
@@ -14303,7 +15252,15 @@ fn build_attempt_summary_with_root_str(
     );
     state_map.insert("openness".into(), json!(openness));
     state_map.insert("closure_digest".into(), closure_digest);
-    if let Some((_, _, root_resolution_eligible, root_resolution_outcome)) = v2_eligibility {
+    if let Some((
+        _,
+        _,
+        root_resolution_eligible,
+        root_resolution_outcome,
+        root_witness_acceptance_ids,
+        root_witness_kind,
+    )) = v2_eligibility
+    {
         state_map.insert(
             "root_resolution_eligible".into(),
             Value::Bool(root_resolution_eligible),
@@ -14311,6 +15268,14 @@ fn build_attempt_summary_with_root_str(
         state_map.insert(
             "root_resolution_outcome".into(),
             root_resolution_outcome.map_or(Value::Null, |o| Value::String(o.to_string())),
+        );
+        state_map.insert(
+            "root_witness_acceptance_ids".into(),
+            json!(root_witness_acceptance_ids),
+        );
+        state_map.insert(
+            "root_witness_kind".into(),
+            root_witness_kind.map_or(Value::Null, |k| Value::String(k.to_string())),
         );
     }
     let mut summary = json!({
@@ -14334,6 +15299,25 @@ fn build_attempt_summary_with_root_str(
             "historical_usage": state.historical_usage,
         },
     });
+    if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
+        && !state.routes.is_empty()
+        && let Some(m) = summary.as_object_mut()
+    {
+        let routes_vec: Vec<Value> = state
+            .routes
+            .values()
+            .map(|r| {
+                json!({
+                    "id": r["id"],
+                    "conclusion": r["conclusion"],
+                    "premises": r["premises"],
+                    "status": r["status"],
+                    "establishment": r.get("establishment").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        m.insert("routes".into(), Value::Array(routes_vec));
+    }
     let aggregated = aggregate_acceptance_standings(&acceptances)?;
     if let Some(m) = summary.as_object_mut() {
         if let Some(tier) = aggregated.isolation_assurance_tier {
@@ -15261,6 +16245,18 @@ fn verify_acceptance_live_step_evidence(
         require_verification_receipt,
         expected_formal_target.as_ref(),
     )?;
+    if requires_formal_target
+        && let Some(live_sem) = extract_matching_lean_step_formal_semantics(
+            &step_outcomes,
+            expected_formal_target.as_ref(),
+        )?
+        && let Some(persisted_sem) = acc.get("formal_semantics").filter(|v| !v.is_null())
+        && *persisted_sem != live_sem
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_semantics_mismatch: acceptance '{acc_id}' persisted formal_semantics disagrees with live authenticated Lean step"
+        )));
+    }
     let persisted_axiom = acc.get("axiom_check_status").filter(|v| !v.is_null());
     let registry_records: Vec<Value> = step_outcomes
         .into_iter()
@@ -15534,63 +16530,7 @@ fn verify_accepted_attestations(
             &lookup,
             &format!("acceptance '{acc_id}'"),
         )?;
-        if let Some(detail) = check_persisted_attestation_metadata(acc, &verified, is_v2, is_v2) {
-            return Err(CoreError::Validation(format!(
-                "attestation_drift: acceptance '{acc_id}': {detail}"
-            )));
-        }
-        // P1-2: Independently re-verify formal-to-natural-language correspondence approval
-        // whenever an acceptance claims promoted natural_language_review_attested standing.
-        if let Some(acc_ft) = acc.get("formal_target").filter(|v| !v.is_null()) {
-            let acc_corr = acc_ft
-                .get("correspondence_standing")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    acc.get("formal_correspondence_standing")
-                        .and_then(Value::as_str)
-                });
-            if acc_corr == Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) {
-                let expected_dig = acc_ft
-                    .get("formal_target_digest")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let expected_assumps: Vec<String> = acc_ft
-                    .get("assumption_ids")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let fc = verified
-                    .output_formal_correspondence
-                    .as_ref()
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_correspondence_unattested: acceptance '{acc_id}' claims '{FORMAL_CORRESPONDENCE_REVIEW_ATTESTED}' without formal_correspondence approval in verified review output"
-                        ))
-                    })?;
-                if !fc.approved
-                    || fc.formal_target_digest != expected_dig
-                    || fc.assumption_ids != expected_assumps
-                {
-                    return Err(CoreError::Validation(format!(
-                        "evidence_formal_correspondence_unattested: acceptance '{acc_id}' verified review formal_correspondence does not approve formal_target_digest '{expected_dig}' with matching assumptions"
-                    )));
-                }
-                if let Some(att_dig) = acc
-                    .get("formal_correspondence_attestation_digest")
-                    .and_then(Value::as_str)
-                    && verified.output_digest.as_deref() != Some(att_dig)
-                {
-                    return Err(CoreError::Validation(format!(
-                        "evidence_formal_correspondence_unattested: acceptance '{acc_id}' formal_correspondence_attestation_digest '{att_dig}' disagrees with verified review output"
-                    )));
-                }
-            }
-        }
+        verify_persisted_acceptance_attestation_details(acc_id, acc, &verified, is_v2)?;
         verified_assignments.insert(acc_id.clone(), verified);
     }
     let closure_to_verify = match scope {
@@ -16049,6 +16989,97 @@ struct AuditAttestationTarget<'a> {
     checkpoint_sha256: CoreResult<String>,
 }
 
+fn verify_acceptance_formal_correspondence_against_attestation(
+    acc_id: &str,
+    acc: &Value,
+    verified: &VerifiedReviewAttestation,
+) -> CoreResult<()> {
+    let Some(acc_ft) = acc.get("formal_target").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let acc_corr = acc_ft
+        .get("correspondence_standing")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            acc.get("formal_correspondence_standing")
+                .and_then(Value::as_str)
+        });
+    if acc_corr != Some(FORMAL_CORRESPONDENCE_REVIEW_ATTESTED) {
+        return Ok(());
+    }
+    let expected_dig = acc_ft
+        .get("formal_target_digest")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: acceptance '{acc_id}' missing formal_target_digest"
+            ))
+        })?;
+    let expected_assumps: Vec<String> = acc_ft
+        .get("assumption_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: acceptance '{acc_id}' formal_target.assumption_ids must be an array"
+            ))
+        })?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_correspondence_unattested: acceptance '{acc_id}' formal_target.assumption_ids contains invalid element"
+                    ))
+                })
+        })
+        .collect::<CoreResult<Vec<String>>>()?;
+    let fc = verified
+        .output_formal_correspondence
+        .as_ref()
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: acceptance '{acc_id}' claims '{FORMAL_CORRESPONDENCE_REVIEW_ATTESTED}' without formal_correspondence approval in verified review output"
+            ))
+        })?;
+    if !fc.approved
+        || fc.formal_target_digest != expected_dig
+        || fc.assumption_ids != expected_assumps
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_correspondence_unattested: acceptance '{acc_id}' verified review formal_correspondence does not approve formal_target_digest '{expected_dig}' with matching assumptions"
+        )));
+    }
+    if let Some(att_dig) = acc
+        .get("formal_correspondence_attestation_digest")
+        .and_then(Value::as_str)
+        && verified.output_digest.as_deref() != Some(att_dig)
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_formal_correspondence_unattested: acceptance '{acc_id}' formal_correspondence_attestation_digest '{att_dig}' disagrees with verified review output"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_persisted_acceptance_attestation_details(
+    acc_id: &str,
+    acc: &Value,
+    verified: &VerifiedReviewAttestation,
+    is_v2: bool,
+) -> CoreResult<()> {
+    if let Some(detail) = check_persisted_attestation_metadata(acc, verified, is_v2, is_v2) {
+        return Err(CoreError::Validation(format!(
+            "attestation_drift: acceptance '{acc_id}': {detail}"
+        )));
+    }
+    verify_acceptance_formal_correspondence_against_attestation(acc_id, acc, verified)?;
+    Ok(())
+}
+
 fn check_persisted_attestation_metadata(
     persisted: &Value,
     verified: &VerifiedReviewAttestation,
@@ -16269,19 +17300,30 @@ fn append_attestation_audit_findings(
                 && target.standing != Some(STANDING_LOCAL_UNATTESTED_REVIEW);
             let is_output_digest_required = target.require_output_digest
                 && target.standing != Some(STANDING_LOCAL_UNATTESTED_REVIEW);
-            if let Some(persisted) = target.persisted_record
-                && let Some(detail) = check_persisted_attestation_metadata(
+            if let Some(persisted) = target.persisted_record {
+                if let Some(detail) = check_persisted_attestation_metadata(
                     persisted,
                     &verified,
                     is_metadata_required,
                     is_output_digest_required,
-                )
-            {
-                findings.push(json!({
-                    "code": "attestation_drift",
-                    "record_id": target.record_id,
-                    "detail": detail,
-                }));
+                ) {
+                    findings.push(json!({
+                        "code": "attestation_drift",
+                        "record_id": target.record_id,
+                        "detail": detail,
+                    }));
+                }
+                if let Err(err) = verify_acceptance_formal_correspondence_against_attestation(
+                    target.record_id,
+                    persisted,
+                    &verified,
+                ) {
+                    findings.push(json!({
+                        "code": "evidence_formal_correspondence_unattested",
+                        "record_id": target.record_id,
+                        "detail": err.to_string(),
+                    }));
+                }
             }
         }
         Err(err) => {
@@ -16965,6 +18007,11 @@ fn prepare_accept_admission(
         true,
         expected_formal_target.as_ref(),
     )?;
+    let step_formal_semantics = if requires_formal_target {
+        extract_matching_lean_step_formal_semantics(&step_results, expected_formal_target.as_ref())?
+    } else {
+        None
+    };
     let checkpoint_sha256 = compute_checkpoint_canonical_digest(ckpt)?;
     let verified_evidence_val =
         serde_json::to_value(&verified_evidence).map_err(|e| CoreError::Json(e.to_string()))?;
@@ -16976,6 +18023,9 @@ fn prepare_accept_admission(
             "axiom_check_status".into(),
             Value::String(ax_status.as_str().to_string()),
         );
+    }
+    if let Some(sem_val) = step_formal_semantics {
+        admission.insert("formal_semantics".into(), sem_val);
     }
     let mut resolved_formal_target = expected_formal_target;
     let provenance = classify_review_provenance(review, resolver.is_some())?;
@@ -17191,19 +18241,50 @@ fn prepare_complete_admission(
         let ckpt_sha = compute_checkpoint_canonical_digest(ckpt)?;
         let acc_review = acc.get("review").unwrap_or(&Value::Null);
         let acc_label = format!("acceptance '{acc_id}'");
-        revalidate_review_dependency(
-            workspace_root,
-            state,
-            &ReviewDependencyRef {
-                review: acc_review,
-                target_id: ckpt_id,
-                role: "result",
-                checkpoint_sha256: &ckpt_sha,
-                packet_sha256: &ckpt_sha,
-                label: &acc_label,
-            },
-            resolver,
-        )?;
+        let is_v2_acc = state
+            .acceptance_policy_versions
+            .get(acc_id)
+            .copied()
+            .unwrap_or(1)
+            >= SEARCH_EVENT_POLICY_VERSION_V2;
+        let provenance = classify_review_provenance(acc_review, resolver.is_some())?;
+        match provenance {
+            MathReviewProvenance::IsolatedSameFamily => {
+                let _ = verify_isolated_same_family_review_evidence(
+                    workspace_root,
+                    state,
+                    acc_review,
+                    ckpt_id,
+                )?;
+            }
+            MathReviewProvenance::VerifiedAssignment => {
+                if let Some(active_resolver) = resolver {
+                    let (reviewer_id, attestation_id) =
+                        extract_reviewer_credentials(acc_review, &acc_label)?;
+                    let lookup = AttestationLookup {
+                        attestation_id,
+                        reviewer_id,
+                        role: "result",
+                        target_id: ckpt_id,
+                        objective_id: state.objective_id.as_str(),
+                        checkpoint_sha256: &ckpt_sha,
+                        packet_sha256: &ckpt_sha,
+                        contract_digest: state.contract_digest.as_str(),
+                        require_strict_envelope: true,
+                    };
+                    let verified = active_resolver.resolve_review_attestation(&lookup)?;
+                    verify_review_against_attestation_output(
+                        acc_review, &verified, &lookup, &acc_label,
+                    )?;
+                    // P1-1: Revalidate persisted invocation/output digest AND promoted formal
+                    // correspondence approval identically to delivery and audit.
+                    verify_persisted_acceptance_attestation_details(
+                        acc_id, acc, &verified, is_v2_acc,
+                    )?;
+                }
+            }
+            MathReviewProvenance::LocalUnattested => {}
+        }
         if let Some(nid) = ckpt.get("node_id").and_then(Value::as_str) {
             contributing_nodes.insert(nid.to_string());
         }
@@ -19437,6 +20518,102 @@ mod tests {
         assert!(!evaluate_sandbox_probe_token(
             &mk(0, false, false, b"", false),
             "WRITE_DENIED"
+        ));
+        // P1-4: Verify backend-aware OS denial evaluator rejects inner helper failures,
+        // missing commands, infrastructure control failures, and mismatched error classes.
+        let mac_read = &["operation not permitted", "permission denied"];
+        let linux_read = &[
+            "no such file",
+            "permission denied",
+            "operation not permitted",
+        ];
+        let write_toks = &[
+            "operation not permitted",
+            "permission denied",
+            "read-only file system",
+        ];
+        assert!(evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"READ_DENIED:/bin/sh: /path/secret: Operation not permitted\n",
+                false
+            ),
+            "READ_DENIED:",
+            mac_read
+        ));
+        assert!(evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"READ_DENIED:/bin/sh: 1: cannot open /path/secret: No such file\n",
+                false
+            ),
+            "READ_DENIED:",
+            linux_read
+        ));
+        assert!(evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"WRITE_DENIED:/bin/sh: /ro/file: Read-only file system\n",
+                false
+            ),
+            "WRITE_DENIED:",
+            write_toks
+        ));
+        // Wrong error class on macOS (e.g. ENOENT instead of EPERM/EACCES) MUST fail!
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"READ_DENIED:/bin/sh: /missing: No such file or directory\n",
+                false
+            ),
+            "READ_DENIED:",
+            mac_read
+        ));
+        // Inner helper execution failure ("command not found", syntax error, infra control) MUST fail!
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(
+                0,
+                false,
+                false,
+                b"READ_DENIED:/bin/sh: cat: command not found\n",
+                false
+            ),
+            "READ_DENIED:",
+            linux_read
+        ));
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(2, false, false, b"INFRA_CTRL_FAILED", false),
+            "READ_DENIED:",
+            mac_read
+        ));
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(0, false, false, b"READ_ALLOWED", false),
+            "READ_DENIED:",
+            mac_read
+        ));
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(0, false, false, b"READ_DENIED:", false),
+            "READ_DENIED:",
+            mac_read
+        ));
+        assert!(!evaluate_sandbox_denial_probe(
+            &mk(
+                -1,
+                true,
+                false,
+                b"READ_DENIED:Operation not permitted",
+                false
+            ),
+            "READ_DENIED:",
+            mac_read
         ));
     }
 }

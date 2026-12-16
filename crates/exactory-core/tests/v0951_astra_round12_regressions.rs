@@ -2900,13 +2900,47 @@ async fn round12_p2_3_authentic_v0950_non_local_execution_schema_replay_and_drif
         );
     }
 
-    // Replaced binding_digest in execution_binding MUST also fail replay with request_id_conflict!
+    // Tampered inconsistent binding_digest MUST fail closed with binding_digest_mismatch (Round 16 P1-5)!
     let snap_now = store.load_snapshot()?;
-    let mut alt_binding = snap_now
+    let orig_binding = snap_now
         .get_record("execution_binding", admission_id)
         .cloned()
         .ok_or("binding")?;
-    alt_binding["binding_digest"] = json!("f".repeat(64));
+    let mut tampered_binding = orig_binding.clone();
+    tampered_binding["binding_digest"] = json!("f".repeat(64));
+    let _ = store.mutate_serialized("test.tamper_binding", json!({}), "db-tamper", |tx, _| {
+        tx.put_record("execution_binding", admission_id, tampered_binding.clone())?;
+        Ok(json!({}))
+    })?;
+    let err_tamper = run_admitted_experiment(
+        &ws,
+        &RunExperimentOptions {
+            script: "remote_job.py".into(),
+            backend: "colab".into(),
+            timeout_seconds: 60.0,
+            seed: Some(7),
+            admission_id: admission_id.into(),
+            expected_revision: None,
+            request_id: req_id.into(),
+            stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+        },
+    )
+    .await
+    .err()
+    .ok_or("inconsistent binding_digest must refuse replay")?;
+    assert!(
+        err_tamper.to_string().contains("binding_digest_mismatch"),
+        "expected binding_digest_mismatch on inconsistent binding_digest, got: {err_tamper}"
+    );
+
+    // Replaced canonically signed execution_binding with drifted binding_digest MUST fail replay with request_id_conflict!
+    let mut alt_binding = orig_binding;
+    alt_binding["program_sha256"] = json!("f".repeat(64));
+    let mut alt_core = alt_binding.as_object().cloned().ok_or("obj")?;
+    alt_core.remove("id");
+    alt_core.remove("binding_digest");
+    let alt_dig = compute_canonical_digest(&Value::Object(alt_core))?;
+    alt_binding["binding_digest"] = json!(alt_dig);
     let _ = store.mutate_serialized("test.drift_binding", json!({}), "db-1", |tx, _| {
         tx.put_record("execution_binding", admission_id, alt_binding.clone())?;
         Ok(json!({}))

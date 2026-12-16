@@ -393,8 +393,17 @@ fn pretool_hook_narrows_managed_scope_and_enforces_unified_protected_paths() -> 
     );
 
     // 2. memo-3.md: interpreter version probe inside managed problem dir AND inside attack/ must PASS.
+    let resolved_python = std::process::Command::new("which")
+        .arg("python3")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/bin/python3".to_string());
+    let abs_python_probe = format!("{resolved_python} -V");
     for cmd in [
-        "/opt/homebrew/bin/python3.11 -V",
+        abs_python_probe.as_str(),
         "python3 --version",
         "lean --version",
         "lake --version",

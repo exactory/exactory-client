@@ -2924,7 +2924,7 @@ async fn round10_p1_6_p1_7_p1_8_p2_3_p2_4_sealed_reads_membership_colab_probe_an
         let _ = init_study_workspace(&ws, "r10-p24", None)?;
         let store = ResearchStore::open(&ws, false)?;
         let rev = store.load_snapshot()?.revision;
-        let binding_val = json!({
+        let binding_core = json!({
             "admission_id": "adm-colab-hist",
             "cycle_id": "cyc-1",
             "script": "code/remote.py",
@@ -2938,12 +2938,14 @@ async fn round10_p1_6_p1_7_p1_8_p2_3_p2_4_sealed_reads_membership_colab_probe_an
             "metric_output": null,
             "args": [],
             "layout_version": 2,
-            "binding_digest": "a".repeat(64),
             "program_sha256": "b".repeat(64)
         });
+        let binding_dig = compute_canonical_digest(&binding_core)?;
+        let mut binding_val = binding_core;
+        binding_val["binding_digest"] = json!(binding_dig);
         let inv_id = json!({
             "admission_id": "adm-colab-hist",
-            "binding_digest": "a".repeat(64),
+            "binding_digest": binding_dig,
             "script": "code/remote.py",
             "backend": "colab",
             "timeout_seconds": 60.0,

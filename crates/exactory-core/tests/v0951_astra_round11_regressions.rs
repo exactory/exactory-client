@@ -393,6 +393,13 @@ fn write_self_consistent_unregistered_lean_step(
         "axioms-check.lean": axioms_sha,
         "formal-target.json": compute_sha256_hex(&formal_target_bytes)
     });
+    let fake_lean_sha = compute_sha256_hex(b"forged lean binary");
+    let formal_semantics = json!({
+        "schema_version": 1,
+        "lean_program_sha256": fake_lean_sha,
+        "conclusion_semantic_digest": compute_sha256_hex(b"forged conclusion semantics"),
+        "premise_semantic_digests": []
+    });
     let receipt_body = json!({
         "schema_version": 1,
         "runner": "exactory-math-verify",
@@ -407,7 +414,7 @@ fn write_self_consistent_unregistered_lean_step(
         "checker_input": "axioms-check.lean",
         "checker_input_sha256": axioms_sha,
         "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
-        "toolchain": {"kind": "lean_lake", "program": "lake"},
+        "toolchain": {"kind": "lean_lake", "program": "lake", "lean_program_sha256": fake_lean_sha},
         "axioms_check_sha256": axioms_sha,
         "axioms_output_sha256": axioms_out_sha,
         "checked_declarations": ["Main.r11_forged"],
@@ -417,6 +424,7 @@ fn write_self_consistent_unregistered_lean_step(
         "formal_target_sha256": formal_target_sha,
         "target_check_decl": "exactory_target_check_0000000000000001",
         "target_check_source_sha256": compute_sha256_hex(b"forged target check"),
+        "formal_semantics": formal_semantics,
         "lean_source_digests": lean_source_digests
     });
     let receipt_sha = compute_canonical_digest(&receipt_body)?;
@@ -442,6 +450,7 @@ fn write_self_consistent_unregistered_lean_step(
         "formal_target_sha256": formal_target_sha,
         "target_check_decl": "exactory_target_check_0000000000000001",
         "target_check_source_sha256": compute_sha256_hex(b"forged target check"),
+        "formal_semantics": formal_semantics,
         "lean_source_digests": lean_source_digests,
         "verification_receipt": receipt_body,
         "receipt_sha256": receipt_sha
@@ -2553,6 +2562,7 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "formal_target_sha256": forged_rcpt["formal_target_sha256"],
             "target_check_decl": forged_rcpt["target_check_decl"],
             "target_check_source_sha256": forged_rcpt["target_check_source_sha256"],
+            "formal_semantics": forged_rcpt["formal_semantics"],
             "lean_source_digests": forged_rcpt["lean_source_digests"],
             "command": forged_rcpt["command"],
             "toolchain": forged_rcpt["toolchain"]
@@ -2911,12 +2921,12 @@ async fn round11_p2_3_genuine_historical_non_local_receipt_replay_and_drift_reje
         "seed_reason": "deterministic historical run",
         "inputs": [],
         "declared_outputs": [],
-        "metric_output": null
+        "metric_output": null,
+        "program_sha256": prog_sha
     });
     let binding_digest = compute_canonical_digest(&binding_core)?;
     let mut binding_rec = binding_core.as_object().cloned().ok_or("obj")?;
     binding_rec.insert("binding_digest".into(), json!(binding_digest));
-    binding_rec.insert("program_sha256".into(), json!(prog_sha));
 
     let hist_summary = json!({
         "admission_id": adm_id,
@@ -3097,9 +3107,51 @@ async fn round11_p2_3_genuine_historical_non_local_receipt_replay_and_drift_reje
         "seed drift expected request_id_conflict, got: {err_seed}"
     );
 
-    // Negative 4: mutated binding_digest on current execution_binding -> request_id_conflict
+    // Negative 4a: tampered binding_digest inconsistent with binding contents -> binding_digest_mismatch
+    let mut tampered_binding = binding_rec.clone();
+    tampered_binding.insert("binding_digest".into(), json!("8".repeat(64)));
+    let tampered_rev = store.mutate_serialized(
+        "test.tamper_binding_dig",
+        json!({}),
+        "tamper-binding-dig",
+        |tx, _| {
+            tx.put_record(
+                "execution_binding",
+                adm_id,
+                Value::Object(tampered_binding.clone()),
+            )?;
+            Ok(json!({}))
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let err_tamper = run_admitted_experiment(
+        &ws,
+        &RunExperimentOptions {
+            admission_id: adm_id.into(),
+            script: script_rel.into(),
+            backend: "colab".into(),
+            timeout_seconds: timeout_secs,
+            seed: Some(seed_val),
+            stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+            expected_revision: Some(tampered_rev),
+            request_id: "req-colab-0950".into(),
+        },
+    )
+    .await
+    .err()
+    .ok_or("inconsistent binding_digest on historical replay must fail")?;
+    assert!(
+        err_tamper.to_string().contains("binding_digest_mismatch"),
+        "tampered binding_digest expected binding_digest_mismatch, got: {err_tamper}"
+    );
+
+    // Negative 4b: replaced canonically signed binding (different program_sha256 & recomputed digest) -> request_id_conflict
     let mut drifted_binding = binding_rec.clone();
-    drifted_binding.insert("binding_digest".into(), json!("8".repeat(64)));
+    drifted_binding.insert("program_sha256".into(), json!("8".repeat(64)));
+    drifted_binding.remove("binding_digest");
+    let drifted_dig = compute_canonical_digest(&Value::Object(drifted_binding.clone()))?;
+    drifted_binding.insert("binding_digest".into(), json!(drifted_dig));
     let drifted_rev =
         store.mutate_serialized("test.drift_binding", json!({}), "drift-binding", |tx, _| {
             tx.put_record(

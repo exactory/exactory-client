@@ -16,12 +16,12 @@ use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
 use crate::math_search::{
-    AttestationLookup, AxiomCheckStatus, FORMAL_CORRESPONDENCE_DIRECT,
+    AttestationLookup, AxiomCheckStatus, ExpectedReductionPremise, FORMAL_CORRESPONDENCE_DIRECT,
     FORMAL_CORRESPONDENCE_REQUIRES_REVIEW, FORMAL_CORRESPONDENCE_REVIEW_ATTESTED,
     FormalTargetCheckOptions, STANDING_LOCAL_UNATTESTED_REVIEW, STEP_VERIFIER_STANDING_PRODUCTION,
     canonicalize_formal_target_with_options, compute_native_step_verification_key,
     is_native_acceptance_eligible_for_credit, parse_optional_formal_correspondence,
-    resolve_review_attestation_in_snapshot,
+    resolve_review_attestation_in_snapshot, validate_formal_semantics_value,
     verify_authenticated_step_verification_record_in_verifier_dir,
 };
 pub use crate::review::PerformerIndependence;
@@ -1096,6 +1096,7 @@ pub(crate) struct AuthenticatedLeanAcceptanceCheck<'a> {
     pub(crate) expected_claim_statement: Option<&'a str>,
     pub(crate) expected_assumptions: Option<&'a BTreeSet<String>>,
     pub(crate) expected_outcome: &'a str,
+    pub(crate) expected_route_premises: Option<&'a [ExpectedReductionPremise]>,
     pub(crate) require_settled_correspondence: bool,
     pub(crate) require_live_review: bool,
     pub(crate) require_production: bool,
@@ -1141,7 +1142,7 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
             expected_claim_statement: check.expected_claim_statement,
             expected_assumptions: check.expected_assumptions,
             expected_outcome: Some(check.expected_outcome),
-            expected_route_premises: None,
+            expected_route_premises: check.expected_route_premises,
             allow_promoted_correspondence: true,
         },
     )?;
@@ -1152,13 +1153,24 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
     let acc_ft_assumptions: Vec<String> = acc_formal_target
         .get("assumption_ids")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_invalid: {field} canonical formal_target.assumption_ids must be an array"
+            ))
+        })?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .collect()
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_target_invalid: {field} formal_target.assumption_ids contains invalid element"
+                    ))
+                })
         })
-        .unwrap_or_default();
+        .collect::<CoreResult<Vec<String>>>()?;
     let acc_ft_decl = acc_formal_target
         .get("declaration")
         .and_then(Value::as_str)
@@ -1300,8 +1312,8 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
         if !matches_lean_base {
             continue;
         }
-        // P0-1 / P0-3 / P1-1 / P1-2: Require exact outcome-bound formal_target_digest agreement
-        // between acceptance and authenticated Lean record (which stays unpromoted pre-review).
+        // P0-1 / P0-3 / P1-1 / P1-2 / P1-3: Require exact outcome-bound formal_target_digest
+        // AND authenticated formal_semantics agreement between acceptance and Lean step record.
         let step_ft_matches = step_rec
             .get("formal_target")
             .and_then(|ft| {
@@ -1311,7 +1323,7 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
                         expected_claim_statement: check.expected_claim_statement,
                         expected_assumptions: check.expected_assumptions,
                         expected_outcome: Some(check.expected_outcome),
-                        expected_route_premises: None,
+                        expected_route_premises: check.expected_route_premises,
                         allow_promoted_correspondence: false,
                     },
                 )
@@ -1328,7 +1340,25 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
             .get("checked_declarations")
             .and_then(Value::as_array)
             .is_some_and(|arr| arr.iter().any(|d| d.as_str() == Some(acc_ft_decl)));
-        if !step_ft_matches || !decl_present {
+        let exp_prem_count = acc_formal_target
+            .get("premise_targets")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let exp_lean_sha = step_rec
+            .pointer("/toolchain/lean_program_sha256")
+            .and_then(Value::as_str);
+        let step_sem_ok = step_rec
+            .get("formal_semantics")
+            .filter(|v| !v.is_null())
+            .and_then(|sem| {
+                validate_formal_semantics_value(sem, exp_lean_sha, Some(exp_prem_count)).ok()
+            })
+            .is_some_and(|valid_step_sem| match entry.get("formal_semantics") {
+                Some(acc_sem) if !acc_sem.is_null() => *acc_sem == valid_step_sem,
+                _ => true,
+            });
+        if !step_ft_matches || !decl_present || !step_sem_ok {
             saw_formal_target_mismatch = true;
             continue;
         }
@@ -1481,6 +1511,7 @@ fn validate_formal_acceptance_standing(
             expected_claim_statement: Some(&proved_claim.statement),
             expected_assumptions: proved_claim.assumption_ids.as_ref(),
             expected_outcome: "proof",
+            expected_route_premises: None,
             require_settled_correspondence: true,
             require_live_review: true,
             require_production: true,

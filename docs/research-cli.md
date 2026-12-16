@@ -3968,7 +3968,7 @@ old stores keep their report shape. Summary plan IDs are truncated to 64 charact
 nonpositive values or case relationships produce `invalid_input`; immutable ID,
 revision and request conflicts use the normal mutation errors.
 
-## Exploratory computation (`probe-intent`, `probe`)
+## Exploratory computation (`probe`)
 
 Run a local computation at any stage, including before a target or cycle exists:
 
@@ -3977,54 +3977,62 @@ exactory-lab probe --id finite-check-1 --question "Does the finite example fit?"
   --script check.py --input data.json --output-dir results --timeout 30
 ```
 
-The launcher pins the script and repeated `--input` files, records a managed
-intent, and reserves the timeout against the experiment wall-time budget before
-launch. It requires an initialized configuration, with no target, stage or
-readiness check. It runs in the nearest workspace that holds a research store:
-a study, or a problem record of `problem-init`, which has no `study.json`. The
-intent payload is:
+The launcher validates the probe options, stages read-only copies of the script
+and repeated `--input` files, commits `probe_intent` and `probe_launch` before
+spawning the child process, runs the program under the configured timeout and
+stream limit, and commits `probe_artifact` and `probe` after execution. It
+requires an initialized workspace store, with no target, stage or readiness
+check. It runs in the nearest workspace that holds a research store: a study, or
+a problem record of `problem-init`, which has no `study.json`. `exactory-lab
+probe` manages the `probe_intent`, `probe_launch`, `probe_artifact`, and `probe`
+records directly.
+
+The `probe_intent` record persisted before launch has the shape:
 
 ```text
-{id, question, interpreter, program, inputs, timeout_seconds}
+{id, run_key, probe_id, question, cycle_id, program_path, outputs_unread, request_identity}
 ```
 
-Question and interpreter are nonempty text; program is a pinned artifact
-descriptor and inputs is an array of them. `timeout_seconds` is finite and
-positive. A different payload under an existing ID is refused. `exactory-lab probe`
-manages the `probe_intent`, `probe_launch`, `probe_artifact`, and `probe` records
-directly.
-
-A probe can also disclose a run of a program that a later plan admits. Give
-`exactory-lab probe` the options `--cycle-id ID` and `--program-path PATH`
-together (`invalid_input` with only one of them). `ID` is the id of the future
-`cycle`, and `PATH` is the stable workspace-relative path of the program across
-its versions. The launcher then adds `program_run` to the intent:
+The `probe_launch` record persisted in the same transaction has the shape:
 
 ```text
-{cycle_id, program_path, read_outputs}
+{id, run_key, probe_id, config_sha256, run_dir, outputs_unread, sealed_run_dir, request_identity}
 ```
 
-`read_outputs` lists the run-relative paths of the outputs that you read:
-`work/FILE` for a file under the run's working directory, `stdout` or `stderr`.
-Repeat `--read-output PATH` for each of them. Without a read path the run is a
-completion check: the harness creates a read-only `.sealed` marker inside the
-run directory before launching the child process, stores every captured output
-and both streams sealed under `research/sources/sealed/`, removes unsealed
-run-directory copies after sealing, and records `outputs_unread: true` on both
-`probe_launch` and the committed outcome. Because `.sealed` is written before
-launch, even an interrupted or failed completion-only run remains protected
-against ordinary ingestion. A sealed object or any path inside a `.sealed`
-probe run directory keeps its hash, but no ordinary read, artifact pin, import,
-deposit input, or CLI `--file` load returns it (`artifact_sealed`), and review
-packets and native exports carry only hash, size and media type without bytes.
-With at least one read path nothing is sealed, every declared path must be
-produced by the run (`probe_read_output_missing` otherwise, after writing
-`terminal.json` and committing a durable failed `probe.record`), and
-`read_outputs` records each declared path with its hash. A disclosure whose
-cycle already has a plan (including plans linked only via `admissions`) is
+Question is nonempty text, `timeout_seconds` is finite and positive, and
+`request_identity` records the normalized invocation parameters (`id`,
+`question`, `observation`, `output_dir`, `timeout_seconds`,
+`stream_limit_bytes`, `interpreter`, `cycle_id`, `program_path`,
+`read_outputs`, `script_original_path`, `script_name`, `script_sha256`, and
+ordered `inputs` with `original_path`, `staged_name`, and `sha256`).
+
+A probe can also disclose a preplan run of a program that a later cycle plan may
+admit. Give `exactory-lab probe` the options `--cycle-id ID` and
+`--program-path PATH` together (`invalid_input` with only one of them). `ID` is
+the id of the future `cycle`, and `PATH` is the canonical workspace-relative
+path of the program (`unsafe_path` otherwise). Repeat `--read-output PATH` for
+each run-relative output path that you read (`work/FILE`, `stdout`, or
+`stderr`). Without a read path the run is a completion check: the harness
+creates a read-only `.sealed` marker inside the run directory and records
+`outputs_unread: true` and `sealed_run_dir: true` on `probe_launch` before
+launching the child process, stores every captured output and both streams
+sealed under `research/sources/sealed/`, removes unsealed run-directory copies
+after sealing, and records `outputs_unread: true` and `sealed_run_dir: true` on
+the committed `probe` record (and `sealed: true` on `probe_artifact`). Because
+`.sealed` and `sealed_run_dir: true` are written before launch, even an
+interrupted or failed completion-only run remains protected against ordinary
+ingestion. A sealed object or any path inside a sealed probe run directory keeps
+its hash, but no ordinary read, artifact pin, import, deposit input, or CLI
+`--file` load returns it (`artifact_sealed`), and review packets and native
+exports carry only hash, size and media type without bytes. With at least one
+read path nothing is sealed, every declared path must be produced by the run
+(`probe_read_output_missing` otherwise, after writing `terminal.json` and
+committing a durable failed `probe.record`), and `read_outputs` on the committed
+`probe` record lists each declared path with its hash (`requested_read_outputs`
+and `missing_read_outputs` record the declared and absent paths). A disclosure
+whose cycle already has a plan (including plans linked only via `admissions`) is
 refused with `preplan_cycle_frozen` both before staging and inside the
-serialized `probe.launch` transaction. An existing intent cannot gain this
-context: a different payload under its ID is refused.
+serialized `probe.launch` transaction.
 
 ```sh
 exactory-lab probe --id completion-check-1 --question "Does the program run to completion?" \
@@ -4037,49 +4045,35 @@ relative to the current directory, and `--program-path` is recorded as given: a
 canonical workspace-relative path (`unsafe_path` otherwise) that the harness does
 not compare with the script.
 
-The script receives `[current_python, copied_script, copied_input, ...]`, with
-closed stdin and a fresh cwd under `research/probes/ID/`. `--output-dir` is
-relative to that cwd and defaults to `.`. Every new or modified file there is
-pinned, including modified copies of original inputs; the intent retains their
-original bytes. Outputs, stdout and stderr retain exploratory provenance through
-later result imports. They supply no managed prospective execution credit.
-Unrelated imported history keeps its existing standing. A separate, actually
-observed admitted execution may validate the same result independently.
+The script receives `[interpreter, copied_script, copied_input, ...]`, with
+closed stdin and a fresh working directory `work/` inside
+`research/probes/ID/<run-tag>/`. `--output-dir` is relative to that `work/`
+directory and defaults to `.`. Every new or modified file there is stored as an
+artifact, including modified copies of original inputs; staged copies under
+`program/` and `inputs/` are read-only. Outputs, stdout and stderr retain
+exploratory provenance through later result imports. They supply no managed
+prospective execution credit. Unrelated imported history keeps its existing
+standing. A separate, actually observed admitted execution may validate the same
+result independently.
 
-The outcome payload is:
-
-```text
-{id, command, outputs, stdout, stderr, exit_status, elapsed_seconds, observation}
-```
-
-An outcome whose capture failed also holds `capture_failure`. Command and
-observation are required text. Outputs is an array of pinned
-descriptors; stdout and stderr are pinned descriptors. Elapsed seconds is finite
-and nonnegative. Exit status is an integer code, `timed_out`, `failed`,
-`output_bound` or `interrupted`. Nonzero exits, timeout cleanup, launch failures
-and output-bound outcomes retain actual usage. Recording the outcome charges it
-even if the actual cost exhausts the budget, and releases the intent's hold.
-`--observation TEXT` overrides the factual default. A locally claimed
-`exactory-lab probe` launch retains its terminal evidence and commits the `probe`
-record automatically.
-
-A disclosed run adds `program_run` to the outcome:
+The committed `probe` record has the shape:
 
 ```text
-{started_at, ended_at, outputs, read_outputs, outputs_unread}
+{id, run_key, run_dir, question, observation, cycle_id, program_path, status,
+ exit_code, read_outputs, requested_read_outputs, missing_read_outputs,
+ outputs_unread, sealed_run_dir, exit_status, duration_s, stdout, stderr,
+ outputs, capture_failure, diagnostics, diagnostic, terminal_error,
+ request_identity}
 ```
 
-The worker observes `started_at` and `ended_at` as UTC timestamps. `outputs`
-names every captured file and both streams as `{path, sha256}` pairs, in the
-order of the outcome's `outputs` followed by `stdout` and `stderr`.
-`read_outputs` is the subset that the intent declared read, and `outputs_unread`
-is true exactly when the intent declared no read path. A recorded outcome must
-keep the intent's context: `invalid_input` for a missing context, a changed
-hash, a changed read policy, a repeated path, or a completed run without both
-times. Recovery of an interrupted run keeps the times it observed and records a
-missing time as `null`; it never invents an execution time. The readiness export
-lists each disclosed run beside the admissions of its plan (see "Review,
-publication, and verification").
+`probe_artifact` records `{id, run_key, probe_id, run_dir, sealed, artifacts}`.
+`status` is `completed`, `failed`, `timed_out`, or `partial`. `exit_code` is the
+integer exit status or `null`. `exit_status` is an integer code, `timed_out`,
+`failed`, or `output_bound`. `duration_s` is finite and nonnegative. `stdout`,
+`stderr`, and `outputs` hold pinned artifact descriptors (or `null` / partial
+entries if storage failed, alongside `capture_failure`, `diagnostics`,
+`diagnostic`, and `terminal_error`). `--observation TEXT` overrides the factual
+default observation text.
 
 Each invocation acquires an exclusive per-probe lock under
 `.exactory/probe-locks/ID.lock`, checks existing terminal `probe` records and
@@ -4089,38 +4083,35 @@ directories, and executes fresh runs inside an isolated run directory under
 configured timeout and stream limit. Before reading outputs, the launcher
 verifies directory confinement, pins directory device/inode identity across
 child execution, and reads captured outputs once through confined `O_NOFOLLOW`
-descriptors. Terminal `probe` records persist full `request_identity` metadata
-(`interpreter`, `stream_limit_bytes`, `question`, `observation`, `output_dir`,
-`timeout_seconds`, `cycle_id`, `program_path`, `read_outputs`,
-`script_original_path`, `script_name`, `script_sha256`, and ordered `inputs`
-with `original_path`, `staged_name`, and `sha256`). Repeating a terminal `--id`
-with matching parameters, interpreter, stream limit, and inputs replays the
-committed outcome receipt envelope without re-running the program (permitting
-replay after the original script or input file was deleted only when the exact
-normalized path and filename match); changing any parameter, stream limit,
-filename, path, or input digest under an existing `--id` fails with
-`request_id_conflict`, and retrying an interrupted `--id` whose `probe_launch`
-has no terminal outcome fails with `probe_interrupted_recovery_required`. Use a
-new `--id` for a new execution. Completion-only preplan probes (`--cycle-id`
-without `--read-output`) record `sealed_run_dir: true` in the store before
-launch alongside a `0o400` `.sealed` marker so the run directory remains sealed
-against ingestion even if `.sealed` is removed externally.
+descriptors. Repeating a terminal `--id` with matching `request_identity`
+(parameters, interpreter, stream limit, and inputs) replays the committed
+outcome record without re-running the program (permitting replay after the
+original script or input file was deleted only when the exact normalized path
+and filename match); changing any parameter, stream limit, filename, path, or
+input digest under an existing `--id` fails with `request_id_conflict`, and
+retrying an interrupted `--id` whose `probe_launch` has no terminal outcome
+fails with `probe_interrupted_recovery_required`. Use a new `--id` for a new
+execution. Completion-only preplan probes (`--cycle-id` without `--read-output`)
+record `sealed_run_dir: true` in the store before launch alongside a `0o400`
+`.sealed` marker so the run directory remains sealed against ingestion even if
+`.sealed` is removed externally.
 
 Each captured stream is bounded at 32 MiB by default (`stream_limit_bytes`).
-Exceeding that bound terminates the process group and records `output_bound`;
-the bounded prefix is pinned, the raw file remains, and its full SHA identity
-retains exploratory provenance. Any post-launch failure (spawn error, pumped
-log integrity mismatch `execution_log_tampered`, replaced or symlinked output
-directory `unsafe_probe_output_directory`, unreadable output, artifact storage
-failure, or missing declared `read_outputs` path `probe_read_output_missing`)
-passes through one unified post-launch finalization path. That path writes
-`terminal.json` when the run directory remains confined, commits a durable
-failed `probe.record` whenever the store remains writable (recording
-`exit_status: "failed"` or `"output_bound"`, a `capture_failure` diagnostic
-string when capture or storage fails, `diagnostics`, `missing_read_outputs`,
-and any safely stored artifacts without fabricating `ArtifactRef` values on
-storage failure), and then returns the corresponding error so callers cannot
-treat an incomplete or unsafe probe capture as successful.
+Exceeding that bound terminates the process group and records `status: "partial"`
+and `exit_status: "output_bound"`; the bounded prefix is pinned, the raw file
+remains, and its full SHA identity retains exploratory provenance. Any
+post-launch failure (spawn error, pumped log integrity mismatch
+`execution_log_tampered`, replaced or symlinked output directory
+`unsafe_probe_output_directory`, unreadable output, artifact storage failure, or
+missing declared `read_outputs` path `probe_read_output_missing`) passes through
+one unified post-launch finalization path. That path writes `terminal.json` when
+the run directory remains confined, commits a durable failed `probe.record`
+whenever the store remains writable (recording `exit_status: "failed"` or
+`"output_bound"`, a `capture_failure` diagnostic string when capture or storage
+fails, `diagnostics`, `missing_read_outputs`, and any safely stored artifacts
+without fabricating `ArtifactRef` values on storage failure), and then returns
+the corresponding error so callers cannot treat an incomplete or unsafe probe
+capture as successful.
 
 The launcher prints JSON receipts for normal outcomes (including timed-out or
 non-zero program exits without capture or disclosure failures) and returns an
@@ -4128,13 +4119,12 @@ error after durable failure accounting when a capture, integrity, storage, or
 `read_outputs` disclosure check fails. Its managed request IDs are
 `probe-launch:ID` and `probe:ID`.
 
-Errors include `configuration_missing`, `resource_budget_exhausted` before launch,
-`invalid_input`, `artifact_missing`, `artifact_corrupt`, `artifact_sealed`,
-`unsafe_path`, `unsafe_probe_output_directory`, `execution_log_tampered`,
-`probe_read_output_missing`, `probe_interrupted_recovery_required`,
-`preplan_cycle_frozen`, `store_busy`, and normal immutable, revision, or request
-conflicts (`request_id_conflict`). Status adds `probes: {count, elapsed_seconds}`
-when probe history exists. Probes alone never form a result candidate.
+Errors include `invalid_input`, `artifact_missing`, `artifact_corrupt`,
+`artifact_sealed`, `unsafe_path`, `unsafe_probe_output_directory`,
+`execution_log_tampered`, `probe_read_output_missing`,
+`probe_interrupted_recovery_required`, `preplan_cycle_frozen`, `store_busy`, and
+`request_id_conflict`. Status adds `probes: {count, elapsed_seconds}` when probe
+history exists. Probes alone never form a result candidate.
 
 ## Search depth, coverage and provisional questions (`search`)
 

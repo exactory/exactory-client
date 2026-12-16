@@ -596,12 +596,55 @@ async fn round9_p0_a_p1_c_p1_d_historical_standing_metrics_and_binding_replay() 
             .as_u64()
             .ok_or("rev")?;
 
-        // P1-D: Replace execution_binding for adm-v0950-done with a DIFFERENT program_sha256 & binding_digest
-        // while keeping identical script/backend/timeout/seed -> replay MUST be refused with request_id_conflict!
+        // P1-D + Round 16 P1-5: Replace execution_binding for adm-v0950-done with a DIFFERENT
+        // program_sha256 & recomputed canonical binding_digest while keeping identical
+        // script/backend/timeout/seed -> replay MUST be refused with request_id_conflict!
+        // First also verify an inconsistent binding_digest fails closed with binding_digest_mismatch.
+        let mut tampered_binding =
+            fx["store_v2"]["records"]["execution_binding"][done_adm]["value"].clone();
+        tampered_binding["program_sha256"] = json!("f".repeat(64));
+        tampered_binding["binding_digest"] = json!("e".repeat(64));
+        let rev = store.mutate(
+            "test.tamper_binding_bad_dig",
+            json!({}),
+            rev,
+            "rep-bind-tamper",
+            |tx| {
+                tx.put_record("execution_binding", done_adm, tampered_binding)?;
+                Ok(json!({}))
+            },
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let err_tamper = run_admitted_experiment(
+            &ws,
+            &RunExperimentOptions {
+                script: "run.py".into(),
+                backend: "local".into(),
+                timeout_seconds: 30.0,
+                seed: Some(7),
+                admission_id: done_adm.into(),
+                expected_revision: None,
+                request_id: done_req.into(),
+                stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+            },
+        )
+        .await
+        .err()
+        .ok_or("inconsistent binding_digest must fail closed")?;
+        assert!(
+            err_tamper.to_string().contains("binding_digest_mismatch"),
+            "expected binding_digest_mismatch, got: {err_tamper}"
+        );
+
         let mut replaced_binding =
             fx["store_v2"]["records"]["execution_binding"][done_adm]["value"].clone();
         replaced_binding["program_sha256"] = json!("f".repeat(64));
-        replaced_binding["binding_digest"] = json!("e".repeat(64));
+        let mut rep_core = replaced_binding.as_object().cloned().ok_or("obj")?;
+        rep_core.remove("id");
+        rep_core.remove("binding_digest");
+        let rep_dig = compute_canonical_digest(&Value::Object(rep_core))?;
+        replaced_binding["binding_digest"] = json!(rep_dig);
         let rev = store.mutate("test.replace_binding", json!({}), rev, "rep-bind-1", |tx| {
             tx.put_record("execution_binding", done_adm, replaced_binding)?;
             Ok(json!({}))
@@ -630,10 +673,16 @@ async fn round9_p0_a_p1_c_p1_d_historical_standing_metrics_and_binding_replay() 
             "expected request_id_conflict, got: {err_prog}"
         );
 
-        // Also test cycle_id replacement while keeping same script/backend/timeout/seed/program_sha256.
+        // Also test cycle_id replacement while keeping same script/backend/timeout/seed/program_sha256
+        // with a valid canonical binding_digest for the mutated record.
         let mut replaced_cycle_binding =
             fx["store_v2"]["records"]["execution_binding"][done_adm]["value"].clone();
         replaced_cycle_binding["cycle_id"] = json!("cyc-other");
+        let mut cyc_core = replaced_cycle_binding.as_object().cloned().ok_or("obj")?;
+        cyc_core.remove("id");
+        cyc_core.remove("binding_digest");
+        let cyc_dig = compute_canonical_digest(&Value::Object(cyc_core))?;
+        replaced_cycle_binding["binding_digest"] = json!(cyc_dig);
         let _ = store.mutate("test.replace_cycle", json!({}), rev, "rep-bind-2", |tx| {
             tx.put_record("execution_binding", done_adm, replaced_cycle_binding)?;
             Ok(json!({}))
@@ -3267,8 +3316,7 @@ async fn round9_p1_e_p1_f_p1_g_colab_script_sealed_artifacts_and_probe_ids() -> 
 
         // (3) run_admitted_experiment refuses a pre-seeded binding pointing at a sealed artifact!
         let prog_sha = compute_sha256_hex(b"import json\nprint(json.dumps({'metric': 1.0}))\n");
-        let bad_bind = json!({
-            "id": "adm-s4",
+        let bad_bind_core = json!({
             "admission_id": "adm-s4",
             "cycle_id": "cyc-1",
             "script": "ok.py",
@@ -3279,9 +3327,12 @@ async fn round9_p1_e_p1_f_p1_g_colab_script_sealed_artifacts_and_probe_ids() -> 
             "declared_outputs": [],
             "metric_output": null,
             "interpreter": "python3",
-            "program_sha256": prog_sha,
-            "binding_digest": "a".repeat(64)
+            "program_sha256": prog_sha
         });
+        let bad_bind_dig = compute_canonical_digest(&bad_bind_core)?;
+        let mut bad_bind = bad_bind_core;
+        bad_bind["id"] = json!("adm-s4");
+        bad_bind["binding_digest"] = json!(bad_bind_dig);
         rev = store.mutate("test.seed_sealed_bind", json!({}), rev, "sb4", |tx| {
             tx.put_record("execution_binding", "adm-s4", bad_bind)?;
             Ok(json!({}))

@@ -19,8 +19,8 @@ use crate::fs_atomic::{
     write_atomic_bytes,
 };
 use crate::math_search::{
-    STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
-    resolve_native_attempt_resolution_outcome,
+    ExpectedReductionPremise, STANDING_LOCAL_UNATTESTED_REVIEW,
+    is_native_acceptance_eligible_for_credit, resolve_native_attempt_resolution_outcome,
 };
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
@@ -2494,6 +2494,34 @@ fn check_native_resolution_assumptions_for_statement(
     }
 }
 
+fn parse_strict_claim_assumptions_set(
+    claim_obj: &Value,
+    field_label: &str,
+) -> CoreResult<BTreeSet<String>> {
+    match claim_obj.get("assumption_ids") {
+        None => Ok(BTreeSet::new()),
+        Some(Value::Array(items)) => {
+            let mut out = BTreeSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                let id = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_invalid: {field_label}.assumption_ids[{idx}] must be a non-empty string"
+                        ))
+                    })?;
+                out.insert(id.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "evidence_formal_target_invalid: {field_label}.assumption_ids must be an array of non-empty strings"
+        ))),
+    }
+}
+
 fn validate_native_lean_acceptance_formal_targets(
     snap: &StoreSnapshot,
     artifacts: Option<&ArtifactStore>,
@@ -2510,6 +2538,29 @@ fn validate_native_lean_acceptance_formal_targets(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let routes = native
+        .get("routes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let root_ob = native
+        .pointer("/contract/root_obligation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("obligation-000001");
+    let contract_claim_opt = native
+        .pointer("/contract/original_claim")
+        .filter(|v| v.is_object());
+    let contract_stmt_opt = contract_claim_opt
+        .and_then(|c| c.get("statement"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let contract_assumptions_opt = contract_claim_opt
+        .map(|c| parse_strict_claim_assumptions_set(c, "native_attempt.contract.original_claim"))
+        .transpose()?;
+
     for (idx, acc) in acceptances.iter().enumerate() {
         if acc.get("status").and_then(Value::as_str) != Some("accepted") {
             continue;
@@ -2532,33 +2583,144 @@ fn validate_native_lean_acceptance_formal_targets(
                     "evidence_formal_target_invalid: {field} is missing outcome"
                 ))
             })?;
-        let ob_id = acc.get("obligation_id").and_then(Value::as_str);
-        let ob_claim = ob_id.and_then(|oid| {
-            obligations
-                .iter()
-                .find(|o| o.get("id").and_then(Value::as_str) == Some(oid))
-                .and_then(|o| o.get("claim"))
-        });
-        let ob_stmt = ob_claim
-            .and_then(|c| c.get("statement"))
+        // P1-3: Require the referenced obligation to exist and strictly decode its statement and
+        // assumption_ids so missing or malformed mathematical subject bindings can never disable
+        // target verification.
+        let ob_id = acc
+            .get("obligation_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let ob_assumptions: Option<BTreeSet<String>> = ob_claim
-            .and_then(|c| c.get("assumption_ids"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            });
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} is missing obligation_id"
+                ))
+            })?;
+        let ob_rec = obligations
+            .iter()
+            .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(ob_id))
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} references missing obligation '{ob_id}'"
+                ))
+            })?;
+        let ob_claim = ob_rec
+            .get("claim")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} obligation '{ob_id}' is missing claim object"
+                ))
+            })?;
+        let ob_stmt = ob_claim
+            .get("statement")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} obligation '{ob_id}' is missing claim.statement"
+                ))
+            })?;
+        let ob_assumptions = parse_strict_claim_assumptions_set(
+            ob_claim,
+            &format!("{field} obligation '{ob_id}'.claim"),
+        )?;
+        if ob_id == root_ob {
+            if let Some(c_stmt) = contract_stmt_opt
+                && c_stmt != ob_stmt
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} root obligation '{ob_id}' statement disagrees with contract.original_claim.statement"
+                )));
+            }
+            if let Some(ref c_assumps) = contract_assumptions_opt
+                && *c_assumps != ob_assumptions
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} root obligation '{ob_id}' assumption_ids disagree with contract.original_claim.assumption_ids"
+                )));
+            }
+        }
+        let expected_route_premises: Option<Vec<ExpectedReductionPremise>> = if acc_outcome
+            == "reduction"
+            && let Some(rid) = acc
+                .get("route_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !routes.is_empty()
+        {
+            let route_rec = routes
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(rid))
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
+                    ))
+                })?;
+            let prem_ids = route_rec
+                    .get("premises")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
+                        ))
+                    })?;
+            let mut expected_list = Vec::with_capacity(prem_ids.len());
+            for (pidx, pid_val) in prem_ids.iter().enumerate() {
+                let pid = pid_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
+                            ))
+                        })?;
+                let pob = obligations
+                        .iter()
+                        .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
+                            ))
+                        })?;
+                let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
+                        ))
+                    })?;
+                let pstmt = pclaim
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
+                            ))
+                        })?;
+                let passumps = parse_strict_claim_assumptions_set(
+                    pclaim,
+                    &format!("{field} route '{rid}' premise '{pid}'.claim"),
+                )?;
+                expected_list.push(ExpectedReductionPremise {
+                    obligation_id: pid.to_string(),
+                    claim_statement: pstmt.to_string(),
+                    assumption_ids: passumps,
+                });
+            }
+            Some(expected_list)
+        } else {
+            None
+        };
         let is_eligible_for_credit =
             acc.get("witness_eligible").and_then(Value::as_bool) != Some(false);
-        // P1-1, P0-2: Unconditionally validate every accepted lean-kernel counterexample, proof,
-        // or reduction against the shared authenticated Lean evidence validator in `problem_v7.rs`
-        // (never skipping when attack_root, objective_id, or verified_step_evidence is absent).
+        // P1-1, P0-2, P1-3: Unconditionally validate every accepted lean-kernel counterexample,
+        // proof, or reduction against the shared authenticated Lean evidence validator with
+        // mandatory mathematical subject bindings.
         if matches!(acc_outcome, "counterexample" | "proof" | "reduction") {
             let _ = crate::problem_v7::validate_authenticated_lean_acceptance_in_snapshot(
                 snap,
@@ -2567,9 +2729,10 @@ fn validate_native_lean_acceptance_formal_targets(
                     field: &field,
                     entry: acc,
                     parent: native,
-                    expected_claim_statement: ob_stmt,
-                    expected_assumptions: ob_assumptions.as_ref(),
+                    expected_claim_statement: Some(ob_stmt),
+                    expected_assumptions: Some(&ob_assumptions),
                     expected_outcome: acc_outcome,
+                    expected_route_premises: expected_route_premises.as_deref(),
                     require_settled_correspondence: is_eligible_for_credit,
                     require_live_review: false,
                     require_production: true,

@@ -5605,11 +5605,18 @@ pub async fn run_admitted_experiment(
     let binding: RunBindingInput = serde_json::from_value(binding_val.clone()).map_err(|e| {
         CoreError::Validation(format!("invalid stored execution_binding record: {e}"))
     })?;
-    let binding_digest = binding_val
-        .get("binding_digest")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    // P1-5: Recompute and authenticate the canonical execution_binding digest immediately on load
+    // (preserving authentic 0.95.0 and 0.95.1 bindings while refusing tampered bindings before
+    // replay or launch).
+    if binding_val.get("admission_id").and_then(Value::as_str)
+        != Some(options.admission_id.as_str())
+    {
+        return Err(CoreError::Validation(format!(
+            "binding_admission_mismatch: execution_binding admission_id does not match '{}'",
+            options.admission_id
+        )));
+    }
+    let binding_digest = verify_execution_binding_digest(&binding_val)?;
     let bound_args: Vec<String> = binding_val
         .get("args")
         .and_then(Value::as_array)
@@ -5925,11 +5932,23 @@ pub async fn run_admitted_experiment(
                 )));
             }
         }
-        let current_binding_digest = tx
+        let current_binding = tx
             .get_record("execution_binding", &options.admission_id)
-            .and_then(|rec| rec.get("binding_digest"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "execution_binding_missing: execution_binding for '{}' disappeared before launch claim",
+                    options.admission_id
+                ))
+            })?;
+        if current_binding.get("admission_id").and_then(Value::as_str)
+            != Some(options.admission_id.as_str())
+        {
+            return Err(CoreError::Validation(format!(
+                "binding_admission_mismatch: execution_binding admission_id for '{}' changed before launch claim",
+                options.admission_id
+            )));
+        }
+        let current_binding_digest = verify_execution_binding_digest(current_binding)?;
         if current_binding_digest != binding_digest {
             return Err(CoreError::Validation(format!(
                 "binding_changed: execution_binding for '{}' changed before launch claim",
@@ -8291,6 +8310,7 @@ fn verify_colab_done_marker(
     job_id: &str,
     job_sha: &str,
     config_sha: &str,
+    config_doc: Option<&Value>,
     expected_worker: Option<&Value>,
 ) -> CoreResult<bool> {
     let Some(res_dir) = verify_existing_confined_dir_chain(sync_root, &["results", job_id])? else {
@@ -8382,7 +8402,9 @@ fn verify_colab_done_marker(
             "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' disagrees with verified PROCESSED worker identity"
         )));
     }
-    // P1-7: Verify complete terminal manifest structure before treating a job as cleanly complete.
+    // P1-7, P1-8, P2-1: Strictly validate terminal status, exit_code consistency, sealed file
+    // metadata, on-disk result file integrity (size + SHA-256), and mandatory outputs while
+    // narrowly supporting genuine historical < 0.95.1 Colab manifests that omitted missing_outputs.
     let terminal = manifest_doc
         .get("terminal")
         .and_then(Value::as_object)
@@ -8391,14 +8413,34 @@ fn verify_colab_done_marker(
                 "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing terminal object"
             ))
         })?;
-    let term_status_ok = terminal
+    let term_status = terminal
         .get("status")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let term_exit_ok = match terminal.get("exit_code") {
-        Some(Value::Null) => true,
-        Some(v) => v.as_i64().is_some(),
-        None => false,
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing terminal.status"
+            ))
+        })?;
+    if !matches!(
+        term_status,
+        "completed" | "failed" | "timed_out" | "partial"
+    ) {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has invalid terminal.status '{term_status}'"
+        )));
+    }
+    let term_exit_code: Option<i64> = match terminal.get("exit_code") {
+        Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has non-integer terminal.exit_code"
+            ))
+        })?),
+        None => {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing terminal.exit_code"
+            )));
+        }
     };
     let term_duration_ok = terminal
         .get("duration_s")
@@ -8406,30 +8448,195 @@ fn verify_colab_done_marker(
         .is_some_and(|d| d.is_finite() && d >= 0.0);
     let term_config_ok = terminal.get("config_sha256").and_then(Value::as_str) == Some(config_sha);
     let term_backend_ok = terminal.get("backend").and_then(Value::as_str) == Some("colab");
-    let term_seal_files = terminal
+    if !term_duration_ok || !term_config_ok || !term_backend_ok {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has invalid terminal duration_s, config_sha256, or backend"
+        )));
+    }
+    let is_legacy_v0950_manifest = manifest_doc.get("missing_outputs").is_none()
+        && terminal.get("missing_outputs").is_none()
+        && terminal
+            .get("runtime")
+            .and_then(|r| r.get("version"))
+            .and_then(Value::as_str)
+            .is_some_and(crate::research::is_historical_v1_runtime_version);
+    let missing_output_paths: Vec<String> = if is_legacy_v0950_manifest {
+        Vec::new()
+    } else {
+        let Some(manifest_missing) = manifest_doc
+            .get("missing_outputs")
+            .and_then(Value::as_array)
+        else {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing missing_outputs array"
+            )));
+        };
+        let Some(term_missing) = terminal.get("missing_outputs").and_then(Value::as_array) else {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing terminal.missing_outputs array"
+            )));
+        };
+        if manifest_missing != term_missing {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has disagreeing missing_outputs arrays"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(manifest_missing.len());
+        for (idx, item) in manifest_missing.iter().enumerate() {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' missing_outputs[{idx}] must be a non-empty string"
+                    ))
+                })?;
+            parsed.push(s.to_string());
+        }
+        parsed
+    };
+    let status_exit_consistent = match term_status {
+        "completed" => term_exit_code == Some(0) && missing_output_paths.is_empty(),
+        "failed" => {
+            matches!(term_exit_code, Some(c) if c != 0)
+                || term_exit_code.is_none()
+                || !missing_output_paths.is_empty()
+        }
+        "timed_out" => term_exit_code.is_none() || matches!(term_exit_code, Some(c) if c != 0),
+        "partial" => true,
+        _ => false,
+    };
+    if !status_exit_consistent {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has inconsistent status '{term_status}' with exit_code {term_exit_code:?} and missing_outputs {missing_output_paths:?}"
+        )));
+    }
+    let Some(term_seal_files) = terminal
         .get("output_seal")
         .and_then(|s| s.get("files"))
-        .and_then(Value::as_array);
-    let manifest_files = manifest_doc.get("files").and_then(Value::as_array);
-    let manifest_missing = manifest_doc
-        .get("missing_outputs")
-        .and_then(Value::as_array);
-    let term_missing = terminal.get("missing_outputs").and_then(Value::as_array);
-    if !term_status_ok
-        || !term_exit_ok
-        || !term_duration_ok
-        || !term_config_ok
-        || !term_backend_ok
-        || term_seal_files.is_none()
-        || manifest_files.is_none()
-        || manifest_missing.is_none()
-        || term_missing.is_none()
-        || manifest_files != term_seal_files
-        || manifest_missing != term_missing
-    {
+        .and_then(Value::as_array)
+    else {
         return Err(CoreError::Validation(format!(
-            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has incomplete or inconsistent terminal result structure"
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing terminal.output_seal.files"
         )));
+    };
+    let Some(manifest_files) = manifest_doc.get("files").and_then(Value::as_array) else {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing files array"
+        )));
+    };
+    if manifest_files != term_seal_files {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files disagrees with terminal.output_seal.files"
+        )));
+    }
+    let mut verified_file_paths: BTreeSet<String> = BTreeSet::new();
+    for (idx, entry) in manifest_files.iter().enumerate() {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] must be an object"
+            )));
+        };
+        let raw_rel = entry_obj
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] missing path"
+                ))
+            })?;
+        let norm_rel = normalize_safe_rel_path("colab manifest file path", raw_rel, false)
+            .map_err(|err| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] invalid path: {err}"
+                ))
+            })?;
+        let expected_sha = entry_obj
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] missing sha256"
+                ))
+            })?;
+        if crate::store::validate_sha256_hex(expected_sha).is_err() {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] has invalid sha256"
+            )));
+        }
+        let expected_size = entry_obj
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' files[{idx}] missing integer size"
+                ))
+            })?;
+        if !verified_file_paths.insert(norm_rel.clone()) {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has duplicate sealed file path '{norm_rel}'"
+            )));
+        }
+        let confined_file = verify_no_symlink_components(&res_dir, &norm_rel).map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: sealed result file '{norm_rel}' for colab job '{job_id}' failed confinement: {err}"
+            ))
+        })?;
+        let actual_bytes = read_regular_file(&confined_file).map_err(|err| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: sealed result file '{norm_rel}' for colab job '{job_id}' is missing or unreadable: {err}"
+            ))
+        })?;
+        if actual_bytes.len() as u64 != expected_size
+            || compute_sha256_hex(&actual_bytes) != expected_sha
+        {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: sealed result file '{norm_rel}' for colab job '{job_id}' size or SHA-256 disagrees with manifest.json"
+            )));
+        }
+    }
+    // Verify mandatory outputs declared in config.json are accounted for in sealed files or missing_outputs.
+    if !is_legacy_v0950_manifest && let Some(cfg) = config_doc {
+        let mut required_outputs: Vec<String> = Vec::new();
+        if let Some(specs) = cfg.get("outputs").and_then(Value::as_array) {
+            for spec in specs {
+                if spec.get("optional").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(p) = spec
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Ok(norm) = normalize_safe_rel_path("colab config output", p, false)
+                {
+                    required_outputs.push(norm);
+                }
+            }
+        } else if let Some(decls) = cfg.get("declared_outputs").and_then(Value::as_array) {
+            for decl in decls {
+                if let Some(p) = decl.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && let Ok(norm) = normalize_safe_rel_path("colab config output", p, false)
+                {
+                    required_outputs.push(norm);
+                }
+            }
+        }
+        for req_path in required_outputs {
+            let work_prefixed = format!("work/{req_path}");
+            let is_sealed = verified_file_paths.contains(&req_path)
+                || verified_file_paths.contains(&work_prefixed);
+            let is_missing = missing_output_paths.iter().any(|m| {
+                let norm_m = m.trim().trim_start_matches("./");
+                norm_m == req_path || norm_m == work_prefixed
+            });
+            if !is_sealed && !is_missing {
+                return Err(CoreError::Validation(format!(
+                    "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' omits mandatory declared output '{req_path}' from both sealed files and missing_outputs"
+                )));
+            }
+        }
     }
     Ok(true)
 }
@@ -8619,9 +8826,14 @@ pub async fn serve_colab_once(
                 }));
                 continue;
             }
-            if let Err(err) =
-                verify_colab_done_marker(sync_root, job_id, &job_sha, &config_sha, None)
-            {
+            if let Err(err) = verify_colab_done_marker(
+                sync_root,
+                job_id,
+                &job_sha,
+                &config_sha,
+                job_doc.get("config"),
+                None,
+            ) {
                 skipped_errors.push(json!({
                     "job_id": job_id,
                     "classification": classify_colab_job_error(&err),
@@ -8744,21 +8956,27 @@ pub async fn serve_colab_once(
             continue;
         }
 
-        // P1-7: Validate DONE marker against manifest.json digest, job_sha256, config_sha256,
-        // worker identity, and complete terminal structure BEFORE checking completion fast path.
-        let result_done =
-            match verify_colab_done_marker(sync_root, job_id, &job_sha, &config_sha, Some(&worker))
-            {
-                Ok(done) => done,
-                Err(err) => {
-                    skipped_errors.push(json!({
-                        "job_id": job_id,
-                        "classification": classify_colab_job_error(&err),
-                        "error": err.to_string(),
-                    }));
-                    continue;
-                }
-            };
+        // P1-7, P1-8, P2-1: Validate DONE marker against manifest.json digest, job_sha256,
+        // config_sha256, worker identity, terminal schema, mandatory outputs, and on-disk sealed
+        // result bytes BEFORE checking completion fast path.
+        let result_done = match verify_colab_done_marker(
+            sync_root,
+            job_id,
+            &job_sha,
+            &config_sha,
+            job_doc.get("config"),
+            Some(&worker),
+        ) {
+            Ok(done) => done,
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        };
 
         // P1-7: Always verify claims/<nonce>.json BEFORE taking the completed-job fast path.
         // Completed jobs must already carry an intact matching claim file; in-progress jobs

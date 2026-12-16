@@ -910,31 +910,30 @@ async fn round4_reg02_p0_b_staged_input_collision_on_implicit_metric_path() -> T
         .revision;
     let fake_bytes = fs::read(ws.path().join("experiment/results/run.json"))?;
     let script_bytes = fs::read(ws.path().join("experiment/code/run.py"))?;
+    let mut legacy_binding_core = json!({
+        "layout_version": 1,
+        "admission_id": "adm-legacy-col",
+        "cycle_id": "cycle-1",
+        "backend": "local",
+        "script": "code/run.py",
+        "program_sha256": compute_sha256_hex(&script_bytes),
+        "inputs": ["results/run.json"],
+        "input_digests": {"results/run.json": compute_sha256_hex(&fake_bytes)},
+        "declared_outputs": [],
+        "metric_output": null,
+        "seed": 1,
+        "timeout_seconds": 15.0,
+        "invocation_identity": "legacy-collision-id"
+    });
+    let legacy_binding_dig = compute_canonical_digest(&legacy_binding_core)?;
+    legacy_binding_core["binding_digest"] = json!(legacy_binding_dig);
     let rev = ResearchStore::open(ws.path(), false)?.mutate(
         "test.legacy_collision",
         json!({}),
         rev,
         "req-legacy-col",
         |tx| {
-            tx.put_record(
-                "execution_binding",
-                "adm-legacy-col",
-                json!({
-                    "layout_version": 1,
-                    "admission_id": "adm-legacy-col",
-                    "cycle_id": "cycle-1",
-                    "backend": "local",
-                    "script": "code/run.py",
-                    "program_sha256": compute_sha256_hex(&script_bytes),
-                    "inputs": ["results/run.json"],
-                    "input_digests": {"results/run.json": compute_sha256_hex(&fake_bytes)},
-                    "declared_outputs": [],
-                    "metric_output": null,
-                    "seed": 1,
-                    "timeout_seconds": 15.0,
-                    "invocation_identity": "legacy-collision-id"
-                }),
-            )?;
+            tx.put_record("execution_binding", "adm-legacy-col", legacy_binding_core)?;
             Ok(json!({}))
         },
     )?["revision"]
@@ -3751,6 +3750,14 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
     let actual_sum = &del_att["result"]["summary"];
     assert_eq!(actual_sum["state"]["root_resolution_eligible"], json!(true));
     assert_eq!(
+        actual_sum["state"]["root_witness_acceptance_ids"],
+        json!(["acceptance-000001"])
+    );
+    assert_eq!(
+        actual_sum["state"]["root_witness_kind"],
+        json!("direct_proof")
+    );
+    assert_eq!(
         actual_sum["acceptances"][0]["witness_eligible"],
         json!(true)
     );
@@ -3761,9 +3768,14 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
         "0.95.1 native_attempt_digest must match canonical digest of delivered summary"
     );
     let mut stripped_v2 = actual_sum.clone();
+    if let Some(root_obj) = stripped_v2.as_object_mut() {
+        root_obj.remove("routes");
+    }
     if let Some(st) = stripped_v2["state"].as_object_mut() {
         st.remove("root_resolution_eligible");
         st.remove("root_resolution_outcome");
+        st.remove("root_witness_acceptance_ids");
+        st.remove("root_witness_kind");
     }
     if let Some(accs) = stripped_v2["acceptances"].as_array_mut() {
         for acc in accs {
