@@ -1142,6 +1142,8 @@ pub struct ColabScanResult {
     pub claimed: Vec<String>,
     pub executed: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_reservations: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_errors: Vec<Value>,
 }
 
@@ -2541,7 +2543,7 @@ fn plan_admits_admission_id(plan_val: &Value, admission_id: &str) -> bool {
         })
 }
 
-fn cycle_plan_owns_cycle(
+pub(crate) fn cycle_plan_owns_cycle(
     plan_id: &str,
     plan_val: &Value,
     cycle_id: &str,
@@ -6726,8 +6728,20 @@ where
     let pid = std::process::id();
     let run_tag = format!("run-{now_nanos}-{pid}");
     let run_key = format!("{}:{run_tag}", options.id);
+    let outputs_unread = validated_cycle_id.is_some() && validated_read_outputs.is_empty();
     let run_dir =
         ensure_confined_dir_chain(workspace, &["research", "probes", &options.id, &run_tag])?;
+    // P1-5: Persist the sealed-run marker BEFORE child launch so interrupted or failed
+    // completion-only probes can never leave readable plaintext under an unmarked directory.
+    if outputs_unread {
+        let marker_path = run_dir.join(SEALED_PROBE_MARKER_FILE_NAME);
+        write_atomic_bytes(&marker_path, b"sealed\n", false)?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o400))
+                .map_err(|e| CoreError::format_io(&marker_path, e))?;
+        }
+    }
     let work_dir = ensure_confined_dir_chain(
         workspace,
         &["research", "probes", &options.id, &run_tag, "work"],
@@ -6766,6 +6780,7 @@ where
         "cycle_id": validated_cycle_id,
         "program_path": validated_program_path,
         "read_outputs": validated_read_outputs,
+        "outputs_unread": outputs_unread,
         "interpreter": interpreter,
     });
     let config_sha256 =
@@ -6781,8 +6796,6 @@ where
         json!({"id": options.id, "run_tag": run_tag, "config_sha256": config_sha256}),
         &intent_req,
         |tx, _| {
-            // Re-check cycle_plan inside the serialized launch transaction using the unified
-            // cycle-to-plan ownership resolver (including admission-membership plans) (P1-J, P1-G, P1-7).
             if let Some(cycle_id) = validated_cycle_id.as_deref() {
                 ensure_preplan_cycle_unfrozen(
                     cycle_id,
@@ -6799,6 +6812,7 @@ where
                     "question": options.question,
                     "cycle_id": validated_cycle_id,
                     "program_path": validated_program_path,
+                    "outputs_unread": outputs_unread,
                 }),
             )?;
             tx.put_record(
@@ -6809,6 +6823,8 @@ where
                     "probe_id": options.id,
                     "config_sha256": config_sha256,
                     "run_dir": format!("research/probes/{}/{run_tag}", options.id),
+                    "outputs_unread": outputs_unread,
+                    "sealed_run_dir": outputs_unread,
                 }),
             )?;
             Ok(json!({"run_key": run_key}))
@@ -6817,13 +6833,12 @@ where
 
     let stdout_path = run_dir.join("stdout");
     let stderr_path = run_dir.join("stderr");
-    // Forward copied script and staged input paths in documented CLI order (P2-3).
     let mut args = Vec::with_capacity(1 + staged_inputs.len());
     args.push(prog_rel.clone());
     for (rel, _) in &staged_inputs {
         args.push(rel.clone());
     }
-    let outcome = execute_capped_command(CappedCommandParams {
+    let exec_result = execute_capped_command(CappedCommandParams {
         program: &interpreter,
         args: &args,
         work_dir: &work_dir,
@@ -6834,95 +6849,181 @@ where
         seed: None,
         spawn_marker: None,
     })
-    .await?;
+    .await;
 
-    // Verify pump-captured stdout/stderr integrity against on-disk files and store the
-    // verified in-memory captured bytes directly without rereading mutable disk paths (P1-I).
-    verify_pumped_log_file_integrity(&run_dir, "stdout", &outcome.stdout_capture)?;
-    verify_pumped_log_file_integrity(&run_dir, "stderr", &outcome.stderr_capture)?;
-
-    // Revalidate the pinned scan_root identity and capture output bytes ONCE through confined
-    // descriptors so replaced/symlinked output roots fail safely with zero reopening TOCTOU (P1-8).
-    let (after_tree, capture_error) = match snapshot_output_tree_confined(
-        workspace,
-        &scan_root_components,
-        Some(pinned_scan_identity),
-        true,
-    ) {
-        Ok((_, tree)) => (tree, None),
-        Err(err) => (BTreeMap::new(), Some(err)),
-    };
-    let capture_failure = capture_error.as_ref().map(ToString::to_string);
-
-    let outputs_unread = validated_cycle_id.is_some() && validated_read_outputs.is_empty();
-    let artifacts = store.build_artifact_store();
-    let stdout_ref = store_probe_blob(
-        &artifacts,
-        &outcome.stdout_capture.bytes,
-        "text/plain",
-        outputs_unread,
-    )?;
-    let stderr_ref = store_probe_blob(
-        &artifacts,
-        &outcome.stderr_capture.bytes,
-        "text/plain",
-        outputs_unread,
-    )?;
-
+    // P1-6: Unified post-launch finalization path. Accumulate every execution, log-integrity,
+    // confined-capture, artifact-storage, and read-disclosure diagnostic without skipping
+    // durable failure accounting or fabricating artifact references.
+    let mut post_launch_errors: Vec<CoreError> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut capture_failure: Option<String> = None;
+    let mut stdout_ref: Option<ArtifactRef> = None;
+    let mut stderr_ref: Option<ArtifactRef> = None;
     let mut captured_digests: BTreeMap<String, String> = BTreeMap::new();
-    captured_digests.insert("stdout".to_string(), stdout_ref.sha256.clone());
-    captured_digests.insert("stderr".to_string(), stderr_ref.sha256.clone());
-
     let mut captured_outputs: Vec<Value> = Vec::new();
     let mut captured_output_rels: Vec<String> = Vec::new();
-    let mut artifact_entries: Vec<Value> = vec![
-        json!({"role": "stdout", "artifact": stdout_ref}),
-        json!({"role": "stderr", "artifact": stderr_ref}),
-    ];
-    if capture_failure.is_none() {
-        for (rel, after_file) in &after_tree {
-            let changed = before_tree.get(rel).is_none_or(|prev| {
-                prev.mtime_ns != after_file.mtime_ns || prev.sha256 != after_file.sha256
-            });
-            if !changed {
-                continue;
+    let mut artifact_entries: Vec<Value> = Vec::new();
+    let mut stream_drain_incomplete = false;
+    let mut observed_status = "failed".to_string();
+    let mut observed_exit_code: Option<i32> = None;
+    let mut observed_duration_s: f64 = 0.0;
+
+    match exec_result {
+        Ok(outcome) => {
+            observed_status = outcome.status.clone();
+            observed_exit_code = outcome.exit_code;
+            observed_duration_s = outcome.duration_s;
+            stream_drain_incomplete =
+                outcome.stdout_capture.drain_incomplete || outcome.stderr_capture.drain_incomplete;
+
+            let mut log_integrity_ok = true;
+            if let Err(err) =
+                verify_pumped_log_file_integrity(&run_dir, "stdout", &outcome.stdout_capture)
+            {
+                log_integrity_ok = false;
+                let msg = err.to_string();
+                diagnostics.push(msg.clone());
+                if capture_failure.is_none() {
+                    capture_failure = Some(msg);
+                }
+                post_launch_errors.push(err);
             }
-            let media = guess_media_type(rel);
-            let aref = store_probe_blob(&artifacts, &after_file.bytes, media, outputs_unread)?;
-            let run_rel = if output_dir_rel == "." {
-                format!("work/{rel}")
-            } else {
-                format!("work/{output_dir_rel}/{rel}")
+            if let Err(err) =
+                verify_pumped_log_file_integrity(&run_dir, "stderr", &outcome.stderr_capture)
+            {
+                log_integrity_ok = false;
+                let msg = err.to_string();
+                diagnostics.push(msg.clone());
+                if capture_failure.is_none() {
+                    capture_failure = Some(msg);
+                }
+                post_launch_errors.push(err);
+            }
+
+            let (after_tree, tree_capture_ok) = match snapshot_output_tree_confined(
+                workspace,
+                &scan_root_components,
+                Some(pinned_scan_identity),
+                true,
+            ) {
+                Ok((_, tree)) => (tree, true),
+                Err(err) => {
+                    let msg = err.to_string();
+                    diagnostics.push(msg.clone());
+                    if capture_failure.is_none() {
+                        capture_failure = Some(msg);
+                    }
+                    post_launch_errors.push(err);
+                    (BTreeMap::new(), false)
+                }
             };
-            captured_digests.insert(run_rel, aref.sha256.clone());
-            captured_outputs.push(json!({"path": rel, "artifact": aref}));
-            captured_output_rels.push(rel.clone());
-            artifact_entries.push(json!({"role": "output", "path": rel, "artifact": aref}));
-        }
-    }
 
-    // For completion-only probes (`outputs_unread == true`), mark the run directory `.sealed` and
-    // purge unsealed plaintext run copies immediately after sealing into CAS (P1-7).
-    if outputs_unread {
-        let marker_path = run_dir.join(SEALED_PROBE_MARKER_FILE_NAME);
-        write_atomic_bytes(&marker_path, b"sealed\n", false)?;
-        let _ = fs::remove_file(&stdout_path);
-        let _ = fs::remove_file(&stderr_path);
-        if capture_failure.is_none() {
-            for rel in &captured_output_rels {
-                remove_confined_probe_output_file(
-                    workspace,
-                    &scan_root_components,
-                    pinned_scan_identity,
-                    rel,
-                );
+            let artifacts = store.build_artifact_store();
+            if log_integrity_ok {
+                match store_probe_blob(
+                    &artifacts,
+                    &outcome.stdout_capture.bytes,
+                    "text/plain",
+                    outputs_unread,
+                ) {
+                    Ok(aref) => {
+                        captured_digests.insert("stdout".to_string(), aref.sha256.clone());
+                        artifact_entries.push(json!({"role": "stdout", "artifact": aref}));
+                        stdout_ref = Some(aref);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        diagnostics.push(msg.clone());
+                        if capture_failure.is_none() {
+                            capture_failure = Some(msg);
+                        }
+                        post_launch_errors.push(err);
+                    }
+                }
+                match store_probe_blob(
+                    &artifacts,
+                    &outcome.stderr_capture.bytes,
+                    "text/plain",
+                    outputs_unread,
+                ) {
+                    Ok(aref) => {
+                        captured_digests.insert("stderr".to_string(), aref.sha256.clone());
+                        artifact_entries.push(json!({"role": "stderr", "artifact": aref}));
+                        stderr_ref = Some(aref);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        diagnostics.push(msg.clone());
+                        if capture_failure.is_none() {
+                            capture_failure = Some(msg);
+                        }
+                        post_launch_errors.push(err);
+                    }
+                }
+            }
+
+            if tree_capture_ok {
+                for (rel, after_file) in &after_tree {
+                    let changed = before_tree.get(rel).is_none_or(|prev| {
+                        prev.mtime_ns != after_file.mtime_ns || prev.sha256 != after_file.sha256
+                    });
+                    if !changed {
+                        continue;
+                    }
+                    let media = guess_media_type(rel);
+                    match store_probe_blob(&artifacts, &after_file.bytes, media, outputs_unread) {
+                        Ok(aref) => {
+                            let run_rel = if output_dir_rel == "." {
+                                format!("work/{rel}")
+                            } else {
+                                format!("work/{output_dir_rel}/{rel}")
+                            };
+                            captured_digests.insert(run_rel, aref.sha256.clone());
+                            captured_outputs.push(json!({"path": rel, "artifact": aref}));
+                            captured_output_rels.push(rel.clone());
+                            artifact_entries
+                                .push(json!({"role": "output", "path": rel, "artifact": aref}));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            diagnostics.push(msg.clone());
+                            if capture_failure.is_none() {
+                                capture_failure = Some(msg);
+                            }
+                            post_launch_errors.push(err);
+                        }
+                    }
+                }
+            }
+
+            // Purge plaintext copies for completion-only probes on both success and failure.
+            if outputs_unread {
+                let _ = fs::remove_file(&stdout_path);
+                let _ = fs::remove_file(&stderr_path);
+                if tree_capture_ok {
+                    for rel in &captured_output_rels {
+                        remove_confined_probe_output_file(
+                            workspace,
+                            &scan_root_components,
+                            pinned_scan_identity,
+                            rel,
+                        );
+                    }
+                }
+            }
+        }
+        Err(exec_err) => {
+            let msg = exec_err.to_string();
+            diagnostics.push(msg.clone());
+            capture_failure = Some(msg);
+            post_launch_errors.push(exec_err);
+            if outputs_unread {
+                let _ = fs::remove_file(&stdout_path);
+                let _ = fs::remove_file(&stderr_path);
             }
         }
     }
 
-    // Validate every declared read_output path against the captured inventory, collect missing
-    // disclosures without short-circuiting terminal accounting, and commit durable failed
-    // probe evidence BEFORE returning the validation error (P1-9).
     let mut resolved_read_outputs: Vec<Value> = Vec::with_capacity(validated_read_outputs.len());
     let mut missing_read_outputs: Vec<String> = Vec::new();
     for declared_path in &validated_read_outputs {
@@ -6935,65 +7036,69 @@ where
             missing_read_outputs.push(declared_path.clone());
         }
     }
-
-    let post_launch_error: Option<CoreError> = if let Some(cap_err) = capture_error {
-        let msg = cap_err.to_string();
-        if msg.contains("unsafe_probe_output_directory") {
-            Some(cap_err)
-        } else {
-            None
-        }
-    } else if !missing_read_outputs.is_empty() {
+    if !missing_read_outputs.is_empty() {
         let first = &missing_read_outputs[0];
-        Some(CoreError::Validation(format!(
+        let miss_err = CoreError::Validation(format!(
             "probe_read_output_missing: declared read_output '{first}' was not produced by probe '{}' (missing: {:?})",
             options.id, missing_read_outputs
-        )))
-    } else {
+        ));
+        diagnostics.push(miss_err.to_string());
+        post_launch_errors.push(miss_err);
+    }
+
+    let primary_post_launch_error = if post_launch_errors.is_empty() {
         None
+    } else if post_launch_errors.len() == 1 {
+        post_launch_errors.into_iter().next()
+    } else {
+        let combined = diagnostics.join("; ");
+        Some(CoreError::Validation(combined))
     };
 
-    let has_post_launch_failure = capture_failure.is_some() || !missing_read_outputs.is_empty();
-    let diagnostic = post_launch_error
+    let has_post_launch_failure = primary_post_launch_error.is_some();
+    let diagnostic = primary_post_launch_error
         .as_ref()
         .map(ToString::to_string)
         .or_else(|| capture_failure.clone());
     let terminal_status = if has_post_launch_failure {
         "failed"
     } else {
-        outcome.status.as_str()
+        observed_status.as_str()
     };
     let exit_status = if has_post_launch_failure {
         Value::String("failed".into())
     } else {
-        match outcome.status.as_str() {
+        match observed_status.as_str() {
             "timed_out" => Value::String("timed_out".into()),
             "partial" => Value::String("output_bound".into()),
             "completed" => Value::Number(0.into()),
-            _ => outcome
-                .exit_code
-                .map_or_else(|| Value::String("failed".into()), |c| json!(c)),
+            _ => observed_exit_code.map_or_else(|| Value::String("failed".into()), |c| json!(c)),
         }
     };
 
     let mut terminal_doc = json!({
         "status": terminal_status,
-        "exit_code": outcome.exit_code,
+        "exit_code": observed_exit_code,
         "exit_status": exit_status,
-        "duration_s": outcome.duration_s,
+        "duration_s": observed_duration_s,
         "config_sha256": config_sha256,
+        "outputs_unread": outputs_unread,
+        "sealed_run_dir": outputs_unread,
         "capture_failure": capture_failure,
         "requested_read_outputs": validated_read_outputs,
         "missing_read_outputs": missing_read_outputs,
+        "diagnostics": diagnostics,
         "diagnostic": diagnostic,
         "runtime": build_runtime_json(),
     });
-    if (outcome.stdout_capture.drain_incomplete || outcome.stderr_capture.drain_incomplete)
-        && let Some(obj) = terminal_doc.as_object_mut()
-    {
+    if stream_drain_incomplete && let Some(obj) = terminal_doc.as_object_mut() {
         obj.insert("stream_drain_incomplete".into(), Value::Bool(true));
     }
-    let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false)?;
+    if verify_existing_confined_dir_chain(workspace, &["research", "probes", &options.id, &run_tag])
+        .is_ok()
+    {
+        let _ = write_canonical_json_file(&run_dir.join("terminal.json"), &terminal_doc, false);
+    }
 
     let probe_record = json!({
         "id": options.id,
@@ -7003,17 +7108,19 @@ where
         "cycle_id": validated_cycle_id,
         "program_path": validated_program_path,
         "status": terminal_status,
-        "exit_code": outcome.exit_code,
+        "exit_code": observed_exit_code,
         "read_outputs": resolved_read_outputs,
         "requested_read_outputs": validated_read_outputs,
         "missing_read_outputs": missing_read_outputs,
         "outputs_unread": outputs_unread,
+        "sealed_run_dir": outputs_unread,
         "exit_status": exit_status,
-        "duration_s": outcome.duration_s,
+        "duration_s": observed_duration_s,
         "stdout": stdout_ref,
         "stderr": stderr_ref,
         "outputs": captured_outputs,
         "capture_failure": capture_failure,
+        "diagnostics": diagnostics,
         "diagnostic": diagnostic,
     });
 
@@ -7037,7 +7144,7 @@ where
             Ok(probe_record)
         },
     )?;
-    if let Some(err) = post_launch_error {
+    if let Some(err) = primary_post_launch_error {
         return Err(err);
     }
     Ok(committed)
@@ -7112,12 +7219,44 @@ struct ColabReleaseContext<'a> {
     stream_limit_bytes: u64,
 }
 
-async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult<bool> {
+enum ColabReleaseOutcome {
+    NotReady,
+    Executed,
+    ActiveReservation(Value),
+}
+
+async fn execute_released_colab_job(
+    ctx: &ColabReleaseContext<'_>,
+) -> CoreResult<ColabReleaseOutcome> {
     let go_path = ctx.job_dir.join(format!("GO-{}", ctx.nonce));
     let started_path = ctx.job_dir.join(format!("STARTED-{}", ctx.nonce));
     let result_dir = ctx.sync_root.join("results").join(ctx.job_id);
-    if !go_path.is_file() || started_path.exists() || result_dir.join("DONE").exists() {
-        return Ok(false);
+    if result_dir.join("DONE").exists() {
+        return Ok(ColabReleaseOutcome::NotReady);
+    }
+    // P2-2: Classify existing STARTED reservations consistently before returning early.
+    if started_path.exists() {
+        let work_check =
+            verify_existing_confined_dir_chain(ctx.sync_root, &["_work", ctx.job_id, ctx.nonce]);
+        return match work_check {
+            Ok(Some(work_path)) => Ok(ColabReleaseOutcome::ActiveReservation(json!({
+                "job_id": ctx.job_id,
+                "worker_nonce": ctx.nonce,
+                "classification": "active_reservation",
+                "work_dir": work_path.display().to_string(),
+            }))),
+            Ok(None) => Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: STARTED-{} exists for colab job '{}' without its confined _work reservation directory",
+                ctx.nonce, ctx.job_id
+            ))),
+            Err(err) => Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: STARTED-{} reservation for colab job '{}' failed confinement verification: {err}",
+                ctx.nonce, ctx.job_id
+            ))),
+        };
+    }
+    if !go_path.is_file() {
+        return Ok(ColabReleaseOutcome::NotReady);
     }
 
     let go_bytes = read_regular_file(&go_path)?;
@@ -7131,7 +7270,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Ok(false);
+        return Ok(ColabReleaseOutcome::NotReady);
     };
     if ctx.worker.get("job_sha256").and_then(Value::as_str) != Some(ctx.job_sha)
         || go_doc
@@ -7143,7 +7282,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         || encode_canonical_json(go_doc.get("worker").unwrap_or(&Value::Null))?
             != encode_canonical_json(ctx.worker)?
     {
-        return Ok(false);
+        return Ok(ColabReleaseOutcome::NotReady);
     }
 
     // Validate the complete Colab staging manifest, verified script membership, sealed-source
@@ -7315,7 +7454,11 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
         Ok(true) => {}
         Ok(false) => {
             let _ = fs::remove_dir(&work_parent);
-            return Ok(false);
+            return Ok(ColabReleaseOutcome::ActiveReservation(json!({
+                "job_id": ctx.job_id,
+                "worker_nonce": ctx.nonce,
+                "classification": "active_reservation",
+            })));
         }
         Err(err) => {
             let _ = fs::remove_dir(&work_parent);
@@ -7408,7 +7551,7 @@ async fn execute_released_colab_job(ctx: &ColabReleaseContext<'_>) -> CoreResult
     let manifest_sha =
         write_canonical_json_file(&result_dir.join("manifest.json"), &manifest_doc, false)?;
     write_atomic_bytes(&result_dir.join("DONE"), manifest_sha.as_bytes(), false)?;
-    Ok(true)
+    Ok(ColabReleaseOutcome::Executed)
 }
 
 fn classify_colab_job_error(err: &CoreError) -> &'static str {
@@ -7430,9 +7573,15 @@ pub async fn serve_colab_once(
     sync_root: &Path,
     stream_limit_bytes: u64,
 ) -> CoreResult<ColabScanResult> {
-    if !sync_root.is_dir() {
-        return Err(CoreError::Usage(format!(
+    let sync_meta = fs::symlink_metadata(sync_root).map_err(|_| {
+        CoreError::Usage(format!(
             "EXACTORY_LAB_COLAB_DIR is not an existing directory: {}",
+            sync_root.display()
+        ))
+    })?;
+    if sync_meta.file_type().is_symlink() || !sync_meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "unsafe_run_directory: EXACTORY_LAB_COLAB_DIR '{}' must be a regular non-symlink directory",
             sync_root.display()
         )));
     }
@@ -7442,15 +7591,17 @@ pub async fn serve_colab_once(
         ));
     }
 
+    // P1-7: Validate confined jobs directory BEFORE writing runner_alive or enumerating jobs.
+    let jobs_dir_opt = verify_existing_confined_dir_chain(sync_root, &["jobs"])?;
     write_runner_alive(sync_root)?;
-    let jobs_dir = sync_root.join("jobs");
-    if !jobs_dir.is_dir() {
+    let Some(jobs_dir) = jobs_dir_opt else {
         return Ok(ColabScanResult {
             claimed: Vec::new(),
             executed: None,
+            active_reservations: Vec::new(),
             skipped_errors: Vec::new(),
         });
-    }
+    };
 
     let mut job_ids: Vec<String> = Vec::new();
     for entry in fs::read_dir(&jobs_dir).map_err(|e| CoreError::format_io(&jobs_dir, e))? {
@@ -7468,34 +7619,72 @@ pub async fn serve_colab_once(
 
     let mut claimed = Vec::new();
     let mut executed: Option<String> = None;
+    let mut active_reservations: Vec<Value> = Vec::new();
     let mut skipped_errors: Vec<Value> = Vec::new();
 
     for (idx, job_id) in job_ids.iter().enumerate() {
-        let job_dir = jobs_dir.join(job_id);
+        let job_dir = match verify_existing_confined_dir_chain(sync_root, &["jobs", job_id]) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => {
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&err),
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        };
         let Some((job_doc, job_sha, config_sha)) = verify_colab_job(&job_dir, job_id) else {
             continue;
         };
 
         let processed_path = job_dir.join("PROCESSED");
-        if !processed_path.exists() {
+        let processed_present = match fs::symlink_metadata(&processed_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    let err = CoreError::Validation(format!(
+                        "unsafe_run_directory: colab PROCESSED marker '{}' must be a regular non-symlink file",
+                        processed_path.display()
+                    ));
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
+                    continue;
+                }
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => {
+                let cerr = CoreError::format_io(&processed_path, err);
+                skipped_errors.push(json!({
+                    "job_id": job_id,
+                    "classification": classify_colab_job_error(&cerr),
+                    "error": cerr.to_string(),
+                }));
+                continue;
+            }
+        };
+        if !processed_present {
             let nonce = generate_worker_nonce(job_id, idx);
             let worker = json!({
                 "worker_nonce": nonce,
                 "runtime": build_runtime_json(),
                 "job_sha256": job_sha,
             });
+            // P1-7: Validate confined claims directory and write claims/<nonce>.json BEFORE
+            // publishing PROCESSED so failed claims confinement never strands PROCESSED.
             let claim_res: CoreResult<bool> = (|| {
                 let worker_bytes = encode_canonical_json(&worker)?;
+                let claims_dir = ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
+                let claim_file = claims_dir.join(format!("{nonce}.json"));
+                write_atomic_bytes(&claim_file, worker_bytes.as_bytes(), false)?;
                 if create_exclusive_private_file(&processed_path, worker_bytes.as_bytes())? {
-                    let claims_dir =
-                        ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
-                    write_atomic_bytes(
-                        &claims_dir.join(format!("{nonce}.json")),
-                        worker_bytes.as_bytes(),
-                        false,
-                    )?;
                     return Ok(true);
                 }
+                let _ = fs::remove_file(&claim_file);
                 Ok(false)
             })();
             match claim_res {
@@ -7512,37 +7701,93 @@ pub async fn serve_colab_once(
             continue;
         }
 
-        if executed.is_none()
-            && let Ok(proc_bytes) = read_regular_file(&processed_path)
+        if let Ok(proc_bytes) = read_regular_file(&processed_path)
             && let Ok(proc_raw) = String::from_utf8(proc_bytes)
             && let Ok(worker) = parse_strict_json(&proc_raw, 32)
             && worker.get("job_sha256").and_then(Value::as_str) == Some(job_sha.as_str())
+            && worker.get("runtime").is_some_and(Value::is_object)
             && let Some(nonce) = worker.get("worker_nonce").and_then(Value::as_str)
             && validate_identifier_token("worker_nonce", nonce).is_ok()
         {
-            match execute_released_colab_job(&ColabReleaseContext {
-                sync_root,
-                job_dir: &job_dir,
-                job_id,
-                job_doc: &job_doc,
-                job_sha: &job_sha,
-                config_sha: &config_sha,
-                worker: &worker,
-                nonce,
-                stream_limit_bytes,
-            })
-            .await
-            {
-                Ok(true) => {
-                    executed = Some(job_id.clone());
+            // P1-7: Detect and repair incomplete initial claims (PROCESSED exists without
+            // claims/<nonce>.json) only after verifying worker identity and job_sha256.
+            let result_done =
+                match verify_existing_confined_dir_chain(sync_root, &["results", job_id]) {
+                    Ok(Some(res_dir)) => res_dir.join("DONE").is_file(),
+                    Ok(None) => false,
+                    Err(err) => {
+                        skipped_errors.push(json!({
+                            "job_id": job_id,
+                            "classification": classify_colab_job_error(&err),
+                            "error": err.to_string(),
+                        }));
+                        continue;
+                    }
+                };
+            if !result_done {
+                let claim_repair_res: CoreResult<bool> = (|| {
+                    let claims_dir =
+                        ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
+                    let claim_file = claims_dir.join(format!("{nonce}.json"));
+                    match fs::symlink_metadata(&claim_file) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                return Err(CoreError::Validation(format!(
+                                    "unsafe_run_directory: colab claim '{}' must be a regular non-symlink file",
+                                    claim_file.display()
+                                )));
+                            }
+                            Ok(false)
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let canonical_worker = encode_canonical_json(&worker)?;
+                            write_atomic_bytes(&claim_file, canonical_worker.as_bytes(), false)?;
+                            Ok(true)
+                        }
+                        Err(err) => Err(CoreError::format_io(&claim_file, err)),
+                    }
+                })();
+                match claim_repair_res {
+                    Ok(true) => claimed.push(job_id.clone()),
+                    Ok(false) => {}
+                    Err(err) => {
+                        skipped_errors.push(json!({
+                            "job_id": job_id,
+                            "classification": classify_colab_job_error(&err),
+                            "error": err.to_string(),
+                        }));
+                        continue;
+                    }
                 }
-                Ok(false) => {}
-                Err(err) => {
-                    skipped_errors.push(json!({
-                        "job_id": job_id,
-                        "classification": classify_colab_job_error(&err),
-                        "error": err.to_string(),
-                    }));
+            }
+            if executed.is_none() {
+                match execute_released_colab_job(&ColabReleaseContext {
+                    sync_root,
+                    job_dir: &job_dir,
+                    job_id,
+                    job_doc: &job_doc,
+                    job_sha: &job_sha,
+                    config_sha: &config_sha,
+                    worker: &worker,
+                    nonce,
+                    stream_limit_bytes,
+                })
+                .await
+                {
+                    Ok(ColabReleaseOutcome::Executed) => {
+                        executed = Some(job_id.clone());
+                    }
+                    Ok(ColabReleaseOutcome::ActiveReservation(diag)) => {
+                        active_reservations.push(diag);
+                    }
+                    Ok(ColabReleaseOutcome::NotReady) => {}
+                    Err(err) => {
+                        skipped_errors.push(json!({
+                            "job_id": job_id,
+                            "classification": classify_colab_job_error(&err),
+                            "error": err.to_string(),
+                        }));
+                    }
                 }
             }
         }
@@ -7551,6 +7796,7 @@ pub async fn serve_colab_once(
     Ok(ColabScanResult {
         claimed,
         executed,
+        active_reservations,
         skipped_errors,
     })
 }

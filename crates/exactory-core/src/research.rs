@@ -3435,8 +3435,8 @@ struct PlannedRequirementsIndex {
 }
 
 impl PlannedRequirementsIndex {
-    fn has_any_declared(&self) -> bool {
-        !self.validation_ids.is_empty() || !self.non_validation_ids.is_empty()
+    fn is_unambiguous_validation_id(&self, req_id: &str) -> bool {
+        self.validation_ids.contains(req_id) && !self.non_validation_ids.contains(req_id)
     }
 }
 
@@ -3502,27 +3502,8 @@ fn build_planned_requirements_index(
     if let Some(cyc) = cycle {
         collect_requirements_from_value(cyc, &mut index);
     }
-    let cycle_admission_ids: BTreeSet<&str> = admissions
-        .iter()
-        .filter_map(|(aid, adm)| {
-            (adm.get("cycle_id").and_then(Value::as_str).map(str::trim) == Some(cycle_id))
-                .then_some(aid.as_str())
-        })
-        .collect();
-    for plan in plans.values() {
-        let owns_cycle = plan.get("cycle_id").and_then(Value::as_str).map(str::trim)
-            == Some(cycle_id)
-            || plan
-                .get("admissions")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|item| {
-                        item.as_str()
-                            .map(str::trim)
-                            .is_some_and(|aid| cycle_admission_ids.contains(aid))
-                    })
-                });
-        if owns_cycle {
+    for (plan_id, plan) in plans {
+        if crate::execution::cycle_plan_owns_cycle(plan_id, plan, cycle_id, admissions) {
             collect_requirements_from_value(plan, &mut index);
         }
     }
@@ -3747,10 +3728,108 @@ fn resolve_execution_log_artifact(exec_rec: &Value) -> Option<ArtifactRef> {
         .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
 }
 
-fn validate_evidence_locator(
-    loc_obj: &Map<String, Value>,
-    target_bytes: Option<(Option<&str>, &[u8])>,
-) -> bool {
+fn count_pdf_pages_via_pdfinfo(bytes: &[u8]) -> Option<u64> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const PDFINFO_TIMEOUT_SECS: u64 = 30;
+    const PDFINFO_MAX_STDOUT_BYTES: usize = 64 * 1024;
+
+    struct TempPdfGuard(PathBuf);
+    impl Drop for TempPdfGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let salt = RandomState::new().hash_one((pid, nanos, bytes.len()));
+    let tmp_path = std::env::temp_dir().join(format!(
+        "exactory-pdfinfo-{pid:x}-{nanos:x}-{salt:016x}.pdf"
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut tmp_file = opts.open(&tmp_path).ok()?;
+    let _guard = TempPdfGuard(tmp_path.clone());
+    tmp_file.write_all(bytes).ok()?;
+    tmp_file.flush().ok()?;
+    drop(tmp_file);
+
+    let mut child = Command::new("pdfinfo")
+        .arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout_pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > PDFINFO_MAX_STDOUT_BYTES {
+                        return None;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        Some(out)
+    });
+    let deadline = Instant::now() + Duration::from_secs(PDFINFO_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout_bytes = reader_handle.join().ok().flatten()?;
+    if !status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&stdout_bytes).ok()?;
+    let mut pages_found: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Pages:") {
+            if pages_found.is_some() {
+                return None;
+            }
+            let count = rest.trim().parse::<u64>().ok()?;
+            if count == 0 {
+                return None;
+            }
+            pages_found = Some(count);
+        }
+    }
+    pages_found
+}
+
+fn validate_evidence_locator(loc_obj: &Map<String, Value>, target: (Option<&str>, &[u8])) -> bool {
+    let (media_opt, bytes) = target;
     let Some(kind) = loc_obj
         .get("kind")
         .and_then(Value::as_str)
@@ -3790,26 +3869,21 @@ fn validate_evidence_locator(
                     return false;
                 }
             }
-            if let Some((_, bytes)) = target_bytes {
-                let Ok(text) = std::str::from_utf8(bytes) else {
-                    return false;
-                };
-                let Ok(start_idx) = usize::try_from(start) else {
-                    return false;
-                };
-                let Ok(end_idx) = usize::try_from(end) else {
-                    return false;
-                };
-                let chars: Vec<char> = text.chars().collect();
-                if end_idx > chars.len() {
-                    return false;
-                }
-                let slice_str: String = chars[start_idx..end_idx].iter().collect();
-                if compute_sha256_hex(slice_str.as_bytes()) != sha {
-                    return false;
-                }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            let Ok(start_idx) = usize::try_from(start) else {
+                return false;
+            };
+            let Ok(end_idx) = usize::try_from(end) else {
+                return false;
+            };
+            let chars: Vec<char> = text.chars().collect();
+            if end_idx > chars.len() {
+                return false;
             }
-            true
+            let slice_str: String = chars[start_idx..end_idx].iter().collect();
+            compute_sha256_hex(slice_str.as_bytes()) == sha
         }
         "text" => {
             let Some(start) = loc_obj.get("start").and_then(Value::as_u64) else {
@@ -3824,26 +3898,21 @@ fn validate_evidence_locator(
             let Some(quote) = loc_obj.get("quote").and_then(Value::as_str) else {
                 return false;
             };
-            if let Some((_, bytes)) = target_bytes {
-                let Ok(text) = std::str::from_utf8(bytes) else {
-                    return false;
-                };
-                let Ok(start_idx) = usize::try_from(start) else {
-                    return false;
-                };
-                let Ok(end_idx) = usize::try_from(end) else {
-                    return false;
-                };
-                let chars: Vec<char> = text.chars().collect();
-                if end_idx > chars.len() {
-                    return false;
-                }
-                let slice_str: String = chars[start_idx..end_idx].iter().collect();
-                if slice_str != quote {
-                    return false;
-                }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            let Ok(start_idx) = usize::try_from(start) else {
+                return false;
+            };
+            let Ok(end_idx) = usize::try_from(end) else {
+                return false;
+            };
+            let chars: Vec<char> = text.chars().collect();
+            if end_idx > chars.len() {
+                return false;
             }
-            true
+            let slice_str: String = chars[start_idx..end_idx].iter().collect();
+            slice_str == quote
         }
         "json" => {
             let Some(ptr) = loc_obj.get("pointer").and_then(Value::as_str) else {
@@ -3855,20 +3924,15 @@ fn validate_evidence_locator(
             let Some(expected_val) = loc_obj.get("value") else {
                 return false;
             };
-            if let Some((_, bytes)) = target_bytes {
-                let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
-                    return false;
-                };
-                if doc.pointer(ptr) != Some(expected_val) {
-                    return false;
-                }
-            }
-            true
+            let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
+                return false;
+            };
+            doc.pointer(ptr) == Some(expected_val)
         }
         "pdf" => {
-            if loc_obj.get("page_index").and_then(Value::as_u64).is_none() {
+            let Some(page_index) = loc_obj.get("page_index").and_then(Value::as_u64) else {
                 return false;
-            }
+            };
             if let Some(pp) = loc_obj.get("printed_page")
                 && !pp.is_null()
                 && pp.as_str().is_none()
@@ -3898,17 +3962,18 @@ fn validate_evidence_locator(
             {
                 return false;
             }
-            if let Some((media_opt, bytes)) = target_bytes {
-                if !bytes.starts_with(b"%PDF-") {
-                    return false;
-                }
-                if let Some(mt) = media_opt
-                    && mt != "application/pdf"
-                {
-                    return false;
-                }
+            if !bytes.starts_with(b"%PDF-") {
+                return false;
             }
-            true
+            if let Some(mt) = media_opt
+                && mt != "application/pdf"
+            {
+                return false;
+            }
+            let Some(page_count) = count_pdf_pages_via_pdfinfo(bytes) else {
+                return false;
+            };
+            page_index < page_count
         }
         _ => false,
     }
@@ -3926,7 +3991,23 @@ fn validate_structured_evidence_item<'a>(
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<ValidatedEvidenceBinding> {
     let item_signals = inspect_evidence_object_signals(item_obj)?;
-    let mut has_verified_binding = item_signals.has_numeric_measurement;
+    let declared_kind = if let Some(kind_val) = item_obj.get("kind") {
+        let k = kind_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(k)
+    } else {
+        None
+    };
+    let is_result_evidence = declared_kind == Some("result");
+    if is_result_evidence
+        && (!item_obj.contains_key("execution_id")
+            || !item_obj.contains_key("output_id")
+            || !item_obj.get("artifact").is_some_and(Value::is_object)
+            || !item_obj.get("locator").is_some_and(Value::is_object))
+    {
+        return None;
+    }
+
+    let mut has_verified_binding = !is_result_evidence && item_signals.has_numeric_measurement;
     let mut resolved_exec: Option<&'a Value> = None;
 
     if let Some(exec_val) = item_obj.get("execution_id") {
@@ -3938,7 +4019,9 @@ fn validate_structured_evidence_item<'a>(
                 }
                 resolved_exec = resolve_cited_execution_record(eid, lookup_record);
                 resolved_exec?;
-                has_verified_binding = true;
+                if !is_result_evidence {
+                    has_verified_binding = true;
+                }
             }
             CitedExecutionStanding::InvalidOrFailed => return None,
         }
@@ -4016,6 +4099,9 @@ fn validate_structured_evidence_item<'a>(
                 has_verified_binding = true;
             }
             Value::String(s) => {
+                if is_result_evidence {
+                    return None;
+                }
                 let aid = s.trim();
                 if aid.is_empty() {
                     return None;
@@ -4036,8 +4122,6 @@ fn validate_structured_evidence_item<'a>(
     let mut bare_sha256: Option<String> = None;
     if let Some(sha_val) = item_obj.get("sha256") {
         let sha = sha_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        // P1-2: verify confined regular-file CAS object bytes and SHA-256 digest (rejecting
-        // missing, sealed, symlinked, or corrupted objects).
         let verified_size = artifacts.verify_digest(sha).ok()?;
         if let Some(size_val) = item_obj.get("size").filter(|v| !v.is_null())
             && size_val.as_u64() != Some(verified_size)
@@ -4146,6 +4230,11 @@ fn validate_structured_evidence_item<'a>(
         }
     }
 
+    if is_result_evidence && bound_execution_output.is_none() {
+        return None;
+    }
+
+    // P1-3: Never accept any locator without actual verified target bytes.
     if item_obj.contains_key("locator") {
         let loc_obj = item_obj.get("locator").and_then(Value::as_object)?;
         let bare_bytes_holder = if bound_execution_output.is_none()
@@ -4161,29 +4250,31 @@ fn validate_structured_evidence_item<'a>(
         } else {
             None
         };
-        let target_bytes: Option<(Option<&str>, &[u8])> =
-            if let Some(ref out) = bound_execution_output {
-                Some((Some(out.artifact.media_type.as_str()), out.bytes.as_slice()))
-            } else if let Some((aref, bytes)) = explicit_artifact_ref.as_ref() {
-                Some((Some(aref.media_type.as_str()), bytes.as_slice()))
-            } else if let Some(ResolvedArtifactData::Single(aref, bytes)) =
-                resolved_artifact_id.as_ref()
-            {
-                Some((Some(aref.media_type.as_str()), bytes.as_slice()))
-            } else {
-                bare_bytes_holder.as_deref().map(|bytes| (None, bytes))
-            };
-        if !validate_evidence_locator(loc_obj, target_bytes) {
+        let target: (Option<&str>, &[u8]) = if let Some(ref out) = bound_execution_output {
+            (Some(out.artifact.media_type.as_str()), out.bytes.as_slice())
+        } else if let Some((aref, bytes)) = explicit_artifact_ref.as_ref() {
+            (Some(aref.media_type.as_str()), bytes.as_slice())
+        } else if let Some(ResolvedArtifactData::Single(aref, bytes)) =
+            resolved_artifact_id.as_ref()
+        {
+            (Some(aref.media_type.as_str()), bytes.as_slice())
+        } else {
+            let bytes = bare_bytes_holder.as_deref()?;
+            (None, bytes)
+        };
+        if !validate_evidence_locator(loc_obj, target) {
             return None;
         }
     }
 
-    for num_key in ["value", "metric", "score"] {
-        if let Some(v) = item_obj.get(num_key)
-            && v.as_f64().is_some_and(f64::is_finite)
-        {
-            has_verified_binding = true;
-            break;
+    if !is_result_evidence {
+        for num_key in ["value", "metric", "score"] {
+            if let Some(v) = item_obj.get(num_key)
+                && v.as_f64().is_some_and(f64::is_finite)
+            {
+                has_verified_binding = true;
+                break;
+            }
         }
     }
 
@@ -4449,6 +4540,10 @@ fn is_positive_validity_check_object_with_lookup<'a>(
     if !is_validity_check_claiming_passed(chk_obj) {
         return false;
     }
+    // P1-4: Require positive membership in a prospective planned validation requirement.
+    if planned_reqs.validation_ids.is_empty() {
+        return false;
+    }
     let declared_req_id = if chk_obj.contains_key("requirement_id") {
         let Some(rid) = chk_obj
             .get("requirement_id")
@@ -4458,7 +4553,7 @@ fn is_positive_validity_check_object_with_lookup<'a>(
         else {
             return false;
         };
-        if planned_reqs.has_any_declared() && !planned_reqs.validation_ids.contains(rid) {
+        if !planned_reqs.is_unambiguous_validation_id(rid) {
             return false;
         }
         Some(rid)
@@ -4520,23 +4615,24 @@ fn is_positive_validity_check_object_with_lookup<'a>(
         return false;
     }
 
-    bound_outputs.iter().any(|out| {
-        if let Some(req_id) = declared_req_id {
-            return out.requirement_id.as_deref() == Some(req_id);
+    // Reject contradictory or non-validation requirement bindings on any cited output, and
+    // require at least one cited output positively bound to a planned validation requirement.
+    let mut has_matching_validation_output = false;
+    for out in &bound_outputs {
+        let Some(out_req_id) = out.requirement_id.as_deref() else {
+            return false;
+        };
+        if !planned_reqs.is_unambiguous_validation_id(out_req_id) {
+            return false;
         }
-        if !planned_reqs.validation_ids.is_empty() {
-            return out
-                .requirement_id
-                .as_deref()
-                .is_some_and(|rid| planned_reqs.validation_ids.contains(rid));
-        }
-        if let Some(ref rid) = out.requirement_id
-            && planned_reqs.non_validation_ids.contains(rid)
+        if let Some(req_id) = declared_req_id
+            && out_req_id != req_id
         {
             return false;
         }
-        true
-    })
+        has_matching_validation_output = true;
+    }
+    has_matching_validation_output
 }
 
 fn is_valid_positive_assessment_with_lookup<'a>(
@@ -5043,6 +5139,28 @@ pub fn record_checkpoint(
                         |kind, key| tx.get_record(kind, key),
                     )
                 {
+                    let has_result_evidence_failure = ass
+                        .get("result")
+                        .and_then(Value::as_object)
+                        .is_some_and(|res_obj| {
+                            let declared_exec_ids = ass
+                                .as_object()
+                                .map(collect_declared_execution_ids)
+                                .unwrap_or_default();
+                            res_obj.get("evidence").is_some_and(|v| !v.is_null())
+                                && !is_positive_assessment_result_object_with_lookup(
+                                    res_obj,
+                                    &cycle_id,
+                                    &declared_exec_ids,
+                                    &artifacts,
+                                    &mut |kind, key| tx.get_record(kind, key),
+                                )
+                        });
+                    if has_result_evidence_failure {
+                        return Err(CoreError::Validation(format!(
+                            "result_evidence_mismatch: checkpoint_assessment_not_positive: positive checkpoint '{id}' cites cycle_assessment '{aid}' whose structured result evidence failed verification"
+                        )));
+                    }
                     return Err(CoreError::Validation(format!(
                         "checkpoint_assessment_not_positive: positive checkpoint '{id}' cannot cite non-positive or failed cycle_assessment '{aid}'"
                     )));

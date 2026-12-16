@@ -27,6 +27,20 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+      - name: Install Lean 4 (elan) and pdfinfo for production verification tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew list poppler >/dev/null 2>&1 || brew install poppler
+          fi
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lake" --version
+          "$HOME/.elan/bin/lean" --version
+          pdfinfo -v 2>&1 | head -n 1 || true
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Reject inline lint suppressions

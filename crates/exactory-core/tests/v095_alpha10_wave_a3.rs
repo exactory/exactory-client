@@ -1005,6 +1005,62 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
         json!(true)
     );
 
+    let att_dir = root.join("alpha10-att");
+    let step_dir = att_dir.join("main/deterministic/step-lean");
+    fs::create_dir_all(att_dir.join(".search"))?;
+    fs::create_dir_all(&step_dir)?;
+    fs::write(
+        step_dir.join("lakefile.toml"),
+        "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+    )?;
+    fs::write(
+        step_dir.join("Main.lean"),
+        "theorem verified_prop : True := trivial\n",
+    )?;
+    fs::write(
+        step_dir.join("axioms-check.lean"),
+        "import Main\n#print axioms verified_prop\n",
+    )?;
+    let att_owned = att_dir.clone();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(exactory_core::math_search::verify_attack_step(
+            &att_owned,
+            "main",
+            "step-lean",
+            exactory_core::math_search::StepVerifyKind::Lean,
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    let att_canon_root = fs::canonicalize(&att_dir)?.to_string_lossy().into_owned();
+    let att_res_bytes = fs::read(step_dir.join("result.json"))?;
+    let att_res_sha = exactory_core::fs_atomic::compute_sha256_hex(&att_res_bytes);
+    let att_res_doc: Value = serde_json::from_slice(&att_res_bytes)?;
+    let att_rcpt = att_res_doc["receipt_sha256"]
+        .as_str()
+        .ok_or("receipt_sha256")?
+        .to_string();
+    let att_ax = att_res_doc["axiom_check_status"]
+        .as_str()
+        .ok_or("axiom_check_status")?
+        .to_string();
+    let mut att_step_rec: Value = serde_json::from_slice(&fs::read(
+        att_dir
+            .join(".search/verified-steps")
+            .join(format!("{att_rcpt}.json")),
+    )?)?;
+    if let Some(obj) = att_step_rec.as_object_mut() {
+        obj.insert("attack_root".into(), json!(att_canon_root));
+        obj.insert("objective_id".into(), json!("obj-alpha10"));
+    }
+
     let store = ResearchStore::open(root, false)?;
     rev = extract_rev(&store.mutate(
         "test.seed_native_attempts",
@@ -1045,37 +1101,18 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                     }]
                 }),
             )?;
-            let att_rcpt = "f".repeat(64);
             let sv_key = exactory_core::store::compute_canonical_digest(&json!({
-                "attack_root": "/tmp/alpha10-att",
+                "attack_root": att_canon_root,
                 "objective_id": "obj-alpha10",
                 "receipt_sha256": att_rcpt
             }))?;
-            tx.put_record(
-                "native_step_verification",
-                &sv_key,
-                json!({
-                    "schema_version": 1,
-                    "attack_root": "/tmp/alpha10-att",
-                    "objective_id": "obj-alpha10",
-                    "execution_id": "exec-alpha10-lean",
-                    "verifier_standing": "production_verified",
-                    "slug": "main",
-                    "step": "step-lean",
-                    "kind": "lean",
-                    "status": "pass",
-                    "exit_code": 0,
-                    "result_sha256": att_rcpt,
-                    "receipt_sha256": att_rcpt,
-                    "axiom_check_status": "passed_standard"
-                }),
-            )?;
+            tx.put_record("native_step_verification", &sv_key, att_step_rec.clone())?;
             tx.put_record(
                 "native_attempt",
                 "na-attested",
                 json!({
                     "id": "na-attested",
-                    "attack_root": "/tmp/alpha10-att",
+                    "attack_root": att_canon_root,
                     "objective_id": "obj-alpha10",
                     "acceptances": [{
                         "id": "acc-attested",
@@ -1085,7 +1122,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "claim": "For every integer n >= 2, B(n) >= n^2.",
                         "isolation_assurance_tier": "harness_constructed_http_wire",
                         "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "passed_standard",
+                        "axiom_check_status": att_ax,
                         "verified_step_evidence": {
                             "schema_version": 1,
                             "entries": [{
@@ -1093,9 +1130,9 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                                 "kind": "lean",
                                 "status": "pass",
                                 "exit_code": 0,
-                                "result_sha256": att_rcpt,
+                                "result_sha256": att_res_sha,
                                 "receipt_sha256": att_rcpt,
-                                "axiom_check_status": "passed_standard"
+                                "axiom_check_status": att_ax
                             }]
                         }
                     }]

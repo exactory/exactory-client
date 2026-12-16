@@ -274,40 +274,31 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step);
     fs::create_dir_all(&step_dir)?;
-    let check_bytes = b"#!/bin/sh\necho 'certificate passed'\n";
-    fs::write(step_dir.join("check.sh"), check_bytes)?;
-    let log_bytes = b"certificate passed\n";
-    fs::write(step_dir.join("inspection.log"), log_bytes)?;
-    let receipt_body = json!({
-        "schema_version": 1,
-        "runner": "exactory-math-verify",
-        "step": step,
-        "kind": "certificate",
-        "status": "pass",
-        "exit_code": 0,
-        "log_sha256": compute_sha256_hex(log_bytes),
-        "checker_input": "check.sh",
-        "checker_input_sha256": compute_sha256_hex(check_bytes),
-        "command": [["/bin/sh", "check.sh"]],
-        "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
-    });
-    let receipt_sha = compute_canonical_digest(&receipt_body)?;
     fs::write(
-        step_dir.join("verification-receipt.json"),
-        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        step_dir.join("check.sh"),
+        b"#!/bin/sh\necho 'certificate passed'\n",
     )?;
-    let res_bytes = serde_json::to_vec(&json!({
-        "step": step,
-        "kind": "certificate",
-        "status": "pass",
-        "exit_code": 0,
-        "log_sha256": compute_sha256_hex(log_bytes),
-        "checker_input_sha256": compute_sha256_hex(check_bytes),
-        "verification_receipt": receipt_body,
-        "receipt_sha256": receipt_sha
-    }))?;
-    fs::write(step_dir.join("result.json"), &res_bytes)?;
-    Ok(compute_sha256_hex(&res_bytes))
+    let root_owned = attack_root.to_path_buf();
+    let slug_owned = slug.to_string();
+    let step_owned = step.to_string();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(exactory_core::math_search::verify_attack_step(
+            &root_owned,
+            &slug_owned,
+            &step_owned,
+            exactory_core::math_search::StepVerifyKind::Certificate,
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
 }
 
 fn fetch_packet_envelope(

@@ -2386,40 +2386,110 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let (ev_sha, receipt_sha) =
-        write_self_consistent_unregistered_lean_step(&attack_root, "n-env", "step-lean")?;
-    // Register matching production verifier record so formally_checked standing passes positive control.
+    // Negative control: manually writing both a self-consistent step receipt AND an unsigned
+    // .search/verified-steps/<receipt_sha>.json file MUST be refused as unauthenticated!
+    let (forged_sha, forged_receipt_sha) =
+        write_self_consistent_unregistered_lean_step(&attack_root, "n-env", "step-lean-forged")?;
     let reg_dir = attack_root.join(".search/verified-steps");
     fs::create_dir_all(&reg_dir)?;
-    let step_dir = attack_root.join("n-env/deterministic/step-lean");
-    let res_doc: Value = serde_json::from_slice(&fs::read(step_dir.join("result.json"))?)?;
-    let rcpt = &res_doc["verification_receipt"];
+    let forged_step_dir = attack_root.join("n-env/deterministic/step-lean-forged");
+    let forged_res_doc: Value =
+        serde_json::from_slice(&fs::read(forged_step_dir.join("result.json"))?)?;
+    let forged_rcpt = &forged_res_doc["verification_receipt"];
     fs::write(
-        reg_dir.join(format!("{receipt_sha}.json")),
+        reg_dir.join(format!("{forged_receipt_sha}.json")),
         serde_json::to_vec(&json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "runner": "exactory-math-verify",
-            "execution_id": rcpt["execution_id"],
+            "execution_id": forged_rcpt["execution_id"],
             "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
             "slug": "n-env",
-            "step": "step-lean",
+            "step": "step-lean-forged",
             "kind": "lean",
             "status": "pass",
             "exit_code": 0,
-            "result_sha256": ev_sha,
-            "receipt_sha256": receipt_sha,
-            "log_sha256": rcpt["log_sha256"],
-            "checker_input": rcpt["checker_input"],
-            "checker_input_sha256": rcpt["checker_input_sha256"],
-            "axioms_check_sha256": rcpt["axioms_check_sha256"],
-            "axioms_output_sha256": rcpt["axioms_output_sha256"],
-            "checked_declarations": rcpt["checked_declarations"],
-            "axioms": rcpt["axioms"],
-            "axiom_check_status": rcpt["axiom_check_status"],
-            "command": rcpt["command"],
-            "toolchain": rcpt["toolchain"]
+            "result_sha256": forged_sha,
+            "receipt_sha256": forged_receipt_sha,
+            "log_sha256": forged_rcpt["log_sha256"],
+            "checker_input": forged_rcpt["checker_input"],
+            "checker_input_sha256": forged_rcpt["checker_input_sha256"],
+            "axioms_check_sha256": forged_rcpt["axioms_check_sha256"],
+            "axioms_output_sha256": forged_rcpt["axioms_output_sha256"],
+            "checked_declarations": forged_rcpt["checked_declarations"],
+            "axioms": forged_rcpt["axioms"],
+            "axiom_check_status": forged_rcpt["axiom_check_status"],
+            "command": forged_rcpt["command"],
+            "toolchain": forged_rcpt["toolchain"]
         }))?,
     )?;
+    let ck_forged = run(
+        "checkpoint",
+        Some(&nid),
+        json!({
+            "kind": "proof",
+            "standard": "lean-kernel",
+            "obligation_id": "obligation-000001",
+            "claim": claim_root.clone(),
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [forged_sha]
+        }),
+        rev,
+        "ck-forged",
+    )?;
+    rev = ck_forged["revision"].as_u64().ok_or("rev")?;
+    let ck_forged_id = ck_forged["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("cid")?
+        .to_string();
+    let _ = record_attested_review(
+        &attack_root,
+        &ws,
+        &mut ws_rev,
+        &mut rev,
+        &AttestedReviewSpec {
+            asg_id: "asg-ck-forged",
+            run_id: "run-ck-forged",
+            review_role: "result",
+            target_id: &ck_forged_id,
+            contract_digest: &cdig,
+        },
+    )?;
+    let forged_acc_err = run(
+        "accept",
+        Some(&ck_forged_id),
+        json!({"outcome": "proof", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+        rev,
+        "acc-forged",
+    )
+    .err()
+    .ok_or("manually written unsigned .search/verified-steps record must be refused")?;
+    assert!(
+        forged_acc_err
+            .to_string()
+            .contains("evidence_verifier_unauthenticated")
+            || forged_acc_err
+                .to_string()
+                .contains("evidence_verifier_record_invalid"),
+        "expected unauthenticated/invalid verifier record error, got: {forged_acc_err}"
+    );
+
+    // Positive control: execute real Lean 4 production verification via verify_attack_step.
+    let step_dir = attack_root.join("n-env/deterministic/step-lean");
+    fs::create_dir_all(&step_dir)?;
+    fs::write(
+        step_dir.join("lakefile.toml"),
+        "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+    )?;
+    fs::write(
+        step_dir.join("Main.lean"),
+        "theorem verified_prop : True := trivial\n",
+    )?;
+    fs::write(
+        step_dir.join("axioms-check.lean"),
+        "import Main\n#print axioms verified_prop\n",
+    )?;
+    let _ = verify_attack_step(&attack_root, "n-env", "step-lean", StepVerifyKind::Lean).await?;
+    let ev_sha = compute_sha256_hex(&fs::read(step_dir.join("result.json"))?);
     let ck = run(
         "checkpoint",
         Some(&nid),

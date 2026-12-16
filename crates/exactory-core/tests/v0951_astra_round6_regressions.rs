@@ -110,174 +110,66 @@ fn write_step_evidence(
     step_name: &str,
     kind: &str,
     status: &str,
-    extra_fields: Option<Value>,
+    _extra_fields: Option<Value>,
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let log_bytes = if kind == "lean" {
-        b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n".as_slice()
+    if status != "pass" {
+        let log_bytes = format!("{kind} step evidence ({status})\n").into_bytes();
+        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
+        let res = json!({
+            "step": step_name,
+            "kind": kind,
+            "status": status,
+            "exit_code": 0,
+            "log_sha256": compute_sha256_hex(&log_bytes)
+        });
+        let res_bytes = serde_json::to_vec(&res)?;
+        fs::write(step_dir.join("result.json"), &res_bytes)?;
+        return Ok(compute_sha256_hex(&res_bytes));
+    }
+    let verify_kind = if kind == "lean" {
+        fs::write(
+            step_dir.join("lakefile.toml"),
+            "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+        )?;
+        fs::write(
+            step_dir.join("Main.lean"),
+            "theorem verified_prop : True := trivial\n",
+        )?;
+        fs::write(
+            step_dir.join("axioms-check.lean"),
+            "import Main\n#print axioms verified_prop\n",
+        )?;
+        exactory_core::math_search::StepVerifyKind::Lean
     } else {
-        b"certificate passed\n".as_slice()
+        fs::write(
+            step_dir.join("check.sh"),
+            b"#!/bin/sh\necho 'certificate passed'\n",
+        )?;
+        exactory_core::math_search::StepVerifyKind::Certificate
     };
-    fs::write(step_dir.join("inspection.log"), log_bytes)?;
-    let log_sha = compute_sha256_hex(log_bytes);
-    let mut res = json!({
-        "step": step_name,
-        "kind": kind,
-        "status": status,
-        "exit_code": 0,
-        "log_sha256": log_sha
-    });
-    if kind == "lean" {
-        if let Some(obj) = res.as_object_mut() {
-            obj.insert("axiom_check_status".into(), json!("passed_standard"));
-            obj.insert("checked_declarations".into(), json!(["Main.theorem_s"]));
-            obj.insert(
-                "axioms".into(),
-                json!(["propext", "Classical.choice", "Quot.sound"]),
-            );
-        }
-    } else {
-        let check_bytes = b"#!/bin/sh\necho 'certificate passed'\n";
-        fs::write(step_dir.join("check.sh"), check_bytes)?;
-        if let Some(obj) = res.as_object_mut() {
-            obj.insert(
-                "checker_input_sha256".into(),
-                json!(compute_sha256_hex(check_bytes)),
-            );
-        }
-    }
-    if let (Some(extra), Some(res_obj)) = (extra_fields, res.as_object_mut())
-        && let Some(extra_obj) = extra.as_object()
-    {
-        for (k, v) in extra_obj {
-            res_obj.insert(k.clone(), v.clone());
-        }
-    }
-    if kind == "lean" {
-        let decls: Vec<String> = res
-            .get("checked_declarations")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["Main.theorem_s".to_string()]);
-        let axioms: Vec<String> = res
-            .get("axioms")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["propext".to_string()]);
-        let mut lean_src = String::from("import Main\n");
-        let mut out_txt = String::new();
-        for decl in &decls {
-            lean_src.push_str(&format!("#print axioms {decl}\n"));
-            if axioms.is_empty() {
-                out_txt.push_str(&format!("'{decl}' does not depend on any axioms\n"));
-            } else {
-                out_txt.push_str(&format!(
-                    "'{decl}' depends on axioms: [{}]\n",
-                    axioms.join(", ")
-                ));
-            }
-        }
-        fs::write(step_dir.join("axioms-check.lean"), lean_src.as_bytes())?;
-        fs::write(step_dir.join("axioms-check.stdout"), out_txt.as_bytes())?;
-        fs::write(step_dir.join("inspection.log"), out_txt.as_bytes())?;
-        let axioms_sha = compute_sha256_hex(lean_src.as_bytes());
-        let axioms_out_sha = compute_sha256_hex(out_txt.as_bytes());
-        if let Some(obj) = res.as_object_mut() {
-            obj.insert("log_sha256".into(), json!(axioms_out_sha));
-            obj.entry("checker_input_sha256".to_string())
-                .or_insert_with(|| json!(axioms_sha));
-            obj.entry("axioms_check_sha256".to_string())
-                .or_insert_with(|| json!(axioms_sha));
-            obj.entry("axioms_output_sha256".to_string())
-                .or_insert_with(|| json!(axioms_out_sha));
-        }
-    }
-    let checker_input_name = if kind == "lean" {
-        "axioms-check.lean"
-    } else {
-        "check.sh"
-    };
-    let execution_id = format!("test-exec-{slug}-{step_name}");
-    let mut receipt_body = json!({
-        "schema_version": 1,
-        "runner": "exactory-math-verify",
-        "execution_id": execution_id,
-        "verifier_standing": "production_verified",
-        "slug": slug,
-        "step": res["step"],
-        "kind": res["kind"],
-        "status": res["status"],
-        "exit_code": res["exit_code"],
-        "log_sha256": res["log_sha256"],
-        "checker_input": checker_input_name,
-        "checker_input_sha256": res["checker_input_sha256"],
-        "command": if kind == "lean" {
-            json!([["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]])
-        } else {
-            json!([["/bin/sh", "check.sh"]])
-        },
-        "toolchain": if kind == "lean" {
-            json!({"kind": "lean_lake", "program": "lake"})
-        } else {
-            json!({"kind": "posix_sh", "program": "/bin/sh"})
-        }
-    });
-    if kind == "lean"
-        && let Some(rmap) = receipt_body.as_object_mut()
-    {
-        rmap.insert(
-            "axioms_check_sha256".into(),
-            res["axioms_check_sha256"].clone(),
-        );
-        rmap.insert(
-            "axioms_output_sha256".into(),
-            res["axioms_output_sha256"].clone(),
-        );
-        rmap.insert(
-            "checked_declarations".into(),
-            res["checked_declarations"].clone(),
-        );
-        rmap.insert("axioms".into(), res["axioms"].clone());
-        rmap.insert(
-            "axiom_check_status".into(),
-            res["axiom_check_status"].clone(),
-        );
-    }
-    let receipt_sha = compute_canonical_digest(&receipt_body)?;
-    fs::write(
-        step_dir.join("verification-receipt.json"),
-        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
-    )?;
-    if let Some(obj) = res.as_object_mut() {
-        obj.insert("execution_id".into(), json!(execution_id));
-        obj.insert("verifier_standing".into(), json!("production_verified"));
-        obj.insert("verification_receipt".into(), receipt_body.clone());
-        obj.insert("receipt_sha256".into(), json!(receipt_sha));
-    }
-    let res_bytes = serde_json::to_vec(&res)?;
-    fs::write(step_dir.join("result.json"), &res_bytes)?;
-    let res_sha = compute_sha256_hex(&res_bytes);
-    let registry_dir = attack_root.join(".search").join("verified-steps");
-    fs::create_dir_all(&registry_dir)?;
-    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
-    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
-    reg_map.insert("result_sha256".into(), json!(res_sha));
-    fs::write(
-        registry_dir.join(format!("{receipt_sha}.json")),
-        serde_json::to_vec(&Value::Object(reg_map))?,
-    )?;
-    Ok(res_sha)
+    let root_owned = attack_root.to_path_buf();
+    let slug_owned = slug.to_string();
+    let step_owned = step_name.to_string();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(exactory_core::math_search::verify_attack_step(
+            &root_owned,
+            &slug_owned,
+            &step_owned,
+            verify_kind,
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -761,51 +653,59 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
     let store = ResearchStore::open(ws.path(), false)?;
     let target_stmt = "Every balanced graph G has chromatic index at most Delta(G) + 1.";
 
-    let fake_receipt_sha = "e".repeat(64);
-    let fake_step_ev = json!({
+    let auth_att_dir = ws.path().join("r6-p0a-attack");
+    fs::create_dir_all(auth_att_dir.join(".search"))?;
+    let auth_res_sha =
+        write_step_evidence(&auth_att_dir, "main", "step-lean-p0a", "lean", "pass", None)?;
+    let auth_canon_root = fs::canonicalize(&auth_att_dir)?
+        .to_string_lossy()
+        .into_owned();
+    let auth_res_doc: Value = serde_json::from_slice(&fs::read(
+        auth_att_dir.join("main/deterministic/step-lean-p0a/result.json"),
+    )?)?;
+    let auth_receipt_sha = auth_res_doc["receipt_sha256"]
+        .as_str()
+        .ok_or("receipt_sha256")?
+        .to_string();
+    let auth_axiom_status = auth_res_doc["axiom_check_status"]
+        .as_str()
+        .ok_or("axiom_check_status")?
+        .to_string();
+    let mut auth_step_rec: Value = serde_json::from_slice(&fs::read(
+        auth_att_dir
+            .join(".search/verified-steps")
+            .join(format!("{auth_receipt_sha}.json")),
+    )?)?;
+    if let Some(obj) = auth_step_rec.as_object_mut() {
+        obj.insert("attack_root".into(), json!(auth_canon_root));
+        obj.insert("objective_id".into(), json!("obj-r6-p0a"));
+    }
+    let real_step_ev = json!({
         "schema_version": 1,
         "entries": [{
             "step": "step-lean-p0a",
             "kind": "lean",
             "status": "pass",
             "exit_code": 0,
-            "result_sha256": fake_receipt_sha,
-            "receipt_sha256": fake_receipt_sha,
-            "axiom_check_status": "passed_standard"
+            "result_sha256": auth_res_sha,
+            "receipt_sha256": auth_receipt_sha,
+            "axiom_check_status": auth_axiom_status
         }]
     });
     let _ = store.mutate("test.seed_p0a", json!({}), rev, "req-p0a", |tx| {
         let sv_key = compute_canonical_digest(&json!({
-            "attack_root": "/tmp/r6-p0a",
+            "attack_root": auth_canon_root,
             "objective_id": "obj-r6-p0a",
-            "receipt_sha256": fake_receipt_sha
+            "receipt_sha256": auth_receipt_sha
         }))?;
-        tx.put_record(
-            "native_step_verification",
-            &sv_key,
-            json!({
-                "schema_version": 1,
-                "attack_root": "/tmp/r6-p0a",
-                "objective_id": "obj-r6-p0a",
-                "execution_id": "test-exec-p0a",
-                "verifier_standing": "production_verified",
-                "slug": "main",
-                "step": "step-lean-p0a",
-                "kind": "lean",
-                "status": "pass",
-                "exit_code": 0,
-                "result_sha256": fake_receipt_sha,
-                "receipt_sha256": fake_receipt_sha,
-                "axiom_check_status": "passed_standard"
-            }),
-        )?;
+        tx.put_record("native_step_verification", &sv_key, auth_step_rec.clone())?;
         // Unrelated Lean proof
         tx.put_record(
             "native_attempt",
             "na-unrelated",
             json!({
                 "id": "na-unrelated",
-                "attack_root": "/tmp/r6-p0a",
+                "attack_root": auth_canon_root,
                 "objective_id": "obj-r6-p0a",
                 "acceptances": [{
                     "id": "acc-unrelated",
@@ -815,8 +715,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": "For all x, x + 0 = x.",
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": fake_step_ev
+                    "axiom_check_status": auth_axiom_status,
+                    "verified_step_evidence": real_step_ev
                 }]
             }),
         )?;
@@ -826,7 +726,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-cex",
             json!({
                 "id": "na-cex",
-                "attack_root": "/tmp/r6-p0a",
+                "attack_root": auth_canon_root,
                 "objective_id": "obj-r6-p0a",
                 "acceptances": [{
                     "id": "acc-cex",
@@ -836,8 +736,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": fake_step_ev
+                    "axiom_check_status": auth_axiom_status,
+                    "verified_step_evidence": real_step_ev
                 }]
             }),
         )?;
@@ -847,7 +747,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-red",
             json!({
                 "id": "na-red",
-                "attack_root": "/tmp/r6-p0a",
+                "attack_root": auth_canon_root,
                 "objective_id": "obj-r6-p0a",
                 "acceptances": [{
                     "id": "acc-red",
@@ -857,8 +757,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": fake_step_ev
+                    "axiom_check_status": auth_axiom_status,
+                    "verified_step_evidence": real_step_ev
                 }]
             }),
         )?;
@@ -868,7 +768,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-conflict",
             json!({
                 "id": "na-conflict",
-                "attack_root": "/tmp/r6-p0a",
+                "attack_root": auth_canon_root,
                 "objective_id": "obj-r6-p0a",
                 "obligations": [{
                     "id": "obligation-000001",
@@ -883,8 +783,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": fake_step_ev
+                    "axiom_check_status": auth_axiom_status,
+                    "verified_step_evidence": real_step_ev
                 }]
             }),
         )?;
@@ -894,7 +794,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
             "na-exact",
             json!({
                 "id": "na-exact",
-                "attack_root": "/tmp/r6-p0a",
+                "attack_root": auth_canon_root,
                 "objective_id": "obj-r6-p0a",
                 "obligations": [{
                     "id": "obligation-000001",
@@ -909,8 +809,8 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     "claim": target_stmt,
                     "isolation_assurance_tier": "harness_constructed_http_wire",
                     "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": fake_step_ev
+                    "axiom_check_status": auth_axiom_status,
+                    "verified_step_evidence": real_step_ev
                 }]
             }),
         )?;

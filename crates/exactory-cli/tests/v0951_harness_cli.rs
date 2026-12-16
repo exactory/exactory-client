@@ -713,5 +713,137 @@ fn sealed_relative_paths_from_subdirectory_fail_closed_across_cli_commands() -> 
             "{label}: expected artifact_sealed, got: {combined}"
         );
     }
+
+    // Also test a real .sealed completion-only probe run directory (both stdout and work/secret.json)
+    // across research artifact, research import-fulltext, research intent --file, and lab probe --script/--input!
+    let probe_run_dir = ws.join("research/probes/probe-r12/run-1-1");
+    fs::create_dir_all(probe_run_dir.join("work"))?;
+    fs::write(
+        probe_run_dir.join(".sealed"),
+        b"{\"outputs_unread\":true,\"probe_id\":\"probe-r12\"}\n",
+    )?;
+    fs::write(
+        probe_run_dir.join("stdout"),
+        b"{\"id\":\"sealed-stdout\",\"goal\":\"secret\"}\n",
+    )?;
+    fs::write(
+        probe_run_dir.join("work/secret.json"),
+        b"{\"id\":\"sealed-work\",\"goal\":\"secret\"}\n",
+    )?;
+    let probe_script = ws.join("experiment/ok_probe.py");
+    fs::create_dir_all(ws.join("experiment"))?;
+    fs::write(&probe_script, b"print('ok')\n")?;
+
+    let rel_probe_stdout = "../research/probes/probe-r12/run-1-1/stdout";
+    let rel_probe_work = "../research/probes/probe-r12/run-1-1/work/secret.json";
+    let probe_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "research artifact on .sealed probe work file",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "artifact",
+                "--id",
+                "art-probe-sealed",
+                "--file",
+                rel_probe_work,
+                "--media-type",
+                "application/json",
+                "--request-id",
+                "req-art-probe-sealed",
+            ],
+        ),
+        (
+            "research import-fulltext on .sealed probe stdout",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "import-fulltext",
+                "--identifier",
+                "arxiv:2401.00002v1",
+                "--file",
+                rel_probe_stdout,
+                "--saved-by",
+                "test",
+                "--obtained-from",
+                "local",
+                "--obtained-at",
+                "2026-12-16T00:00:00Z",
+                "--statement",
+                "test",
+                "--request-id",
+                "req-ft-probe-sealed",
+            ],
+        ),
+        (
+            "research intent --file on .sealed probe work JSON",
+            vec![
+                "research",
+                "--workspace",
+                "..",
+                "intent",
+                "--file",
+                rel_probe_work,
+                "--check",
+            ],
+        ),
+        (
+            "lab probe --input on .sealed probe work file",
+            vec![
+                "lab",
+                "probe",
+                "--workspace",
+                "..",
+                "--id",
+                "probe-refuses-sealed-input",
+                "--question",
+                "Refuse sealed probe run directory input",
+                "--script",
+                "../experiment/ok_probe.py",
+                "--input",
+                rel_probe_work,
+                "--timeout",
+                "10",
+            ],
+        ),
+        (
+            "lab probe --script on .sealed probe stdout",
+            vec![
+                "lab",
+                "probe",
+                "--workspace",
+                "..",
+                "--id",
+                "probe-refuses-sealed-script",
+                "--question",
+                "Refuse sealed probe run directory script",
+                "--script",
+                rel_probe_stdout,
+                "--timeout",
+                "10",
+            ],
+        ),
+    ];
+    for (label, args) in probe_cases {
+        let out = cargo_bin_cmd!("exactory")
+            .current_dir(&sub)
+            .args(&args)
+            .output()?;
+        assert!(
+            !out.status.success(),
+            "{label}: expected failure on .sealed probe run directory path"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("artifact_sealed"),
+            "{label}: expected artifact_sealed, got: {combined}"
+        );
+    }
     Ok(())
 }

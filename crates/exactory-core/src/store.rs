@@ -487,9 +487,12 @@ impl ArtifactStore {
     }
 
     pub fn verify_digest(&self, sha256: &str) -> CoreResult<u64> {
-        let (expected_rel, abs) = self.resolve_verified_object_path_by_digest(sha256)?;
-        let (size_bytes, digest, _, _) = stream_regular_file_sha256_and_prefix(&abs, None)
-            .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+        validate_sha256_hex(sha256)?;
+        self.reject_if_sealed_digest(sha256)?;
+        let expected_rel = format!("{OBJECTS_DIR_REL}/{sha256}");
+        let mut file = self.open_confined_cas_object_file(OBJECTS_DIR_REL, sha256)?;
+        let (size_bytes, digest, _, _) =
+            stream_open_file_sha256_and_prefix(&mut file, &expected_rel, None)?;
         if digest != sha256 {
             return Err(CoreError::Validation(format!(
                 "artifact_corrupt: {expected_rel} failed SHA-256 verification (computed '{digest}')"
@@ -499,9 +502,11 @@ impl ArtifactStore {
     }
 
     pub fn read_verified_digest(&self, sha256: &str) -> CoreResult<Vec<u8>> {
-        let (expected_rel, abs) = self.resolve_verified_object_path_by_digest(sha256)?;
-        let bytes =
-            read_regular_file(&abs).map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+        validate_sha256_hex(sha256)?;
+        self.reject_if_sealed_digest(sha256)?;
+        let expected_rel = format!("{OBJECTS_DIR_REL}/{sha256}");
+        let mut file = self.open_confined_cas_object_file(OBJECTS_DIR_REL, sha256)?;
+        let bytes = read_open_file_capped(&mut file, &expected_rel, None)?;
         let digest = compute_sha256_hex(&bytes);
         if digest != sha256 {
             return Err(CoreError::Validation(format!(
@@ -511,35 +516,112 @@ impl ArtifactStore {
         Ok(bytes)
     }
 
-    fn resolve_verified_object_path_by_digest(
-        &self,
-        sha256: &str,
-    ) -> CoreResult<(String, PathBuf)> {
-        validate_sha256_hex(sha256)?;
+    fn reject_if_sealed_digest(&self, sha256: &str) -> CoreResult<()> {
         let sealed_path = self.root.join(SEALED_DIR_REL).join(sha256);
         if fs::symlink_metadata(&sealed_path).is_ok() {
             return Err(CoreError::Validation(format!(
                 "artifact_sealed: refusing sealed CAS digest '{sha256}'"
             )));
         }
-        let mut cursor = self.root.clone();
-        for comp in ["research", "sources", "objects"] {
-            cursor.push(comp);
-            let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+        Ok(())
+    }
+
+    fn open_confined_cas_object_file(&self, expected_dir: &str, sha256: &str) -> CoreResult<File> {
+        validate_sha256_hex(sha256)?;
+        let expected_rel = format!("{expected_dir}/{sha256}");
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            use rustix::io::Errno;
+
+            let mut dir_fd = openat(
+                rustix::fs::CWD,
+                &self.root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                if err == Errno::NOENT {
+                    CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
+                } else {
+                    CoreError::Validation(format!(
+                        "artifact_corrupt: unsafe CAS root '{}': {err}",
+                        self.root.display()
+                    ))
+                }
+            })?;
+            for comp in expected_dir.split('/').filter(|s| !s.is_empty()) {
+                dir_fd = openat(
+                    &dir_fd,
+                    comp,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| {
+                    if err == Errno::NOENT {
+                        CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
+                    } else if err == Errno::LOOP || err == Errno::NOTDIR {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: unsafe CAS ancestor directory '{comp}' in '{expected_rel}'"
+                        ))
+                    } else {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: failed to traverse CAS ancestor '{comp}' for '{expected_rel}': {err}"
+                        ))
+                    }
+                })?;
+            }
+            let obj_fd = openat(
+                &dir_fd,
+                sha256,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                if err == Errno::NOENT {
+                    CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
+                } else if err == Errno::LOOP {
+                    CoreError::Validation(format!(
+                        "artifact_corrupt: CAS object '{expected_rel}' is a symlink"
+                    ))
+                } else {
+                    CoreError::Validation(format!(
+                        "artifact_corrupt: failed to open CAS object '{expected_rel}': {err}"
+                    ))
+                }
+            })?;
+            let file = File::from(obj_fd);
+            let meta = file.metadata().map_err(|err| {
                 CoreError::Validation(format!(
-                    "artifact_missing: {OBJECTS_DIR_REL}/{sha256} not found"
+                    "artifact_corrupt: failed to stat CAS object '{expected_rel}': {err}"
                 ))
             })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if !meta.is_file() {
                 return Err(CoreError::Validation(format!(
-                    "artifact_corrupt: unsafe CAS ancestor directory '{}'",
-                    cursor.display()
+                    "artifact_corrupt: CAS object '{expected_rel}' is not a regular file"
                 )));
             }
+            Ok(file)
         }
-        let expected_rel = format!("{OBJECTS_DIR_REL}/{sha256}");
-        let abs = cursor.join(sha256);
-        Ok((expected_rel, abs))
+        #[cfg(not(unix))]
+        {
+            let mut cursor = self.root.clone();
+            for comp in expected_dir.split('/').filter(|s| !s.is_empty()) {
+                cursor.push(comp);
+                let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+                    CoreError::Validation(format!("artifact_missing: {expected_rel} not found"))
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "artifact_corrupt: unsafe CAS ancestor directory '{}'",
+                        cursor.display()
+                    )));
+                }
+            }
+            let abs = cursor.join(sha256);
+            open_verified_regular_file(&abs)
+                .map_err(|err| map_artifact_read_error(err, &expected_rel))
+        }
     }
 
     pub fn verify_sealed(&self, artifact: &ArtifactRef) -> CoreResult<()> {
@@ -563,12 +645,21 @@ impl ArtifactStore {
         let target = dir.join(&sha);
         let rel_path = format!("{dir_rel}/{sha}");
 
-        if target.exists() {
-            let existing = read_regular_file_capped(&target, bytes.len() as u64).map_err(|_| {
-                CoreError::Validation(format!(
-                    "artifact_corrupt: existing object at {rel_path} failed digest check"
-                ))
-            })?;
+        if fs::symlink_metadata(&target).is_ok() {
+            let mut existing_file =
+                self.open_confined_cas_object_file(dir_rel, &sha)
+                    .map_err(|_| {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: existing object at {rel_path} failed digest check"
+                        ))
+                    })?;
+            let existing =
+                read_open_file_capped(&mut existing_file, &rel_path, Some(bytes.len() as u64))
+                    .map_err(|_| {
+                        CoreError::Validation(format!(
+                            "artifact_corrupt: existing object at {rel_path} failed digest check"
+                        ))
+                    })?;
             if existing.len() != bytes.len() || compute_sha256_hex(&existing) != sha {
                 return Err(CoreError::Validation(format!(
                     "artifact_corrupt: existing object at {rel_path} failed digest check"
@@ -590,11 +681,10 @@ impl ArtifactStore {
         })
     }
 
-    fn resolve_artifact_path(
-        &self,
+    fn validate_artifact_rel_path(
         artifact: &ArtifactRef,
         expected_dir: &str,
-    ) -> CoreResult<(String, PathBuf)> {
+    ) -> CoreResult<String> {
         validate_sha256_hex(&artifact.sha256)?;
         let expected_rel = format!("{expected_dir}/{}", artifact.sha256);
         if artifact.path != expected_rel {
@@ -603,15 +693,14 @@ impl ArtifactStore {
                 artifact.path
             )));
         }
-        let abs = self.root.join(&expected_rel);
-        Ok((expected_rel, abs))
+        Ok(expected_rel)
     }
 
     fn verify_stream(&self, artifact: &ArtifactRef, expected_dir: &str) -> CoreResult<()> {
-        let (expected_rel, abs) = self.resolve_artifact_path(artifact, expected_dir)?;
+        let expected_rel = Self::validate_artifact_rel_path(artifact, expected_dir)?;
+        let mut file = self.open_confined_cas_object_file(expected_dir, &artifact.sha256)?;
         let (size_bytes, digest, _, _) =
-            stream_regular_file_sha256_and_prefix(&abs, Some(artifact.size))
-                .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+            stream_open_file_sha256_and_prefix(&mut file, &expected_rel, Some(artifact.size))?;
         if size_bytes != artifact.size || digest != artifact.sha256 {
             return Err(CoreError::Validation(format!(
                 "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
@@ -625,9 +714,9 @@ impl ArtifactStore {
         artifact: &ArtifactRef,
         expected_dir: &str,
     ) -> CoreResult<Vec<u8>> {
-        let (expected_rel, abs) = self.resolve_artifact_path(artifact, expected_dir)?;
-        let bytes = read_regular_file_capped(&abs, artifact.size)
-            .map_err(|err| map_artifact_read_error(err, &expected_rel))?;
+        let expected_rel = Self::validate_artifact_rel_path(artifact, expected_dir)?;
+        let mut file = self.open_confined_cas_object_file(expected_dir, &artifact.sha256)?;
+        let bytes = read_open_file_capped(&mut file, &expected_rel, Some(artifact.size))?;
         if bytes.len() as u64 != artifact.size || compute_sha256_hex(&bytes) != artifact.sha256 {
             return Err(CoreError::Validation(format!(
                 "artifact_corrupt: {expected_rel} failed size/SHA-256 verification"
@@ -637,6 +726,92 @@ impl ArtifactStore {
     }
 }
 
+fn read_open_file_capped(
+    file: &mut File,
+    label: &str,
+    max_bytes: Option<u64>,
+) -> CoreResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; VERIFY_STREAM_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let read_count = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(CoreError::Validation(format!(
+                    "artifact_corrupt: failed reading {label}: {err}"
+                )));
+            }
+        };
+        let count_u64 = u64::try_from(read_count)
+            .map_err(|_| CoreError::Validation("file read size overflow".into()))?;
+        total_bytes = total_bytes
+            .checked_add(count_u64)
+            .ok_or_else(|| CoreError::Validation("file size overflow".into()))?;
+        if let Some(cap) = max_bytes
+            && total_bytes > cap
+        {
+            return Err(CoreError::Validation(format!(
+                "artifact_corrupt: {label} failed size/SHA-256 verification"
+            )));
+        }
+        out.extend_from_slice(&buf[..read_count]);
+    }
+    Ok(out)
+}
+
+fn stream_open_file_sha256_and_prefix(
+    file: &mut File,
+    label: &str,
+    max_bytes: Option<u64>,
+) -> CoreResult<(u64, String, [u8; 12], usize)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; VERIFY_STREAM_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut prefix = [0u8; 12];
+    let mut prefix_len: usize = 0;
+    loop {
+        let read_count = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(CoreError::Validation(format!(
+                    "artifact_corrupt: failed reading {label}: {err}"
+                )));
+            }
+        };
+        let count_u64 = u64::try_from(read_count)
+            .map_err(|_| CoreError::Validation("file read size overflow".into()))?;
+        total_bytes = total_bytes
+            .checked_add(count_u64)
+            .ok_or_else(|| CoreError::Validation("file size overflow".into()))?;
+        if let Some(cap) = max_bytes
+            && total_bytes > cap
+        {
+            return Err(CoreError::Validation(format!(
+                "artifact_corrupt: {label} failed size/SHA-256 verification"
+            )));
+        }
+        let slice = &buf[..read_count];
+        if prefix_len < prefix.len() {
+            let to_copy = (prefix.len() - prefix_len).min(slice.len());
+            prefix[prefix_len..prefix_len + to_copy].copy_from_slice(&slice[..to_copy]);
+            prefix_len += to_copy;
+        }
+        hasher.update(slice);
+    }
+    Ok((
+        total_bytes,
+        hex::encode(hasher.finalize()),
+        prefix,
+        prefix_len,
+    ))
+}
+
+#[cfg(not(unix))]
 fn map_artifact_read_error(err: CoreError, expected_rel: &str) -> CoreError {
     match err {
         CoreError::Io { .. } => {
@@ -654,45 +829,7 @@ pub(crate) fn stream_regular_file_sha256_and_prefix(
     max_bytes: Option<u64>,
 ) -> CoreResult<(u64, String, [u8; 12], usize)> {
     let mut file = open_verified_regular_file(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; VERIFY_STREAM_BUFFER_BYTES];
-    let mut total_bytes: u64 = 0;
-    let mut prefix = [0u8; 12];
-    let mut prefix_len: usize = 0;
-    loop {
-        let read_count = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(CoreError::format_io(path, err)),
-        };
-        let count_u64 = u64::try_from(read_count)
-            .map_err(|_| CoreError::Validation("file read size overflow".into()))?;
-        total_bytes = total_bytes
-            .checked_add(count_u64)
-            .ok_or_else(|| CoreError::Validation("file size overflow".into()))?;
-        if let Some(cap) = max_bytes
-            && total_bytes > cap
-        {
-            return Err(CoreError::Validation(format!(
-                "file {} exceeds {cap} bytes cap",
-                path.display()
-            )));
-        }
-        let slice = &buf[..read_count];
-        if prefix_len < prefix.len() {
-            let to_copy = (prefix.len() - prefix_len).min(slice.len());
-            prefix[prefix_len..prefix_len + to_copy].copy_from_slice(&slice[..to_copy]);
-            prefix_len += to_copy;
-        }
-        hasher.update(slice);
-    }
-    Ok((
-        total_bytes,
-        hex::encode(hasher.finalize()),
-        prefix,
-        prefix_len,
-    ))
+    stream_open_file_sha256_and_prefix(&mut file, &path.display().to_string(), max_bytes)
 }
 
 pub(crate) fn validate_media_type(media_type: &str) -> CoreResult<()> {

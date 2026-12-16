@@ -100,8 +100,8 @@ const DENY_COMMAND_PATTERNS: &[(&str, &str)] = &[
         "download piped to python",
     ),
     (
-        r"(?i)/etc/shadow|/etc/sudoers|~/\.ssh/|/\.ssh/id_|~/\.aws/credentials|\.aws/credentials",
-        "credential or secret file access",
+        r"(?i)/etc/shadow|/etc/sudoers|~/\.ssh/|/\.ssh/id_|~/\.aws/credentials|\.aws/credentials|verifier-key-v1\.bin|/exactory/verifier(/|\b)",
+        "credential, verifier key, or secret file access",
     ),
     (
         r"(?i)\bsecurity\s+find-(generic|internet)-password\b|\bkeychain\b.*\bdump",
@@ -247,6 +247,8 @@ const PROTECTED_PATH_TEXT_MARKERS: &[&str] = &[
     "axioms-check.lean",
     "axioms-check.stdout",
     "verification-receipt.json",
+    "verifier-key-v1.bin",
+    "verified-steps",
     "math-search.json",
     "math-search.lock",
     "final/",
@@ -738,7 +740,38 @@ fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     None
 }
 
+fn is_verifier_state_path(abs_path: &Path) -> bool {
+    let touches_key_name = abs_path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("verifier-key-v1.bin")
+    });
+    if touches_key_name {
+        return true;
+    }
+    let xdg_state = std::env::var("XDG_STATE_HOME").ok();
+    let home = crate::config::resolve_home_dir();
+    if let Ok(state_dir) = crate::config::resolve_state_dir(xdg_state.as_deref(), home.as_deref()) {
+        let verifier_dir = state_dir.join("verifier");
+        let canon_verifier =
+            fs::canonicalize(&verifier_dir).unwrap_or_else(|_| verifier_dir.clone());
+        if abs_path.starts_with(&verifier_dir) || abs_path.starts_with(&canon_verifier) {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_exactory_file_write(abs_path: &Path) -> Option<GateDecision> {
+    if is_verifier_state_path(abs_path) {
+        return Some(GateDecision::Deny {
+            rule: "guard-verifier-state".into(),
+            reason: format!(
+                "direct access targeting exactory verifier key or ledger is blocked ({})",
+                abs_path.display()
+            ),
+        });
+    }
     let touches_exactory = abs_path.components().any(|c| {
         c.as_os_str()
             .to_string_lossy()
@@ -1990,6 +2023,11 @@ fn is_exec_resolution_env_assignment(raw_assignment: &str) -> bool {
             | "CARGO"
             | "LAKE"
             | "LEAN_PATH"
+            | "LEAN_SYSROOT"
+            | "ELAN_HOME"
+            | "XDG_STATE_HOME"
+            | "HOME"
+            | "USERPROFILE"
     )
 }
 
@@ -3294,9 +3332,21 @@ pub fn evaluate_attack_files_gate_with_plugin_root(
     explicit_plugin_root: Option<&Path>,
 ) -> GateDecision {
     match action {
-        ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
+        ToolAction::ReadFile { path } | ToolAction::ListDir { path } => {
+            for abs in collect_candidate_paths(cwd, path) {
+                if is_verifier_state_path(&abs) {
+                    return GateDecision::Deny {
+                        rule: "guard-verifier-state".into(),
+                        reason: format!(
+                            "direct access targeting exactory verifier key or ledger is blocked ({})",
+                            abs.display()
+                        ),
+                    };
+                }
+            }
             GateDecision::Allow
         }
+        ToolAction::LoadSkill { .. } => GateDecision::Allow,
         ToolAction::WriteFile { path }
         | ToolAction::EditFile { path }
         | ToolAction::DeleteFile { path } => {
@@ -3490,9 +3540,21 @@ pub fn evaluate_unit_flow_gate(cwd: &Path, path: &Path) -> GateDecision {
 #[must_use]
 pub fn evaluate_pre_tool_gate(cwd: &Path, action: &ToolAction) -> GateDecision {
     match action {
-        ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
+        ToolAction::ReadFile { path } | ToolAction::ListDir { path } => {
+            for abs in collect_candidate_paths(cwd, path) {
+                if is_verifier_state_path(&abs) {
+                    return GateDecision::Deny {
+                        rule: "guard-verifier-state".into(),
+                        reason: format!(
+                            "direct access targeting exactory verifier key or ledger is blocked ({})",
+                            abs.display()
+                        ),
+                    };
+                }
+            }
             GateDecision::Allow
         }
+        ToolAction::LoadSkill { .. } => GateDecision::Allow,
         ToolAction::WriteFile { path }
         | ToolAction::EditFile { path }
         | ToolAction::DeleteFile { path } => {

@@ -100,117 +100,110 @@ fn write_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let execution_id = format!("test-exec-{slug}-{step_name}");
-    let (res, receipt_body, receipt_sha) = if kind == "lean" {
-        let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r8\n";
-        let axioms_out_bytes =
-            b"'Main.theorem_r8' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-        let log_bytes = axioms_out_bytes.to_vec();
-        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
-        fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
-        fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
-        let log_sha = compute_sha256_hex(&log_bytes);
-        let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
-        let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
-        let receipt_body = json!({
-            "schema_version": 1,
-            "runner": "exactory-math-verify",
-            "execution_id": execution_id,
-            "verifier_standing": "production_verified",
-            "slug": slug,
-            "step": step_name,
-            "kind": "lean",
-            "status": status,
-            "exit_code": 0,
-            "log_sha256": log_sha,
-            "checker_input": "axioms-check.lean",
-            "checker_input_sha256": axioms_sha,
-            "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
-            "toolchain": {"kind": "lean_lake", "program": "lake"},
-            "axioms_check_sha256": axioms_sha,
-            "axioms_output_sha256": axioms_out_sha,
-            "checked_declarations": ["Main.theorem_r8"],
-            "axioms": ["propext", "Classical.choice", "Quot.sound"],
-            "axiom_check_status": "passed_standard"
-        });
-        let receipt_sha = compute_canonical_digest(&receipt_body)?;
-        fs::write(
-            step_dir.join("verification-receipt.json"),
-            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
-        )?;
-        let res = json!({
-            "step": step_name,
-            "kind": "lean",
-            "status": status,
-            "execution_id": execution_id,
-            "verifier_standing": "production_verified",
-            "log_sha256": log_sha,
-            "exit_code": 0,
-            "checker_input_sha256": axioms_sha,
-            "axiom_check_status": "passed_standard",
-            "axioms_check_sha256": axioms_sha,
-            "axioms_output_sha256": axioms_out_sha,
-            "checked_declarations": ["Main.theorem_r8"],
-            "axioms": ["propext", "Classical.choice", "Quot.sound"],
-            "verification_receipt": receipt_body,
-            "receipt_sha256": receipt_sha
-        });
-        (res, receipt_body, receipt_sha)
-    } else {
-        let check_bytes = b"#!/bin/sh\necho 'certificate step verification'\n";
+    if status != "pass" {
         let log_bytes = format!("{kind} step verification ({status})\n").into_bytes();
-        fs::write(step_dir.join("check.sh"), check_bytes)?;
         fs::write(step_dir.join("inspection.log"), &log_bytes)?;
-        let log_sha = compute_sha256_hex(&log_bytes);
-        let check_sha = compute_sha256_hex(check_bytes);
-        let receipt_body = json!({
-            "schema_version": 1,
-            "runner": "exactory-math-verify",
-            "execution_id": execution_id,
-            "verifier_standing": "production_verified",
-            "slug": slug,
-            "step": step_name,
-            "kind": kind,
-            "status": status,
-            "exit_code": 0,
-            "log_sha256": log_sha,
-            "checker_input": "check.sh",
-            "checker_input_sha256": check_sha,
-            "command": [["/bin/sh", "check.sh"]],
-            "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
-        });
-        let receipt_sha = compute_canonical_digest(&receipt_body)?;
-        fs::write(
-            step_dir.join("verification-receipt.json"),
-            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
-        )?;
         let res = json!({
             "step": step_name,
             "kind": kind,
             "status": status,
-            "execution_id": execution_id,
-            "verifier_standing": "production_verified",
-            "log_sha256": log_sha,
             "exit_code": 0,
-            "checker_input_sha256": check_sha,
-            "verification_receipt": receipt_body,
-            "receipt_sha256": receipt_sha
+            "log_sha256": compute_sha256_hex(&log_bytes)
         });
-        (res, receipt_body, receipt_sha)
+        let res_bytes = serde_json::to_vec(&res)?;
+        fs::write(step_dir.join("result.json"), &res_bytes)?;
+        return Ok(compute_sha256_hex(&res_bytes));
+    }
+    let verify_kind = if kind == "lean" {
+        fs::write(
+            step_dir.join("lakefile.toml"),
+            "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+        )?;
+        fs::write(
+            step_dir.join("Main.lean"),
+            "theorem verified_prop : True := trivial\n",
+        )?;
+        fs::write(
+            step_dir.join("axioms-check.lean"),
+            "import Main\n#print axioms verified_prop\n",
+        )?;
+        exactory_core::math_search::StepVerifyKind::Lean
+    } else {
+        fs::write(
+            step_dir.join("check.sh"),
+            b"#!/bin/sh\necho 'certificate step verification'\n",
+        )?;
+        exactory_core::math_search::StepVerifyKind::Certificate
     };
-    let res_bytes = serde_json::to_vec(&res)?;
-    fs::write(step_dir.join("result.json"), &res_bytes)?;
-    let res_sha = compute_sha256_hex(&res_bytes);
-    let registry_dir = attack_root.join(".search").join("verified-steps");
-    fs::create_dir_all(&registry_dir)?;
-    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
-    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
-    reg_map.insert("result_sha256".into(), json!(res_sha));
-    fs::write(
-        registry_dir.join(format!("{receipt_sha}.json")),
-        serde_json::to_vec(&Value::Object(reg_map))?,
-    )?;
-    Ok(res_sha)
+    let root_owned = attack_root.to_path_buf();
+    let slug_owned = slug.to_string();
+    let step_owned = step_name.to_string();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(exactory_core::math_search::verify_attack_step(
+            &root_owned,
+            &slug_owned,
+            &step_owned,
+            verify_kind,
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
+}
+
+struct AuthenticatedLeanStepRecord {
+    canon_root: String,
+    result_sha: String,
+    receipt_sha: String,
+    axiom_status: String,
+    step_record: Value,
+}
+
+fn build_authenticated_lean_step_record(
+    att_dir: &Path,
+    objective_id: &str,
+    step_name: &str,
+) -> Result<AuthenticatedLeanStepRecord, Box<dyn Error>> {
+    fs::create_dir_all(att_dir.join(".search"))?;
+    let res_sha = write_step_evidence(att_dir, "main", step_name, "lean", "pass")?;
+    let canon_root = fs::canonicalize(att_dir)?.to_string_lossy().into_owned();
+    let res_doc: Value = serde_json::from_slice(&fs::read(
+        att_dir
+            .join("main/deterministic")
+            .join(step_name)
+            .join("result.json"),
+    )?)?;
+    let receipt_sha = res_doc["receipt_sha256"]
+        .as_str()
+        .ok_or("receipt_sha256")?
+        .to_string();
+    let axiom_status = res_doc["axiom_check_status"]
+        .as_str()
+        .ok_or("axiom_check_status")?
+        .to_string();
+    let mut step_rec: Value = serde_json::from_slice(&fs::read(
+        att_dir
+            .join(".search/verified-steps")
+            .join(format!("{receipt_sha}.json")),
+    )?)?;
+    if let Some(obj) = step_rec.as_object_mut() {
+        obj.insert("attack_root".into(), json!(canon_root));
+        obj.insert("objective_id".into(), json!(objective_id));
+    }
+    Ok(AuthenticatedLeanStepRecord {
+        canon_root,
+        result_sha: res_sha,
+        receipt_sha,
+        axiom_status,
+        step_record: step_rec,
+    })
 }
 
 fn build_verified_context_evidence() -> Value {
@@ -1166,12 +1159,20 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
 
     // Part B (P1-A): Stored v7 formally_checked auxiliary_claims must be live-revalidated at readiness/decision!
     let aux_stmt = "Every prime p >= 2 divides p! exactly once.";
-    let aux_attack_root = "/tmp/r8-aux-lean";
+    let aux_step = build_authenticated_lean_step_record(
+        &td.path().join("r8-aux-lean"),
+        "obj-aux",
+        "step-aux-lean",
+    )?;
+    let aux_attack_root = aux_step.canon_root;
+    let aux_res_sha = aux_step.result_sha;
+    let aux_rcpt = aux_step.receipt_sha;
+    let aux_ax = aux_step.axiom_status;
+    let aux_step_rec = aux_step.step_record;
     let aux_ptr_key = compute_canonical_digest(&json!({
         "attack_root": aux_attack_root,
         "objective_id": "obj-aux",
     }))?;
-    let aux_rcpt = "c".repeat(64);
     let aux_sv_key = compute_canonical_digest(&json!({
         "attack_root": aux_attack_root,
         "objective_id": "obj-aux",
@@ -1182,14 +1183,14 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         "objective_id": "obj-aux",
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
-        "axiom_check_status": "passed_standard",
+        "axiom_check_status": aux_ax,
         "acceptances": [{
             "id": "acc-aux-lean",
             "status": "accepted",
             "standard": "lean-kernel",
             "outcome": "proof",
             "claim": {"statement": aux_stmt},
-            "axiom_check_status": "passed_standard",
+            "axiom_check_status": aux_ax,
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
             "dependency_ids": [],
@@ -1200,9 +1201,9 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
                     "kind": "lean",
                     "status": "pass",
                     "exit_code": 0,
-                    "result_sha256": aux_rcpt,
+                    "result_sha256": aux_res_sha,
                     "receipt_sha256": aux_rcpt,
-                    "axiom_check_status": "passed_standard"
+                    "axiom_check_status": aux_ax
                 }]
             }
         }]
@@ -1213,21 +1214,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         tx.put_record(
             "native_step_verification",
             &aux_sv_key,
-            json!({
-                "schema_version": 1,
-                "attack_root": aux_attack_root,
-                "objective_id": "obj-aux",
-                "execution_id": "exec-aux-lean",
-                "verifier_standing": "production_verified",
-                "slug": "main",
-                "step": "step-aux-lean",
-                "kind": "lean",
-                "status": "pass",
-                "exit_code": 0,
-                "result_sha256": aux_rcpt,
-                "receipt_sha256": aux_rcpt,
-                "axiom_check_status": "passed_standard"
-            }),
+            aux_step_rec.clone(),
         )?;
         tx.put_record("native_attempt", &aux_dig_1, aux_native.clone())?;
         tx.put_record(
@@ -1331,12 +1318,32 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
     let store = ResearchStore::open(&ws, false)?;
     let artifacts = store.build_artifact_store();
 
+    let mixed_step = build_authenticated_lean_step_record(
+        &td.path().join("att-mixed"),
+        "obj-mixed",
+        "step-lean",
+    )?;
+    let mixed_root = mixed_step.canon_root;
+    let mixed_res_sha = mixed_step.result_sha;
+    let mixed_rcpt_sha = mixed_step.receipt_sha;
+    let mixed_ax = mixed_step.axiom_status;
+    let mixed_step_rec = mixed_step.step_record;
+    let diamond_step = build_authenticated_lean_step_record(
+        &td.path().join("att-diamond"),
+        "obj-diamond",
+        "step-lean",
+    )?;
+    let diamond_root = diamond_step.canon_root;
+    let diamond_res_sha = diamond_step.result_sha;
+    let diamond_rcpt_sha = diamond_step.receipt_sha;
+    let diamond_ax = diamond_step.axiom_status;
+    let diamond_step_rec = diamond_step.step_record;
     let ptr_bad = compute_canonical_digest(&json!({
-        "attack_root": "/tmp/att-mixed",
+        "attack_root": mixed_root,
         "objective_id": "obj-mixed"
     }))?;
     let ptr_good = compute_canonical_digest(&json!({
-        "attack_root": "/tmp/att-diamond",
+        "attack_root": diamond_root,
         "objective_id": "obj-diamond"
     }))?;
     let ptr_xf = compute_canonical_digest(&json!({
@@ -1344,40 +1351,40 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
         "objective_id": "obj-xf"
     }))?;
 
-    let diamond_receipt_sha = "d".repeat(64);
-    let mk_lean = |id: &str, claim_stmt: &str, deps: Value| {
-        json!({
-            "id": id,
-            "status": "accepted",
-            "standard": "lean-kernel",
-            "outcome": "proof",
-            "claim": {"statement": claim_stmt},
-            "axiom_check_status": "passed_standard",
-            "isolation_assurance_tier": "observed_runtime_rollout",
-            "independence_standing": "cross_family_attested",
-            "dependency_ids": deps,
-            "verified_step_evidence": {
-                "schema_version": 1,
-                "entries": [{
-                    "step": format!("step-{id}"),
-                    "kind": "lean",
-                    "status": "pass",
-                    "exit_code": 0,
-                    "result_sha256": diamond_receipt_sha,
-                    "receipt_sha256": diamond_receipt_sha,
-                    "axiom_check_status": "passed_standard"
-                }]
-            }
-        })
-    };
+    let mk_lean =
+        |id: &str, claim_stmt: &str, deps: Value, res_sha: &str, rcpt_sha: &str, ax: &str| {
+            json!({
+                "id": id,
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "outcome": "proof",
+                "claim": {"statement": claim_stmt},
+                "axiom_check_status": ax,
+                "isolation_assurance_tier": "observed_runtime_rollout",
+                "independence_standing": "cross_family_attested",
+                "dependency_ids": deps,
+                "verified_step_evidence": {
+                    "schema_version": 1,
+                    "entries": [{
+                        "step": "step-lean",
+                        "kind": "lean",
+                        "status": "pass",
+                        "exit_code": 0,
+                        "result_sha256": res_sha,
+                        "receipt_sha256": rcpt_sha,
+                        "axiom_check_status": ax
+                    }]
+                }
+            })
+        };
 
     // Mixed attempt: acc-lean (lean-kernel) depends on acc-reviewed (reviewed-only)!
     let att_mixed = json!({
-        "attack_root": "/tmp/att-mixed",
+        "attack_root": mixed_root,
         "objective_id": "obj-mixed",
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
-        "axiom_check_status": "passed_standard",
+        "axiom_check_status": mixed_ax,
         "acceptances": [
             {
                 "id": "acc-reviewed",
@@ -1389,22 +1396,22 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
                 "independence_standing": "cross_family_attested",
                 "dependency_ids": []
             },
-            mk_lean("acc-lean", stmt, json!(["acc-reviewed"]))
+            mk_lean("acc-lean", stmt, json!(["acc-reviewed"]), &mixed_res_sha, &mixed_rcpt_sha, &mixed_ax)
         ]
     });
 
     // Full Lean dependency diamond: acc-top -> [acc-left, acc-right] -> acc-base.
     let att_diamond = json!({
-        "attack_root": "/tmp/att-diamond",
+        "attack_root": diamond_root,
         "objective_id": "obj-diamond",
         "isolation_assurance_tier": "observed_runtime_rollout",
         "independence_standing": "cross_family_attested",
-        "axiom_check_status": "passed_standard",
+        "axiom_check_status": diamond_ax,
         "acceptances": [
-            mk_lean("acc-base", "Base lemma B.", json!([])),
-            mk_lean("acc-left", "Left lemma L.", json!(["acc-base"])),
-            mk_lean("acc-right", "Right lemma R.", json!(["acc-base"])),
-            mk_lean("acc-top", stmt, json!(["acc-left", "acc-right"]))
+            mk_lean("acc-base", "Base lemma B.", json!([]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax),
+            mk_lean("acc-left", "Left lemma L.", json!(["acc-base"]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax),
+            mk_lean("acc-right", "Right lemma R.", json!(["acc-base"]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax),
+            mk_lean("acc-top", stmt, json!(["acc-left", "acc-right"]), &diamond_res_sha, &diamond_rcpt_sha, &diamond_ax)
         ]
     });
 
@@ -1439,34 +1446,21 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
     });
 
     let _ = store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
-        for (ar, oid) in [
-            ("/tmp/att-mixed", "obj-mixed"),
-            ("/tmp/att-diamond", "obj-diamond"),
+        for (ar, oid, rcpt_sha, srec) in [
+            (&mixed_root, "obj-mixed", &mixed_rcpt_sha, &mixed_step_rec),
+            (
+                &diamond_root,
+                "obj-diamond",
+                &diamond_rcpt_sha,
+                &diamond_step_rec,
+            ),
         ] {
             let sv_key = compute_canonical_digest(&json!({
                 "attack_root": ar,
                 "objective_id": oid,
-                "receipt_sha256": diamond_receipt_sha
+                "receipt_sha256": rcpt_sha
             }))?;
-            tx.put_record(
-                "native_step_verification",
-                &sv_key,
-                json!({
-                    "schema_version": 1,
-                    "attack_root": ar,
-                    "objective_id": oid,
-                    "execution_id": format!("exec-{oid}"),
-                    "verifier_standing": "production_verified",
-                    "slug": "main",
-                    "step": "step-lean",
-                    "kind": "lean",
-                    "status": "pass",
-                    "exit_code": 0,
-                    "result_sha256": diamond_receipt_sha,
-                    "receipt_sha256": diamond_receipt_sha,
-                    "axiom_check_status": "passed_standard"
-                }),
-            )?;
+            tx.put_record("native_step_verification", &sv_key, srec.clone())?;
         }
         tx.put_record("native_attempt", "att-mixed", att_mixed)?;
         tx.put_record(
@@ -1856,6 +1850,9 @@ fn round8_p1_d_unified_evidence_positivity_semantics() -> TestResult {
     let store = ResearchStore::open(&ws, false)?;
     let mut rev = store.load_snapshot()?.revision;
 
+    let good_out_ref = store
+        .build_artifact_store()
+        .put_bytes(b"{\"value\":0.925}\n", "application/json")?;
     // Passing controls (validity_checks omitted so `result` is the sole evidence).
     let good_results = [
         ("ok_true", json!({"ok": true})),
@@ -1864,7 +1861,13 @@ fn round8_p1_d_unified_evidence_positivity_semantics() -> TestResult {
             "structured_statement_evidence",
             json!({
                 "statement": "Treatment improves accuracy over baseline.",
-                "evidence": [{"kind": "result", "value": 0.925}]
+                "evidence": [{
+                    "kind": "result",
+                    "execution_id": "er-good-2",
+                    "output_id": "metrics",
+                    "artifact": good_out_ref,
+                    "locator": {"kind": "json", "pointer": "/value", "value": 0.925}
+                }]
             }),
         ),
     ];
@@ -1880,12 +1883,18 @@ fn round8_p1_d_unified_evidence_positivity_semantics() -> TestResult {
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        rev = record_execution_result(
-            &ws,
-            json!({"id": eid, "cycle_id": cid, "status": "completed", "exit_code": 0, "ok": true, "origin": {"kind": "imported"}}),
-            rev,
-            &format!("erg-{idx}"),
-        )?["revision"]
+        let mut exec_payload = json!({
+            "id": eid,
+            "cycle_id": cid,
+            "status": "completed",
+            "exit_code": 0,
+            "ok": true,
+            "origin": {"kind": "imported"}
+        });
+        if idx == 2 {
+            exec_payload["outputs"] = json!({"metrics": good_out_ref});
+        }
+        rev = record_execution_result(&ws, exec_payload, rev, &format!("erg-{idx}"))?["revision"]
             .as_u64()
             .ok_or("rev")?;
         rev = record_cycle_assessment(

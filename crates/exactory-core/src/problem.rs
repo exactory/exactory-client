@@ -20,7 +20,7 @@ use crate::fs_atomic::{
 };
 use crate::math_search::{
     STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
-    is_native_attempt_resolved,
+    resolve_native_attempt_resolution_outcome,
 };
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
@@ -2441,16 +2441,61 @@ fn resolve_native_root_assumption_ids(native: &Value) -> CoreResult<BTreeSet<Str
     Ok(assumptions)
 }
 
-fn is_native_attempt_resolved_for_statement(native: &Value, stmt: &Value) -> CoreResult<bool> {
-    if !is_native_attempt_resolved(native) {
-        return Ok(false);
-    }
+fn check_native_resolution_assumptions_for_statement(
+    native: &Value,
+    stmt: &Value,
+) -> CoreResult<(bool, Option<String>)> {
+    let Some(outcome) = resolve_native_attempt_resolution_outcome(native) else {
+        return Ok((false, None));
+    };
     let native_assumptions = resolve_native_root_assumption_ids(native)?;
     let parent_assumptions = extract_assumption_ids_set(
         stmt.get("assumption_ids"),
         "problem_statement.assumption_ids",
     )?;
-    Ok(native_assumptions.is_subset(&parent_assumptions))
+    match outcome {
+        "proof" => {
+            let extra: Vec<String> = native_assumptions
+                .difference(&parent_assumptions)
+                .cloned()
+                .collect();
+            if extra.is_empty() {
+                Ok((true, None))
+            } else {
+                Ok((
+                    false,
+                    Some(format!(
+                        "conditional native root proof requires assumptions {extra:?} absent from parent problem_statement"
+                    )),
+                ))
+            }
+        }
+        "counterexample" => {
+            if native_assumptions == parent_assumptions {
+                Ok((true, None))
+            } else {
+                let extra: Vec<String> = native_assumptions
+                    .difference(&parent_assumptions)
+                    .cloned()
+                    .collect();
+                let missing: Vec<String> = parent_assumptions
+                    .difference(&native_assumptions)
+                    .cloned()
+                    .collect();
+                Ok((
+                    false,
+                    Some(format!(
+                        "native root counterexample assumption set {native_assumptions:?} does not match parent problem_statement assumption set {parent_assumptions:?} (extra: {extra:?}, missing: {missing:?})"
+                    )),
+                ))
+            }
+        }
+        _ => Ok((false, None)),
+    }
+}
+
+fn is_native_attempt_resolved_for_statement(native: &Value, stmt: &Value) -> CoreResult<bool> {
+    Ok(check_native_resolution_assumptions_for_statement(native, stmt)?.0)
 }
 
 pub fn record_problem_attempt(
@@ -2595,21 +2640,13 @@ pub fn record_problem_attempt(
                 "problem_attempt_statement_mismatch: native attempt statement differs from current statement".into(),
             ));
         }
-        let native_assumptions = resolve_native_root_assumption_ids(native)?;
-        let parent_assumptions = extract_assumption_ids_set(
-            current.get("assumption_ids"),
-            "problem_statement.assumption_ids",
-        )?;
-        let extra_assumptions: Vec<String> = native_assumptions
-            .difference(&parent_assumptions)
-            .cloned()
-            .collect();
-        if resolved && !extra_assumptions.is_empty() {
+        let (effective_resolved, assumption_mismatch_reason) =
+            check_native_resolution_assumptions_for_statement(native, &current)?;
+        if resolved && let Some(reason) = assumption_mismatch_reason {
             return Err(CoreError::Validation(format!(
-                "problem_attempt_assumption_mismatch: conditional native root proof requires assumptions {extra_assumptions:?} absent from parent problem_statement"
+                "problem_attempt_assumption_mismatch: {reason}"
             )));
         }
-        let effective_resolved = is_native_attempt_resolved(native) && extra_assumptions.is_empty();
         if resolved != effective_resolved {
             return Err(CoreError::Validation(
                 "problem_attempt_outcome_mismatch: outcomes.resolved differs from delivered native attempt state".into(),

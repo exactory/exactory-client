@@ -12,12 +12,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use regex::Regex;
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::CLI_VERSION_STR;
+use crate::config::{resolve_home_dir, resolve_state_dir};
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{
     compute_sha256_hex, ensure_private_dir, read_regular_file, read_regular_file_capped,
@@ -89,7 +92,12 @@ const LEAN_AXIOMS_OUTPUT_FILE_NAME: &str = "axioms-check.stdout";
 const STEP_VERIFICATION_RECEIPT_FILE_NAME: &str = "verification-receipt.json";
 const STEP_VERIFICATION_RUNNER_ID: &str = "exactory-math-verify";
 const STEP_VERIFICATION_RECEIPT_SCHEMA_VERSION: u64 = 1;
+const STEP_VERIFICATION_REGISTRY_SCHEMA_VERSION: u64 = 2;
 const VERIFIED_STEPS_DIR_NAME: &str = "verified-steps";
+const VERIFIER_LEDGER_DIR_NAME: &str = "verifier";
+const VERIFIER_KEY_FILE_NAME: &str = "verifier-key-v1.bin";
+const VERIFIER_LOCK_FILE_NAME: &str = "verifier.lock";
+const VERIFIER_MAC_DOMAIN_PREFIX: &[u8] = b"exactory-verifier-record-v2\0";
 pub const STEP_VERIFIER_STANDING_PRODUCTION: &str = "production_verified";
 pub const STEP_VERIFIER_STANDING_SIMULATED: &str = "simulated_non_production";
 
@@ -1348,57 +1356,70 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
                     )));
                 }
             }
-            if let Some(env) = parsed_packet
-                .pointer("/review_subject/subject_envelope")
-                .and_then(Value::as_object)
-            {
-                if env.get("schema_version").and_then(Value::as_u64) != Some(2) {
+            let env = match parsed_packet.pointer("/review_subject/subject_envelope") {
+                None | Some(Value::Null) => {
                     return Err(CoreError::Validation(format!(
-                        "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope schema_version must be 2"
+                        "attestation_envelope_missing: strict review_assignment '{assignment_id}' blind packet is missing versioned review_subject.subject_envelope"
                     )));
                 }
-                let env_pkt = env
-                    .get("packet_sha256")
+                Some(Value::Object(obj)) => obj,
+                Some(_) => {
+                    return Err(CoreError::Validation(format!(
+                        "attestation_envelope_invalid: strict review_assignment '{assignment_id}' review_subject.subject_envelope must be a JSON object"
+                    )));
+                }
+            };
+            if env.get("schema_version").and_then(Value::as_u64) != Some(2) {
+                return Err(CoreError::Validation(format!(
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope schema_version must be 2"
+                )));
+            }
+            let env_pkt = env
+                .get("packet_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope is missing packet_sha256"
+                    ))
+                })?;
+            if env_pkt != actual_subject_digest {
+                return Err(CoreError::Validation(format!(
+                    "attestation_packet_mismatch: review_assignment '{assignment_id}' subject_envelope packet_sha256 '{env_pkt}' disagrees with native_packet '{actual_subject_digest}'"
+                )));
+            }
+            if !lookup.objective_id.is_empty()
+                && env
+                    .get("objective_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .unwrap_or("");
-                if env_pkt != actual_subject_digest {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_packet_mismatch: review_assignment '{assignment_id}' subject_envelope packet_sha256 '{env_pkt}' disagrees with native_packet '{actual_subject_digest}'"
-                    )));
-                }
-                if !lookup.objective_id.is_empty()
-                    && env
-                        .get("objective_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(lookup.objective_id.trim())
-                {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_objective_mismatch: review_assignment '{assignment_id}' subject_envelope objective_id disagrees with expected '{}'",
-                        lookup.objective_id
-                    )));
-                }
-                if !lookup.contract_digest.is_empty()
-                    && env
-                        .get("contract_digest")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(lookup.contract_digest.trim())
-                {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_contract_mismatch: review_assignment '{assignment_id}' subject_envelope contract_digest disagrees with expected '{}'",
-                        lookup.contract_digest
-                    )));
-                }
-                if env.get("target_id").and_then(Value::as_str).map(str::trim)
-                    != Some(lookup.target_id.trim())
-                {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_target_mismatch: review_assignment '{assignment_id}' subject_envelope target_id disagrees with expected '{}'",
-                        lookup.target_id
-                    )));
-                }
+                    != Some(lookup.objective_id.trim())
+            {
+                return Err(CoreError::Validation(format!(
+                    "attestation_objective_mismatch: review_assignment '{assignment_id}' subject_envelope objective_id disagrees with expected '{}'",
+                    lookup.objective_id
+                )));
+            }
+            if !lookup.contract_digest.is_empty()
+                && env
+                    .get("contract_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(lookup.contract_digest.trim())
+            {
+                return Err(CoreError::Validation(format!(
+                    "attestation_contract_mismatch: review_assignment '{assignment_id}' subject_envelope contract_digest disagrees with expected '{}'",
+                    lookup.contract_digest
+                )));
+            }
+            if env.get("target_id").and_then(Value::as_str).map(str::trim)
+                != Some(lookup.target_id.trim())
+            {
+                return Err(CoreError::Validation(format!(
+                    "attestation_target_mismatch: review_assignment '{assignment_id}' subject_envelope target_id disagrees with expected '{}'",
+                    lookup.target_id
+                )));
             }
         }
     }
@@ -2406,6 +2427,38 @@ fn verify_step_verification_receipt(
         )));
     }
     let kind = result_val.get("kind").and_then(Value::as_str).unwrap_or("");
+    let result_exec_id = result_val
+        .get("execution_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let receipt_exec_id = receipt_body
+        .get("execution_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let result_standing = result_val
+        .get("verifier_standing")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let receipt_standing = receipt_body
+        .get("verifier_standing")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if result_exec_id.is_none()
+        || result_exec_id != receipt_exec_id
+        || !matches!(
+            result_standing,
+            Some(STEP_VERIFIER_STANDING_PRODUCTION | STEP_VERIFIER_STANDING_SIMULATED)
+        )
+        || result_standing != receipt_standing
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_receipt_mismatch: step '{step_dir}' execution_id or verifier_standing missing or disagrees between result.json and {STEP_VERIFICATION_RECEIPT_FILE_NAME}"
+        )));
+    }
     if receipt_body.get("step") != result_val.get("step")
         || receipt_body.get("kind").and_then(Value::as_str) != Some(kind)
         || receipt_body.get("status") != result_val.get("status")
@@ -2523,6 +2576,507 @@ struct VerifiedStepOutcome {
     registry_record: Option<Value>,
 }
 
+fn resolve_verifier_state_dir() -> CoreResult<PathBuf> {
+    let xdg_state = std::env::var("XDG_STATE_HOME").ok();
+    let home = resolve_home_dir();
+    let base = resolve_state_dir(xdg_state.as_deref(), home.as_deref())?;
+    Ok(base.join(VERIFIER_LEDGER_DIR_NAME))
+}
+
+fn compute_verifier_ledger_key(
+    attack_root_canonical: &str,
+    receipt_sha256: &str,
+) -> CoreResult<String> {
+    compute_canonical_digest(&json!({
+        "attack_root_canonical": attack_root_canonical,
+        "receipt_sha256": receipt_sha256,
+    }))
+}
+
+fn load_or_init_verifier_key(
+    verifier_dir: &Path,
+    create_if_missing: bool,
+) -> CoreResult<Option<hmac::Key>> {
+    let key_path = verifier_dir.join(VERIFIER_KEY_FILE_NAME);
+    if !create_if_missing {
+        let dir_meta = match fs::symlink_metadata(verifier_dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::format_io(verifier_dir, err)),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(CoreError::Validation(
+                "evidence_verifier_unauthenticated: verifier state directory is not a confined directory".into(),
+            ));
+        }
+        let key_meta = match fs::symlink_metadata(&key_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::format_io(&key_path, err)),
+        };
+        if key_meta.file_type().is_symlink() || !key_meta.is_file() {
+            return Err(CoreError::Validation(
+                "evidence_verifier_unauthenticated: verifier key path is not a regular file".into(),
+            ));
+        }
+        let bytes = read_regular_file_capped(&key_path, 64)?;
+        if bytes.len() != 32 {
+            return Err(CoreError::Validation(
+                "evidence_verifier_unauthenticated: verifier key has invalid length".into(),
+            ));
+        }
+        return Ok(Some(hmac::Key::new(hmac::HMAC_SHA256, &bytes)));
+    }
+
+    ensure_private_dir(verifier_dir)?;
+    let lock_path = verifier_dir.join(VERIFIER_LOCK_FILE_NAME);
+    let _lock_file = open_verifier_lock_file(&lock_path)?;
+    if let Ok(meta) = fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CoreError::Validation(
+                "evidence_verifier_unauthenticated: verifier key path is not a regular file".into(),
+            ));
+        }
+        let bytes = read_regular_file_capped(&key_path, 64)?;
+        if bytes.len() != 32 {
+            return Err(CoreError::Validation(
+                "evidence_verifier_unauthenticated: verifier key has invalid length".into(),
+            ));
+        }
+        return Ok(Some(hmac::Key::new(hmac::HMAC_SHA256, &bytes)));
+    }
+    let mut raw_key = [0u8; 32];
+    SystemRandom::new().fill(&mut raw_key).map_err(|_| {
+        CoreError::Validation(
+            "evidence_verifier_unauthenticated: failed to generate verifier key entropy".into(),
+        )
+    })?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(&key_path)
+        .map_err(|e| CoreError::format_io(&key_path, e))?;
+    io::Write::write_all(&mut file, &raw_key).map_err(|e| CoreError::format_io(&key_path, e))?;
+    file.sync_all()
+        .map_err(|e| CoreError::format_io(&key_path, e))?;
+    Ok(Some(hmac::Key::new(hmac::HMAC_SHA256, &raw_key)))
+}
+
+fn open_verifier_lock_file(lock_path: &Path) -> CoreResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts
+        .open(lock_path)
+        .map_err(|e| CoreError::format_io(lock_path, e))?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| CoreError::format_io(lock_path, io::Error::from(e)))?;
+    Ok(file)
+}
+
+fn build_expected_step_verification_core(
+    attack_root_canonical: &str,
+    slug: &str,
+    step_dir: &str,
+    result_sha256: &str,
+    receipt_sha256: &str,
+    receipt_body: &Value,
+) -> CoreResult<Value> {
+    let receipt_obj = receipt_body.as_object().ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_receipt_invalid: verification receipt body must be a JSON object".into(),
+        )
+    })?;
+    let mut map = Map::new();
+    map.insert(
+        "schema_version".into(),
+        json!(STEP_VERIFICATION_REGISTRY_SCHEMA_VERSION),
+    );
+    map.insert(
+        "runner".into(),
+        Value::String(STEP_VERIFICATION_RUNNER_ID.into()),
+    );
+    map.insert(
+        "attack_root_canonical".into(),
+        Value::String(attack_root_canonical.to_string()),
+    );
+    map.insert("slug".into(), Value::String(slug.to_string()));
+    map.insert("step".into(), Value::String(step_dir.to_string()));
+    map.insert(
+        "receipt_sha256".into(),
+        Value::String(receipt_sha256.to_string()),
+    );
+    map.insert(
+        "result_sha256".into(),
+        Value::String(result_sha256.to_string()),
+    );
+    for key in [
+        "execution_id",
+        "verifier_standing",
+        "kind",
+        "status",
+        "exit_code",
+        "log_sha256",
+        "checker_input",
+        "checker_input_sha256",
+        "command",
+        "toolchain",
+    ] {
+        let val = receipt_obj.get(key).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_receipt_invalid: verification receipt missing required field '{key}'"
+            ))
+        })?;
+        map.insert(key.into(), val.clone());
+    }
+    if receipt_obj.get("kind").and_then(Value::as_str) == Some("lean") {
+        for key in [
+            "axioms_check_sha256",
+            "axioms_output_sha256",
+            "checked_declarations",
+            "axioms",
+            "axiom_check_status",
+        ] {
+            let val = receipt_obj.get(key).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_receipt_invalid: lean verification receipt missing required field '{key}'"
+                ))
+            })?;
+            map.insert(key.into(), val.clone());
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+fn extract_signed_step_verification_core(record: &Value) -> CoreResult<Value> {
+    let obj = record.as_object().ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_verifier_record_invalid: step verification record must be a JSON object"
+                .into(),
+        )
+    })?;
+    let mut map = Map::new();
+    for key in [
+        "schema_version",
+        "runner",
+        "attack_root_canonical",
+        "slug",
+        "step",
+        "receipt_sha256",
+        "result_sha256",
+        "execution_id",
+        "verifier_standing",
+        "kind",
+        "status",
+        "exit_code",
+        "log_sha256",
+        "checker_input",
+        "checker_input_sha256",
+        "command",
+        "toolchain",
+    ] {
+        let val = obj.get(key).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_verifier_record_invalid: step verification record missing field '{key}'"
+            ))
+        })?;
+        map.insert(key.into(), val.clone());
+    }
+    if obj.get("kind").and_then(Value::as_str) == Some("lean") {
+        for key in [
+            "axioms_check_sha256",
+            "axioms_output_sha256",
+            "checked_declarations",
+            "axioms",
+            "axiom_check_status",
+        ] {
+            let val = obj.get(key).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_verifier_record_invalid: lean step verification record missing field '{key}'"
+                ))
+            })?;
+            map.insert(key.into(), val.clone());
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+fn compute_step_verification_mac_hex(key: &hmac::Key, core_record: &Value) -> CoreResult<String> {
+    let canonical = encode_canonical_json(core_record)?;
+    let mut msg = Vec::with_capacity(VERIFIER_MAC_DOMAIN_PREFIX.len() + canonical.len());
+    msg.extend_from_slice(VERIFIER_MAC_DOMAIN_PREFIX);
+    msg.extend_from_slice(canonical.as_bytes());
+    let tag = hmac::sign(key, &msg);
+    Ok(hex::encode(tag.as_ref()))
+}
+
+fn validate_step_verification_toolchain(
+    record: &Value,
+    require_production: bool,
+) -> CoreResult<()> {
+    let tc = record
+        .get("toolchain")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier record missing toolchain object".into(),
+            )
+        })?;
+    let kind = record.get("kind").and_then(Value::as_str).unwrap_or("");
+    let prog = tc
+        .get("program")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier toolchain missing program path".into(),
+            )
+        })?;
+    let prog_sha = tc
+        .get("program_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier toolchain missing program_sha256"
+                    .into(),
+            )
+        })?;
+    validate_sha256_hex(prog_sha)?;
+    let verifier_bin = tc
+        .get("verifier_binary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier toolchain missing verifier_binary path"
+                    .into(),
+            )
+        })?;
+    let verifier_bin_sha = tc
+        .get("verifier_binary_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier toolchain missing verifier_binary_sha256".into(),
+            )
+        })?;
+    validate_sha256_hex(verifier_bin_sha)?;
+    if !Path::new(verifier_bin).is_absolute() {
+        return Err(CoreError::Validation(
+            "evidence_verifier_record_invalid: verifier_binary must be an absolute canonical path"
+                .into(),
+        ));
+    }
+    if require_production {
+        if !Path::new(prog).is_absolute() {
+            return Err(CoreError::Validation(
+                "evidence_verifier_record_invalid: production toolchain program must be an absolute canonical path".into(),
+            ));
+        }
+        if kind == "lean" {
+            if tc.get("kind").and_then(Value::as_str) != Some("lean_lake") {
+                return Err(CoreError::Validation(
+                    "evidence_verifier_record_invalid: production lean toolchain kind must be 'lean_lake'".into(),
+                ));
+            }
+            let lake_ver = tc
+                .get("lake_version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let lean_ver = tc
+                .get("lean_version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !lake_ver.contains("Lake version ") || !lean_ver.contains("Lean (version ") {
+                return Err(CoreError::Validation(
+                    "evidence_verifier_record_invalid: production lean toolchain missing verified lake_version and lean_version".into(),
+                ));
+            }
+        } else if kind == "certificate"
+            && tc.get("kind").and_then(Value::as_str) != Some("posix_sh")
+        {
+            return Err(CoreError::Validation(
+                "evidence_verifier_record_invalid: production certificate toolchain kind must be 'posix_sh'".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_authenticated_step_verification_record(
+    record: &Value,
+    expected_attack_root_opt: Option<&str>,
+    require_production: bool,
+) -> CoreResult<()> {
+    let core = extract_signed_step_verification_core(record)?;
+    if core.get("schema_version").and_then(Value::as_u64)
+        != Some(STEP_VERIFICATION_REGISTRY_SCHEMA_VERSION)
+        || core.get("runner").and_then(Value::as_str) != Some(STEP_VERIFICATION_RUNNER_ID)
+    {
+        return Err(CoreError::Validation(
+            "evidence_verifier_record_invalid: verifier record has invalid schema_version or runner"
+                .into(),
+        ));
+    }
+    let standing = core
+        .get("verifier_standing")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(
+        standing,
+        STEP_VERIFIER_STANDING_PRODUCTION | STEP_VERIFIER_STANDING_SIMULATED
+    ) {
+        return Err(CoreError::Validation(
+            "evidence_verifier_record_invalid: verifier record has unrecognized verifier_standing"
+                .into(),
+        ));
+    }
+    if require_production && standing != STEP_VERIFIER_STANDING_PRODUCTION {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_non_production: verifier standing '{standing}' is not '{STEP_VERIFIER_STANDING_PRODUCTION}'"
+        )));
+    }
+    let exec_id = core
+        .get("execution_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier record missing execution_id".into(),
+            )
+        })?;
+    let _ = exec_id;
+    let attack_root_canon = core
+        .get("attack_root_canonical")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier record missing attack_root_canonical"
+                    .into(),
+            )
+        })?;
+    if let Some(expected_root) = expected_attack_root_opt
+        && attack_root_canon != expected_root
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_record_mismatch: verifier record attack_root '{attack_root_canon}' disagrees with '{expected_root}'"
+        )));
+    }
+    let receipt_sha = core
+        .get("receipt_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier record missing receipt_sha256".into(),
+            )
+        })?;
+    validate_sha256_hex(receipt_sha)?;
+    let result_sha = core
+        .get("result_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_record_invalid: verifier record missing result_sha256".into(),
+            )
+        })?;
+    validate_sha256_hex(result_sha)?;
+    validate_step_verification_toolchain(
+        &core,
+        require_production || standing == STEP_VERIFIER_STANDING_PRODUCTION,
+    )?;
+
+    let mac_hex = record
+        .get("issuance_mac_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_verifier_unauthenticated: step verification record missing issuance_mac_sha256".into(),
+            )
+        })?;
+    validate_sha256_hex(mac_hex)?;
+    let mac_bytes = hex::decode(mac_hex).map_err(|_| {
+        CoreError::Validation(
+            "evidence_verifier_unauthenticated: invalid issuance_mac_sha256 hex".into(),
+        )
+    })?;
+    let verifier_dir = resolve_verifier_state_dir()?;
+    let key = load_or_init_verifier_key(&verifier_dir, false)?.ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_verifier_unauthenticated: trusted verifier signing key is absent on this host"
+                .into(),
+        )
+    })?;
+    let canonical_core = encode_canonical_json(&core)?;
+    let mut msg = Vec::with_capacity(VERIFIER_MAC_DOMAIN_PREFIX.len() + canonical_core.len());
+    msg.extend_from_slice(VERIFIER_MAC_DOMAIN_PREFIX);
+    msg.extend_from_slice(canonical_core.as_bytes());
+    hmac::verify(&key, &msg, &mac_bytes).map_err(|_| {
+        CoreError::Validation(
+            "evidence_verifier_unauthenticated: step verification issuance_mac_sha256 failed HMAC verification".into(),
+        )
+    })?;
+
+    // Independently require byte-identical authoritative entry in host verifier ledger outside workspace/attack tree (P0-2).
+    let ledger_dir = verifier_dir.join(VERIFIED_STEPS_DIR_NAME);
+    let ledger_meta = fs::symlink_metadata(&ledger_dir).map_err(|_| {
+        CoreError::Validation(
+            "evidence_verifier_record_missing: authoritative host verifier ledger directory is absent".into(),
+        )
+    })?;
+    if ledger_meta.file_type().is_symlink() || !ledger_meta.is_dir() {
+        return Err(CoreError::Validation(
+            "evidence_verifier_unauthenticated: host verifier ledger directory is not a confined directory".into(),
+        ));
+    }
+    let canon_ledger_dir =
+        fs::canonicalize(&ledger_dir).map_err(|e| CoreError::format_io(&ledger_dir, e))?;
+    let ledger_key = compute_verifier_ledger_key(attack_root_canon, receipt_sha)?;
+    let ledger_file_name = format!("{ledger_key}.json");
+    let ledger_path = canon_ledger_dir.join(&ledger_file_name);
+    let entry_meta = fs::symlink_metadata(&ledger_path).map_err(|_| {
+        CoreError::Validation(format!(
+            "evidence_verifier_record_missing: no authoritative host verifier ledger record for receipt '{receipt_sha}'"
+        ))
+    })?;
+    if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+        return Err(CoreError::Validation(
+            "evidence_verifier_unauthenticated: host verifier ledger entry is not a regular file"
+                .into(),
+        ));
+    }
+    let ledger_bytes =
+        read_confined_regular_file(&canon_ledger_dir, &ledger_path, &ledger_file_name)?;
+    let ledger_text = String::from_utf8(ledger_bytes).map_err(|e| {
+        CoreError::Validation(format!(
+            "evidence_verifier_record_invalid: host verifier ledger entry invalid UTF-8: {e}"
+        ))
+    })?;
+    let ledger_doc = parse_strict_json(&ledger_text, DEFAULT_JSON_MAX_DEPTH)?;
+    let ledger_core = extract_signed_step_verification_core(&ledger_doc)?;
+    if encode_canonical_json(&ledger_core)? != canonical_core
+        || ledger_doc
+            .get("issuance_mac_sha256")
+            .and_then(Value::as_str)
+            != Some(mac_hex)
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_record_mismatch: step verification record disagrees with authoritative host verifier ledger for receipt '{receipt_sha}'"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_verified_step_registry_record(
     attack_root: &Path,
     slug_opt: Option<&str>,
@@ -2577,65 +3131,63 @@ fn resolve_verified_step_registry_record(
         ))
     })?;
     let rec = parse_strict_json(&text, DEFAULT_JSON_MAX_DEPTH)?;
-    if rec.get("schema_version").and_then(Value::as_u64)
-        != Some(STEP_VERIFICATION_RECEIPT_SCHEMA_VERSION)
-        || rec.get("runner").and_then(Value::as_str) != Some(STEP_VERIFICATION_RUNNER_ID)
-    {
-        return Err(CoreError::Validation(format!(
-            "evidence_verifier_record_invalid: verifier record '{file_name}' has invalid schema_version or runner"
-        )));
-    }
-    let exec_id_ok = rec
-        .get("execution_id")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let standing_ok = matches!(
-        rec.get("verifier_standing").and_then(Value::as_str),
-        Some(STEP_VERIFIER_STANDING_PRODUCTION | STEP_VERIFIER_STANDING_SIMULATED)
-    );
-    if !exec_id_ok || !standing_ok {
-        return Err(CoreError::Validation(format!(
-            "evidence_verifier_record_invalid: verifier record '{file_name}' missing valid execution_id or verifier_standing"
-        )));
-    }
-    if let Some(expected_slug) = slug_opt
-        && rec.get("slug").and_then(Value::as_str) != Some(expected_slug)
-    {
-        return Err(CoreError::Validation(format!(
-            "evidence_verifier_record_mismatch: verifier record '{file_name}' slug disagrees with '{expected_slug}'"
-        )));
-    }
-    let kind = result_val.get("kind").and_then(Value::as_str).unwrap_or("");
+    let canon_attack_root = fs::canonicalize(attack_root)
+        .unwrap_or_else(|_| attack_root.to_path_buf())
+        .display()
+        .to_string();
     let receipt_body = result_val
         .get("verification_receipt")
-        .unwrap_or(&Value::Null);
-    if rec.get("receipt_sha256").and_then(Value::as_str) != Some(receipt_sha256)
-        || rec.get("result_sha256").and_then(Value::as_str) != Some(result_sha256)
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_receipt_invalid: step '{step_dir}' result.json missing verification_receipt object"
+            ))
+        })?;
+    let receipt_slug = receipt_body
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_receipt_invalid: step '{step_dir}' verification_receipt missing slug"
+            ))
+        })?;
+    if let Some(expected_slug) = slug_opt
+        && receipt_slug != expected_slug
+    {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_record_mismatch: step '{step_dir}' receipt slug '{receipt_slug}' disagrees with expected '{expected_slug}'"
+        )));
+    }
+    // P0-1: Construct exact expected registry core from verified receipt + digests and require
+    // canonical equality (including execution_id, verifier_standing, slug, step, and toolchain)
+    // across result.json, verification-receipt.json, local registry, and external ledger.
+    let expected_core = build_expected_step_verification_core(
+        &canon_attack_root,
+        receipt_slug,
+        step_dir,
+        result_sha256,
+        receipt_sha256,
+        receipt_body,
+    )?;
+    let actual_core = extract_signed_step_verification_core(&rec)?;
+    if encode_canonical_json(&actual_core)? != encode_canonical_json(&expected_core)? {
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_record_mismatch: verifier record '{file_name}' disagrees with verified receipt/result metadata for step '{step_dir}'"
+        )));
+    }
+    if rec.get("execution_id") != result_val.get("execution_id")
+        || rec.get("verifier_standing") != result_val.get("verifier_standing")
         || rec.get("step").and_then(Value::as_str) != Some(step_dir)
-        || rec.get("kind").and_then(Value::as_str) != Some(kind)
-        || rec.get("status") != result_val.get("status")
-        || rec.get("exit_code") != result_val.get("exit_code")
-        || rec.get("log_sha256") != result_val.get("log_sha256")
-        || rec.get("checker_input") != receipt_body.get("checker_input")
-        || rec.get("checker_input_sha256") != result_val.get("checker_input_sha256")
-        || rec.get("command") != receipt_body.get("command")
-        || rec.get("toolchain") != receipt_body.get("toolchain")
+        || rec.get("slug").and_then(Value::as_str) != Some(receipt_slug)
     {
         return Err(CoreError::Validation(format!(
-            "evidence_verifier_record_mismatch: verifier record '{file_name}' disagrees with step '{step_dir}' files"
+            "evidence_verifier_record_mismatch: verifier record '{file_name}' execution_id/standing/identity disagrees with result.json for step '{step_dir}'"
         )));
     }
-    if kind == "lean"
-        && (rec.get("axioms_check_sha256") != result_val.get("axioms_check_sha256")
-            || rec.get("axioms_output_sha256") != result_val.get("axioms_output_sha256")
-            || rec.get("checked_declarations") != result_val.get("checked_declarations")
-            || rec.get("axioms") != result_val.get("axioms")
-            || rec.get("axiom_check_status") != result_val.get("axiom_check_status"))
-    {
-        return Err(CoreError::Validation(format!(
-            "evidence_verifier_record_mismatch: verifier record '{file_name}' Lean fields disagree with step '{step_dir}'"
-        )));
-    }
+    // P0-2: Authenticate issuance MAC and verify exact presence in the external host ledger.
+    verify_authenticated_step_verification_record(&rec, Some(&canon_attack_root), false)?;
     Ok(Some(rec))
 }
 
@@ -4340,6 +4892,65 @@ pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Val
 }
 
 #[must_use]
+pub fn resolve_native_attempt_resolution_outcome(native: &Value) -> Option<&'static str> {
+    if !is_native_attempt_resolved(native) {
+        return None;
+    }
+    if let Some(raw_outcome) = native
+        .pointer("/state/root_resolution_outcome")
+        .filter(|v| !v.is_null())
+    {
+        return match raw_outcome.as_str().map(str::trim) {
+            Some("proof") => Some("proof"),
+            Some("counterexample") => Some("counterexample"),
+            _ => None,
+        };
+    }
+    let proof_status = native
+        .get("state")
+        .and_then(|s| s.get("proof_status"))
+        .and_then(Value::as_str);
+    if proof_status == Some("disproved") {
+        return Some("counterexample");
+    }
+    if proof_status == Some("proved") {
+        return Some("proof");
+    }
+    let root_ob = native
+        .get("contract")
+        .and_then(|c| c.get("root_obligation"))
+        .and_then(Value::as_str)
+        .unwrap_or("obligation-000001");
+    let root_acceptances: Vec<&Value> = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(|accs| {
+            accs.iter()
+                .filter(|a| {
+                    a.get("status").and_then(Value::as_str) == Some("accepted")
+                        && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
+                        && is_native_acceptance_eligible_for_credit(native, a)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if root_acceptances
+        .iter()
+        .any(|a| a.get("outcome").and_then(Value::as_str) == Some("counterexample"))
+    {
+        return Some("counterexample");
+    }
+    if root_acceptances
+        .iter()
+        .any(|a| a.get("outcome").and_then(Value::as_str) == Some("proof"))
+    {
+        return Some("proof");
+    }
+    // Legacy v1 route-derived root obligation resolution is always a proof.
+    Some("proof")
+}
+
+#[must_use]
 pub fn is_native_attempt_resolved(native: &Value) -> bool {
     let proof_status = native
         .get("state")
@@ -5980,10 +6591,11 @@ async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
     (buf, is_truncated)
 }
 
-async fn run_sanitized_step(
+async fn run_sanitized_step_with_path(
     program: &str,
     args: &[&str],
     dir: &Path,
+    override_path: Option<&str>,
 ) -> CoreResult<StepProcessOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -6003,9 +6615,22 @@ async fn run_sanitized_step(
             || upper.contains("SECRET")
             || upper.starts_with("LD_")
             || upper.starts_with("DYLD_")
+            || upper == "LAKE"
+            || upper == "LAKE_HOME"
+            || upper == "LAKE_OVERRIDE_LEAN"
+            || upper == "LEAN"
+            || upper == "LEAN_PATH"
+            || upper == "LEAN_SYSROOT"
+            || upper == "LEAN_AR"
+            || upper == "LEAN_CC"
+            || upper == "ELAN_HOME"
+            || upper == "ELAN_TOOLCHAIN"
         {
             cmd.env_remove(&k);
         }
+    }
+    if let Some(safe_path) = override_path {
+        cmd.env("PATH", safe_path);
     }
     let mut child = cmd
         .spawn()
@@ -6070,6 +6695,217 @@ async fn run_sanitized_step(
     })
 }
 
+async fn run_sanitized_step(
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+) -> CoreResult<StepProcessOutput> {
+    run_sanitized_step_with_path(program, args, dir, None).await
+}
+
+fn is_path_and_ancestors_non_world_writable(canon: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        for anc in canon.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(anc) else {
+                return false;
+            };
+            if meta.permissions().mode() & 0o002 != 0 {
+                return false;
+            }
+        }
+    }
+    let _ = canon;
+    true
+}
+
+fn is_trusted_production_executable(candidate: &Path, attack_root: &Path) -> Option<PathBuf> {
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 || mode & 0o002 != 0 {
+            return None;
+        }
+    }
+    if !is_path_and_ancestors_non_world_writable(&canon) {
+        return None;
+    }
+    let canon_attack = fs::canonicalize(attack_root).unwrap_or_else(|_| attack_root.to_path_buf());
+    if canon.starts_with(&canon_attack) {
+        return None;
+    }
+    let temp_root = std::env::temp_dir();
+    let canon_temp = fs::canonicalize(&temp_root).unwrap_or(temp_root);
+    if canon.starts_with(&canon_temp) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn build_trusted_lean_safe_path(lake_canon: &Path) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(parent) = lake_canon.parent().and_then(|p| p.to_str()) {
+        dirs.push(parent.to_string());
+    }
+    for std_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !dirs.iter().any(|d| d == std_dir) {
+            dirs.push(std_dir.to_string());
+        }
+    }
+    dirs.join(":")
+}
+
+fn resolve_verifier_binary_identity() -> CoreResult<(String, String)> {
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| {
+            CoreError::Validation(format!(
+                "verifier_binary_unavailable: cannot resolve current verifier executable: {e}"
+            ))
+        })?;
+    let bytes = read_regular_file(&exe)?;
+    let sha = compute_sha256_hex(&bytes);
+    Ok((exe.display().to_string(), sha))
+}
+
+fn resolve_production_sh_executable(attack_root: &Path) -> CoreResult<(String, String)> {
+    let canon =
+        is_trusted_production_executable(Path::new("/bin/sh"), attack_root).ok_or_else(|| {
+            CoreError::Validation(
+                "verifier_toolchain_untrusted: /bin/sh failed trusted executable verification"
+                    .into(),
+            )
+        })?;
+    let bytes = read_regular_file(&canon)?;
+    let sha = compute_sha256_hex(&bytes);
+    Ok((canon.display().to_string(), sha))
+}
+
+struct ResolvedProductionLake {
+    program_path: String,
+    program_sha256: String,
+    safe_path: String,
+    lake_version: String,
+    lean_version: String,
+}
+
+fn is_native_compiled_binary_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes.starts_with(b"#!") {
+        return false;
+    }
+    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    // ELF (Linux/*BSD) or Mach-O 32/64/universal (macOS)
+    matches!(
+        magic,
+        [0x7f, b'E', b'L', b'F']
+            | [0xfe, 0xed, 0xfa, 0xce]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xcf, 0xfa, 0xed, 0xfe]
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+    )
+}
+
+async fn resolve_production_lake_executable(
+    attack_root: &Path,
+    work_dir: &Path,
+) -> CoreResult<ResolvedProductionLake> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = resolve_home_dir() {
+        candidates.push(home.join(".elan/bin/lake"));
+    }
+    for sys_path in [
+        "/opt/homebrew/bin/lake",
+        "/usr/local/bin/lake",
+        "/usr/bin/lake",
+        "/bin/lake",
+    ] {
+        candidates.push(PathBuf::from(sys_path));
+    }
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut resolved_opt: Option<PathBuf> = None;
+    for cand in candidates {
+        if let Some(canon) = is_trusted_production_executable(&cand, attack_root)
+            && seen.insert(canon.clone())
+        {
+            resolved_opt = Some(canon);
+            break;
+        }
+    }
+    let lake_canon = resolved_opt.ok_or_else(|| {
+        CoreError::Validation(
+            "verifier_toolchain_untrusted: no trusted non-world-writable production 'lake' executable found in standard system/elan locations".into(),
+        )
+    })?;
+    let lake_bytes = read_regular_file(&lake_canon)?;
+    #[cfg(unix)]
+    if !is_native_compiled_binary_header(&lake_bytes) {
+        return Err(CoreError::Validation(format!(
+            "verifier_toolchain_untrusted: production 'lake' at '{}' is not a native compiled executable",
+            lake_canon.display()
+        )));
+    }
+    let lake_sha = compute_sha256_hex(&lake_bytes);
+    let lake_str = lake_canon.display().to_string();
+    let safe_path = build_trusted_lean_safe_path(&lake_canon);
+
+    let lake_ver_out =
+        run_sanitized_step_with_path(&lake_str, &["--version"], work_dir, Some(&safe_path)).await?;
+    let lake_ver_line = String::from_utf8_lossy(&lake_ver_out.stdout)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if lake_ver_out.exit_code != 0
+        || !lake_ver_line.contains("Lake version ")
+        || !lake_ver_line.contains("Lean version ")
+    {
+        return Err(CoreError::Validation(format!(
+            "verifier_toolchain_untrusted: trusted lake probe '--version' failed (exit={}, output='{lake_ver_line}')",
+            lake_ver_out.exit_code
+        )));
+    }
+    let lean_ver_out = run_sanitized_step_with_path(
+        &lake_str,
+        &["env", "lean", "--version"],
+        work_dir,
+        Some(&safe_path),
+    )
+    .await?;
+    let lean_ver_line = String::from_utf8_lossy(&lean_ver_out.stdout)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if lean_ver_out.exit_code != 0 || !lean_ver_line.contains("Lean (version ") {
+        return Err(CoreError::Validation(format!(
+            "verifier_toolchain_untrusted: trusted lean probe 'env lean --version' failed (exit={}, output='{lean_ver_line}')",
+            lean_ver_out.exit_code
+        )));
+    }
+    Ok(ResolvedProductionLake {
+        program_path: lake_str,
+        program_sha256: lake_sha,
+        safe_path,
+        lake_version: lake_ver_line,
+        lean_version: lean_ver_line,
+    })
+}
+
 fn map_missing_step_dir_to_usage(err: CoreError) -> CoreError {
     match err {
         CoreError::Validation(msg)
@@ -6091,36 +6927,23 @@ fn generate_step_execution_id(slug: &str, step_dir: &str) -> String {
     format!("step-exec-{pid:x}-{nanos:x}-{salt:016x}")
 }
 
-fn write_verified_step_registry_record(
-    attack_root: &Path,
-    receipt_sha256: &str,
+fn write_readonly_authenticated_json(
+    dir: &Path,
+    file_name: &str,
     record: &Value,
 ) -> CoreResult<()> {
-    let search_dir = attack_root.join(".search");
-    let search_meta = match fs::symlink_metadata(&search_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(CoreError::format_io(&search_dir, err)),
-    };
-    if search_meta.file_type().is_symlink() || !search_meta.is_dir() {
-        return Err(CoreError::Validation(
-            "evidence_verifier_record_invalid: .search directory is not a confined directory"
-                .into(),
-        ));
-    }
-    let reg_dir = search_dir.join(VERIFIED_STEPS_DIR_NAME);
-    ensure_private_dir(&reg_dir)?;
-    let rec_path = reg_dir.join(format!("{receipt_sha256}.json"));
+    ensure_private_dir(dir)?;
+    let rec_path = dir.join(file_name);
     if fs::symlink_metadata(&rec_path).is_ok() {
-        let existing_bytes = read_confined_regular_file(
-            &fs::canonicalize(&reg_dir).map_err(|e| CoreError::format_io(&reg_dir, e))?,
-            &rec_path,
-            &format!("{receipt_sha256}.json"),
-        )?;
+        let canon_dir = fs::canonicalize(dir).map_err(|e| CoreError::format_io(dir, e))?;
+        let existing_bytes = read_confined_regular_file(&canon_dir, &rec_path, file_name)?;
         let expected_bytes = format!("{}\n", encode_canonical_json(record)?).into_bytes();
         if existing_bytes == expected_bytes {
             return Ok(());
         }
+        return Err(CoreError::Validation(format!(
+            "evidence_verifier_record_conflict: existing verifier record '{file_name}' disagrees with newly issued record"
+        )));
     }
     let _ = write_canonical_file(&rec_path, record, false)?;
     #[cfg(unix)]
@@ -6129,6 +6952,50 @@ fn write_verified_step_registry_record(
             .map_err(|e| CoreError::format_io(&rec_path, e))?;
     }
     Ok(())
+}
+
+fn write_verified_step_registry_record(
+    attack_root: &Path,
+    canon_attack_root: &str,
+    receipt_sha256: &str,
+    core_record: &Value,
+) -> CoreResult<Value> {
+    let verifier_dir = resolve_verifier_state_dir()?;
+    let key = load_or_init_verifier_key(&verifier_dir, true)?.ok_or_else(|| {
+        CoreError::Validation(
+            "evidence_verifier_unauthenticated: failed to initialize verifier signing key".into(),
+        )
+    })?;
+    let mac_hex = compute_step_verification_mac_hex(&key, core_record)?;
+    let mut signed_obj = core_record.as_object().cloned().unwrap_or_default();
+    signed_obj.insert("issuance_mac_sha256".into(), Value::String(mac_hex));
+    let signed_record = Value::Object(signed_obj);
+
+    // 1. Always persist to the external host verifier ledger outside attack_root/workspace (P0-2).
+    let ledger_dir = verifier_dir.join(VERIFIED_STEPS_DIR_NAME);
+    let ledger_key = compute_verifier_ledger_key(canon_attack_root, receipt_sha256)?;
+    write_readonly_authenticated_json(&ledger_dir, &format!("{ledger_key}.json"), &signed_record)?;
+
+    // 2. Also persist into <attack_root>/.search/verified-steps when .search exists (failing closed on any error).
+    let search_dir = attack_root.join(".search");
+    match fs::symlink_metadata(&search_dir) {
+        Ok(search_meta) => {
+            if search_meta.file_type().is_symlink() || !search_meta.is_dir() {
+                return Err(CoreError::Validation(
+                    "evidence_verifier_record_invalid: .search directory is not a confined directory".into(),
+                ));
+            }
+            let reg_dir = search_dir.join(VERIFIED_STEPS_DIR_NAME);
+            write_readonly_authenticated_json(
+                &reg_dir,
+                &format!("{receipt_sha256}.json"),
+                &signed_record,
+            )?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::format_io(&search_dir, err)),
+    }
+    Ok(signed_record)
 }
 
 pub async fn verify_attack_step(
@@ -6142,7 +7009,7 @@ pub async fn verify_attack_step(
         slug,
         step_dir,
         kind,
-        "lake",
+        None,
         STEP_VERIFIER_STANDING_PRODUCTION,
     )
     .await
@@ -6160,7 +7027,7 @@ pub async fn verify_attack_step_with_simulated_lake(
         slug,
         step_dir,
         kind,
-        lake_program,
+        Some(lake_program),
         STEP_VERIFIER_STANDING_SIMULATED,
     )
     .await
@@ -6171,7 +7038,7 @@ async fn verify_attack_step_internal(
     slug: &str,
     step_dir: &str,
     kind: StepVerifyKind,
-    lake_program: &str,
+    simulated_lake_program: Option<&str>,
     verifier_standing: &str,
 ) -> CoreResult<Value> {
     validate_slug(slug)?;
@@ -6189,6 +7056,7 @@ async fn verify_attack_step_internal(
         canonicalize_deterministic_root(&slug_dir).map_err(map_missing_step_dir_to_usage)?;
     let dir = canonicalize_confined_step_dir(&canon_det_root, step_dir)
         .map_err(map_missing_step_dir_to_usage)?;
+    let (verifier_bin_path, verifier_bin_sha) = resolve_verifier_binary_identity()?;
     let started = Instant::now();
     struct LeanStepRunMetadata {
         axioms_sha: String,
@@ -6225,9 +7093,10 @@ async fn verify_attack_step_internal(
                     "evidence_path_escape: check.sh escapes step directory".into(),
                 ));
             }
+            let (sh_prog, sh_sha) = resolve_production_sh_executable(attack_root)?;
             let check_bytes = read_confined_regular_file(&dir, &check_path, "check.sh")?;
             let check_sha = compute_sha256_hex(&check_bytes);
-            let proc_out = run_sanitized_step("/bin/sh", &["check.sh"], &dir).await?;
+            let proc_out = run_sanitized_step(&sh_prog, &["check.sh"], &dir).await?;
             let post_check_bytes = read_confined_regular_file(&dir, &check_path, "check.sh")?;
             let post_check_sha = compute_sha256_hex(&post_check_bytes);
             if post_check_sha != check_sha {
@@ -6247,10 +7116,13 @@ async fn verify_attack_step_internal(
                 axioms: Vec::new(),
                 checker_input: "check.sh",
                 checker_input_sha256: check_sha,
-                command: json!([["/bin/sh", "check.sh"]]),
+                command: json!([[sh_prog, "check.sh"]]),
                 toolchain: json!({
                     "kind": "posix_sh",
-                    "program": "/bin/sh",
+                    "program": sh_prog,
+                    "program_sha256": sh_sha,
+                    "verifier_binary": verifier_bin_path,
+                    "verifier_binary_sha256": verifier_bin_sha,
                 }),
                 lean_metadata: None,
             }
@@ -6281,20 +7153,45 @@ async fn verify_attack_step_internal(
                 } else {
                     (None, None)
                 };
-            let lake_version = run_sanitized_step(lake_program, &["--version"], &dir)
-                .await
-                .ok()
-                .filter(|out| out.exit_code == 0)
-                .and_then(|out| {
-                    let s = String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    (!s.is_empty()).then_some(s)
-                });
-            let build_out = run_sanitized_step(lake_program, &["build"], &dir).await?;
+            let (exec_prog, exec_sha, safe_path_opt, lake_version, lean_version) =
+                if let Some(sim_prog) = simulated_lake_program {
+                    let sim_path = Path::new(sim_prog);
+                    let sim_canon =
+                        fs::canonicalize(sim_path).unwrap_or_else(|_| sim_path.to_path_buf());
+                    let sim_sha = read_regular_file(&sim_canon)
+                        .map(|b| compute_sha256_hex(&b))
+                        .unwrap_or_else(|_| compute_sha256_hex(sim_prog.as_bytes()));
+                    let sim_ver = run_sanitized_step(sim_prog, &["--version"], &dir)
+                        .await
+                        .ok()
+                        .filter(|out| out.exit_code == 0)
+                        .and_then(|out| {
+                            let s = String::from_utf8_lossy(&out.stdout)
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            (!s.is_empty()).then_some(s)
+                        });
+                    (sim_prog.to_string(), sim_sha, None, sim_ver, None)
+                } else {
+                    let prod = resolve_production_lake_executable(attack_root, &dir).await?;
+                    (
+                        prod.program_path,
+                        prod.program_sha256,
+                        Some(prod.safe_path),
+                        Some(prod.lake_version),
+                        Some(prod.lean_version),
+                    )
+                };
+            let build_out = run_sanitized_step_with_path(
+                &exec_prog,
+                &["build"],
+                &dir,
+                safe_path_opt.as_deref(),
+            )
+            .await?;
             let mut log = build_out.combined_log;
             let (step_status, axiom_status, final_code, parsed, ax_stdout_bytes) = if build_out
                 .exit_code
@@ -6308,10 +7205,11 @@ async fn verify_attack_step_internal(
                     Vec::new(),
                 )
             } else {
-                let ax_out = run_sanitized_step(
-                    lake_program,
+                let ax_out = run_sanitized_step_with_path(
+                    &exec_prog,
                     &["env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME],
                     &dir,
+                    safe_path_opt.as_deref(),
                 )
                 .await?;
                 let post_axioms_bytes =
@@ -6351,7 +7249,16 @@ async fn verify_attack_step_internal(
             let ax_stdout_sha = compute_sha256_hex(&ax_stdout_bytes);
             let mut tc_map = Map::new();
             tc_map.insert("kind".into(), Value::String("lean_lake".into()));
-            tc_map.insert("program".into(), Value::String(lake_program.to_string()));
+            tc_map.insert("program".into(), Value::String(exec_prog.clone()));
+            tc_map.insert("program_sha256".into(), Value::String(exec_sha));
+            tc_map.insert(
+                "verifier_binary".into(),
+                Value::String(verifier_bin_path.clone()),
+            );
+            tc_map.insert(
+                "verifier_binary_sha256".into(),
+                Value::String(verifier_bin_sha.clone()),
+            );
             if let Some(tc_str) = lean_toolchain_text {
                 tc_map.insert("lean_toolchain".into(), Value::String(tc_str));
             }
@@ -6361,6 +7268,9 @@ async fn verify_attack_step_internal(
             if let Some(ver) = lake_version {
                 tc_map.insert("lake_version".into(), Value::String(ver));
             }
+            if let Some(lver) = lean_version {
+                tc_map.insert("lean_version".into(), Value::String(lver));
+            }
             VerifiedStepRunArtifacts {
                 status: step_status,
                 exit_code: final_code,
@@ -6369,8 +7279,8 @@ async fn verify_attack_step_internal(
                 checker_input: LEAN_AXIOMS_CHECK_FILE_NAME,
                 checker_input_sha256: axioms_sha.clone(),
                 command: json!([
-                    [lake_program, "build"],
-                    [lake_program, "env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME]
+                    [exec_prog, "build"],
+                    [exec_prog, "env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME]
                 ]),
                 toolchain: Value::Object(tc_map),
                 lean_metadata: Some(LeanStepRunMetadata {
@@ -6473,16 +7383,23 @@ async fn verify_attack_step_internal(
         );
     }
     let result_sha256 = write_canonical_file(&dir.join("result.json"), &result, false)?;
-    let mut registry_record = receipt_body.as_object().cloned().unwrap_or_default();
-    registry_record.insert(
-        "receipt_sha256".into(),
-        Value::String(receipt_sha256.clone()),
-    );
-    registry_record.insert("result_sha256".into(), Value::String(result_sha256));
-    write_verified_step_registry_record(
-        attack_root,
+    let canon_attack_root = fs::canonicalize(attack_root)
+        .unwrap_or_else(|_| attack_root.to_path_buf())
+        .display()
+        .to_string();
+    let core_record = build_expected_step_verification_core(
+        &canon_attack_root,
+        slug,
+        step_dir,
+        &result_sha256,
         &receipt_sha256,
-        &Value::Object(registry_record),
+        &receipt_body,
+    )?;
+    let _ = write_verified_step_registry_record(
+        attack_root,
+        &canon_attack_root,
+        &receipt_sha256,
+        &core_record,
     )?;
     Ok(result)
 }
@@ -10506,16 +11423,30 @@ fn build_attempt_summary_with_root_str(
             WitnessEligibilityMode::StrictV2
         };
         let table = compute_obligation_witnesses_with_mode(state, witness_mode)?;
-        let root_witness_ok = compute_root_proof_witness_with_mode(state, witness_mode)
+        let root_witness = compute_root_proof_witness_with_mode(state, witness_mode)
             .ok()
-            .flatten()
-            .is_some();
-        let active_closure_ok = resolve_active_closure(state)
-            .is_some_and(|cls| validate_active_closure_witness(state, cls).is_ok());
+            .flatten();
+        let root_witness_ok = root_witness.is_some();
+        let active_closure_outcome = resolve_active_closure(state).and_then(|cls| {
+            validate_active_closure_witness(state, cls)
+                .ok()
+                .map(|w| w.outcome)
+        });
+        let active_closure_ok = active_closure_outcome.is_some();
         let root_resolution_eligible = state.proof_status != "invalidated"
             && !table.conflicted_obs.contains("obligation-000001")
             && (active_closure_ok || root_witness_ok);
-        Some((witness_mode, table, root_resolution_eligible))
+        let root_resolution_outcome = if root_resolution_eligible {
+            active_closure_outcome.or_else(|| root_witness.as_ref().map(|w| w.outcome))
+        } else {
+            None
+        };
+        Some((
+            witness_mode,
+            table,
+            root_resolution_eligible,
+            root_resolution_outcome,
+        ))
     } else {
         None
     };
@@ -10551,7 +11482,7 @@ fn build_attempt_summary_with_root_str(
                 entry.insert(opt_key.to_string(), val.clone());
             }
         }
-        if let Some((witness_mode, ref table, _)) = v2_eligibility {
+        if let Some((witness_mode, ref table, _, _)) = v2_eligibility {
             if let Some(out_dig) = a.get("attestation_output_digest").filter(|v| !v.is_null()) {
                 entry.insert("attestation_output_digest".into(), out_dig.clone());
             }
@@ -10604,10 +11535,14 @@ fn build_attempt_summary_with_root_str(
     );
     state_map.insert("openness".into(), json!(openness));
     state_map.insert("closure_digest".into(), closure_digest);
-    if let Some((_, _, root_resolution_eligible)) = v2_eligibility {
+    if let Some((_, _, root_resolution_eligible, root_resolution_outcome)) = v2_eligibility {
         state_map.insert(
             "root_resolution_eligible".into(),
             Value::Bool(root_resolution_eligible),
+        );
+        state_map.insert(
+            "root_resolution_outcome".into(),
+            root_resolution_outcome.map_or(Value::Null, |o| Value::String(o.to_string())),
         );
     }
     let mut summary = json!({
@@ -11887,10 +12822,19 @@ fn deliver_attempt_records(
                         &state.objective_id,
                         rsha,
                     )?;
-                    if tx
-                        .get_record("native_step_verification", &step_key)
-                        .is_none()
-                    {
+                    if let Some(existing) = tx.get_record("native_step_verification", &step_key) {
+                        let existing_core = extract_signed_step_verification_core(existing)?;
+                        let incoming_core = extract_signed_step_verification_core(step_rec)?;
+                        if encode_canonical_json(&existing_core)?
+                            != encode_canonical_json(&incoming_core)?
+                            || existing.get("issuance_mac_sha256")
+                                != step_rec.get("issuance_mac_sha256")
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "evidence_verifier_record_conflict: existing native_step_verification '{step_key}' disagrees with incoming authenticated verification record"
+                            )));
+                        }
+                    } else {
                         let mut stored_step = step_rec.as_object().cloned().unwrap_or_default();
                         stored_step.insert("attack_root".into(), Value::String(canon_root.clone()));
                         stored_step.insert(
@@ -12017,10 +12961,19 @@ fn deliver_closure_record(
                         &state.objective_id,
                         rsha,
                     )?;
-                    if tx
-                        .get_record("native_step_verification", &step_key)
-                        .is_none()
-                    {
+                    if let Some(existing) = tx.get_record("native_step_verification", &step_key) {
+                        let existing_core = extract_signed_step_verification_core(existing)?;
+                        let incoming_core = extract_signed_step_verification_core(step_rec)?;
+                        if encode_canonical_json(&existing_core)?
+                            != encode_canonical_json(&incoming_core)?
+                            || existing.get("issuance_mac_sha256")
+                                != step_rec.get("issuance_mac_sha256")
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "evidence_verifier_record_conflict: existing native_step_verification '{step_key}' disagrees with incoming authenticated verification record"
+                            )));
+                        }
+                    } else {
                         let mut stored_step = step_rec.as_object().cloned().unwrap_or_default();
                         stored_step.insert("attack_root".into(), Value::String(canon_root.clone()));
                         stored_step.insert(

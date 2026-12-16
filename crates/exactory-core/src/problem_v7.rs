@@ -19,6 +19,7 @@ use crate::math_search::{
     AttestationLookup, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW,
     STEP_VERIFIER_STANDING_PRODUCTION, compute_native_step_verification_key,
     is_native_acceptance_eligible_for_credit, resolve_review_attestation_in_snapshot,
+    verify_authenticated_step_verification_record,
 };
 pub use crate::review::PerformerIndependence;
 use crate::review::{
@@ -1188,6 +1189,7 @@ fn validate_formal_acceptance_standing(
     let mut has_verified_production_lean = false;
     let mut saw_non_production = false;
     let mut saw_missing_record = false;
+    let mut saw_unauthenticated: Option<String> = None;
     for item in entries {
         let Some(receipt_sha) = item
             .get("receipt_sha256")
@@ -1219,6 +1221,19 @@ fn validate_formal_acceptance_standing(
             saw_non_production = true;
             continue;
         }
+        // P0-2: Authenticate issuance MAC, production Lean toolchain metadata, and authoritative
+        // host verifier ledger membership (refusing manually constructed or imported records).
+        if let Err(err) =
+            verify_authenticated_step_verification_record(step_rec, Some(attack_root), true)
+        {
+            let msg = err.to_string();
+            if msg.contains("evidence_verifier_non_production") {
+                saw_non_production = true;
+            } else {
+                saw_unauthenticated = Some(msg);
+            }
+            continue;
+        }
         let exec_id_ok = step_rec
             .get("execution_id")
             .and_then(Value::as_str)
@@ -1245,6 +1260,11 @@ fn validate_formal_acceptance_standing(
         if saw_non_production {
             return Err(CoreError::Validation(format!(
                 "evidence_verifier_non_production: {field} formally_checked standing refuses non-production/simulated verifier step records"
+            )));
+        }
+        if let Some(auth_err) = saw_unauthenticated {
+            return Err(CoreError::Validation(format!(
+                "evidence_verifier_unauthenticated: {field} formally_checked standing requires an authenticated production verifier record ({auth_err})"
             )));
         }
         if saw_missing_record {
@@ -3968,7 +3988,7 @@ mod tests {
         );
     }
 
-    fn make_attested_acceptance(id: &str) -> Value {
+    fn make_attested_acceptance(id: &str, result_sha: &str, receipt_sha: &str) -> Value {
         json!({
             "id": id,
             "status": "accepted",
@@ -3985,8 +4005,8 @@ mod tests {
                     "kind": "lean",
                     "status": "pass",
                     "exit_code": 0,
-                    "result_sha256": SAMPLE_DIGEST_HEX,
-                    "receipt_sha256": SAMPLE_DIGEST_HEX,
+                    "result_sha256": result_sha,
+                    "receipt_sha256": receipt_sha,
                     "axiom_check_status": "passed_zero_axioms"
                 }]
             }
@@ -4073,10 +4093,62 @@ mod tests {
     fn enforces_strict_formally_checked_acceptance_rules() -> Result<(), Box<dyn std::error::Error>>
     {
         let dir = tempdir()?;
+        let att_dir = dir.path().join("attack-a");
+        let step_dir = att_dir.join("main-attack/deterministic/step-lean-unit");
+        fs::create_dir_all(att_dir.join(".search"))?;
+        fs::create_dir_all(&step_dir)?;
+        fs::write(
+            step_dir.join("lakefile.toml"),
+            "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+        )?;
+        fs::write(
+            step_dir.join("Main.lean"),
+            "theorem verified_prop : True := trivial\n",
+        )?;
+        fs::write(
+            step_dir.join("axioms-check.lean"),
+            "import Main\n#print axioms verified_prop\n",
+        )?;
+        let att_owned = att_dir.clone();
+        let run_res: Result<(), String> = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            rt.block_on(crate::math_search::verify_attack_step(
+                &att_owned,
+                "main-attack",
+                "step-lean-unit",
+                crate::math_search::StepVerifyKind::Lean,
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+        .join()
+        .map_err(|_| "verifier thread panicked".to_string())?;
+        run_res.map_err(std::io::Error::other)?;
+        let canon_attack_root = fs::canonicalize(&att_dir)?.to_string_lossy().into_owned();
+        let res_bytes = fs::read(step_dir.join("result.json"))?;
+        let res_sha = compute_sha256_hex(&res_bytes);
+        let res_doc: Value = serde_json::from_slice(&res_bytes)?;
+        let receipt_sha = res_doc["receipt_sha256"]
+            .as_str()
+            .ok_or("receipt_sha256")?
+            .to_string();
+        let mut step_rec: Value = serde_json::from_slice(&fs::read(
+            att_dir
+                .join(".search/verified-steps")
+                .join(format!("{receipt_sha}.json")),
+        )?)?;
+        if let Some(obj) = step_rec.as_object_mut() {
+            obj.insert("attack_root".into(), json!(canon_attack_root));
+            obj.insert("objective_id".into(), json!("obj-a"));
+        }
+
         let store = ResearchStore::open(dir.path(), true)?;
         let artifacts = ArtifactStore::new(dir.path().to_path_buf());
         let current_key = compute_canonical_digest(&json!({
-            "attack_root": "/tmp/attack-a",
+            "attack_root": canon_attack_root,
             "objective_id": "obj-a"
         }))?;
 
@@ -4086,12 +4158,12 @@ mod tests {
             "native_attempt",
             "att-current",
             json!({
-                "attack_root": "/tmp/attack-a",
+                "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
                 "isolation_assurance_tier": "observed_runtime_rollout",
                 "independence_standing": "cross_family_attested",
                 "axiom_check_status": "passed_zero_axioms",
-                "acceptances": [make_attested_acceptance("acc-lean")]
+                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha)]
             }),
         );
         insert_snapshot_record(
@@ -4101,26 +4173,12 @@ mod tests {
             json!({"native_attempt_digest": "att-current"}),
         );
         let step_ver_key =
-            compute_native_step_verification_key("/tmp/attack-a", "obj-a", SAMPLE_DIGEST_HEX)?;
+            compute_native_step_verification_key(&canon_attack_root, "obj-a", &receipt_sha)?;
         insert_snapshot_record(
             &mut snap,
             "native_step_verification",
             &step_ver_key,
-            json!({
-                "schema_version": 1,
-                "attack_root": "/tmp/attack-a",
-                "objective_id": "obj-a",
-                "execution_id": "unit-exec-lean-1",
-                "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
-                "slug": "main-attack",
-                "step": "step-lean-unit",
-                "kind": "lean",
-                "status": "pass",
-                "exit_code": 0,
-                "result_sha256": SAMPLE_DIGEST_HEX,
-                "receipt_sha256": SAMPLE_DIGEST_HEX,
-                "axiom_check_status": "passed_zero_axioms"
-            }),
+            step_rec,
         );
         assert!(
             validate_auxiliary_claims(&make_formal_claim_json("att-current"), &snap, &artifacts)
@@ -4137,13 +4195,13 @@ mod tests {
             "native_attempt",
             "att-current",
             json!({
-                "attack_root": "/tmp/attack-a",
+                "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
                 "isolation_assurance_tier": "observed_runtime_rollout",
                 "independence_standing": "cross_family_attested",
                 "axiom_check_status": "passed_standard",
                 "acceptances": [
-                    make_attested_acceptance("acc-lean"),
+                    make_attested_acceptance("acc-lean", &res_sha, &receipt_sha),
                     {
                         "id": "acc-informal",
                         "status": "accepted",
@@ -4178,7 +4236,7 @@ mod tests {
             "native_attempt",
             "att-current",
             json!({
-                "attack_root": "/tmp/attack-a",
+                "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
                 "isolation_assurance_tier": "observed_runtime_rollout",
                 "independence_standing": "cross_family_attested",
@@ -4208,10 +4266,10 @@ mod tests {
             "native_attempt",
             "att-current",
             json!({
-                "attack_root": "/tmp/attack-a",
+                "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
                 "isolation_assurance_tier": "bogus_tier",
-                "acceptances": [make_attested_acceptance("acc-lean")]
+                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha)]
             }),
         );
         assert!(
@@ -4237,9 +4295,9 @@ mod tests {
             "native_attempt",
             "att-old",
             json!({
-                "attack_root": "/tmp/attack-a",
+                "attack_root": canon_attack_root,
                 "objective_id": "obj-a",
-                "acceptances": [make_attested_acceptance("acc-old-only")]
+                "acceptances": [make_attested_acceptance("acc-old-only", &res_sha, &receipt_sha)]
             }),
         );
         let old_attempt_err = validate_auxiliary_claims(
@@ -4265,7 +4323,7 @@ mod tests {
             json!({
                 "attack_root": "/tmp/attack-b",
                 "objective_id": "obj-b",
-                "acceptances": [make_attested_acceptance("acc-lean")]
+                "acceptances": [make_attested_acceptance("acc-lean", &res_sha, &receipt_sha)]
             }),
         );
         assert!(

@@ -18,9 +18,8 @@ use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_pre_tool_gate};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    STEP_VERIFIER_STANDING_PRODUCTION, STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest,
-    StepVerifyKind, execute_search_command, verify_attack_step,
-    verify_attack_step_with_simulated_lake,
+    STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest, StepVerifyKind, execute_search_command,
+    verify_attack_step, verify_attack_step_with_simulated_lake,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -215,163 +214,6 @@ struct AttestedReviewSpec<'a> {
     contract_digest: &'a str,
 }
 
-fn write_receipt_step_evidence_with_registration(
-    attack_root: &Path,
-    slug: &str,
-    step_name: &str,
-    kind: &str,
-    status: &str,
-    register_verifier_record: bool,
-) -> Result<String, Box<dyn Error>> {
-    let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
-    fs::create_dir_all(&step_dir)?;
-    let execution_id = format!("test-exec-{slug}-{step_name}");
-    let (res, receipt_body, receipt_sha) = if kind == "lean" {
-        let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_r10\n";
-        let axioms_out_bytes =
-            b"'Main.theorem_r10' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-        let log_bytes = axioms_out_bytes.to_vec();
-        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
-        fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
-        fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
-        let log_sha = compute_sha256_hex(&log_bytes);
-        let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
-        let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
-        let receipt_body = json!({
-            "schema_version": 1,
-            "runner": "exactory-math-verify",
-            "execution_id": execution_id,
-            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
-            "step": step_name,
-            "kind": "lean",
-            "status": status,
-            "exit_code": 0,
-            "log_sha256": log_sha,
-            "checker_input": "axioms-check.lean",
-            "checker_input_sha256": axioms_sha,
-            "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
-            "toolchain": {"kind": "lean_lake", "program": "lake"},
-            "axioms_check_sha256": axioms_sha,
-            "axioms_output_sha256": axioms_out_sha,
-            "checked_declarations": ["Main.theorem_r10"],
-            "axioms": ["propext", "Classical.choice", "Quot.sound"],
-            "axiom_check_status": "passed_standard"
-        });
-        let receipt_sha = compute_canonical_digest(&receipt_body)?;
-        fs::write(
-            step_dir.join("verification-receipt.json"),
-            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
-        )?;
-        let res = json!({
-            "step": step_name,
-            "kind": "lean",
-            "status": status,
-            "execution_id": execution_id,
-            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
-            "log_sha256": log_sha,
-            "exit_code": 0,
-            "checker_input_sha256": axioms_sha,
-            "axiom_check_status": "passed_standard",
-            "axioms_check_sha256": axioms_sha,
-            "axioms_output_sha256": axioms_out_sha,
-            "checked_declarations": ["Main.theorem_r10"],
-            "axioms": ["propext", "Classical.choice", "Quot.sound"],
-            "verification_receipt": receipt_body,
-            "receipt_sha256": receipt_sha
-        });
-        (res, receipt_body, receipt_sha)
-    } else {
-        let check_bytes = b"#!/bin/sh\necho 'certificate ok'\n";
-        let log_bytes = format!("{kind} step ({status})\n").into_bytes();
-        fs::write(step_dir.join("check.sh"), check_bytes)?;
-        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
-        let log_sha = compute_sha256_hex(&log_bytes);
-        let check_sha = compute_sha256_hex(check_bytes);
-        let receipt_body = json!({
-            "schema_version": 1,
-            "runner": "exactory-math-verify",
-            "execution_id": execution_id,
-            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
-            "step": step_name,
-            "kind": kind,
-            "status": status,
-            "exit_code": 0,
-            "log_sha256": log_sha,
-            "checker_input": "check.sh",
-            "checker_input_sha256": check_sha,
-            "command": [["/bin/sh", "check.sh"]],
-            "toolchain": {"kind": "posix_sh", "program": "/bin/sh"}
-        });
-        let receipt_sha = compute_canonical_digest(&receipt_body)?;
-        fs::write(
-            step_dir.join("verification-receipt.json"),
-            serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
-        )?;
-        let res = json!({
-            "step": step_name,
-            "kind": kind,
-            "status": status,
-            "execution_id": execution_id,
-            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
-            "log_sha256": log_sha,
-            "exit_code": 0,
-            "checker_input_sha256": check_sha,
-            "verification_receipt": receipt_body,
-            "receipt_sha256": receipt_sha
-        });
-        (res, receipt_body, receipt_sha)
-    };
-    let res_bytes = serde_json::to_vec(&res)?;
-    fs::write(step_dir.join("result.json"), &res_bytes)?;
-    let res_sha = compute_sha256_hex(&res_bytes);
-    if register_verifier_record {
-        let registry_dir = attack_root.join(".search").join("verified-steps");
-        fs::create_dir_all(&registry_dir)?;
-        let mut reg = json!({
-            "schema_version": 1,
-            "runner": "exactory-math-verify",
-            "execution_id": execution_id,
-            "verifier_standing": STEP_VERIFIER_STANDING_PRODUCTION,
-            "slug": slug,
-            "step": step_name,
-            "kind": kind,
-            "status": status,
-            "exit_code": 0,
-            "result_sha256": res_sha,
-            "receipt_sha256": receipt_sha,
-            "log_sha256": receipt_body["log_sha256"],
-            "checker_input": receipt_body["checker_input"],
-            "checker_input_sha256": receipt_body["checker_input_sha256"],
-            "command": receipt_body["command"],
-            "toolchain": receipt_body["toolchain"],
-        });
-        if kind == "lean"
-            && let Some(obj) = reg.as_object_mut()
-        {
-            obj.insert(
-                "axioms_check_sha256".into(),
-                receipt_body["axioms_check_sha256"].clone(),
-            );
-            obj.insert(
-                "axioms_output_sha256".into(),
-                receipt_body["axioms_output_sha256"].clone(),
-            );
-            obj.insert(
-                "checked_declarations".into(),
-                receipt_body["checked_declarations"].clone(),
-            );
-            obj.insert("axioms".into(), receipt_body["axioms"].clone());
-            obj.insert(
-                "axiom_check_status".into(),
-                receipt_body["axiom_check_status"].clone(),
-            );
-        }
-        let reg_bytes = serde_json::to_vec(&reg)?;
-        fs::write(registry_dir.join(format!("{receipt_sha}.json")), reg_bytes)?;
-    }
-    Ok(res_sha)
-}
-
 fn write_receipt_step_evidence(
     attack_root: &Path,
     slug: &str,
@@ -379,7 +221,64 @@ fn write_receipt_step_evidence(
     kind: &str,
     status: &str,
 ) -> Result<String, Box<dyn Error>> {
-    write_receipt_step_evidence_with_registration(attack_root, slug, step_name, kind, status, true)
+    let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
+    fs::create_dir_all(&step_dir)?;
+    if status != "pass" {
+        let log_bytes = format!("{kind} step ({status})\n").into_bytes();
+        fs::write(step_dir.join("inspection.log"), &log_bytes)?;
+        let res = json!({
+            "step": step_name,
+            "kind": kind,
+            "status": status,
+            "exit_code": 0,
+            "log_sha256": compute_sha256_hex(&log_bytes)
+        });
+        let res_bytes = serde_json::to_vec(&res)?;
+        fs::write(step_dir.join("result.json"), &res_bytes)?;
+        return Ok(compute_sha256_hex(&res_bytes));
+    }
+    let verify_kind = if kind == "lean" {
+        fs::write(
+            step_dir.join("lakefile.toml"),
+            "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+        )?;
+        fs::write(
+            step_dir.join("Main.lean"),
+            "theorem verified_prop : True := trivial\n",
+        )?;
+        fs::write(
+            step_dir.join("axioms-check.lean"),
+            "import Main\n#print axioms verified_prop\n",
+        )?;
+        StepVerifyKind::Lean
+    } else {
+        fs::write(
+            step_dir.join("check.sh"),
+            b"#!/bin/sh\necho 'certificate ok'\n",
+        )?;
+        StepVerifyKind::Certificate
+    };
+    let root_owned = attack_root.to_path_buf();
+    let slug_owned = slug.to_string();
+    let step_owned = step_name.to_string();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(verify_attack_step(
+            &root_owned,
+            &slug_owned,
+            &step_owned,
+            verify_kind,
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
 }
 
 fn record_attested_review(
@@ -911,9 +810,15 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
     validate_auxiliary_claims(&aux_formal, &snap, &artifacts)?;
 
     // (d1) Independent post-receipt mutation of axioms-check.stdout must break live delivery!
-    let orig_stdout = fs::read(prod_step_dir.join("axioms-check.stdout"))?;
+    let axioms_stdout_path = prod_step_dir.join("axioms-check.stdout");
+    let orig_stdout = fs::read(&axioms_stdout_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&axioms_stdout_path, fs::Permissions::from_mode(0o644))?;
+    }
     fs::write(
-        prod_step_dir.join("axioms-check.stdout"),
+        &axioms_stdout_path,
         b"'Main.theorem_r10' depends on axioms: [sorryAx]\n",
     )?;
     let del_stdout_err = run(
@@ -931,7 +836,7 @@ async fn round10_p0_1_authentic_step_verification_receipts_and_strict_cert_exit(
             .contains("evidence_axioms_output_hash_mismatch"),
         "expected evidence_axioms_output_hash_mismatch, got: {del_stdout_err}"
     );
-    fs::write(prod_step_dir.join("axioms-check.stdout"), orig_stdout)?;
+    fs::write(&axioms_stdout_path, orig_stdout)?;
 
     // (d2) Independent post-receipt mutation of axioms-check.lean must break live delivery!
     fs::write(
@@ -1724,9 +1629,20 @@ fn round10_p1_2_structured_evidence_domain_validation_and_consistency() -> TestR
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
+    let ok_out_ref = store
+        .build_artifact_store()
+        .put_bytes(b"{\"metric\":0.95}\n", "application/json")?;
     rev = record_execution_result(
         &ws,
-        json!({"id": "exec-ok", "cycle_id": "cyc-1", "status": "completed", "exit_code": 0, "ok": true, "origin": {"kind": "imported"}}),
+        json!({
+            "id": "exec-ok",
+            "cycle_id": "cyc-1",
+            "status": "completed",
+            "exit_code": 0,
+            "ok": true,
+            "origin": {"kind": "imported"},
+            "outputs": {"metrics": ok_out_ref}
+        }),
         rev,
         "exec-ok",
     )?["revision"]
@@ -1854,7 +1770,13 @@ fn round10_p1_2_structured_evidence_domain_validation_and_consistency() -> TestR
             "result": {
                 "statement": "Verified measurement backed by resolved store records.",
                 "evidence": [
-                    {"kind": "result", "execution_id": "exec-ok", "metric": 0.95},
+                    {
+                        "kind": "result",
+                        "execution_id": "exec-ok",
+                        "output_id": "metrics",
+                        "artifact": ok_out_ref,
+                        "locator": {"kind": "json", "pointer": "/metric", "value": 0.95}
+                    },
                     {"kind": "source", "reading_id": "read-ok", "version_id": "v1"},
                     {"kind": "artifact", "artifact_id": "art-ok"}
                 ]

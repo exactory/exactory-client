@@ -101,73 +101,39 @@ fn write_lean_step_evidence(
 ) -> Result<String, Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
-    let axioms_lean_bytes = b"import Main\n#print axioms Main.theorem_s\n";
-    let axioms_out_bytes =
-        b"'Main.theorem_s' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-    let log_bytes = axioms_out_bytes;
-    fs::write(step_dir.join("inspection.log"), log_bytes)?;
-    fs::write(step_dir.join("axioms-check.lean"), axioms_lean_bytes)?;
-    fs::write(step_dir.join("axioms-check.stdout"), axioms_out_bytes)?;
-    let log_sha = compute_sha256_hex(log_bytes);
-    let axioms_sha = compute_sha256_hex(axioms_lean_bytes);
-    let axioms_out_sha = compute_sha256_hex(axioms_out_bytes);
-    let execution_id = format!("test-exec-{slug}-{step_name}");
-    let receipt_body = json!({
-        "schema_version": 1,
-        "runner": "exactory-math-verify",
-        "execution_id": execution_id,
-        "verifier_standing": "production_verified",
-        "slug": slug,
-        "step": step_name,
-        "kind": "lean",
-        "status": "pass",
-        "exit_code": 0,
-        "log_sha256": log_sha,
-        "checker_input": "axioms-check.lean",
-        "checker_input_sha256": axioms_sha,
-        "command": [["lake", "build"], ["lake", "env", "lean", "axioms-check.lean"]],
-        "toolchain": {"kind": "lean_lake", "program": "lake"},
-        "axioms_check_sha256": axioms_sha,
-        "axioms_output_sha256": axioms_out_sha,
-        "checked_declarations": ["Main.theorem_s"],
-        "axioms": ["propext", "Classical.choice", "Quot.sound"],
-        "axiom_check_status": "passed_standard"
-    });
-    let receipt_sha = compute_canonical_digest(&receipt_body)?;
     fs::write(
-        step_dir.join("verification-receipt.json"),
-        serde_json::to_vec(&json!({"receipt": receipt_body, "receipt_sha256": receipt_sha}))?,
+        step_dir.join("lakefile.toml"),
+        "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
     )?;
-    let res = json!({
-        "step": step_name,
-        "kind": "lean",
-        "status": "pass",
-        "execution_id": execution_id,
-        "verifier_standing": "production_verified",
-        "log_sha256": log_sha,
-        "exit_code": 0,
-        "checker_input_sha256": axioms_sha,
-        "axiom_check_status": "passed_standard",
-        "axioms_check_sha256": axioms_sha,
-        "axioms_output_sha256": axioms_out_sha,
-        "checked_declarations": ["Main.theorem_s"],
-        "axioms": ["propext", "Classical.choice", "Quot.sound"],
-        "verification_receipt": receipt_body,
-        "receipt_sha256": receipt_sha
-    });
-    let res_bytes = serde_json::to_vec(&res)?;
-    fs::write(step_dir.join("result.json"), &res_bytes)?;
-    let res_sha = compute_sha256_hex(&res_bytes);
-    let registry_dir = attack_root.join(".search").join("verified-steps");
-    fs::create_dir_all(&registry_dir)?;
-    let mut reg_map = receipt_body.as_object().cloned().unwrap_or_default();
-    reg_map.insert("receipt_sha256".into(), json!(receipt_sha));
-    reg_map.insert("result_sha256".into(), json!(res_sha));
     fs::write(
-        registry_dir.join(format!("{receipt_sha}.json")),
-        serde_json::to_vec(&Value::Object(reg_map))?,
+        step_dir.join("Main.lean"),
+        "theorem verified_prop : True := trivial\n",
     )?;
-    Ok(res_sha)
+    fs::write(
+        step_dir.join("axioms-check.lean"),
+        "import Main\n#print axioms verified_prop\n",
+    )?;
+    let root_owned = attack_root.to_path_buf();
+    let slug_owned = slug.to_string();
+    let step_owned = step_name.to_string();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(exactory_core::math_search::verify_attack_step(
+            &root_owned,
+            &slug_owned,
+            &step_owned,
+            exactory_core::math_search::StepVerifyKind::Lean,
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    Ok(compute_sha256_hex(&fs::read(step_dir.join("result.json"))?))
 }
 
 fn build_verified_context_evidence() -> Value {
