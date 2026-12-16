@@ -1055,6 +1055,7 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                         "status": "accepted",
                         "standard": "lean-kernel",
                         "outcome": "proof",
+                        "claim": "For every integer n >= 2, B(n) >= n^2.",
                         "isolation_assurance_tier": "harness_constructed_http_wire",
                         "independence_standing": "cross_family_attested",
                         "axiom_check_status": "passed_standard"

@@ -2991,15 +2991,71 @@ fn has_successful_observation(snap: &StoreSnapshot) -> bool {
     snap.records
         .get("execution_observation")
         .is_some_and(|obs_map| {
-            obs_map.values().any(|obs| {
+            obs_map.iter().any(|(obs_key, obs)| {
                 // Positive evidence only: require explicit boolean true on summary.ok (or top-level ok when summary absent).
-                match obs.value.pointer("/summary/ok").and_then(Value::as_bool) {
+                let ok = match obs.value.pointer("/summary/ok").and_then(Value::as_bool) {
                     Some(flag) => flag,
                     None => {
                         obs.value.get("summary").is_none()
                             && obs.value.get("ok").and_then(Value::as_bool) == Some(true)
                     }
+                };
+                if !ok {
+                    return false;
                 }
+                // If observation links to a managed execution_id, enforce exact execution/admission/cycle linkage (P1-C).
+                if let Some(exec_id) = obs
+                    .value
+                    .get("execution_id")
+                    .or_else(|| obs.value.pointer("/summary/execution_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(exec_rec) = snap.get_record("execution", exec_id) else {
+                        return false;
+                    };
+                    if exec_rec
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some("completed")
+                    {
+                        return false;
+                    }
+                    let obs_adm = obs
+                        .value
+                        .get("admission_id")
+                        .or_else(|| obs.value.pointer("/summary/admission_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(obs_key.as_str());
+                    if exec_rec
+                        .get("admission_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(obs_adm)
+                    {
+                        return false;
+                    }
+                    if let Some(obs_cycle) = obs
+                        .value
+                        .pointer("/summary/cycle_id")
+                        .or_else(|| obs.value.get("cycle_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && exec_rec
+                            .get("cycle_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            != Some(obs_cycle)
+                    {
+                        return false;
+                    }
+                }
+                true
             })
         })
 }
@@ -3050,17 +3106,14 @@ const NON_POSITIVE_OBJECTIVE_STATUSES: &[&str] = &[
     "incomplete",
 ];
 
-fn is_cited_execution_successful<'a>(
+fn is_managed_execution_successful<'a>(
     expected_cycle_id: &str,
-    eid: &str,
+    trimmed: &str,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> bool {
-    let trimmed = eid.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Managed executions are recorded in `execution` (keyed by `launched-<run_id>`) and observed in
-    // `execution_observation` (keyed by `admission_id`), while imported results live in `execution_result` (P1-8).
+) -> Option<bool> {
+    // Managed executions live in `execution` (keyed by `launched-<run_id>`),
+    // `execution_admission` (keyed by `admission_id`), and `execution_observation`
+    // (keyed by `admission_id`). Enforce the full four-way relationship (P1-C).
     if let Some(exec_rec) = lookup_record("execution", trimmed) {
         if exec_rec
             .get("cycle_id")
@@ -3068,7 +3121,7 @@ fn is_cited_execution_successful<'a>(
             .map(str::trim)
             != Some(expected_cycle_id)
         {
-            return false;
+            return Some(false);
         }
         if exec_rec
             .get("status")
@@ -3076,7 +3129,7 @@ fn is_cited_execution_successful<'a>(
             .map(str::trim)
             != Some("completed")
         {
-            return false;
+            return Some(false);
         }
         let Some(adm_id) = exec_rec
             .get("admission_id")
@@ -3084,24 +3137,31 @@ fn is_cited_execution_successful<'a>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return false;
+            return Some(false);
         };
-        let Some(obs) = lookup_record("execution_observation", adm_id) else {
-            return false;
+        let Some(adm_rec) = lookup_record("execution_admission", adm_id) else {
+            return Some(false);
         };
-        if let Some(obs_cycle) = obs
-            .pointer("/summary/cycle_id")
-            .or_else(|| obs.get("cycle_id"))
+        if adm_rec
+            .get("cycle_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && obs_cycle != expected_cycle_id
+            != Some(expected_cycle_id)
         {
-            return false;
+            return Some(false);
         }
-        return obs.pointer("/summary/ok").and_then(Value::as_bool) == Some(true);
-    }
-    if let Some(obs) = lookup_record("execution_observation", trimmed) {
+        let Some(obs) = lookup_record("execution_observation", adm_id) else {
+            return Some(false);
+        };
+        if obs
+            .get("admission_id")
+            .or_else(|| obs.pointer("/summary/admission_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(adm_id)
+        {
+            return Some(false);
+        }
         if obs
             .pointer("/summary/cycle_id")
             .or_else(|| obs.get("cycle_id"))
@@ -3109,36 +3169,161 @@ fn is_cited_execution_successful<'a>(
             .map(str::trim)
             != Some(expected_cycle_id)
         {
-            return false;
+            return Some(false);
         }
-        return match obs.pointer("/summary/ok").and_then(Value::as_bool) {
-            Some(flag) => flag,
-            None => obs.get("ok").and_then(Value::as_bool) == Some(true),
-        };
+        if obs
+            .get("execution_id")
+            .or_else(|| obs.pointer("/summary/execution_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(trimmed)
+        {
+            return Some(false);
+        }
+        return Some(obs.pointer("/summary/ok").and_then(Value::as_bool) == Some(true));
     }
-    if let Some(imported) = lookup_record("execution_result", trimmed) {
-        if imported
+    if let Some(obs) = lookup_record("execution_observation", trimmed) {
+        let Some(adm_rec) = lookup_record("execution_admission", trimmed) else {
+            return Some(false);
+        };
+        if adm_rec
             .get("cycle_id")
             .and_then(Value::as_str)
             .map(str::trim)
             != Some(expected_cycle_id)
         {
-            return false;
+            return Some(false);
         }
-        if imported
-            .get("status")
+        if obs
+            .get("admission_id")
+            .or_else(|| obs.pointer("/summary/admission_id"))
             .and_then(Value::as_str)
             .map(str::trim)
-            != Some("completed")
+            != Some(trimmed)
         {
-            return false;
+            return Some(false);
         }
-        return imported
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .is_none_or(|code| code == 0);
+        if obs
+            .pointer("/summary/cycle_id")
+            .or_else(|| obs.get("cycle_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_cycle_id)
+        {
+            return Some(false);
+        }
+        let Some(exec_id) = obs
+            .get("execution_id")
+            .or_else(|| obs.pointer("/summary/execution_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(false);
+        };
+        let Some(exec_rec) = lookup_record("execution", exec_id) else {
+            return Some(false);
+        };
+        if exec_rec
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_cycle_id)
+            || exec_rec
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some("completed")
+            || exec_rec
+                .get("admission_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(trimmed)
+        {
+            return Some(false);
+        }
+        return Some(obs.pointer("/summary/ok").and_then(Value::as_bool) == Some(true));
     }
-    false
+    None
+}
+
+fn is_imported_execution_result_successful<'a>(
+    expected_cycle_id: &str,
+    trimmed: &str,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    let Some(imported) = lookup_record("execution_result", trimmed) else {
+        return false;
+    };
+    if imported
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(expected_cycle_id)
+    {
+        return false;
+    }
+    if imported
+        .pointer("/origin/kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some("imported")
+        || imported
+            .get("provenance")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some("imported_result")
+    {
+        return false;
+    }
+    if imported
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some("completed")
+    {
+        return false;
+    }
+    if imported.get("ok").and_then(Value::as_bool) == Some(false)
+        || imported.get("is_buggy").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    // Imported execution_result requires an explicit typed zero exit status (P1-C).
+    let exit_code = imported
+        .get("exit_code")
+        .or_else(|| imported.get("returncode"))
+        .and_then(Value::as_i64);
+    exit_code == Some(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CitedExecutionStanding {
+    ManagedSuccess,
+    ImportedSuccess,
+    InvalidOrFailed,
+}
+
+fn classify_cited_execution<'a>(
+    expected_cycle_id: &str,
+    eid: &str,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> CitedExecutionStanding {
+    let trimmed = eid.trim();
+    if trimmed.is_empty() {
+        return CitedExecutionStanding::InvalidOrFailed;
+    }
+    if let Some(ok) = is_managed_execution_successful(expected_cycle_id, trimmed, lookup_record) {
+        return if ok {
+            CitedExecutionStanding::ManagedSuccess
+        } else {
+            CitedExecutionStanding::InvalidOrFailed
+        };
+    }
+    if is_imported_execution_result_successful(expected_cycle_id, trimmed, lookup_record) {
+        return CitedExecutionStanding::ImportedSuccess;
+    }
+    CitedExecutionStanding::InvalidOrFailed
 }
 
 fn is_valid_positive_assessment_with_lookup<'a>(
@@ -3174,6 +3359,7 @@ fn is_valid_positive_assessment_with_lookup<'a>(
     {
         return false;
     }
+    let mut has_positive_result = false;
     if let Some(res_val) = assessment.get("result").filter(|v| !v.is_null()) {
         let Some(res_obj) = res_val.as_object() else {
             return false;
@@ -3181,7 +3367,9 @@ fn is_valid_positive_assessment_with_lookup<'a>(
         if res_obj.is_empty() {
             return false;
         }
+        has_positive_result = true;
     }
+    let mut has_positive_validity = false;
     if let Some(vc_val) = assessment.get("validity_checks").filter(|v| !v.is_null()) {
         if let Some(checks) = vc_val.as_array() {
             if checks.is_empty() {
@@ -3207,6 +3395,7 @@ fn is_valid_positive_assessment_with_lookup<'a>(
                     return false;
                 }
             }
+            has_positive_validity = true;
         } else if let Some(vc_obj) = vc_val.as_object() {
             if vc_obj.get("passed").and_then(Value::as_bool) == Some(false) {
                 return false;
@@ -3222,10 +3411,14 @@ fn is_valid_positive_assessment_with_lookup<'a>(
             if !obj_positive {
                 return false;
             }
-        } else if vc_val.as_bool() != Some(true) {
+            has_positive_validity = true;
+        } else if vc_val.as_bool() == Some(true) {
+            has_positive_validity = true;
+        } else {
             return false;
         }
     }
+    let mut has_verified_managed_execution = false;
     if let Some(raw_exec_ids) = assessment.get("execution_ids").filter(|v| !v.is_null()) {
         let Some(exec_ids) = raw_exec_ids.as_array() else {
             return false;
@@ -3234,12 +3427,21 @@ fn is_valid_positive_assessment_with_lookup<'a>(
             let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
-            if !is_cited_execution_successful(expected_cycle_id, eid, &mut lookup_record) {
-                return false;
+            match classify_cited_execution(expected_cycle_id, eid, &mut lookup_record) {
+                CitedExecutionStanding::ManagedSuccess => {
+                    has_verified_managed_execution = true;
+                }
+                CitedExecutionStanding::ImportedSuccess => {}
+                CitedExecutionStanding::InvalidOrFailed => {
+                    return false;
+                }
             }
         }
     }
-    true
+    // Require at least one positively validated evidence representation (P1-B, P1-C).
+    // Imported execution_result entries are validated when cited, but cannot substitute on
+    // their own for structured assessment result, positive validity_checks, or a full managed execution.
+    has_positive_result || has_positive_validity || has_verified_managed_execution
 }
 
 fn is_valid_positive_assessment_record(

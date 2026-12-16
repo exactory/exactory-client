@@ -267,12 +267,29 @@ fn read_spawn_marker_identity(
                 )));
             }
         }
+        let prelaunch_protocol = prelaunch
+            .get("protocol_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
         let marker_status = obj
             .get("status")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if !matches!(marker_status, "spawning" | "spawned") {
+        if prelaunch_protocol >= EXECUTION_PROTOCOL_VERSION_V2 {
+            let marker_proto = obj.get("protocol_version").and_then(Value::as_u64);
+            if marker_proto != Some(EXECUTION_PROTOCOL_VERSION_V2) {
+                return Err(CoreError::Validation(format!(
+                    "execution_spawn_marker_mismatch: v2 spawn.json must declare protocol_version {}, got {:?}",
+                    EXECUTION_PROTOCOL_VERSION_V2, marker_proto
+                )));
+            }
+            if marker_status != "spawned" {
+                return Err(CoreError::Validation(format!(
+                    "execution_spawn_marker_mismatch: v2 spawn.json must have status 'spawned', got '{marker_status}'"
+                )));
+            }
+        } else if !matches!(marker_status, "spawning" | "spawned") {
             return Err(CoreError::Validation(format!(
                 "execution_spawn_marker_mismatch: spawn.json has unexpected status '{marker_status}'"
             )));
@@ -350,10 +367,65 @@ fn read_spawn_marker_identity(
             "execution_spawn_marker_mismatch: spawn.json start_time '{ms}' does not match prelaunch child_start_time '{ss}'"
         )));
     }
+    // Durable store identity is authoritative: mutable spawn.json must never inject a start_time
+    // when the durable prelaunch record has no child_start_time (P1-J).
+    if store_start.is_none() && store_pid.is_some() && marker_start.is_some() {
+        return Err(CoreError::Validation(
+            "execution_spawn_marker_mismatch: spawn.json specifies start_time absent from durable execution_prelaunch"
+                .into(),
+        ));
+    }
+    let authoritative_start = if store_pid.is_some() {
+        store_start
+    } else {
+        None
+    };
     Ok(store_pid.or(marker_pid).map(|pid| SpawnProcessIdentity {
         pid,
-        start_time: store_start.or(marker_start),
+        start_time: authoritative_start,
     }))
+}
+
+fn ensure_confined_dir_chain(workspace: &Path, components: &[&str]) -> CoreResult<PathBuf> {
+    let ws_canon = fs::canonicalize(workspace).map_err(|e| CoreError::format_io(workspace, e))?;
+    let mut cur = ws_canon.clone();
+    for comp in components {
+        cur = cur.join(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "unsafe_run_directory: '{}' must be a real non-symlink directory inside workspace",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|e| CoreError::format_io(&cur, e))?;
+            }
+            Err(err) => return Err(CoreError::format_io(&cur, err)),
+        }
+        let canon_cur = fs::canonicalize(&cur).map_err(|e| CoreError::format_io(&cur, e))?;
+        if !canon_cur.starts_with(&ws_canon) {
+            return Err(CoreError::Validation(format!(
+                "unsafe_run_directory: '{}' escapes workspace root",
+                cur.display()
+            )));
+        }
+    }
+    Ok(cur)
+}
+
+const RESERVED_STAGING_DIRS: &[&str] = &["logs", "results", "plots"];
+
+fn validate_not_reserved_staging_dir(label: &str, rel_path: &str) -> CoreResult<()> {
+    let key = normalize_stage_collision_key(rel_path);
+    if RESERVED_STAGING_DIRS.contains(&key.as_str()) {
+        return Err(CoreError::Validation(format!(
+            "staging_collision: {label} '{rel_path}' collides with precreated staging directory '{key}'"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_staging_and_output_namespaces(
@@ -362,11 +434,15 @@ fn validate_staging_and_output_namespaces(
     metric_output: Option<&str>,
     stem: &str,
 ) -> CoreResult<()> {
+    for staged in staged_paths {
+        validate_not_reserved_staging_dir("staged path", staged)?;
+    }
     let mut output_collision_pool: Vec<String> = Vec::new();
     for out_path in declared_outputs
         .iter()
         .filter(|p| *p != "stdout" && *p != "stderr")
     {
+        validate_not_reserved_staging_dir("output path", out_path)?;
         if staged_paths
             .iter()
             .any(|staged| paths_collide_in_stage_tree(staged, out_path))
@@ -386,6 +462,7 @@ fn validate_staging_and_output_namespaces(
         output_collision_pool.push(out_path.clone());
     }
     if let Some(metric_rel) = metric_output {
+        validate_not_reserved_staging_dir("metric_output", metric_rel)?;
         if staged_paths
             .iter()
             .any(|staged| paths_collide_in_stage_tree(staged, metric_rel))
@@ -1046,19 +1123,11 @@ fn detect_probe_interpreter(script_path: &Path, script_bytes: &[u8]) -> String {
 
 async fn pump_capped_stream<R: AsyncRead + Unpin>(
     mut reader: R,
+    mut file: File,
     dest_path: PathBuf,
     limit_bytes: u64,
     notify: Arc<Notify>,
 ) -> StreamPumpOutcome {
-    let mut file = match File::create(&dest_path) {
-        Ok(f) => f,
-        Err(err) => {
-            return StreamPumpOutcome {
-                overflow: false,
-                io_error: Some(format!("failed to create {}: {err}", dest_path.display())),
-            };
-        }
-    };
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut written: u64 = 0;
     let mut overflow = false;
@@ -1151,6 +1220,20 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         cmd.env("EXACTORY_GENERATION_ID", marker.generation_id);
     }
 
+    // Create stdout and stderr log files exclusively BEFORE spawning or releasing the supervised gate (P1-K).
+    let open_exclusive_log = |path: &Path| -> CoreResult<File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path).map_err(|e| CoreError::format_io(path, e))
+    };
+    let stdout_file = open_exclusive_log(params.stdout_path)?;
+    let stderr_file = open_exclusive_log(params.stderr_path)?;
+
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|err| {
         CoreError::Validation(format!("failed to spawn '{}': {err}", params.program))
@@ -1221,12 +1304,14 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
     let overflow_notify = Arc::new(Notify::new());
     let out_handle = tokio::spawn(pump_capped_stream(
         stdout_pipe,
+        stdout_file,
         params.stdout_path.to_path_buf(),
         params.stream_limit_bytes,
         Arc::clone(&overflow_notify),
     ));
     let err_handle = tokio::spawn(pump_capped_stream(
         stderr_pipe,
+        stderr_file,
         params.stderr_path.to_path_buf(),
         params.stream_limit_bytes,
         Arc::clone(&overflow_notify),
@@ -1396,6 +1481,7 @@ fn capture_and_seal_outputs(
         }
     }
     if let Some(metric_rel) = metric_output {
+        validate_not_reserved_staging_dir("metric_output", metric_rel)?;
         let norm = normalize_safe_rel_path("metric_output", metric_rel, false)?;
         let rel = format!("work/{norm}");
         rel_paths.insert(rel.clone());
@@ -1584,17 +1670,26 @@ fn validate_admitted_inputs_shape(inputs_val: &Value) -> CoreResult<()> {
     })?;
     for (idx, item) in arr.iter().enumerate() {
         if let Some(s) = item.as_str() {
-            if s.trim().is_empty() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
                 return Err(CoreError::Validation(format!(
                     "execution_admission_invalid: inputs[{idx}] must be a non-empty string"
                 )));
             }
+            let _ = normalize_safe_rel_path("input", trimmed, false)?;
         } else if let Some(obj) = item.as_object() {
-            let has_path = obj
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
+            let norm_path = match obj.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    Some(normalize_safe_rel_path("input", s.trim(), false)?)
+                }
+                Some(_) => {
+                    return Err(CoreError::Validation(format!(
+                        "execution_admission_invalid: inputs[{idx}].path must be a non-empty string"
+                    )));
+                }
+            };
+            let has_path = norm_path.is_some();
             let has_sha = if let Some(sha_val) = obj.get("sha256").filter(|v| !v.is_null()) {
                 let sha = sha_val
                     .as_str()
@@ -1610,6 +1705,15 @@ fn validate_admitted_inputs_shape(inputs_val: &Value) -> CoreResult<()> {
             } else {
                 false
             };
+            if norm_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("research/sources/"))
+                && !has_sha
+            {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_invalid: CAS input inputs[{idx}] under 'research/sources/' requires a valid 64-hex 'sha256'"
+                )));
+            }
             if !has_path && !has_sha {
                 return Err(CoreError::Validation(format!(
                     "execution_admission_invalid: inputs[{idx}] must specify 'path' or 'sha256'"
@@ -1814,11 +1918,25 @@ fn verify_binding_against_admission(
     let cmd_opt = existing_admission.get("command").filter(|v| !v.is_null());
     let cmd_obj_opt = cmd_opt.and_then(Value::as_object);
 
-    // Enforce explicit null and integer seed identity across command.seed and top-level seed (P1-7).
-    if let Some(seed_val) = cmd_obj_opt
-        .and_then(|o| o.get("seed"))
-        .or_else(|| existing_admission.get("seed"))
-    {
+    // Canonicalize duplicate seed / inputs constraints across command.* and top-level fields and reject disagreement (P0-D).
+    let resolved_seed_val: Option<&Value> = match (
+        cmd_obj_opt.and_then(|o| o.get("seed")),
+        existing_admission.get("seed"),
+    ) {
+        (Some(cs), Some(ts)) => {
+            if cs != ts {
+                return Err(CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.seed disagrees with top-level seed"
+                        .into(),
+                ));
+            }
+            Some(cs)
+        }
+        (Some(cs), None) => Some(cs),
+        (None, Some(ts)) => Some(ts),
+        (None, None) => None,
+    };
+    if let Some(seed_val) = resolved_seed_val {
         if seed_val.is_null() {
             if ctx.seed.is_some() {
                 return Err(CoreError::Validation(format!(
@@ -1842,11 +1960,23 @@ fn verify_binding_against_admission(
         }
     }
 
-    // Verify admitted input artifact identities across command.inputs and top-level inputs (P1-7).
-    let admitted_inputs_val = cmd_obj_opt
-        .and_then(|o| o.get("inputs"))
-        .filter(|v| !v.is_null())
-        .or_else(|| existing_admission.get("inputs").filter(|v| !v.is_null()));
+    let admitted_inputs_val: Option<&Value> = match (
+        cmd_obj_opt.and_then(|o| o.get("inputs")),
+        existing_admission.get("inputs"),
+    ) {
+        (Some(ci), Some(ti)) => {
+            if compute_canonical_digest(ci)? != compute_canonical_digest(ti)? {
+                return Err(CoreError::Validation(
+                    "execution_admission_invalid: execution_admission command.inputs disagrees with top-level inputs"
+                        .into(),
+                ));
+            }
+            (!ci.is_null()).then_some(ci)
+        }
+        (Some(ci), None) => (!ci.is_null()).then_some(ci),
+        (None, Some(ti)) => (!ti.is_null()).then_some(ti),
+        (None, None) => None,
+    };
     if let (Some(adm_inputs_val), Some(bound_digests)) =
         (admitted_inputs_val, ctx.bound_input_digests)
     {
@@ -1864,6 +1994,8 @@ fn verify_binding_against_admission(
             )));
         }
         let mut remaining: BTreeMap<String, String> = bound_digests.clone();
+        // Match path-constrained inputs FIRST, then digest-only / CAS inputs, and require remaining.is_empty() (P0-D).
+        let mut digest_only_requirements: Vec<String> = Vec::new();
         for item in adm_arr {
             if let Some(raw_path) = item.as_str() {
                 let norm_p = normalize_safe_rel_path("input", raw_path, false)?;
@@ -1883,11 +2015,15 @@ fn verify_binding_against_admission(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let is_cas_ref = req_path.is_some_and(|p| p.starts_with("research/sources/"));
-                if let Some(p) = req_path
+                let norm_path = req_path
+                    .map(|p| normalize_safe_rel_path("input", p, false))
+                    .transpose()?;
+                let is_cas_ref = norm_path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("research/sources/"));
+                if let Some(norm_p) = norm_path
                     && !is_cas_ref
                 {
-                    let norm_p = normalize_safe_rel_path("input", p, false)?;
                     let Some(actual_sha) = remaining.remove(&norm_p) else {
                         return Err(CoreError::Validation(format!(
                             "input_mismatch: admitted input '{norm_p}' is missing from bind-run inputs"
@@ -1901,18 +2037,32 @@ fn verify_binding_against_admission(
                         )));
                     }
                 } else if let Some(exp_sha) = req_sha {
-                    let matched_key = remaining
-                        .iter()
-                        .find(|(_, sha)| sha.as_str() == exp_sha)
-                        .map(|(k, _)| k.clone());
-                    let Some(k) = matched_key else {
-                        return Err(CoreError::Validation(format!(
-                            "input_digest_mismatch: no bound input matches admitted artifact SHA-256 '{exp_sha}'"
-                        )));
-                    };
-                    remaining.remove(&k);
+                    digest_only_requirements.push(exp_sha.to_string());
+                } else {
+                    return Err(CoreError::Validation(
+                        "execution_admission_invalid: admitted CAS input must specify a valid SHA-256 digest"
+                            .into(),
+                    ));
                 }
             }
+        }
+        for exp_sha in digest_only_requirements {
+            let matched_key = remaining
+                .iter()
+                .find(|(_, sha)| sha.as_str() == exp_sha.as_str())
+                .map(|(k, _)| k.clone());
+            let Some(k) = matched_key else {
+                return Err(CoreError::Validation(format!(
+                    "input_digest_mismatch: no bound input matches admitted artifact SHA-256 '{exp_sha}'"
+                )));
+            };
+            remaining.remove(&k);
+        }
+        if !remaining.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "input_mismatch: unmatched bound input(s) remain after matching admitted inputs: {:?}",
+                remaining.keys().collect::<Vec<_>>()
+            )));
         }
     }
 
@@ -2132,6 +2282,24 @@ pub fn record_execution_admission(
                 return Err(CoreError::Validation(
                     "execution_admission_invalid: seed must be an integer or null".into(),
                 ));
+            }
+            if let Some(cmd_obj) = payload.get("command").and_then(Value::as_object) {
+                if let (Some(cs), Some(ts)) = (cmd_obj.get("seed"), payload.get("seed"))
+                    && cs != ts
+                {
+                    return Err(CoreError::Validation(
+                        "execution_admission_invalid: command.seed disagrees with top-level seed"
+                            .into(),
+                    ));
+                }
+                if let (Some(ci), Some(ti)) = (cmd_obj.get("inputs"), payload.get("inputs"))
+                    && compute_canonical_digest(ci)? != compute_canonical_digest(ti)?
+                {
+                    return Err(CoreError::Validation(
+                        "execution_admission_invalid: command.inputs disagrees with top-level inputs"
+                            .into(),
+                    ));
+                }
             }
             if let Some(pd_val) = payload.get("plan_digest").filter(|v| !v.is_null()) {
                 let pd_str = pd_val
@@ -4125,8 +4293,7 @@ pub async fn run_admitted_experiment(
         }
     };
 
-    let runs_parent = workspace.join("research").join("runs");
-    fs::create_dir_all(&runs_parent).map_err(|e| CoreError::format_io(&runs_parent, e))?;
+    let runs_parent = ensure_confined_dir_chain(workspace, &["research", "runs"])?;
     let run_dir = runs_parent.join(&active_run_id);
     fs::create_dir(&run_dir).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
@@ -4139,9 +4306,10 @@ pub async fn run_admitted_experiment(
         }
     })?;
     let work_dir = run_dir.join("work");
-    for sub in ["logs", "results", "plots"] {
-        fs::create_dir_all(work_dir.join(sub))
-            .map_err(|e| CoreError::format_io(&work_dir.join(sub), e))?;
+    fs::create_dir(&work_dir).map_err(|e| CoreError::format_io(&work_dir, e))?;
+    for sub in RESERVED_STAGING_DIRS {
+        let sub_dir = work_dir.join(sub);
+        fs::create_dir(&sub_dir).map_err(|e| CoreError::format_io(&sub_dir, e))?;
     }
 
     stage_readonly_file_exclusive(&work_dir.join(&script_rel), &script_bytes)?;

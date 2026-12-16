@@ -15,7 +15,7 @@ use crate::config::has_matching_origin;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
 use crate::http_guard::{build_no_redirect_client, send_same_origin_request, truncate_error_body};
-use crate::math_search::{ACCEPTANCE_OUTCOMES, AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
+use crate::math_search::{AxiomCheckStatus, STANDING_LOCAL_UNATTESTED_REVIEW};
 pub use crate::review::PerformerIndependence;
 use crate::review::{
     IndependenceStanding, IsolationAssuranceTier, assess_assignment_state, assess_route_state,
@@ -569,7 +569,12 @@ fn validate_optional_formal_guards(field: &str, record: &Value) -> CoreResult<()
     Ok(())
 }
 
-fn validate_formal_acceptance(field: &str, entry: &Value, parent: &Value) -> CoreResult<()> {
+fn validate_formal_acceptance(
+    field: &str,
+    entry: &Value,
+    parent: &Value,
+    claim: &AuxiliaryClaim,
+) -> CoreResult<()> {
     if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
         return Err(CoreError::Validation(format!(
             "{field}: matching solver proof entry is not accepted"
@@ -587,14 +592,20 @@ fn validate_formal_acceptance(field: &str, entry: &Value, parent: &Value) -> Cor
             "{field}: formally_checked solver proof entry requires standard '{LEAN_KERNEL_STANDARD_VALUE}'"
         )));
     }
-    let outcome = entry
-        .get("outcome")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| ACCEPTANCE_OUTCOMES.contains(value));
-    if outcome.is_none() {
+    if entry.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof") {
         return Err(CoreError::Validation(format!(
-            "{field}: formally_checked solver proof entry requires a valid acceptance outcome"
+            "{field}: formally_checked solver proof entry requires outcome 'proof'"
+        )));
+    }
+    let proved_stmt = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
+        ))
+    })?;
+    let expected_stmt = collapse_whitespace(&claim.statement);
+    if proved_stmt != expected_stmt {
+        return Err(CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} solver proof statement does not match auxiliary claim statement"
         )));
     }
     let raw_tier = entry
@@ -659,10 +670,10 @@ fn is_native_attempt_superseded(
 
 fn validate_formally_checked_result(
     field: &str,
-    support_ref: &ClaimRef,
+    claim: &AuxiliaryClaim,
     snap: &StoreSnapshot,
 ) -> CoreResult<()> {
-    let ClaimRef::Result { id } = support_ref else {
+    let ClaimRef::Result { id } = &claim.support_ref else {
         return Err(CoreError::Validation(format!(
             "{field}: formally_checked standing requires a result support_ref referencing a native_attempt"
         )));
@@ -691,8 +702,59 @@ fn validate_formally_checked_result(
                 "{field}: native_attempt '{target_id}' has no accepted solver proof entry"
             )));
         }
+        let expected_stmt = collapse_whitespace(&claim.statement);
+        let mut matched_formal_proof = false;
         for acc in accepted {
-            validate_formal_acceptance(field, acc, native)?;
+            if has_disallowed_standing(native) || has_disallowed_standing(acc) {
+                return Err(CoreError::Validation(format!(
+                    "{field}: solver proof entry has disallowed standing for formally_checked claim"
+                )));
+            }
+            if acc.get("standard").and_then(Value::as_str).map(str::trim)
+                != Some(LEAN_KERNEL_STANDARD_VALUE)
+            {
+                return Err(CoreError::Validation(format!(
+                    "{field}: formally_checked solver proof entry requires standard '{LEAN_KERNEL_STANDARD_VALUE}'"
+                )));
+            }
+            let raw_tier = acc
+                .get("isolation_assurance_tier")
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field}: formally_checked solver proof entry is missing isolation_assurance_tier"
+                    ))
+                })?;
+            let _ = parse_isolation_assurance_tier_value(field, raw_tier)?;
+            let raw_standing = acc
+                .get("independence_standing")
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field}: formally_checked solver proof entry is missing independence_standing"
+                    ))
+                })?;
+            let _ = parse_independence_standing_value(field, raw_standing)?;
+            let raw_axiom = acc
+                .get("axiom_check_status")
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "{field}: formally_checked solver proof entry is missing axiom_check_status"
+                    ))
+                })?;
+            let _ = parse_axiom_check_status_value(field, raw_axiom)?;
+            if resolve_native_acceptance_proved_claim(native, acc)?.as_deref()
+                == Some(expected_stmt.as_str())
+            {
+                validate_formal_acceptance(field, acc, native, claim)?;
+                matched_formal_proof = true;
+            }
+        }
+        if !matched_formal_proof {
+            return Err(CoreError::Validation(format!(
+                "formal_claim_mismatch: {field} native_attempt '{target_id}' has no formally checked proof matching auxiliary claim statement"
+            )));
         }
         return Ok(());
     }
@@ -729,7 +791,7 @@ fn validate_formally_checked_result(
         )));
     };
     validate_optional_formal_guards(field, native)?;
-    validate_formal_acceptance(field, acc, native)
+    validate_formal_acceptance(field, acc, native, claim)
 }
 
 fn read_strict_json_file(path: &Path, max_bytes: u64) -> CoreResult<Value> {
@@ -1119,54 +1181,143 @@ fn review_entry_matches_claim_support(
     entry: &serde_json::Map<String, Value>,
     support_ref: &ClaimRef,
 ) -> bool {
+    if let Some(raw_sr) = entry.get("support_ref")
+        && !raw_sr.is_object()
+    {
+        return false;
+    }
     let support_obj = entry.get("support_ref").and_then(Value::as_object);
-    let read_str = |key: &str| -> Option<&str> {
-        support_obj
-            .and_then(|obj| obj.get(key))
-            .or_else(|| entry.get(key))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let read_consistent = |key: &str| -> Result<Option<&str>, ()> {
+        let from_obj = match support_obj.and_then(|o| o.get(key)) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(())?,
+            ),
+        };
+        let from_top = match entry.get(key) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(())?,
+            ),
+        };
+        match (from_obj, from_top) {
+            (Some(a), Some(b)) if a != b => Err(()),
+            (Some(a), _) => Ok(Some(a)),
+            (None, Some(b)) => Ok(Some(b)),
+            (None, None) => Ok(None),
+        }
     };
+    let kind_opt = support_obj
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim);
     match support_ref {
         ClaimRef::Reading {
             reading_id,
             version_id,
             locator,
         } => {
-            if read_str("reading_id") != Some(reading_id.trim())
-                || read_str("version_id") != Some(version_id.trim())
+            if kind_opt.is_some_and(|k| k != "reading") {
+                return false;
+            }
+            let Ok(rid) = read_consistent("reading_id") else {
+                return false;
+            };
+            let Ok(vid) = read_consistent("version_id") else {
+                return false;
+            };
+            let Ok(loc) = read_consistent("locator") else {
+                return false;
+            };
+            if read_consistent("sha256").ok().flatten().is_some()
+                || read_consistent("artifact_sha256").ok().flatten().is_some()
+                || read_consistent("computation_id").ok().flatten().is_some()
+                || read_consistent("result_id").ok().flatten().is_some()
             {
+                return false;
+            }
+            if rid != Some(reading_id.trim()) || vid != Some(version_id.trim()) {
                 return false;
             }
             let expected_loc = locator.trim();
             if expected_loc.is_empty() {
-                read_str("locator").is_none()
+                loc.is_none()
             } else {
-                read_str("locator") == Some(expected_loc)
+                loc == Some(expected_loc)
             }
         }
         ClaimRef::CasArtifact { sha256, .. } => {
+            if kind_opt.is_some_and(|k| k != "cas_artifact") {
+                return false;
+            }
             let expected = sha256.trim();
-            read_str("sha256") == Some(expected) || read_str("artifact_sha256") == Some(expected)
+            let Ok(s1) = read_consistent("sha256") else {
+                return false;
+            };
+            let Ok(s2) = read_consistent("artifact_sha256") else {
+                return false;
+            };
+            if s1.is_none() && s2.is_none() {
+                return false;
+            }
+            if s1.is_some_and(|v| v != expected) || s2.is_some_and(|v| v != expected) {
+                return false;
+            }
+            read_consistent("reading_id").ok().flatten().is_none()
+                && read_consistent("computation_id").ok().flatten().is_none()
+                && read_consistent("result_id").ok().flatten().is_none()
         }
         ClaimRef::Computation { id } => {
+            if kind_opt.is_some_and(|k| k != "computation") {
+                return false;
+            }
             let expected = id.trim();
-            read_str("computation_id") == Some(expected)
-                || (support_obj
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("computation")
-                    && read_str("id") == Some(expected))
+            let Ok(cid) = read_consistent("computation_id") else {
+                return false;
+            };
+            let Ok(obj_id) = read_consistent("id") else {
+                return false;
+            };
+            let id_matched = kind_opt == Some("computation") && obj_id == Some(expected);
+            if cid.is_some_and(|v| v != expected)
+                || (kind_opt == Some("computation") && obj_id.is_some_and(|v| v != expected))
+            {
+                return false;
+            }
+            if !(cid == Some(expected) || id_matched) {
+                return false;
+            }
+            read_consistent("reading_id").ok().flatten().is_none()
+                && read_consistent("result_id").ok().flatten().is_none()
         }
         ClaimRef::Result { id } => {
+            if kind_opt.is_some_and(|k| k != "result") {
+                return false;
+            }
             let expected = id.trim();
-            read_str("result_id") == Some(expected)
-                || (support_obj
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("result")
-                    && read_str("id") == Some(expected))
+            let Ok(rid) = read_consistent("result_id") else {
+                return false;
+            };
+            let Ok(obj_id) = read_consistent("id") else {
+                return false;
+            };
+            let id_matched = kind_opt == Some("result") && obj_id == Some(expected);
+            if rid.is_some_and(|v| v != expected)
+                || (kind_opt == Some("result") && obj_id.is_some_and(|v| v != expected))
+            {
+                return false;
+            }
+            if !(rid == Some(expected) || id_matched) {
+                return false;
+            }
+            read_consistent("reading_id").ok().flatten().is_none()
+                && read_consistent("computation_id").ok().flatten().is_none()
         }
     }
 }
@@ -1375,16 +1526,19 @@ fn extract_claim_statement_text(val: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_native_acceptance_proved_claim(native: &Value, acc: &Value) -> Option<String> {
+fn resolve_native_acceptance_proved_claim(
+    native: &Value,
+    acc: &Value,
+) -> CoreResult<Option<String>> {
     if acc.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof") {
-        return None;
+        return Ok(None);
     }
-    if let Some(direct) = acc
-        .get("claim")
-        .and_then(extract_claim_statement_text)
-        .or_else(|| acc.get("statement").and_then(extract_claim_statement_text))
-    {
-        return Some(direct);
+    let mut collected: BTreeSet<String> = BTreeSet::new();
+    if let Some(s) = acc.get("claim").and_then(extract_claim_statement_text) {
+        collected.insert(s);
+    }
+    if let Some(s) = acc.get("statement").and_then(extract_claim_statement_text) {
+        collected.insert(s);
     }
     let scopes: Vec<&Value> = native
         .get("summary")
@@ -1409,7 +1563,7 @@ fn resolve_native_acceptance_proved_claim(native: &Value, acc: &Value) -> Option
                 .and_then(|o| o.get("claim"))
                 .and_then(extract_claim_statement_text)
             {
-                return Some(ob_claim);
+                collected.insert(ob_claim);
             }
             let root_ob = scope
                 .pointer("/contract/root_obligation")
@@ -1425,7 +1579,7 @@ fn resolve_native_acceptance_proved_claim(native: &Value, acc: &Value) -> Option
                             .and_then(extract_claim_statement_text)
                     })
             {
-                return Some(root_claim);
+                collected.insert(root_claim);
             }
         }
     }
@@ -1446,11 +1600,17 @@ fn resolve_native_acceptance_proved_claim(native: &Value, acc: &Value) -> Option
                 .and_then(|c| c.get("claim"))
                 .and_then(extract_claim_statement_text)
             {
-                return Some(ck_claim);
+                collected.insert(ck_claim);
             }
         }
     }
-    None
+    if collected.len() > 1 {
+        return Err(CoreError::Validation(
+            "native_claim_conflict: acceptance, checkpoint, obligation, and contract claims disagree"
+                .into(),
+        ));
+    }
+    Ok(collected.into_iter().next())
 }
 
 fn validate_cross_family_native_acceptance(
@@ -1495,7 +1655,7 @@ fn validate_cross_family_native_acceptance(
     let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
     // Bind native proof support to the exact canonical claim statement and positive proof outcome (P0-6).
     let expected_stmt = collapse_whitespace(&claim.statement);
-    let proved_stmt = resolve_native_acceptance_proved_claim(native, acc).ok_or_else(|| {
+    let proved_stmt = resolve_native_acceptance_proved_claim(native, acc)?.ok_or_else(|| {
         CoreError::Validation(format!(
             "cross_family_claim_mismatch: {field_prefix} native solver entry is not an accepted proof bound to a canonical claim statement"
         ))
@@ -1540,7 +1700,7 @@ fn validate_cross_family_attested_claim(
                                 "cross_family_standing_conflict: {field_prefix} native_attempt '{target_id}' contains disallowed local standing"
                             )));
                         }
-                        if resolve_native_acceptance_proved_claim(native_attempt, acc).as_deref()
+                        if resolve_native_acceptance_proved_claim(native_attempt, acc)?.as_deref()
                             == Some(expected_stmt.as_str())
                         {
                             matching_proofs.push(acc);
@@ -1677,7 +1837,7 @@ pub fn validate_auxiliary_claims(
         )?;
 
         if claim.verification_standing == VerificationStanding::FormallyChecked {
-            validate_formally_checked_result(&support_field, &claim.support_ref, snap)?;
+            validate_formally_checked_result(&support_field, &claim, snap)?;
         }
 
         if claim.strength_class == ClaimStrengthClass::StrongLocal
@@ -2612,6 +2772,7 @@ mod tests {
             "status": "accepted",
             "standard": "lean-kernel",
             "outcome": "proof",
+            "claim": "Every valid witness satisfies the bound.",
             "isolation_assurance_tier": "observed_runtime_rollout",
             "independence_standing": "cross_family_attested",
             "axiom_check_status": "passed_zero_axioms"

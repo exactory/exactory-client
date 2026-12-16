@@ -286,11 +286,11 @@ fn write_step_evidence(
     Ok(compute_sha256_hex(&res_bytes))
 }
 
-fn fetch_packet_and_sha(
+fn fetch_packet_envelope(
     attack_root: &Path,
     ws_root: &Path,
     target: &str,
-) -> Result<(Value, String), Box<dyn Error>> {
+) -> Result<(Value, String, String, String), Box<dyn Error>> {
     let pkt = execute_search_command(
         attack_root,
         &SearchCommandRequest {
@@ -312,10 +312,27 @@ fn fetch_packet_and_sha(
         .as_str()
         .ok_or_else(|| format!("missing {key} in {pkt}"))?
         .to_string();
+    let objective_id = pkt["objective_id"]
+        .as_str()
+        .ok_or_else(|| format!("missing objective_id in {pkt}"))?
+        .to_string();
+    let contract_digest = pkt["contract_digest"]
+        .as_str()
+        .ok_or_else(|| format!("missing contract_digest in {pkt}"))?
+        .to_string();
     let native_packet = pkt
         .get("packet")
         .cloned()
         .ok_or_else(|| format!("missing packet object in {pkt}"))?;
+    Ok((native_packet, sha, objective_id, contract_digest))
+}
+
+fn fetch_packet_and_sha(
+    attack_root: &Path,
+    ws_root: &Path,
+    target: &str,
+) -> Result<(Value, String), Box<dyn Error>> {
+    let (native_packet, sha, _, _) = fetch_packet_envelope(attack_root, ws_root, target)?;
     Ok((native_packet, sha))
 }
 
@@ -1614,7 +1631,8 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         .as_str()
         .ok_or("cid")?
         .to_string();
-    let (ck_sub_pkt, ck_sub_sha) = fetch_packet_and_sha(&attack_root, ws.path(), &ck_sub_id)?;
+    let (ck_sub_pkt, ck_sub_sha, ck_sub_oid, ck_sub_cd) =
+        fetch_packet_envelope(&attack_root, ws.path(), &ck_sub_id)?;
     p_rev = seed_review_assignment(
         ws.path(),
         SeededReview {
@@ -1623,14 +1641,19 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
             role: "result",
             reviewer_id: "rev-cksub",
             context: json!({
+                "objective_id": ck_sub_oid,
+                "contract_digest": ck_sub_cd,
                 "checkpoint_sha256": ck_sub_sha,
                 "packet_sha256": ck_sub_sha,
                 "native_packet": ck_sub_pkt
             }),
             output_bytes: serde_json::to_vec(&json!({
                 "decision": "approve",
+                "objective_id": ck_sub_oid,
+                "contract_digest": ck_sub_cd,
                 "target_id": ck_sub_id,
                 "packet_sha256": ck_sub_sha,
+                "checkpoint_sha256": ck_sub_sha,
                 "blocking_objections": [],
                 "findings": {"openness": {"outcome": "supported_open"}}
             }))?,
@@ -1972,7 +1995,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         (&ck_s_id, "asg-cs", "run-cs", "rev-cs", "rv-cs"),
         (&ck_r_id, "asg-cr", "run-cr", "rev-cr", "rv-cr"),
     ] {
-        let (pkt, sha) = fetch_packet_and_sha(&ar2, ws2.path(), cid)?;
+        let (pkt, sha, oid, cd) = fetch_packet_envelope(&ar2, ws2.path(), cid)?;
         p_rev2 = seed_review_assignment(
             ws2.path(),
             SeededReview {
@@ -1980,11 +2003,20 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
                 run_id,
                 role: "result",
                 reviewer_id: rev_id,
-                context: json!({"checkpoint_sha256": sha, "packet_sha256": sha, "native_packet": pkt}),
+                context: json!({
+                    "objective_id": oid,
+                    "contract_digest": cd,
+                    "checkpoint_sha256": sha,
+                    "packet_sha256": sha,
+                    "native_packet": pkt
+                }),
                 output_bytes: serde_json::to_vec(&json!({
                     "decision": "approve",
+                    "objective_id": oid,
+                    "contract_digest": cd,
                     "target_id": cid,
                     "packet_sha256": sha,
+                    "checkpoint_sha256": sha,
                     "blocking_objections": [],
                     "findings": {"openness": {"outcome": "supported_open"}}
                 }))?,

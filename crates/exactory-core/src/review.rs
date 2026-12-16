@@ -3303,7 +3303,7 @@ fn build_verified_review_subject(
             pkt_target_id
         )));
     }
-    if let Some(ctx_obj_id) = ctx_obj
+    let ctx_objective_id = ctx_obj
         .get("objective_id")
         .filter(|v| !v.is_null())
         .map(|v| {
@@ -3317,19 +3317,20 @@ fn build_verified_review_subject(
                     )
                 })
         })
-        .transpose()?
-        && let Some(pkt_oid) = pkt_objective_id
+        .transpose()?;
+    if let (Some(ctx_obj_id), Some(pkt_oid)) = (ctx_objective_id, pkt_objective_id)
         && pkt_oid != ctx_obj_id
     {
         return Err(CoreError::Validation(format!(
             "review_subject_mismatch: context.objective_id '{ctx_obj_id}' does not match native_packet objective_id '{pkt_oid}'"
         )));
     }
-    if let Some(ctx_contract) = ctx_obj
+    let ctx_contract_digest = ctx_obj
         .get("contract_digest")
         .filter(|v| !v.is_null())
         .map(|v| {
-            v.as_str()
+            let s = v
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
@@ -3337,15 +3338,34 @@ fn build_verified_review_subject(
                         "review_subject_invalid: context.contract_digest must be a non-empty string"
                             .into(),
                     )
-                })
+                })?;
+            crate::store::validate_sha256_hex(s)?;
+            Ok::<&str, CoreError>(s)
         })
-        .transpose()?
-        && let Some(pkt_cd) = pkt_contract_digest
+        .transpose()?;
+    if let Some(pkt_cd) = pkt_contract_digest {
+        crate::store::validate_sha256_hex(pkt_cd)?;
+    }
+    if let (Some(ctx_contract), Some(pkt_cd)) = (ctx_contract_digest, pkt_contract_digest)
         && pkt_cd != ctx_contract
     {
         return Err(CoreError::Validation(format!(
             "review_subject_mismatch: context.contract_digest '{ctx_contract}' does not match native_packet contract_digest '{pkt_cd}'"
         )));
+    }
+    let effective_objective_id = pkt_objective_id.or(ctx_objective_id);
+    let effective_contract_digest = pkt_contract_digest.or(ctx_contract_digest);
+    if is_checkpoint_pkt {
+        if effective_objective_id.is_none() {
+            return Err(CoreError::Validation(
+                "review_subject_missing: checkpoint review assignment requires context.objective_id to bind the enclosing objective".into(),
+            ));
+        }
+        if effective_contract_digest.is_none() {
+            return Err(CoreError::Validation(
+                "review_subject_missing: checkpoint review assignment requires context.contract_digest to bind the enclosing contract".into(),
+            ));
+        }
     }
     if let Some(ctx_ckpt_sha) = ctx_obj
         .get("checkpoint_sha256")
@@ -3416,29 +3436,40 @@ fn build_verified_review_subject(
         Value::String(computed_digest.clone()),
     );
     if is_checkpoint_pkt {
-        subject.insert("checkpoint_sha256".into(), Value::String(computed_digest));
+        subject.insert(
+            "checkpoint_sha256".into(),
+            Value::String(computed_digest.clone()),
+        );
     }
     if let Some(tid) = pkt_target_id {
         subject.insert("target_id".into(), Value::String(tid.to_string()));
     }
-    if let Some(oid) = pkt_objective_id.or_else(|| {
-        ctx_obj
-            .get("objective_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }) {
+    if let Some(oid) = effective_objective_id {
         subject.insert("objective_id".into(), Value::String(oid.to_string()));
     }
-    if let Some(cd) = pkt_contract_digest.or_else(|| {
-        ctx_obj
-            .get("contract_digest")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }) {
+    if let Some(cd) = effective_contract_digest {
         subject.insert("contract_digest".into(), Value::String(cd.to_string()));
     }
+    // Versioned review-subject envelope binding objective, contract, target, and packet digest (P1-D).
+    let mut envelope = Map::new();
+    envelope.insert("schema_version".into(), json!(2));
+    if let Some(oid) = effective_objective_id {
+        envelope.insert("objective_id".into(), Value::String(oid.to_string()));
+    }
+    if let Some(cd) = effective_contract_digest {
+        envelope.insert("contract_digest".into(), Value::String(cd.to_string()));
+    }
+    if let Some(tid) = pkt_target_id {
+        envelope.insert("target_id".into(), Value::String(tid.to_string()));
+    }
+    envelope.insert(
+        "packet_sha256".into(),
+        Value::String(computed_digest.clone()),
+    );
+    if is_checkpoint_pkt {
+        envelope.insert("checkpoint_sha256".into(), Value::String(computed_digest));
+    }
+    subject.insert("subject_envelope".into(), Value::Object(envelope));
     if let Some(pkt_cand) = pkt_obj.get("result_candidate").filter(|v| !v.is_null()) {
         subject.insert("result_candidate".into(), pkt_cand.clone());
     }

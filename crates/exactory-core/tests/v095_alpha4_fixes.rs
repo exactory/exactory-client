@@ -1199,10 +1199,21 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
         .as_str()
         .ok_or("missing checkpoint_sha256")?
         .to_string();
+    let ckpt_objective_id = ckpt_packet["objective_id"]
+        .as_str()
+        .ok_or("missing objective_id")?
+        .to_string();
+    let ckpt_contract_digest = ckpt_packet["contract_digest"]
+        .as_str()
+        .ok_or("missing contract_digest")?
+        .to_string();
     let res_out_bytes = serde_json::to_vec(&json!({
         "decision": "approve",
+        "objective_id": ckpt_objective_id,
+        "contract_digest": ckpt_contract_digest,
         "target_id": ckpt_id,
         "packet_sha256": ckpt_sha,
+        "checkpoint_sha256": ckpt_sha,
         "blocking_objections": [],
         "findings": {"openness": {"outcome": "supported_open"}}
     }))?;
@@ -1217,7 +1228,13 @@ fn problem_workflow_six_carried_over_examples_pass_live_validators() -> Result<(
             dossier_id: "statement-1",
             role: "result",
             reviewer_id: "solver-reviewer-1",
-            context: json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha, "native_packet": ckpt_packet["packet"]}),
+            context: json!({
+                "objective_id": ckpt_objective_id,
+                "contract_digest": ckpt_contract_digest,
+                "checkpoint_sha256": ckpt_sha,
+                "packet_sha256": ckpt_sha,
+                "native_packet": ckpt_packet["packet"]
+            }),
         },
         &res_out_ref,
         rev,

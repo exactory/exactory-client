@@ -1850,29 +1850,44 @@ pub(crate) fn discover_registries_strict(
     })
 }
 
-fn is_safe_bin_dir(dir: &Path, roots: &[PathBuf]) -> bool {
-    if !dir.is_absolute() || dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    #[cfg(unix)]
-    if meta.permissions().mode() & 0o002 != 0 {
+fn is_trusted_harness_bin_dir(
+    dir: &Path,
+    cwd: &Path,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> bool {
+    if !dir.is_absolute() || !is_safe_real_directory(dir) {
         return false;
     }
     let Ok(canon) = fs::canonicalize(dir) else {
         return false;
     };
-    !roots.iter().any(|root| canon.starts_with(root))
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon.starts_with(&norm_cwd) || roots.iter().any(|r| canon.starts_with(r)) {
+        return false;
+    }
+    if trusted_plugin_roots
+        .iter()
+        .any(|root| canon == root.join("bin"))
+    {
+        return true;
+    }
+    if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
+        && let Some(self_dir) = self_exe.parent()
+        && canon == self_dir
+        && !self_dir.starts_with(&norm_cwd)
+        && !roots.iter().any(|r| self_dir.starts_with(r))
+    {
+        return true;
+    }
+    false
 }
 
 fn strip_leading_path_export_with_dir<'a>(
     command: &'a str,
+    cwd: &Path,
     roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
 ) -> (&'a str, Option<PathBuf>) {
     let trimmed = command.trim_start();
     let Some(rest) = trimmed.strip_prefix("export PATH=") else {
@@ -1919,15 +1934,20 @@ fn strip_leading_path_export_with_dir<'a>(
         return (trimmed, None);
     }
     let candidate_dir = PathBuf::from(&tokens[0]);
-    if is_safe_bin_dir(&candidate_dir, roots) {
+    if is_trusted_harness_bin_dir(&candidate_dir, cwd, roots, trusted_plugin_roots) {
         (rest[semi_idx + 1..].trim_start(), Some(candidate_dir))
     } else {
         (trimmed, None)
     }
 }
 
-fn strip_leading_path_export<'a>(command: &'a str, roots: &[PathBuf]) -> &'a str {
-    strip_leading_path_export_with_dir(command, roots).0
+fn strip_leading_path_export<'a>(
+    command: &'a str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> &'a str {
+    strip_leading_path_export_with_dir(command, cwd, roots, trusted_plugin_roots).0
 }
 
 fn is_exec_resolution_env_assignment(raw_assignment: &str) -> bool {
@@ -2181,21 +2201,33 @@ fn is_allowed_harness_exec(
         if !exec_path.is_absolute() {
             return false;
         }
+        let Ok(meta) = fs::metadata(exec_path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        if meta.permissions().mode() & 0o002 != 0 {
+            return false;
+        }
         let Ok(canon_exec) = fs::canonicalize(exec_path) else {
             return false;
         };
+        let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+        if canon_exec.starts_with(&norm_cwd) || roots.iter().any(|r| canon_exec.starts_with(r)) {
+            return false;
+        }
         if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
             && canon_exec == self_exe
         {
             return true;
         }
-        let norm_cwd = resolve_effective_path(cwd, Path::new("."));
-        if canon_exec.starts_with(&norm_cwd) || roots.iter().any(|r| canon_exec.starts_with(r)) {
-            return false;
-        }
+        // Require verified canonical residence inside an independently established plugin
+        // installation root or the running exactory binary's own trusted directory (P1-I).
         canon_exec
             .parent()
-            .is_some_and(|parent| is_safe_bin_dir(parent, roots))
+            .is_some_and(|p| is_trusted_harness_bin_dir(p, cwd, roots, trusted_plugin_roots))
     };
     if raw_exec.contains('/') {
         return check_abs(Path::new(raw_exec));
@@ -2222,7 +2254,8 @@ fn is_allowed_harness_exec(
             return check_abs(&candidate);
         }
     }
-    true
+    // Fail closed when bare harness executable identity cannot be resolved on PATH (P1-I).
+    false
 }
 
 fn is_safe_managed_sed(args: &[String]) -> bool {
@@ -2272,7 +2305,8 @@ fn has_glob_meta(token: &str) -> bool {
 }
 
 fn extract_shell_path_candidates(cwd: &Path, command: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let stripped = strip_leading_path_export(command, roots);
+    let trusted_plugin_roots = resolve_trusted_plugin_roots(cwd, roots, None);
+    let stripped = strip_leading_path_export(command, cwd, roots, &trusted_plugin_roots);
     let Ok(tokens) = split_shell_words(stripped) else {
         return Vec::new();
     };
@@ -2461,7 +2495,8 @@ fn check_managed_shell_command(
     state: &RegistrySnapshot,
     trusted_plugin_roots: &[PathBuf],
 ) -> Result<Option<GateDecision>, String> {
-    let (stripped, prepended_bin_dir) = strip_leading_path_export_with_dir(command, &state.roots);
+    let (stripped, prepended_bin_dir) =
+        strip_leading_path_export_with_dir(command, cwd, &state.roots, trusted_plugin_roots);
     if stripped
         .chars()
         .any(|c| matches!(c, '\n' | '\r' | '$' | '`' | '{' | '}' | '~' | '(' | ')'))

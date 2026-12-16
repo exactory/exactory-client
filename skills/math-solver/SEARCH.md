@@ -1573,11 +1573,12 @@ The target claim, quantifiers, scope, proof policy, and assumption context must
 match the checkpoint structurally. Implications require their own exact target
 and bridge. Null target is permitted only for an admitted standalone local
 producer with an exact matching claim. Hypotheses and no-hit outcomes cannot be
-accepted. A proof checkpoint permits proof or counterexample; obstruction permits
-obstruction. A reduction checkpoint permits reduction (nonclosing progress), or
-proof when it proves the exact targeted reduction/implication under all normal
-proof checks. Only `outcome: proof` can supply a premise or bridge. A reduction
-label by itself does not imply its conclusion.
+accepted. A proof checkpoint permits `outcome: proof` or `outcome: counterexample`; an
+obstruction checkpoint permits only `outcome: obstruction`; a reduction
+checkpoint permits only `outcome: reduction` bound to its declared `route_id`
+(a direct proof of an obligation uses a `proof` checkpoint). Only
+`outcome: proof` can supply a premise or bridge. A reduction label by itself
+does not imply its conclusion.
 
 ```text
 ResultReview = {

@@ -359,6 +359,12 @@ fn record_ws_attested_review(
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing packet digest in {pkt}"))?
         .to_string();
+    let objective_id = pkt
+        .get("objective_id")
+        .or_else(|| pkt.pointer("/packet/objective_id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing objective_id in {pkt}"))?
+        .to_string();
     let contract_digest = pkt
         .get("contract_digest")
         .or_else(|| pkt.pointer("/packet/contract_digest"))
@@ -370,6 +376,8 @@ fn record_ws_attested_review(
     let is_checkpoint = params.target_id.starts_with("checkpoint-");
     let mut out_doc = json!({
         "decision": "approve",
+        "objective_id": objective_id,
+        "contract_digest": contract_digest,
         "target_id": params.target_id,
         "packet_sha256": pkt_sha,
         "blocking_objections": []
@@ -394,6 +402,7 @@ fn record_ws_attested_review(
         .cloned()
         .ok_or_else(|| format!("missing packet object in {pkt}"))?;
     let mut asg_ctx = json!({
+        "objective_id": objective_id,
         "target_id": params.target_id,
         "contract_digest": contract_digest,
         "packet_sha256": pkt_sha,

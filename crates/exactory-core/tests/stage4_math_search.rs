@@ -575,14 +575,31 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         .as_str()
         .ok_or("no checkpoint_sha256")?
         .to_string();
+    let ckpt_objective_id = ckpt_packet["objective_id"]
+        .as_str()
+        .ok_or("no objective_id")?
+        .to_string();
+    let ckpt_contract_digest = ckpt_packet["contract_digest"]
+        .as_str()
+        .ok_or("no contract_digest")?
+        .to_string();
     prev = seed_attested_assignment(
         "rev-2",
         "result",
-        json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha, "native_packet": ckpt_packet["packet"]}),
+        json!({
+            "objective_id": ckpt_objective_id,
+            "contract_digest": ckpt_contract_digest,
+            "checkpoint_sha256": ckpt_sha,
+            "packet_sha256": ckpt_sha,
+            "native_packet": ckpt_packet["packet"]
+        }),
         json!({
             "decision": "approve",
+            "objective_id": ckpt_objective_id,
+            "contract_digest": ckpt_contract_digest,
             "target_id": ckpt_id,
             "packet_sha256": ckpt_sha,
+            "checkpoint_sha256": ckpt_sha,
             "blocking_objections": [],
             "findings": {"openness": {"outcome": "supported_open"}}
         }),

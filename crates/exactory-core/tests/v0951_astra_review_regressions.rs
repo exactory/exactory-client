@@ -1628,6 +1628,14 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
             .as_str()
             .ok_or("sha")?
             .to_string();
+        let ckpt_objective_id = ckpt_pkt["objective_id"]
+            .as_str()
+            .ok_or("objective_id")?
+            .to_string();
+        let ckpt_contract_digest = ckpt_pkt["contract_digest"]
+            .as_str()
+            .ok_or("contract_digest")?
+            .to_string();
 
         // Acceptance review
         if mode == "acceptance_only_iso" {
@@ -1678,11 +1686,20 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-acc",
                     role: "result",
                     reviewer_id: "rev-acc",
-                    context: json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha, "native_packet": ckpt_pkt["packet"]}),
+                    context: json!({
+                        "objective_id": ckpt_objective_id,
+                        "contract_digest": ckpt_contract_digest,
+                        "checkpoint_sha256": ckpt_sha,
+                        "packet_sha256": ckpt_sha,
+                        "native_packet": ckpt_pkt["packet"]
+                    }),
                     output_json: json!({
                         "decision": "approve",
+                        "objective_id": ckpt_objective_id,
+                        "contract_digest": ckpt_contract_digest,
                         "target_id": ckpt_id,
                         "packet_sha256": ckpt_sha,
+                        "checkpoint_sha256": ckpt_sha,
                         "blocking_objections": [],
                         "findings": {"openness": {"outcome": "supported_open"}}
                     }),

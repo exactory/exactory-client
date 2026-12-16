@@ -39,6 +39,8 @@ struct AssignmentSpec<'a> {
 }
 
 struct SearchFixture {
+    objective_id: String,
+    contract_digest: String,
     checkpoint_id: String,
     checkpoint_sha256: String,
     checkpoint_packet: Value,
@@ -559,8 +561,18 @@ fn setup_search_checkpoint(
         .as_str()
         .ok_or("missing checkpoint_sha256")?
         .to_string();
+    let objective_id = ckpt_packet["objective_id"]
+        .as_str()
+        .ok_or("missing objective_id")?
+        .to_string();
+    let contract_digest = ckpt_packet["contract_digest"]
+        .as_str()
+        .ok_or("missing contract_digest")?
+        .to_string();
 
     Ok(SearchFixture {
+        objective_id,
+        contract_digest,
         checkpoint_id,
         checkpoint_sha256,
         checkpoint_packet: ckpt_packet["packet"].clone(),
@@ -1035,8 +1047,11 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
     )?;
     let res_out_bytes = serde_json::to_vec(&json!({
         "decision": "approve",
+        "objective_id": fixture.objective_id,
+        "contract_digest": fixture.contract_digest,
         "target_id": fixture.checkpoint_id,
         "packet_sha256": fixture.checkpoint_sha256,
+        "checkpoint_sha256": fixture.checkpoint_sha256,
         "blocking_objections": [],
         "findings": {"openness": {"outcome": "supported_open"}}
     }))?;
@@ -1050,7 +1065,13 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256, "native_packet": fixture.checkpoint_packet}),
+            context: json!({
+                "objective_id": fixture.objective_id,
+                "contract_digest": fixture.contract_digest,
+                "checkpoint_sha256": fixture.checkpoint_sha256,
+                "packet_sha256": fixture.checkpoint_sha256,
+                "native_packet": fixture.checkpoint_packet
+            }),
         },
         &res_out_ref,
         ws_rev,
@@ -1300,8 +1321,11 @@ fn math_search_audit_reports_post_accept_disk_drift() -> TestResult {
     let ws_rev = ResearchStore::open(root, false)?.load_snapshot()?.revision;
     let res_out_bytes = serde_json::to_vec(&json!({
         "decision": "approve",
+        "objective_id": fixture.objective_id,
+        "contract_digest": fixture.contract_digest,
         "target_id": fixture.checkpoint_id,
         "packet_sha256": fixture.checkpoint_sha256,
+        "checkpoint_sha256": fixture.checkpoint_sha256,
         "blocking_objections": [],
         "findings": {"openness": {"outcome": "supported_open"}}
     }))?;
@@ -1315,7 +1339,13 @@ fn math_search_audit_reports_post_accept_disk_drift() -> TestResult {
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256, "native_packet": fixture.checkpoint_packet}),
+            context: json!({
+                "objective_id": fixture.objective_id,
+                "contract_digest": fixture.contract_digest,
+                "checkpoint_sha256": fixture.checkpoint_sha256,
+                "packet_sha256": fixture.checkpoint_sha256,
+                "native_packet": fixture.checkpoint_packet
+            }),
         },
         &res_out_ref,
         ws_rev,
@@ -1641,8 +1671,11 @@ fn deliver_attempt_forwards_authoring_provenance_and_standing() -> TestResult {
     let ws_rev = ResearchStore::open(root, false)?.load_snapshot()?.revision;
     let res_out_bytes = serde_json::to_vec(&json!({
         "decision": "approve",
+        "objective_id": fixture.objective_id,
+        "contract_digest": fixture.contract_digest,
         "target_id": fixture.checkpoint_id,
         "packet_sha256": fixture.checkpoint_sha256,
+        "checkpoint_sha256": fixture.checkpoint_sha256,
         "blocking_objections": [],
         "findings": {"openness": {"outcome": "supported_open"}}
     }))?;
@@ -1656,7 +1689,13 @@ fn deliver_attempt_forwards_authoring_provenance_and_standing() -> TestResult {
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256, "native_packet": fixture.checkpoint_packet}),
+            context: json!({
+                "objective_id": fixture.objective_id,
+                "contract_digest": fixture.contract_digest,
+                "checkpoint_sha256": fixture.checkpoint_sha256,
+                "packet_sha256": fixture.checkpoint_sha256,
+                "native_packet": fixture.checkpoint_packet
+            }),
         },
         &res_out_ref,
         ws_rev,
