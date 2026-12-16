@@ -1,6 +1,11 @@
 {
   "generated_by_commit": "2a9b4dd3",
   "generated_by_version": "0.95.0",
+  "fixture_provenance": {
+    "adm-v0950-done": "authentic_0950_committed_run_consistent_with_script",
+    "adm-v0950-term": "synthetic_unanchored_inconsistent_terminal_negative_standing_control",
+    "adm-v0950-unowned": "synthetic_0950_interrupted_without_terminal_or_pid"
+  },
   "script_rel": "run.py",
   "script_utf8": "import json\nprint(json.dumps({'metric': 42.5}))\n",
   "completed_admission_id": "adm-v0950-done",

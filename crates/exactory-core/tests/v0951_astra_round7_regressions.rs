@@ -613,7 +613,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 },
                 "outcomes": {
                     "resolved": true,
-                    "footholds": [{"summary": "Root proof", "evidence": {"acceptance_id": acc1_id}}]
+                    "footholds": [{"claim": "Root proof", "evidence": {"kind": "acceptance", "acceptance_id": acc1_id}}]
                 }
             }),
             prob_rev,
@@ -751,7 +751,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 "solver": {"native_attempt_digest": dig_conf, "applicability": "direct"},
                 "outcomes": {
                     "resolved": false,
-                    "footholds": [{"summary": "Conflicted proof", "evidence": {"acceptance_id": acc1_id}}]
+                    "footholds": [{"claim": "Conflicted proof", "evidence": {"kind": "acceptance", "acceptance_id": acc1_id}}]
                 }
             }),
             prob_rev,
@@ -1322,7 +1322,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 "solver": {"native_attempt_digest": dig2, "applicability": "direct"},
                 "outcomes": {
                     "resolved": false,
-                    "obstructions": [{"summary": "Conflicted lem cex", "evidence": {"acceptance_id": acc_lcex_id}}]
+                    "obstructions": [{"claim": "Conflicted lem cex", "scope": "sublemma", "evidence": {"kind": "acceptance", "acceptance_id": acc_lcex_id}}]
                 }
             }),
             prob_rev,
@@ -1424,7 +1424,8 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
                     "run_id": "run-pre",
                     "generation_id": "gen-v2-1",
                     "status": "claimed",
-                    "protocol_version": 2
+                    "protocol_version": 2,
+                    "launch_supervision": "posix_stdin_gate"
                 }),
             )?;
             Ok(json!({}))

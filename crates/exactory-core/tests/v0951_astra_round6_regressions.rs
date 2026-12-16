@@ -3996,6 +3996,7 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
                     "run_id": "run-prespawn-v2",
                     "generation_id": "gen-v2-1",
                     "protocol_version": 2,
+                    "launch_supervision": "posix_stdin_gate",
                     "status": "claimed"
                 }),
             )?;

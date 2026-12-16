@@ -571,10 +571,338 @@ fn validate_optional_formal_guards(field: &str, record: &Value) -> CoreResult<()
     Ok(())
 }
 
+fn collect_native_acceptance_review_links<'a>(
+    snap: &'a StoreSnapshot,
+    native: &Value,
+    acc: &Value,
+) -> Vec<&'a Value> {
+    let Some(links) = snap.records.get("native_acceptance_review") else {
+        return Vec::new();
+    };
+    let Some(acc_id) = acc
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let attack_root = native
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let checkpoint_id = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let acc_evidence_digests = acc.get("evidence_digests").filter(|v| v.is_array());
+    links
+        .values()
+        .map(|stored| &stored.value)
+        .filter(|link| {
+            if link
+                .get("acceptance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(acc_id)
+            {
+                return false;
+            }
+            if let Some(root) = attack_root
+                && link
+                    .get("attack_root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(root)
+            {
+                return false;
+            }
+            if let Some(obj_id) = objective_id
+                && link
+                    .get("objective_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(obj_id)
+            {
+                return false;
+            }
+            if let Some(ckpt_id) = checkpoint_id
+                && link
+                    .get("checkpoint_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(ckpt_id)
+            {
+                return false;
+            }
+            if let Some(exp_digs) = acc_evidence_digests
+                && let Some(link_digs) = link.get("evidence_digests").filter(|v| v.is_array())
+                && link_digs != exp_digs
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+fn validate_live_native_acceptance_review_standing(
+    field_prefix: &str,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    native: &Value,
+    acc: &Value,
+    require_cross_family: bool,
+) -> CoreResult<()> {
+    let matching_links = collect_native_acceptance_review_links(snap, native, acc);
+    let expected_invocation_id = acc
+        .get("attestation_invocation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_delivered_attempt = native
+        .pointer("/provenance/actor_id")
+        .and_then(Value::as_str)
+        == Some("search-controller")
+        || native
+            .pointer("/provenance/delivery_integrity_id")
+            .is_some_and(|v| !v.is_null())
+        || expected_invocation_id.is_some()
+        || !matching_links.is_empty();
+    if !is_delivered_attempt {
+        return Ok(());
+    }
+    let acc_id = acc
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("<unknown>");
+    if matching_links.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_missing: {field_prefix} delivered native acceptance '{acc_id}' has no native_acceptance_review assignment link in workspace store"
+        )));
+    }
+    let mut assignment_ids = BTreeSet::new();
+    for link in &matching_links {
+        let asg_id = link
+            .pointer("/review/assignment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_review_link_invalid: {field_prefix} native_acceptance_review link for acceptance '{acc_id}' is missing review.assignment_id"
+                ))
+            })?;
+        assignment_ids.insert(asg_id);
+    }
+    if assignment_ids.len() != 1 {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_ambiguous: {field_prefix} native acceptance '{acc_id}' links to conflicting review assignments"
+        )));
+    }
+    let assignment_id = assignment_ids.into_iter().next().unwrap_or("");
+    let assignment = snap
+        .get_record("review_assignment", assignment_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_assignment_missing: {field_prefix} native acceptance '{acc_id}' links to missing review_assignment '{assignment_id}'"
+            ))
+        })?;
+    if is_assignment_superseded(snap, assignment_id, assignment) {
+        return Err(CoreError::Validation(format!(
+            "native_review_assignment_superseded: {field_prefix} review_assignment '{assignment_id}' for native acceptance '{acc_id}' has been superseded"
+        )));
+    }
+    let asg_state = assess_assignment_state(snap, assignment_id)?;
+    if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
+        return Err(CoreError::Validation(format!(
+            "native_review_assignment_unready: {field_prefix} review_assignment '{assignment_id}' for native acceptance '{acc_id}' is no longer ready (obligations: {})",
+            asg_state["obligations"]
+        )));
+    }
+    let selected_attempt_id = asg_state
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_attempt_missing: {field_prefix} review_assignment '{assignment_id}' has no selected attempt"
+            ))
+        })?;
+    if let Some(exp_inv) = expected_invocation_id
+        && selected_attempt_id != exp_inv
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_attempt_mismatch: {field_prefix} native acceptance '{acc_id}' bound attempt '{exp_inv}', but review_assignment '{assignment_id}' now selects '{selected_attempt_id}'"
+        )));
+    }
+    let selected_rec = snap
+        .get_record("review_attempt", selected_attempt_id)
+        .or_else(|| snap.get_record("review_output_correction", selected_attempt_id))
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_attempt_missing: {field_prefix} selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is missing"
+            ))
+        })?;
+    let route_id = selected_rec
+        .get("route_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            assignment
+                .get("route_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_route_unverified: {field_prefix} review_assignment '{assignment_id}' is missing route_id"
+            ))
+        })?;
+    let (adapter, route_family) = resolve_active_verified_route(snap, route_id).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "native_review_route_unverified: {field_prefix} route '{route_id}' for native acceptance '{acc_id}' is no longer verified"
+        ))
+    })?;
+    if !is_context_evidence_verified(selected_rec, Some(&adapter), false) {
+        return Err(CoreError::Validation(format!(
+            "native_review_context_unverified: {field_prefix} selected attempt '{selected_attempt_id}' for native acceptance '{acc_id}' no longer has verified context evidence"
+        )));
+    }
+    let output_val = asg_state
+        .get("output")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_review_output_missing: {field_prefix} review_assignment '{assignment_id}' has no verified output artifact"
+            ))
+        })?;
+    let output_ref: ArtifactRef = serde_json::from_value(output_val.clone()).map_err(|e| {
+        CoreError::Validation(format!(
+            "native_review_output_invalid: {field_prefix} invalid output artifact reference on review_assignment '{assignment_id}': {e}"
+        ))
+    })?;
+    let output_bytes = artifacts.read_verified(&output_ref).map_err(|e| {
+        CoreError::Validation(format!(
+            "native_review_output_invalid: {field_prefix} failed to verify output CAS artifact for review_assignment '{assignment_id}': {e}"
+        ))
+    })?;
+    if let Some(exp_out_dig) = acc
+        .get("attestation_output_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && output_ref.sha256 != exp_out_dig
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_output_mismatch: {field_prefix} output artifact digest '{}' differs from delivered '{exp_out_dig}'",
+            output_ref.sha256
+        )));
+    }
+    let parsed_output_opt = std::str::from_utf8(&output_bytes)
+        .ok()
+        .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok());
+    if expected_invocation_id.is_some()
+        && parsed_output_opt
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_none()
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_output_invalid: {field_prefix} verified output for v2 native acceptance '{acc_id}' must be a structured JSON object"
+        )));
+    }
+    if let Some(out_obj) = parsed_output_opt.as_ref().and_then(Value::as_object) {
+        if (expected_invocation_id.is_some()
+            || out_obj.contains_key("decision")
+            || out_obj.contains_key("verdict"))
+            && !has_consistent_affirmative_claim_decision(out_obj)
+        {
+            return Err(CoreError::Validation(format!(
+                "native_review_output_rejected: {field_prefix} verified output for native acceptance '{acc_id}' does not affirmatively approve the target"
+            )));
+        }
+        if let Some(raw_obj) = out_obj.get("blocking_objections") {
+            match raw_obj {
+                Value::Array(items) if items.is_empty() => {}
+                _ => {
+                    return Err(CoreError::Validation(format!(
+                        "native_review_output_rejected: {field_prefix} verified output for native acceptance '{acc_id}' contains blocking objections"
+                    )));
+                }
+            }
+        }
+        if let Some(out_target) = out_obj
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(ckpt_id) = acc
+                .get("checkpoint_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && out_target != ckpt_id
+        {
+            return Err(CoreError::Validation(format!(
+                "native_review_target_mismatch: {field_prefix} verified output target_id '{out_target}' disagrees with checkpoint '{ckpt_id}'"
+            )));
+        }
+    }
+    if require_cross_family {
+        let norm_route_family = route_family.trim().to_ascii_lowercase();
+        if norm_route_family.is_empty() || norm_route_family == "unknown" {
+            return Err(CoreError::Validation(format!(
+                "cross_family_standing_conflict: {field_prefix} live route '{route_id}' for native acceptance '{acc_id}' lacks a known model family"
+            )));
+        }
+        let mut combined_author_families =
+            resolve_current_subject_author_families(snap).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "cross_family_standing_conflict: {field_prefix} current workspace subject is missing complete authoring_provenance for live cross-family verification"
+                ))
+            })?;
+        for prov_val in [
+            native.get("authoring_provenance"),
+            native.pointer("/contract/authoring_provenance"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.is_null())
+        {
+            let native_families = parse_strict_author_families(prov_val).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "cross_family_standing_conflict: {field_prefix} delivered native attempt has incomplete authoring_provenance"
+                ))
+            })?;
+            combined_author_families.extend(native_families);
+        }
+        if combined_author_families.contains(&norm_route_family) {
+            return Err(CoreError::Validation(format!(
+                "cross_family_standing_conflict: {field_prefix} live review route family '{norm_route_family}' for native acceptance '{acc_id}' overlaps author families"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_formal_acceptance_standing(
     field: &str,
     entry: &Value,
     parent: &Value,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
     if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
         return Err(CoreError::Validation(format!(
@@ -630,6 +958,7 @@ fn validate_formal_acceptance_standing(
             ))
         })?;
     let _ = parse_axiom_check_status_value(field, raw_axiom)?;
+    validate_live_native_acceptance_review_standing(field, snap, artifacts, parent, entry, false)?;
     Ok(())
 }
 
@@ -759,8 +1088,10 @@ fn validate_formal_acceptance(
     entry: &Value,
     parent: &Value,
     claim: &AuxiliaryClaim,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
-    validate_formal_acceptance_standing(field, entry, parent)?;
+    validate_formal_acceptance_standing(field, entry, parent, snap, artifacts)?;
     let proved_stmt = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
         CoreError::Validation(format!(
             "formal_claim_mismatch: {field} solver proof entry does not establish a canonical proved claim statement"
@@ -772,12 +1103,15 @@ fn validate_formal_acceptance(
             "formal_claim_mismatch: {field} solver proof statement does not match auxiliary claim statement"
         )));
     }
+    let validate_dep = |f: &str, dep: &Value, par: &Value| {
+        validate_formal_acceptance_standing(f, dep, par, snap, artifacts)
+    };
     walk_native_acceptance_dependencies(
         field,
         entry,
         parent,
         "formal_proof_ineligible",
-        &validate_formal_acceptance_standing,
+        &validate_dep,
     )
 }
 
@@ -815,6 +1149,7 @@ fn validate_formally_checked_result(
     field: &str,
     claim: &AuxiliaryClaim,
     snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
     let ClaimRef::Result { id } = &claim.support_ref else {
         return Err(CoreError::Validation(format!(
@@ -847,14 +1182,17 @@ fn validate_formally_checked_result(
         }
         // Whole-attempt formal citation requires every accepted entry (and its transitive
         // dependency chain) to hold full formal standing, preventing partial proof trees.
+        let validate_dep = |f: &str, dep: &Value, par: &Value| {
+            validate_formal_acceptance_standing(f, dep, par, snap, artifacts)
+        };
         for acc in &accepted {
-            validate_formal_acceptance_standing(field, acc, native)?;
+            validate_formal_acceptance_standing(field, acc, native, snap, artifacts)?;
             walk_native_acceptance_dependencies(
                 field,
                 acc,
                 native,
                 "formal_proof_ineligible",
-                &validate_formal_acceptance_standing,
+                &validate_dep,
             )?;
         }
         let expected_stmt = collapse_whitespace(&claim.statement);
@@ -863,7 +1201,7 @@ fn validate_formally_checked_result(
         for acc in &accepted {
             match resolve_native_acceptance_proved_claim(native, acc) {
                 Ok(Some(stmt)) if stmt == expected_stmt => {
-                    validate_formal_acceptance(field, acc, native, claim)?;
+                    validate_formal_acceptance(field, acc, native, claim, snap, artifacts)?;
                     matched = true;
                     break;
                 }
@@ -918,7 +1256,7 @@ fn validate_formally_checked_result(
         )));
     };
     validate_optional_formal_guards(field, native)?;
-    validate_formal_acceptance(field, acc, native, claim)
+    validate_formal_acceptance(field, acc, native, claim, snap, artifacts)
 }
 
 fn read_strict_json_file(path: &Path, max_bytes: u64) -> CoreResult<Value> {
@@ -1244,7 +1582,7 @@ const AFFIRMATIVE_CLAIM_DECISIONS: &[&str] = &[
 fn has_consistent_affirmative_claim_decision(obj: &serde_json::Map<String, Value>) -> bool {
     let parse_opt = |key: &str| -> Result<Option<String>, ()> {
         match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
+            None => Ok(None),
             Some(Value::String(s)) => {
                 let norm = s.trim().to_ascii_lowercase();
                 if norm.is_empty() {
@@ -1350,7 +1688,18 @@ fn parse_review_entry_support_ref<'a>(
         Some(Value::Object(m)) => Some(m),
         Some(_) => return Err(()),
     };
-    let parse_opt_str = |val: Option<&'a Value>| -> Result<Option<&'a str>, ()> {
+    let parse_strict_opt_str = |val: Option<&'a Value>| -> Result<Option<&'a str>, ()> {
+        match val {
+            None => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+    let parse_nullable_opt_str = |val: Option<&'a Value>| -> Result<Option<&'a str>, ()> {
         match val {
             None | Some(Value::Null) => Ok(None),
             Some(v) => v
@@ -1362,8 +1711,8 @@ fn parse_review_entry_support_ref<'a>(
         }
     };
     let read_consistent = |key: &str| -> Result<Option<&'a str>, ()> {
-        let from_obj = parse_opt_str(support_obj.and_then(|o| o.get(key)))?;
-        let from_top = parse_opt_str(entry.get(key))?;
+        let from_obj = parse_strict_opt_str(support_obj.and_then(|o| o.get(key)))?;
+        let from_top = parse_strict_opt_str(entry.get(key))?;
         match (from_obj, from_top) {
             (Some(a), Some(b)) if a != b => Err(()),
             (Some(a), _) => Ok(Some(a)),
@@ -1371,7 +1720,17 @@ fn parse_review_entry_support_ref<'a>(
             (None, None) => Ok(None),
         }
     };
-    let kind_opt = parse_opt_str(support_obj.and_then(|o| o.get("kind")))?;
+    let read_consistent_nullable = |key: &str| -> Result<Option<&'a str>, ()> {
+        let from_obj = parse_nullable_opt_str(support_obj.and_then(|o| o.get(key)))?;
+        let from_top = parse_nullable_opt_str(entry.get(key))?;
+        match (from_obj, from_top) {
+            (Some(a), Some(b)) if a != b => Err(()),
+            (Some(a), _) => Ok(Some(a)),
+            (None, Some(b)) => Ok(Some(b)),
+            (None, None) => Ok(None),
+        }
+    };
+    let kind_opt = parse_strict_opt_str(support_obj.and_then(|o| o.get("kind")))?;
     if let Some(k) = kind_opt
         && !matches!(k, "reading" | "cas_artifact" | "computation" | "result")
     {
@@ -1379,7 +1738,7 @@ fn parse_review_entry_support_ref<'a>(
     }
     let reading_id = read_consistent("reading_id")?;
     let version_id = read_consistent("version_id")?;
-    let locator = read_consistent("locator")?;
+    let locator = read_consistent_nullable("locator")?;
     let sha256 = read_consistent("sha256")?;
     let artifact_sha256 = read_consistent("artifact_sha256")?;
     let resolved_sha = match (sha256, artifact_sha256) {
@@ -1389,7 +1748,7 @@ fn parse_review_entry_support_ref<'a>(
     };
     let computation_id = read_consistent("computation_id")?;
     let result_id = read_consistent("result_id")?;
-    let support_generic_id = parse_opt_str(support_obj.and_then(|o| o.get("id")))?;
+    let support_generic_id = parse_strict_opt_str(support_obj.and_then(|o| o.get("id")))?;
 
     let inferred_kind = match kind_opt {
         Some(k) => k,
@@ -1533,7 +1892,7 @@ fn review_entry_matches_claim_support(
 fn parse_entry_claim_id(entry: &serde_json::Map<String, Value>) -> Result<Option<&str>, ()> {
     let parse_opt = |key: &str| -> Result<Option<&str>, ()> {
         match entry.get(key) {
-            None | Some(Value::Null) => Ok(None),
+            None => Ok(None),
             Some(v) => v
                 .as_str()
                 .map(str::trim)
@@ -1573,7 +1932,7 @@ fn review_entry_affirmatively_approves_claim(
     }
 
     let mut has_statement_binding = false;
-    if let Some(raw_stmt) = entry.get("statement").filter(|v| !v.is_null()) {
+    if let Some(raw_stmt) = entry.get("statement") {
         let Some(stmt_str) = raw_stmt.as_str() else {
             return false;
         };
@@ -1582,7 +1941,7 @@ fn review_entry_affirmatively_approves_claim(
         }
         has_statement_binding = true;
     }
-    if let Some(raw_stmt_dig) = entry.get("statement_digest").filter(|v| !v.is_null()) {
+    if let Some(raw_stmt_dig) = entry.get("statement_digest") {
         let Some(dig_str) = raw_stmt_dig.as_str().map(str::trim) else {
             return false;
         };
@@ -1591,7 +1950,7 @@ fn review_entry_affirmatively_approves_claim(
         }
         has_statement_binding = true;
     }
-    if let Some(raw_claim_dig) = entry.get("claim_digest").filter(|v| !v.is_null()) {
+    if let Some(raw_claim_dig) = entry.get("claim_digest") {
         let Some(dig_str) = raw_claim_dig.as_str().map(str::trim) else {
             return false;
         };
@@ -1841,6 +2200,8 @@ fn validate_cross_family_native_acceptance_standing(
     field_prefix: &str,
     acc: &Value,
     native: &Value,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
     if has_disallowed_standing(native) || has_disallowed_standing(acc) {
         return Err(CoreError::Validation(format!(
@@ -1881,6 +2242,14 @@ fn validate_cross_family_native_acceptance_standing(
             ))
         })?;
     let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
+    validate_live_native_acceptance_review_standing(
+        field_prefix,
+        snap,
+        artifacts,
+        native,
+        acc,
+        true,
+    )?;
     Ok(())
 }
 
@@ -1889,8 +2258,10 @@ fn validate_cross_family_native_acceptance(
     native: &Value,
     acc: &Value,
     claim: &AuxiliaryClaim,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
 ) -> CoreResult<()> {
-    validate_cross_family_native_acceptance_standing(field_prefix, acc, native)?;
+    validate_cross_family_native_acceptance_standing(field_prefix, acc, native, snap, artifacts)?;
     // Bind native proof support to the exact canonical claim statement and positive proof outcome (P0-6).
     let expected_stmt = collapse_whitespace(&claim.statement);
     let proved_stmt = resolve_native_acceptance_proved_claim(native, acc)?.ok_or_else(|| {
@@ -1904,12 +2275,15 @@ fn validate_cross_family_native_acceptance(
             claim.id
         )));
     }
+    let validate_dep = |f: &str, dep: &Value, par: &Value| {
+        validate_cross_family_native_acceptance_standing(f, dep, par, snap, artifacts)
+    };
     walk_native_acceptance_dependencies(
         field_prefix,
         acc,
         native,
         "cross_family_proof_ineligible",
-        &validate_cross_family_native_acceptance_standing,
+        &validate_dep,
     )
 }
 
@@ -1963,6 +2337,8 @@ fn validate_cross_family_attested_claim(
                         native_attempt,
                         acc,
                         claim,
+                        snap,
+                        artifacts,
                     )?;
                 }
                 return Ok(());
@@ -1990,7 +2366,14 @@ fn validate_cross_family_attested_claim(
                     )));
                 }
                 let (_, native, acc) = current_matches[0];
-                return validate_cross_family_native_acceptance(field_prefix, native, acc, claim);
+                return validate_cross_family_native_acceptance(
+                    field_prefix,
+                    native,
+                    acc,
+                    claim,
+                    snap,
+                    artifacts,
+                );
             }
             if !has_verified_claim_bound_review(snap, artifacts, claim) {
                 return Err(CoreError::Validation(format!(
@@ -2081,7 +2464,7 @@ pub fn validate_auxiliary_claims(
         )?;
 
         if claim.verification_standing == VerificationStanding::FormallyChecked {
-            validate_formally_checked_result(&support_field, &claim, snap)?;
+            validate_formally_checked_result(&support_field, &claim, snap, artifacts)?;
         }
 
         if claim.strength_class == ClaimStrengthClass::StrongLocal

@@ -6158,6 +6158,33 @@ fn route_authorization_satisfies_policy(
     }
 }
 
+fn canonicalize_proof_policy(raw: &str) -> &'static str {
+    match raw {
+        "lean-kernel" => "lean-kernel",
+        "certificate" => "certificate",
+        _ => "reviewed",
+    }
+}
+
+fn resolve_effective_acceptance_policy(
+    state: &ControllerState,
+    acc: &Value,
+    incoming_policy: &str,
+) -> &'static str {
+    let incoming = canonicalize_proof_policy(incoming_policy);
+    let local = acc
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(|oid| canonicalize_proof_policy(resolve_obligation_policy(state, oid)))
+        .unwrap_or("reviewed");
+    let standard = acc
+        .get("standard")
+        .and_then(Value::as_str)
+        .map(canonicalize_proof_policy)
+        .unwrap_or("reviewed");
+    select_stricter_proof_policy(select_stricter_proof_policy(incoming, local), standard)
+}
+
 fn collect_valid_acceptance_dependencies(
     state: &ControllerState,
     seed_policies: &BTreeMap<String, String>,
@@ -6165,17 +6192,12 @@ fn collect_valid_acceptance_dependencies(
     mode: WitnessEligibilityMode,
 ) -> CoreResult<Option<BTreeMap<String, String>>> {
     // Carry (acceptance_id, inherited_policy) through traversal, revisiting whenever any path
-    // imposes a stricter proof policy on an explicit dependency (P0-3) and enforcing shared
-    // witness eligibility on every seed and transitive dependency (P0-B).
+    // imposes a stricter proof policy on an explicit dependency (P0-3, P0-B):
+    // effective = max(inherited policy, local obligation policy, acceptance standard).
     let mut best_policy: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut queue: VecDeque<(String, &'static str)> = VecDeque::new();
     for (aid, pol) in seed_policies {
-        let canonical_pol: &'static str = match pol.as_str() {
-            "lean-kernel" => "lean-kernel",
-            "certificate" => "certificate",
-            _ => "reviewed",
-        };
-        queue.push_back((aid.clone(), canonical_pol));
+        queue.push_back((aid.clone(), canonicalize_proof_policy(pol.as_str())));
     }
     while let Some((cur, incoming_policy)) = queue.pop_front() {
         let Some(acc) = state.acceptances.get(&cur) else {
@@ -6196,13 +6218,7 @@ fn collect_valid_acceptance_dependencies(
         if (!is_seed || outcome != "counterexample") && disproved_obs.contains(ob_id) {
             return Ok(None);
         }
-        let local_policy: &'static str = match resolve_obligation_policy(state, ob_id) {
-            "lean-kernel" => "lean-kernel",
-            "certificate" => "certificate",
-            _ => "reviewed",
-        };
-        let effective_policy: &'static str =
-            select_stricter_proof_policy(incoming_policy, local_policy);
+        let effective_policy = resolve_effective_acceptance_policy(state, acc, incoming_policy);
         if let Some(&prev) = best_policy.get(&cur)
             && resolve_proof_policy_rank(prev) >= resolve_proof_policy_rank(effective_policy)
         {
@@ -6338,11 +6354,17 @@ fn solve_positive_obligation_witness(
             }
             if all_ok {
                 if let Some(ref red_acc) = auth.acceptance_id {
+                    let red_policy = state
+                        .acceptances
+                        .get(red_acc)
+                        .map(|acc| {
+                            resolve_effective_acceptance_policy(state, acc, effective_policy)
+                        })
+                        .unwrap_or(effective_policy);
                     let entry = combined_policies
                         .entry(red_acc.clone())
-                        .or_insert_with(|| effective_policy.to_string());
-                    *entry =
-                        select_stricter_proof_policy(entry.as_str(), effective_policy).to_string();
+                        .or_insert_with(|| red_policy.to_string());
+                    *entry = select_stricter_proof_policy(entry.as_str(), red_policy).to_string();
                 }
                 if let Some(expanded_policies) = collect_valid_acceptance_dependencies(
                     state,
@@ -9942,27 +9964,14 @@ fn propagate_inherited_acceptance_policies(
     root_policy: &str,
     target: &mut BTreeMap<String, String>,
 ) -> CoreResult<()> {
-    let canonical_root: &'static str = match root_policy {
-        "lean-kernel" => "lean-kernel",
-        "certificate" => "certificate",
-        _ => "reviewed",
-    };
+    let canonical_root = canonicalize_proof_policy(root_policy);
     let mut queue: VecDeque<(String, &'static str)> = VecDeque::new();
     queue.push_back((root_acc_id.to_string(), canonical_root));
     while let Some((cur, incoming)) = queue.pop_front() {
         let Some(acc) = state.acceptances.get(&cur) else {
             continue;
         };
-        let local: &'static str = acc
-            .get("obligation_id")
-            .and_then(Value::as_str)
-            .map(|oid| match resolve_obligation_policy(state, oid) {
-                "lean-kernel" => "lean-kernel",
-                "certificate" => "certificate",
-                _ => "reviewed",
-            })
-            .unwrap_or("reviewed");
-        let effective = select_stricter_proof_policy(incoming, local);
+        let effective = resolve_effective_acceptance_policy(state, acc, incoming);
         if let Some(prev) = target.get(&cur)
             && resolve_proof_policy_rank(prev.as_str()) >= resolve_proof_policy_rank(effective)
         {
@@ -9979,6 +9988,40 @@ fn propagate_inherited_acceptance_policies(
         }
     }
     Ok(())
+}
+
+fn collect_attempt_effective_acceptance_policies(
+    state: &ControllerState,
+    acceptance_ids: &BTreeSet<String>,
+    fail_on_invalid_active_closure: bool,
+) -> CoreResult<BTreeMap<String, String>> {
+    let mut policies: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(active_cls) = resolve_active_closure(state) {
+        match validate_active_closure_witness(state, active_cls) {
+            Ok(witness) => {
+                merge_stricter_acceptance_policies(&mut policies, &witness.acceptance_policies);
+            }
+            Err(err) if fail_on_invalid_active_closure => return Err(err),
+            Err(_) => {}
+        }
+    } else if let Ok(Some(open_witness)) =
+        compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
+    {
+        merge_stricter_acceptance_policies(&mut policies, &open_witness.acceptance_policies);
+    }
+    for acc_id in acceptance_ids {
+        if let Some(acc) = state.acceptances.get(acc_id)
+            && acc.get("status").and_then(Value::as_str) == Some("accepted")
+        {
+            let existing = policies
+                .get(acc_id)
+                .map(String::as_str)
+                .unwrap_or("reviewed");
+            let seed_pol = resolve_effective_acceptance_policy(state, acc, existing);
+            propagate_inherited_acceptance_policies(state, acc_id, seed_pol, &mut policies)?;
+        }
+    }
+    Ok(policies)
 }
 
 fn collect_contributing_proposal_reviews<'a>(
@@ -10402,67 +10445,14 @@ fn verify_accepted_attestations(
 ) -> CoreResult<BTreeMap<String, VerifiedReviewAttestation>> {
     let scoped_acceptance_ids = collect_scoped_acceptance_ids(state, scope)?;
     verify_delivery_lineage_provenance(state, resolver, scope, &scoped_acceptance_ids)?;
-    let mut closure_witness_policies: BTreeMap<String, String> = BTreeMap::new();
-    match scope {
+    let closure_witness_policies = match scope {
         DeliveryVerificationScope::ActiveClosure(closure) => {
-            let witness = validate_active_closure_witness(state, closure)?;
-            merge_stricter_acceptance_policies(
-                &mut closure_witness_policies,
-                &witness.acceptance_policies,
-            );
+            validate_active_closure_witness(state, closure)?.acceptance_policies
         }
         DeliveryVerificationScope::AllAttempt => {
-            // Whenever an active closure exists, enforce the EXACT same mandatory witness
-            // reconstruction as deliver-closure and audit (fail closed on mismatch; P0-2).
-            // For open attempts, also compute the applicable root proof witness so route-mediated
-            // inherited policies (e.g. analytical route from reviewed premise to certificate root)
-            // are enforced identically across complete, audit, and deliver-attempt (P0-A).
-            if let Some(active_cls) = resolve_active_closure(state) {
-                let witness = validate_active_closure_witness(state, active_cls)?;
-                merge_stricter_acceptance_policies(
-                    &mut closure_witness_policies,
-                    &witness.acceptance_policies,
-                );
-            } else if let Ok(Some(open_witness)) =
-                compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
-            {
-                merge_stricter_acceptance_policies(
-                    &mut closure_witness_policies,
-                    &open_witness.acceptance_policies,
-                );
-            }
-            // Propagate inherited proof policies transitively along every explicit dependency edge
-            // starting from the stricter of local obligation policy, acceptance standard, and any
-            // route-inherited policy from the root witness (P0-A, P0-C, P1-L).
-            for acc_id in &scoped_acceptance_ids {
-                if let Some(acc) = state.acceptances.get(acc_id)
-                    && acc.get("status").and_then(Value::as_str) == Some("accepted")
-                    && let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str)
-                {
-                    let local_pol = resolve_obligation_policy(state, ob_id);
-                    let acc_std = acc
-                        .get("standard")
-                        .and_then(Value::as_str)
-                        .unwrap_or("reviewed");
-                    let existing_pol = closure_witness_policies
-                        .get(acc_id)
-                        .cloned()
-                        .unwrap_or_else(|| "reviewed".to_string());
-                    let seed_pol = select_stricter_proof_policy(
-                        select_stricter_proof_policy(local_pol, acc_std),
-                        &existing_pol,
-                    )
-                    .to_string();
-                    propagate_inherited_acceptance_policies(
-                        state,
-                        acc_id,
-                        &seed_pol,
-                        &mut closure_witness_policies,
-                    )?;
-                }
-            }
+            collect_attempt_effective_acceptance_policies(state, &scoped_acceptance_ids, true)?
         }
-    }
+    };
     let fallback_root_policy = match scope {
         DeliveryVerificationScope::ActiveClosure(_) => {
             Some(resolve_obligation_policy(state, "obligation-000001"))
@@ -11151,48 +11141,10 @@ fn build_audit_report(
         );
     }
 
-    let mut audit_inherited_policies: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(active_cls) = resolve_active_closure(state) {
-        if let Ok(witness) = validate_active_closure_witness(state, active_cls) {
-            merge_stricter_acceptance_policies(
-                &mut audit_inherited_policies,
-                &witness.acceptance_policies,
-            );
-        }
-    } else if let Ok(Some(open_witness)) =
-        compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
-    {
-        merge_stricter_acceptance_policies(
-            &mut audit_inherited_policies,
-            &open_witness.acceptance_policies,
-        );
-    }
-    for (acc_id, acc) in &state.acceptances {
-        if acc.get("status").and_then(Value::as_str) == Some("accepted")
-            && let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str)
-        {
-            let local_pol = resolve_obligation_policy(state, ob_id);
-            let acc_std = acc
-                .get("standard")
-                .and_then(Value::as_str)
-                .unwrap_or("reviewed");
-            let existing_pol = audit_inherited_policies
-                .get(acc_id)
-                .cloned()
-                .unwrap_or_else(|| "reviewed".to_string());
-            let seed_pol = select_stricter_proof_policy(
-                select_stricter_proof_policy(local_pol, acc_std),
-                &existing_pol,
-            )
-            .to_string();
-            let _ = propagate_inherited_acceptance_policies(
-                state,
-                acc_id,
-                &seed_pol,
-                &mut audit_inherited_policies,
-            );
-        }
-    }
+    let all_acceptance_ids: BTreeSet<String> = state.acceptances.keys().cloned().collect();
+    let audit_inherited_policies =
+        collect_attempt_effective_acceptance_policies(state, &all_acceptance_ids, false)
+            .unwrap_or_default();
 
     for (acc_id, acc) in &state.acceptances {
         let checkpoint_id = acc

@@ -28,7 +28,56 @@ const STORE_FILE_REL: &str = ".exactory/store-v2.json";
 const STORE_LOCK_REL: &str = ".exactory/store-v2.lock";
 const WORKSPACE_INIT_LOCK_REL: &str = ".exactory/workspace-init.lock";
 pub(crate) const OBJECTS_DIR_REL: &str = "research/sources/objects";
-const SEALED_DIR_REL: &str = "research/sources/sealed";
+pub(crate) const SEALED_DIR_REL: &str = "research/sources/sealed";
+
+#[must_use]
+pub(crate) fn is_sealed_source_rel_path(rel: &str) -> bool {
+    let mut normalized = rel.trim().replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    trimmed == SEALED_DIR_REL || trimmed.starts_with(&format!("{SEALED_DIR_REL}/"))
+}
+
+pub(crate) fn reject_sealed_workspace_path(
+    workspace: &Path,
+    path: &Path,
+    label: &str,
+) -> CoreResult<()> {
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let sealed_root = ws_canon.join(SEALED_DIR_REL);
+    let candidate_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    if let Ok(rel) = candidate_abs.strip_prefix(workspace) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_sealed_source_rel_path(&rel_str) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
+            )));
+        }
+    }
+    if let Ok(rel) = candidate_abs.strip_prefix(&ws_canon) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_sealed_source_rel_path(&rel_str) {
+            return Err(CoreError::Validation(format!(
+                "artifact_sealed: refusing to read sealed artifact for {label} ('{rel_str}')"
+            )));
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(&candidate_abs)
+        && canon.starts_with(&sealed_root)
+    {
+        return Err(CoreError::Validation(format!(
+            "artifact_sealed: refusing to read sealed artifact for {label} ('{}')",
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 pub fn acquire_workspace_init_lock(workspace_root: &Path) -> CoreResult<File> {
     let lock_path = workspace_root.join(WORKSPACE_INIT_LOCK_REL);
@@ -232,7 +281,7 @@ impl ArtifactStore {
     }
 
     pub fn read_verified(&self, artifact: &ArtifactRef) -> CoreResult<Vec<u8>> {
-        if artifact.path.starts_with(SEALED_DIR_REL) {
+        if is_sealed_source_rel_path(&artifact.path) {
             return Err(CoreError::Validation(format!(
                 "artifact_sealed: refusing to read sealed artifact {}",
                 artifact.path

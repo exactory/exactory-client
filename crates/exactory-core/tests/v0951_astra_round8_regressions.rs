@@ -2090,8 +2090,9 @@ async fn round8_p1_e_p1_f_incomplete_v1_math_delivery_and_v0950_execution_compat
             "expected request_id_conflict, got: {conflict_err}"
         );
 
-        // (3) Interrupted 0.95.0 run WITH valid terminal.json (missing summary.json & observation):
-        // preview is read-only and returns recovered_terminal; reconcile recovers & commits cleanly!
+        // (3) Synthetic unanchored 0.95.0 run WITH terminal.json (inconsistent with script, missing summary.json & observation):
+        // preview is read-only and returns recovered_terminal with unverified_historical_recovery standing;
+        // reconcile preserves the recovered record explicitly marked unauthenticated so it NEVER earns managed credit (P0-A)!
         let term_adm = fx["interrupted_terminal_admission_id"]
             .as_str()
             .ok_or("term adm")?;
@@ -2107,6 +2108,11 @@ async fn round8_p1_e_p1_f_incomplete_v1_math_delivery_and_v0950_execution_compat
         )?;
         assert_eq!(prev["preview"]["status"], json!("recovered_terminal"));
         assert_eq!(prev["preview"]["summary_reconstructed"], json!(true));
+        assert_eq!(
+            prev["preview"]["evidence_standing"],
+            json!("unverified_historical_recovery")
+        );
+        assert_eq!(prev["preview"]["authenticated_completion"], json!(false));
         assert!(
             !term_run_dir.join("summary.json").exists(),
             "preview must remain strictly read-only"
@@ -2114,12 +2120,26 @@ async fn round8_p1_e_p1_f_incomplete_v1_math_delivery_and_v0950_execution_compat
 
         let rec_term = reconcile_experiment_run(
             &ws,
-            json!({"admission_id": term_adm, "reason": "recover genuine 0.95.0 terminal"}),
+            json!({"admission_id": term_adm, "reason": "recover synthetic unanchored 0.95.0 terminal"}),
             verified_rev,
             "rec-0950-term",
         )?;
         assert_eq!(rec_term["result"]["status"], json!("recovered_terminal"));
         assert_eq!(rec_term["result"]["summary"]["metric"], json!(99.25));
+        assert_eq!(
+            rec_term["result"]["evidence_standing"],
+            json!("unverified_historical_recovery")
+        );
+        assert_eq!(rec_term["result"]["authenticated_completion"], json!(false));
+        let post_term_snap = ResearchStore::open(&ws, false)?.load_snapshot()?;
+        let term_obs = post_term_snap
+            .get_record("execution_observation", term_adm)
+            .ok_or("recovered term observation")?;
+        assert_eq!(
+            term_obs["evidence_standing"],
+            json!("unverified_historical_recovery")
+        );
+        assert_eq!(term_obs["authenticated_completion"], json!(false));
         assert!(term_run_dir.join("summary.json").is_file());
         let rev_after_term = rec_term["revision"].as_u64().ok_or("rev")?;
 
@@ -2622,6 +2642,12 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
 
         let uid_out = Command::new("/usr/bin/id").arg("-u").output()?;
         let is_root = String::from_utf8_lossy(&uid_out.stdout).trim() == "0";
+        if std::env::var("CI").as_deref() == Ok("true") {
+            assert!(
+                !is_root,
+                "CI must execute effective-permission tests as an unprivileged non-root user"
+            );
+        }
         if !is_root {
             let td = tempdir()?;
             let attack_root = td.path().join("attack");

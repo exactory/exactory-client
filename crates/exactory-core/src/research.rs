@@ -3021,6 +3021,30 @@ fn read_consistent_optional_str<'a>(
     }
 }
 
+pub(crate) const UNVERIFIED_HISTORICAL_RECOVERY_STANDING_STR: &str =
+    "unverified_historical_recovery";
+
+fn has_unverified_historical_recovery_standing(record: &Value) -> bool {
+    record
+        .get("evidence_standing")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(UNVERIFIED_HISTORICAL_RECOVERY_STANDING_STR)
+        || record
+            .get("authenticated_completion")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || record
+            .pointer("/summary/evidence_standing")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(UNVERIFIED_HISTORICAL_RECOVERY_STANDING_STR)
+        || record
+            .pointer("/summary/authenticated_completion")
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
 fn is_managed_execution_observation_successful<'a>(
     obs_key: &str,
     obs: &'a Value,
@@ -3029,8 +3053,11 @@ fn is_managed_execution_observation_successful<'a>(
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     // Unified four-way managed execution validator shared by direct gate readiness and
-    // cited assessment execution validation (P1-4): requires consistent cycle, admission,
-    // completed execution, and successful observation records.
+    // cited assessment execution validation (P1-4, P0-A): requires consistent cycle, admission,
+    // authenticated completed execution, and successful observation records.
+    if has_unverified_historical_recovery_standing(obs) {
+        return false;
+    }
     if obs.pointer("/summary/ok").and_then(Value::as_bool) != Some(true) {
         return false;
     }
@@ -3080,6 +3107,9 @@ fn is_managed_execution_observation_successful<'a>(
     let Some(exec_rec) = lookup_record("execution", obs_exec) else {
         return false;
     };
+    if has_unverified_historical_recovery_standing(exec_rec) {
+        return false;
+    }
     exec_rec
         .get("status")
         .and_then(Value::as_str)
@@ -3102,6 +3132,9 @@ fn is_legacy_historical_observation_successful<'a>(
     obs: &'a Value,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
+    if has_unverified_historical_recovery_standing(obs) {
+        return false;
+    }
     let has_managed_fields = obs.get("execution_id").is_some_and(|v| !v.is_null())
         || obs
             .pointer("/summary/execution_id")
@@ -3250,7 +3283,7 @@ fn is_managed_execution_successful<'a>(
 
 fn parse_strict_optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, ()> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(v) => v.as_bool().map(Some).ok_or(()),
     }
 }
@@ -3258,7 +3291,7 @@ fn parse_strict_optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Opt
 fn parse_strict_exit_status_pair(obj: &Map<String, Value>) -> Result<Option<i64>, ()> {
     let parse_one = |key: &str| -> Result<Option<i64>, ()> {
         match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
+            None => Ok(None),
             Some(v) => v.as_i64().map(Some).ok_or(()),
         }
     };
@@ -3270,6 +3303,90 @@ fn parse_strict_exit_status_pair(obj: &Map<String, Value>) -> Result<Option<i64>
         (None, Some(b)) => Ok(Some(b)),
         (None, None) => Ok(None),
     }
+}
+
+const DECLARED_MEASUREMENT_KEYS: &[&str] = &[
+    "metric",
+    "score",
+    "value",
+    "measurement",
+    "accuracy",
+    "f1",
+    "loss",
+    "auc",
+    "rmse",
+    "mae",
+    "r2",
+    "p_value",
+    "effect_size",
+    "delta",
+    "improvement",
+    "statistic",
+    "estimate",
+];
+
+const DIRECT_STRUCTURED_EVIDENCE_REF_KEYS: &[&str] = &[
+    "artifact",
+    "artifact_id",
+    "sha256",
+    "execution_id",
+    "reading_id",
+    "locator",
+    "quote",
+    "metric",
+    "value",
+    "score",
+];
+
+const TYPED_STRUCTURED_EVIDENCE_BINDING_KEYS: &[&str] = &[
+    "artifact",
+    "artifact_id",
+    "sha256",
+    "execution_id",
+    "reading_id",
+    "version_id",
+    "locator",
+    "quote",
+    "claim",
+    "value",
+    "metric",
+    "score",
+    "path",
+    "id",
+    "summary",
+    "output_id",
+    "record_id",
+];
+
+fn has_meaningful_evidence_binding_value(val: &Value) -> bool {
+    match val {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        Value::Object(m) => !m.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_meaningful_structured_evidence_item(item_obj: &Map<String, Value>) -> bool {
+    if inspect_evidence_object_signals(item_obj).is_none() {
+        return false;
+    }
+    let has_kind = item_obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_kind {
+        return TYPED_STRUCTURED_EVIDENCE_BINDING_KEYS.iter().any(|k| {
+            item_obj
+                .get(*k)
+                .is_some_and(has_meaningful_evidence_binding_value)
+        });
+    }
+    DIRECT_STRUCTURED_EVIDENCE_REF_KEYS.iter().any(|k| {
+        item_obj
+            .get(*k)
+            .is_some_and(has_meaningful_evidence_binding_value)
+    })
 }
 
 const POSITIVE_EVIDENCE_STATUSES: &[&str] = &[
@@ -3325,7 +3442,7 @@ fn inspect_evidence_object_signals(obj: &Map<String, Value>) -> Option<EvidenceO
         }
     }
     for status_key in ["status", "outcome", "disposition", "verdict"] {
-        if let Some(st_val) = obj.get(status_key).filter(|v| !v.is_null()) {
+        if let Some(st_val) = obj.get(status_key) {
             let st_str = st_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
             let lower = st_str.to_ascii_lowercase();
             if NON_POSITIVE_OBJECTIVE_STATUSES.contains(&lower.as_str())
@@ -3341,19 +3458,24 @@ fn inspect_evidence_object_signals(obj: &Map<String, Value>) -> Option<EvidenceO
         Ok(None) => {}
         Ok(Some(_)) | Err(()) => return None,
     }
-    for (k, v) in obj {
-        if matches!(k.as_str(), "exit_code" | "returncode" | "schema_version") {
-            continue;
-        }
-        if v.as_f64().is_some_and(f64::is_finite) {
-            signals.has_numeric_measurement = true;
-        } else if k == "metrics"
-            && let Some(m_obj) = v.as_object()
-            && m_obj
-                .values()
-                .any(|mv| mv.as_f64().is_some_and(f64::is_finite))
+    for key in DECLARED_MEASUREMENT_KEYS {
+        if let Some(v) = obj.get(*key)
+            && v.as_f64().is_some_and(f64::is_finite)
         {
             signals.has_numeric_measurement = true;
+            break;
+        }
+    }
+    if let Some(metrics_val) = obj.get("metrics") {
+        let m_obj = metrics_val.as_object()?;
+        if !m_obj.is_empty()
+            && m_obj
+                .iter()
+                .all(|(mk, mv)| !mk.trim().is_empty() && mv.as_f64().is_some_and(f64::is_finite))
+        {
+            signals.has_numeric_measurement = true;
+        } else {
+            return None;
         }
     }
     if obj
@@ -3365,9 +3487,10 @@ fn inspect_evidence_object_signals(obj: &Map<String, Value>) -> Option<EvidenceO
             .and_then(Value::as_array)
             .is_some_and(|arr| {
                 !arr.is_empty()
-                    && arr
-                        .iter()
-                        .all(|item| item.as_object().is_some_and(|o| !o.is_empty()))
+                    && arr.iter().all(|item| {
+                        item.as_object()
+                            .is_some_and(is_meaningful_structured_evidence_item)
+                    })
             })
     {
         signals.has_structured_evidence = true;

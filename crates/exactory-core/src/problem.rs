@@ -2346,6 +2346,54 @@ pub fn record_problem_statement(
     )
 }
 
+fn parse_strict_outcome_array<'a>(
+    outcomes: &'a Map<String, Value>,
+    field_name: &str,
+) -> CoreResult<&'a [Value]> {
+    match outcomes.get(field_name) {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(CoreError::Validation(format!(
+            "outcomes_invalid: outcomes.{field_name} must be an array"
+        ))),
+    }
+}
+
+fn require_outcome_non_empty_str<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    context: &str,
+) -> CoreResult<&'a str> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "outcomes_invalid: {context} requires non-empty string '{field}'"
+            ))
+        })
+}
+
+fn validate_unresolved_outcomes(outcomes: &Map<String, Value>) -> CoreResult<()> {
+    for (idx, item) in parse_strict_outcome_array(outcomes, "unresolved")?
+        .iter()
+        .enumerate()
+    {
+        let item_obj = item.as_object().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "outcomes_invalid: outcomes.unresolved[{idx}] must be an object"
+            ))
+        })?;
+        let _ = require_outcome_non_empty_str(
+            item_obj,
+            "description",
+            &format!("outcomes.unresolved[{idx}]"),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn record_problem_attempt(
     workspace: &Path,
     payload: Value,
@@ -2513,70 +2561,77 @@ pub fn record_problem_attempt(
             .get("root_obligation")
             .and_then(Value::as_str)
             .unwrap_or("obligation-000001");
+        validate_unresolved_outcomes(outcomes)?;
         for (field_name, expect_non_root) in [("footholds", false), ("obstructions", true)] {
-            if let Some(raw_list) = outcomes.get(field_name).filter(|v| !v.is_null()) {
-                let items = raw_list.as_array().ok_or_else(|| {
+            let items = parse_strict_outcome_array(outcomes, field_name)?;
+            for (idx, item) in items.iter().enumerate() {
+                let item_ctx = format!("solver outcomes.{field_name}[{idx}]");
+                let item_obj = item.as_object().ok_or_else(|| {
                     CoreError::Validation(format!(
-                        "outcomes_invalid: outcomes.{field_name} must be an array"
+                        "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
                     ))
                 })?;
-                for (idx, item) in items.iter().enumerate() {
-                    let item_obj = item.as_object().ok_or_else(|| {
+                let _ = require_outcome_non_empty_str(item_obj, "claim", &item_ctx)?;
+                if expect_non_root {
+                    let _ = require_outcome_non_empty_str(item_obj, "scope", &item_ctx)?;
+                }
+                let ev_obj = item_obj
+                    .get("evidence")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
                         CoreError::Validation(format!(
-                            "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
+                            "outcomes_invalid: {item_ctx} requires an 'evidence' object"
                         ))
                     })?;
-                    let ev_obj = item_obj
-                        .get("evidence")
-                        .and_then(Value::as_object)
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "outcomes_invalid: solver outcomes.{field_name}[{idx}] requires an 'evidence' object with non-empty 'acceptance_id'"
-                            ))
-                        })?;
-                    let acc_id = ev_obj
-                        .get("acceptance_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "outcomes_invalid: solver outcomes.{field_name}[{idx}].evidence requires non-empty string 'acceptance_id'"
-                            ))
-                        })?;
-                    let valid = if expect_non_root {
-                        acceptances.iter().any(|a| {
-                            a.get("id").and_then(Value::as_str) == Some(acc_id)
-                                && a.get("status").and_then(Value::as_str) == Some("accepted")
-                                && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
-                                && matches!(
-                                    a.get("outcome").and_then(Value::as_str),
-                                    Some("obstruction" | "counterexample")
-                                )
-                                && is_native_acceptance_eligible_for_credit(native, a)
-                        })
+                let ev_kind =
+                    require_outcome_non_empty_str(ev_obj, "kind", &format!("{item_ctx}.evidence"))?;
+                if ev_kind != "acceptance" {
+                    return Err(CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx}.evidence.kind must be 'acceptance' for solver attempts (got '{ev_kind}')"
+                    )));
+                }
+                if ev_obj.contains_key("reading_id") || ev_obj.contains_key("version_id") {
+                    return Err(CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx}.evidence for kind 'acceptance' must not include reading fields"
+                    )));
+                }
+                let acc_id = require_outcome_non_empty_str(
+                    ev_obj,
+                    "acceptance_id",
+                    &format!("{item_ctx}.evidence"),
+                )?;
+                let valid = if expect_non_root {
+                    acceptances.iter().any(|a| {
+                        a.get("id").and_then(Value::as_str) == Some(acc_id)
+                            && a.get("status").and_then(Value::as_str) == Some("accepted")
+                            && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("obstruction" | "counterexample")
+                            )
+                            && is_native_acceptance_eligible_for_credit(native, a)
+                    })
+                } else {
+                    acceptances.iter().any(|a| {
+                        a.get("id").and_then(Value::as_str) == Some(acc_id)
+                            && a.get("status").and_then(Value::as_str) == Some("accepted")
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("proof" | "reduction")
+                            )
+                            && is_native_acceptance_eligible_for_credit(native, a)
+                    })
+                };
+                if !valid {
+                    return Err(CoreError::Validation(if expect_non_root {
+                        format!(
+                            "problem_attempt_evidence_missing: obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
+                        )
                     } else {
-                        acceptances.iter().any(|a| {
-                            a.get("id").and_then(Value::as_str) == Some(acc_id)
-                                && a.get("status").and_then(Value::as_str) == Some("accepted")
-                                && matches!(
-                                    a.get("outcome").and_then(Value::as_str),
-                                    Some("proof" | "reduction")
-                                )
-                                && is_native_acceptance_eligible_for_credit(native, a)
-                        })
-                    };
-                    if !valid {
-                        return Err(CoreError::Validation(if expect_non_root {
-                            format!(
-                                "obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
-                            )
-                        } else {
-                            format!(
-                                "foothold acceptance '{acc_id}' must be an accepted proof or reduction"
-                            )
-                        }));
-                    }
+                        format!(
+                            "problem_attempt_evidence_missing: foothold acceptance '{acc_id}' must be an accepted proof or reduction"
+                        )
+                    }));
                 }
             }
         }
@@ -2609,6 +2664,7 @@ pub fn record_problem_attempt(
     } else if kind == "literature" {
         let lit = require_obj(&obj["literature"], "literature")?;
         let mut lit_errors: Vec<String> = Vec::new();
+        let mut valid_lit_readings: BTreeSet<(String, String)> = BTreeSet::new();
         if lit
             .get("description")
             .and_then(Value::as_str)
@@ -2661,6 +2717,8 @@ pub fn record_problem_attempt(
                                     lit_errors.push(format!(
                                         "literature attempt reading '{rid}' must be a fulltext reading for '{vid}'"
                                     ));
+                                } else {
+                                    valid_lit_readings.insert((vid.to_string(), rid.to_string()));
                                 }
                             }
                         }
@@ -2670,6 +2728,57 @@ pub fn record_problem_attempt(
         }
         if !lit_errors.is_empty() {
             return Err(CoreError::Validation(lit_errors.join("; ")));
+        }
+        validate_unresolved_outcomes(outcomes)?;
+        for (field_name, require_scope) in [("footholds", false), ("obstructions", true)] {
+            let items = parse_strict_outcome_array(outcomes, field_name)?;
+            for (idx, item) in items.iter().enumerate() {
+                let item_ctx = format!("literature outcomes.{field_name}[{idx}]");
+                let item_obj = item.as_object().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
+                    ))
+                })?;
+                let _ = require_outcome_non_empty_str(item_obj, "claim", &item_ctx)?;
+                if require_scope {
+                    let _ = require_outcome_non_empty_str(item_obj, "scope", &item_ctx)?;
+                }
+                let ev_obj = item_obj
+                    .get("evidence")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "outcomes_invalid: {item_ctx} requires an 'evidence' object"
+                        ))
+                    })?;
+                let ev_kind =
+                    require_outcome_non_empty_str(ev_obj, "kind", &format!("{item_ctx}.evidence"))?;
+                if ev_kind != "reading" {
+                    return Err(CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx}.evidence.kind must be 'reading' for literature attempts (got '{ev_kind}')"
+                    )));
+                }
+                if ev_obj.contains_key("acceptance_id") {
+                    return Err(CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx}.evidence for kind 'reading' must not include acceptance_id"
+                    )));
+                }
+                let vid = require_outcome_non_empty_str(
+                    ev_obj,
+                    "version_id",
+                    &format!("{item_ctx}.evidence"),
+                )?;
+                let rid = require_outcome_non_empty_str(
+                    ev_obj,
+                    "reading_id",
+                    &format!("{item_ctx}.evidence"),
+                )?;
+                if !valid_lit_readings.contains(&(vid.to_string(), rid.to_string())) {
+                    return Err(CoreError::Validation(format!(
+                        "problem_attempt_evidence_missing: literature {field_name} reading '{rid}' for version '{vid}' is not bound in literature.readings"
+                    )));
+                }
+            }
         }
     }
 
