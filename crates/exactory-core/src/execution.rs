@@ -2224,17 +2224,13 @@ fn build_colab_expected_inventory_from_parts(
         .collect();
     let mut all_paths = BTreeSet::new();
     let mut required_paths = BTreeSet::new();
+    // stdout and stderr are ALWAYS sealed unconditionally (never permitted in missing_outputs).
     all_paths.insert("stdout".to_string());
     all_paths.insert("stderr".to_string());
-    required_paths.insert("stdout".to_string());
-    required_paths.insert("stderr".to_string());
     all_paths.insert(format!("work/results/{stem}.json"));
     for item in declared_outputs {
         if item == "stdout" || item == "stderr" {
             all_paths.insert(item.clone());
-            if !optional_paths.contains(item) {
-                required_paths.insert(item.clone());
-            }
         } else {
             let norm = normalize_safe_rel_path("declared_output", item, false)?;
             let rel = format!("work/{norm}");
@@ -2327,13 +2323,17 @@ fn validate_colab_terminal_status(
     term_status: &str,
     term_exit_code: Option<i64>,
     missing_output_paths: &[String],
+    stream_drain_incomplete: bool,
 ) -> bool {
     match term_status {
-        "completed" => term_exit_code == Some(0) && missing_output_paths.is_empty(),
+        "completed" => {
+            !stream_drain_incomplete && term_exit_code == Some(0) && missing_output_paths.is_empty()
+        }
         "failed" => {
-            matches!(term_exit_code, Some(c) if c != 0)
-                || term_exit_code.is_none()
-                || (term_exit_code == Some(0) && !missing_output_paths.is_empty())
+            !stream_drain_incomplete
+                && (matches!(term_exit_code, Some(c) if c != 0)
+                    || term_exit_code.is_none()
+                    || (term_exit_code == Some(0) && !missing_output_paths.is_empty()))
         }
         "timed_out" => term_exit_code.is_none() || matches!(term_exit_code, Some(c) if c != 0),
         "partial" => true,
@@ -4764,6 +4764,198 @@ pub fn preview_reconcile_experiment_run(
     }))
 }
 
+pub(crate) struct ValidatedAdmissionBindingIdentity {
+    pub(crate) admission_id: String,
+    pub(crate) cycle_id: String,
+    pub(crate) binding_digest: String,
+}
+
+/// Shared typed identity validator for `execution_admission` and `execution_binding` (P1-4),
+/// reused across launch claim, terminal recovery, live gate readiness, and assessment eligibility.
+pub(crate) fn validate_managed_admission_binding_identity(
+    admission_id: &str,
+    binding: &Value,
+    admission: &Value,
+    require_binding_id: bool,
+) -> CoreResult<ValidatedAdmissionBindingIdentity> {
+    if binding
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(admission_id)
+    {
+        return Err(CoreError::Validation(format!(
+            "binding_admission_mismatch: execution_binding admission_id for '{admission_id}' disagrees with store key"
+        )));
+    }
+    if let Some(bid) = binding.get("id").filter(|v| !v.is_null()) {
+        if bid.as_str().map(str::trim) != Some(admission_id) {
+            return Err(CoreError::Validation(format!(
+                "binding_admission_mismatch: execution_binding id for '{admission_id}' disagrees with store key"
+            )));
+        }
+    } else if require_binding_id {
+        return Err(CoreError::Validation(format!(
+            "binding_admission_mismatch: execution_binding for '{admission_id}' is missing id"
+        )));
+    }
+    let cycle_id = binding
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "binding_cycle_missing: execution_binding for '{admission_id}' is missing cycle_id"
+            ))
+        })?;
+    let binding_digest = verify_execution_binding_digest(binding)?;
+    if admission.get("id").and_then(Value::as_str).map(str::trim) != Some(admission_id)
+        || admission
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(admission_id)
+    {
+        return Err(CoreError::Validation(format!(
+            "admission_identity_mismatch: execution_admission for '{admission_id}' has mismatched id/admission_id"
+        )));
+    }
+    if admission
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(cycle_id)
+    {
+        return Err(CoreError::Validation(format!(
+            "admission_cycle_mismatch: execution_admission cycle_id for '{admission_id}' disagrees with binding cycle_id '{cycle_id}'"
+        )));
+    }
+    let adm_digest = admission
+        .get("binding_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "admission_binding_mismatch: execution_admission for '{admission_id}' is missing binding_digest"
+            ))
+        })?;
+    if adm_digest != binding_digest {
+        return Err(CoreError::Validation(format!(
+            "admission_binding_mismatch: execution_admission binding_digest for '{admission_id}' disagrees with binding"
+        )));
+    }
+    Ok(ValidatedAdmissionBindingIdentity {
+        admission_id: admission_id.to_string(),
+        cycle_id: cycle_id.to_string(),
+        binding_digest,
+    })
+}
+
+/// Shared typed identity validator for `execution_prelaunch` against its validated admission and
+/// binding identity (P1-4). When `require_completed_exec_id` is `Some(exec_id)`, also enforces
+/// completed prelaunch state and canonical `execution_id == format!("launched-{run_id}")`.
+pub(crate) fn validate_managed_prelaunch_identity(
+    expected: &ValidatedAdmissionBindingIdentity,
+    prelaunch: &Value,
+    is_v2: bool,
+    require_completed_exec_id: Option<&str>,
+) -> CoreResult<String> {
+    if prelaunch.get("id").and_then(Value::as_str).map(str::trim)
+        != Some(expected.admission_id.as_str())
+        || prelaunch
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected.admission_id.as_str())
+    {
+        return Err(CoreError::Validation(format!(
+            "prelaunch_identity_mismatch: execution_prelaunch for '{}' has mismatched id/admission_id",
+            expected.admission_id
+        )));
+    }
+    if prelaunch
+        .get("binding_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(expected.binding_digest.as_str())
+    {
+        return Err(CoreError::Validation(format!(
+            "prelaunch_binding_mismatch: execution_prelaunch binding_digest for '{}' disagrees with binding",
+            expected.admission_id
+        )));
+    }
+    let run_id = prelaunch
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "prelaunch_identity_mismatch: execution_prelaunch for '{}' is missing run_id",
+                expected.admission_id
+            ))
+        })?;
+    if let Some(pre_cycle) = prelaunch.get("cycle_id").filter(|v| !v.is_null()) {
+        if pre_cycle.as_str().map(str::trim) != Some(expected.cycle_id.as_str()) {
+            return Err(CoreError::Validation(format!(
+                "prelaunch_cycle_mismatch: execution_prelaunch cycle_id for '{}' disagrees with binding cycle_id '{}'",
+                expected.admission_id, expected.cycle_id
+            )));
+        }
+    } else if is_v2 {
+        return Err(CoreError::Validation(format!(
+            "prelaunch_cycle_mismatch: v2 execution_prelaunch for '{}' is missing cycle_id",
+            expected.admission_id
+        )));
+    }
+    if is_v2 {
+        if prelaunch
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(CoreError::Validation(format!(
+                "prelaunch_identity_mismatch: v2 execution_prelaunch for '{}' is missing generation_id",
+                expected.admission_id
+            )));
+        }
+        if let Some(expected_exec_id) = require_completed_exec_id {
+            let canonical_exec_id = format!("launched-{run_id}");
+            if expected_exec_id != canonical_exec_id {
+                return Err(CoreError::Validation(format!(
+                    "execution_identity_mismatch: expected execution_id '{expected_exec_id}' disagrees with canonical '{canonical_exec_id}'"
+                )));
+            }
+            if prelaunch
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some("completed")
+            {
+                return Err(CoreError::Validation(format!(
+                    "prelaunch_status_invalid: completed execution '{}' requires execution_prelaunch.status == 'completed'",
+                    expected.admission_id
+                )));
+            }
+            if prelaunch
+                .get("execution_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(canonical_exec_id.as_str())
+            {
+                return Err(CoreError::Validation(format!(
+                    "prelaunch_execution_mismatch: execution_prelaunch.execution_id for '{}' disagrees with canonical '{canonical_exec_id}'",
+                    expected.admission_id
+                )));
+            }
+        }
+    }
+    Ok(run_id.to_string())
+}
+
 pub fn reconcile_experiment_run(
     workspace: &Path,
     payload: Value,
@@ -4900,6 +5092,30 @@ pub fn reconcile_experiment_run_with_publish_hook(
                         "execution_terminal_evidence_invalid: missing run directory for terminal recovery".into(),
                     )
                 })?;
+                // P1-4: Verify committed admission, binding, and prelaunch identity via the
+                // shared typed validator before publishing terminal recovery records.
+                if let (Some(rec_binding), Some(rec_adm)) = (
+                    tx.get_record("execution_binding", &admission_id),
+                    tx.get_record("execution_admission", &admission_id),
+                ) {
+                    let is_v2_pre = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2;
+                    let identity = validate_managed_admission_binding_identity(
+                        &admission_id,
+                        rec_binding,
+                        rec_adm,
+                        is_v2_pre,
+                    )?;
+                    let _ = validate_managed_prelaunch_identity(
+                        &identity,
+                        &existing,
+                        is_v2_pre,
+                        None,
+                    )?;
+                } else if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
+                    return Err(CoreError::Validation(format!(
+                        "admission_missing: v2 terminal recovery for '{admission_id}' requires committed execution_binding and execution_admission"
+                    )));
+                }
                 // Validate full terminal evidence via the exact same validator used by normal finalization (P0-2, P1-A).
                 // On validation failure, refuse recovery and never mark the claim 'reconciled'.
                 let verified =
@@ -6033,23 +6249,8 @@ pub async fn run_admitted_experiment(
                     options.admission_id
                 ))
             })?;
-        if current_binding.get("admission_id").and_then(Value::as_str)
-            != Some(options.admission_id.as_str())
-        {
-            return Err(CoreError::Validation(format!(
-                "binding_admission_mismatch: execution_binding admission_id for '{}' changed before launch claim",
-                options.admission_id
-            )));
-        }
-        let current_binding_digest = verify_execution_binding_digest(current_binding)?;
-        if current_binding_digest != binding_digest {
-            return Err(CoreError::Validation(format!(
-                "binding_changed: execution_binding for '{}' changed before launch claim",
-                options.admission_id
-            )));
-        }
-        // P1-3: Require the corresponding execution_admission unconditionally before creating an
-        // execution claim, including exact id, admission_id, cycle_id, and binding_digest equality.
+        // P1-3, P1-4: Validate committed execution_binding and execution_admission via the
+        // shared typed identity validator before creating an execution claim.
         let existing_adm = tx
             .get_record("execution_admission", &options.admission_id)
             .ok_or_else(|| {
@@ -6058,48 +6259,22 @@ pub async fn run_admitted_experiment(
                     options.admission_id
                 ))
             })?;
-        if existing_adm
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some(options.admission_id.as_str())
-            || existing_adm
-                .get("admission_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(options.admission_id.as_str())
-        {
+        let identity = validate_managed_admission_binding_identity(
+            &options.admission_id,
+            current_binding,
+            existing_adm,
+            false,
+        )?;
+        if identity.binding_digest != binding_digest {
             return Err(CoreError::Validation(format!(
-                "admission_identity_mismatch: execution_admission for '{}' has mismatched id/admission_id",
+                "binding_changed: execution_binding for '{}' changed before launch claim",
                 options.admission_id
             )));
         }
-        if existing_adm
-            .get("cycle_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some(binding.cycle_id.as_str())
-        {
+        if identity.cycle_id != binding.cycle_id {
             return Err(CoreError::Validation(format!(
                 "admission_cycle_mismatch: execution_admission cycle_id for '{}' disagrees with binding cycle_id '{}'",
                 options.admission_id, binding.cycle_id
-            )));
-        }
-        let adm_digest = existing_adm
-            .get("binding_digest")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "admission_binding_mismatch: execution_admission for '{}' is missing binding_digest",
-                    options.admission_id
-                ))
-            })?;
-        if adm_digest != binding_digest {
-            return Err(CoreError::Validation(format!(
-                "admission_binding_mismatch: execution_admission binding_digest for '{}' disagrees with binding before launch claim",
-                options.admission_id
             )));
         }
         let tx_plans = tx.list_kind("cycle_plan");
@@ -8656,11 +8831,24 @@ fn verify_colab_done_marker(
         }
         parsed
     };
-    let status_exit_consistent =
-        validate_colab_terminal_status(term_status, term_exit_code, &missing_output_paths);
+    let stream_drain_incomplete = match terminal.get("stream_drain_incomplete") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has non-boolean terminal.stream_drain_incomplete"
+            )));
+        }
+    };
+    let status_exit_consistent = validate_colab_terminal_status(
+        term_status,
+        term_exit_code,
+        &missing_output_paths,
+        stream_drain_incomplete,
+    );
     if !status_exit_consistent {
         return Err(CoreError::Validation(format!(
-            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has inconsistent status '{term_status}' with exit_code {term_exit_code:?} and missing_outputs {missing_output_paths:?}"
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has inconsistent status '{term_status}' with exit_code {term_exit_code:?}, missing_outputs {missing_output_paths:?}, and stream_drain_incomplete={stream_drain_incomplete}"
         )));
     }
     let Some(term_seal_files) = terminal
@@ -8749,6 +8937,20 @@ fn verify_colab_done_marker(
         {
             return Err(CoreError::Validation(format!(
                 "colab_workspace_operator_recovery_required: sealed result file '{norm_rel}' for colab job '{job_id}' size or SHA-256 disagrees with manifest.json"
+            )));
+        }
+    }
+    // P2-1: Captured stdout and stderr are ALWAYS sealed by the worker regardless of job status;
+    // never allow either stream to be omitted from sealed files or listed in missing_outputs.
+    for mandatory_stream in ["stdout", "stderr"] {
+        if missing_output_paths.iter().any(|m| m == mandatory_stream) {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' must not list captured stream '{mandatory_stream}' in missing_outputs"
+            )));
+        }
+        if !verified_file_paths.contains(mandatory_stream) {
+            return Err(CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing sealed captured stream '{mandatory_stream}'"
             )));
         }
     }

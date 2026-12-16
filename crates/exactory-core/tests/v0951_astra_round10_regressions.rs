@@ -2379,6 +2379,14 @@ async fn round10_p1_4_p1_5_p1_9_recovery_classification_leaf_swap_and_new_unseal
 
         // Seed a clean pre-finalization terminal_sealed workspace (missing summary.json and execution_observation).
         let snap = store.load_snapshot()?;
+        let src_adm = snap
+            .get_record("execution_admission", "adm-1")
+            .cloned()
+            .ok_or("adm")?;
+        let src_bind = snap
+            .get_record("execution_binding", "adm-1")
+            .cloned()
+            .ok_or("bind")?;
         let pre = snap
             .get_record("execution_prelaunch", "adm-1")
             .cloned()
@@ -2418,6 +2426,8 @@ async fn round10_p1_4_p1_5_p1_9_recovery_classification_leaf_swap_and_new_unseal
         }
         let rev_sealed =
             store_rec.mutate_serialized("test.seed_p15_p19", json!({}), "s", |tx, _| {
+                tx.put_record("execution_admission", "adm-1", src_adm.clone())?;
+                tx.put_record("execution_binding", "adm-1", src_bind.clone())?;
                 tx.put_record("execution_prelaunch", "adm-1", sealed_pre.clone())?;
                 Ok(json!({}))
             })?["revision"]

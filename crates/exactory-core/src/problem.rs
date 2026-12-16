@@ -20,7 +20,8 @@ use crate::fs_atomic::{
 };
 use crate::math_search::{
     ExpectedReductionPremise, STANDING_LOCAL_UNATTESTED_REVIEW,
-    is_native_acceptance_eligible_for_credit, resolve_native_attempt_resolution_outcome,
+    is_native_acceptance_eligible_for_credit,
+    resolve_native_attempt_resolution_outcome_in_snapshot,
 };
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
@@ -2442,10 +2443,12 @@ fn resolve_native_root_assumption_ids(native: &Value) -> CoreResult<BTreeSet<Str
 }
 
 fn check_native_resolution_assumptions_for_statement(
+    snap: &StoreSnapshot,
     native: &Value,
     stmt: &Value,
 ) -> CoreResult<(bool, Option<String>)> {
-    let Some(outcome) = resolve_native_attempt_resolution_outcome(native) else {
+    let Some(outcome) = resolve_native_attempt_resolution_outcome_in_snapshot(native, Some(snap))
+    else {
         return Ok((false, None));
     };
     let native_assumptions = resolve_native_root_assumption_ids(native)?;
@@ -2526,6 +2529,7 @@ fn validate_native_lean_acceptance_formal_targets(
     snap: &StoreSnapshot,
     artifacts: Option<&ArtifactStore>,
     native: &Value,
+    native_key_opt: Option<&str>,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<()> {
     let is_v2_summary = crate::math_search::is_v2_delivered_native_summary(native);
@@ -2820,15 +2824,79 @@ fn validate_native_lean_acceptance_formal_targets(
             )?;
         }
     }
-    // P0-2: Independently validate the composed root witness (direct proof, route/reduction
-    // derivation, transitive dependencies, assumption containment, Lean semantic edge agreement,
-    // and exact match against exported root_resolution_eligible/outcome/witness_kind/ids).
-    let _ = crate::math_search::validate_delivered_native_root_witness(native)?;
+    // P0-2: Independently validate the composed root witness (explicit summary_policy_version or
+    // positive historical provenance, well-founded conflict resolution, mandatory checkpoint/claim
+    // binding, policy agreement, Lean semantic edge equality, and exact exported witness ids).
+    let root_witness =
+        crate::math_search::validate_delivered_native_root_witness_in_snapshot(native, Some(snap))?;
+    if let Some(expected_dig) = native_key_opt
+        && expected_dig.len() == 64
+        && expected_dig.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some(mut body_obj) = native.as_object().cloned()
+    {
+        body_obj.remove("provenance");
+        body_obj.remove("recorded_at");
+        body_obj.remove("recorded_revision");
+        let actual_dig = compute_canonical_digest(&Value::Object(body_obj))?;
+        if actual_dig != expected_dig {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_digest_mismatch: stored native_attempt body digest '{actual_dig}' disagrees with store key '{expected_dig}'"
+            )));
+        }
+    }
+    if root_witness.resolved {
+        let Some(art_store) = artifacts else {
+            return Err(CoreError::Validation(
+                "native_review_artifacts_missing: resolving native_attempt requires artifact store for live review lineage authentication"
+                    .into(),
+            ));
+        };
+        for acc_id in &root_witness.witness_acceptance_ids {
+            let acc = acceptances
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str).map(str::trim) == Some(acc_id.as_str()))
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_mismatch: witness acceptance '{acc_id}' missing from native_attempt.acceptances"
+                    ))
+                })?;
+            let field = format!("native_attempt.witness_acceptance ({acc_id})");
+            let _ = crate::problem_v7::validate_live_native_acceptance_review_standing(
+                &field, snap, art_store, native, acc, false, true,
+            )?;
+        }
+        for route_id in &root_witness.witness_route_ids {
+            let route = routes
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(route_id.as_str()))
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_mismatch: witness route '{route_id}' missing from native_attempt.routes"
+                    ))
+                })?;
+            if route.pointer("/establishment/kind").and_then(Value::as_str) == Some("route_review")
+            {
+                let req_pol = root_witness
+                    .witness_route_policies
+                    .get(route_id)
+                    .map(String::as_str)
+                    .unwrap_or("reviewed");
+                let field = format!("native_attempt.witness_route ({route_id})");
+                crate::problem_v7::validate_live_native_route_review_standing(
+                    &field, snap, art_store, native, route, req_pol,
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
-fn is_native_attempt_resolved_for_statement(native: &Value, stmt: &Value) -> CoreResult<bool> {
-    Ok(check_native_resolution_assumptions_for_statement(native, stmt)?.0)
+fn is_native_attempt_resolved_for_statement(
+    snap: &StoreSnapshot,
+    native: &Value,
+    stmt: &Value,
+) -> CoreResult<bool> {
+    Ok(check_native_resolution_assumptions_for_statement(snap, native, stmt)?.0)
 }
 
 pub fn record_problem_attempt(
@@ -2988,10 +3056,11 @@ pub fn record_problem_attempt_in_verifier_dir(
             &snap,
             Some(&artifacts),
             native,
+            Some(digest),
             verifier_dir_opt,
         )?;
         let (effective_resolved, assumption_mismatch_reason) =
-            check_native_resolution_assumptions_for_statement(native, &current)?;
+            check_native_resolution_assumptions_for_statement(&snap, native, &current)?;
         if resolved && let Some(reason) = assumption_mismatch_reason {
             return Err(CoreError::Validation(format!(
                 "problem_attempt_assumption_mismatch: {reason}"
@@ -4714,12 +4783,12 @@ fn evaluate_minimum_obligations(
                     "objective_id": objective_id,
                 }))
                 .ok();
-                let latest_native = current_key
+                let latest_dig = current_key
                     .as_deref()
                     .and_then(|k| snap.get_record("native_attempt_current", k))
                     .and_then(|p| p.get("native_attempt_digest"))
-                    .and_then(Value::as_str)
-                    .and_then(|d| snap.get_record("native_attempt", d));
+                    .and_then(Value::as_str);
+                let latest_native = latest_dig.and_then(|d| snap.get_record("native_attempt", d));
                 let Some(latest_native) = latest_native else {
                     let mut entry = build_statement_obligation(
                         "problem_attempt_current_binding_invalid",
@@ -4741,6 +4810,7 @@ fn evaluate_minimum_obligations(
                         snap,
                         artifacts,
                         latest_native,
+                        latest_dig,
                         verifier_dir_opt,
                     )
                     .is_err()
@@ -4758,8 +4828,12 @@ fn evaluate_minimum_obligations(
                     continue;
                 }
                 if let Some(current_stmt_rec) = stmt.as_ref()
-                    && is_native_attempt_resolved_for_statement(latest_native, current_stmt_rec)
-                        .unwrap_or(false)
+                    && is_native_attempt_resolved_for_statement(
+                        snap,
+                        latest_native,
+                        current_stmt_rec,
+                    )
+                    .unwrap_or(false)
                 {
                     any_resolved = true;
                 }

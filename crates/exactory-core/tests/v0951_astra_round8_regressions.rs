@@ -1041,100 +1041,137 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     let td = tempdir()?;
     let ws = td.path().join("ws");
     let stmt = "For every positive integer n >= 1, live readiness property L(n) holds.";
-    let _init_rev = init_problem_with_openai_route(&ws, stmt)?;
+    let mut ws_rev = init_problem_with_openai_route(&ws, stmt)?;
     let store = ResearchStore::open(&ws, false)?;
-
-    let attack_root = "/tmp/r8-live-attack";
-    let objective_id = "objective-000001";
-    let ptr_key = compute_canonical_digest(&json!({
-        "attack_root": attack_root,
-        "objective_id": objective_id,
-    }))?;
-    let stmt_digest = compute_canonical_digest(&json!({
+    let attack_root = td.path().join("r8-live-attack");
+    let contract = json!({
+        "schema_version": 1,
+        "original_claim": {
+            "statement": stmt,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "round8_regression"}
+        },
+        "assumption_ids": [],
+        "root_obligation": "obligation-000001",
+        "root_attack_slug": "n-live",
+        "requested_outcome": "proof",
+        "proof_policy": "reviewed",
+        "required_deliverables": ["proof.tex"],
+        "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2}
+    });
+    let run_tree =
+        |command: &str, target: Option<&str>, spec: Value, rev: Option<u64>, req: &str| {
+            execute_search_command(
+                &attack_root,
+                &SearchCommandRequest {
+                    command,
+                    target,
+                    spec,
+                    workspace_root: Some(&ws),
+                    expected_revision: rev,
+                    request_id: Some(req),
+                    is_check: false,
+                },
+            )
+        };
+    let init_res = run_tree("init", None, contract, None, "live-init")?;
+    let mut tree_rev = init_res["revision"].as_u64().ok_or("tree_rev")?;
+    let cdig = init_res["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cdig")?
+        .to_string();
+    let root_claim = json!({
         "statement": stmt,
         "quantifiers": ["forall n >= 1"],
-        "assumption_ids": ["A1"],
+        "assumption_ids": [],
         "proof_policy": "reviewed",
-        "scope": {"kind": "named", "name": "live_test"}
-    }))?;
-
-    let mk_native_attempt = |proof_status: &str, root_eligible: bool, extra_tag: &str| {
+        "scope": {"kind": "named", "name": "round8_regression"}
+    });
+    let prop_res = run_tree(
+        "propose",
+        None,
+        build_proposal("direct", "n-live", root_claim.clone(), None, None),
+        Some(tree_rev),
+        "live-prop",
+    )?;
+    tree_rev = prop_res["revision"].as_u64().ok_or("tree_rev")?;
+    let pid = prop_res["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    let pkt_p = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&pid),
+            spec: json!({}),
+            workspace_root: Some(&ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let pkt_p_sha = pkt_p["packet_sha256"].as_str().ok_or("pkt_p")?.to_string();
+    attest_workspace_review(
+        &ws,
+        &mut ws_rev,
+        &WsReviewSpec {
+            asg_id: "asg-live-prop",
+            run_id: "run-live-prop",
+            target_id: &pid,
+            review_role: "proposal",
+            packet: &pkt_p,
+            packet_sha: &pkt_p_sha,
+            contract_digest: &cdig,
+            output: json!({"decision": "approve"}),
+        },
+    )?;
+    tree_rev = run_tree(
+        "review",
+        None,
         json!({
-            "schema_version": 1,
-            "objective_id": objective_id,
-            "attack_root": attack_root,
-            "contract": {
-                "schema_version": 1,
-                "original_claim": {
-                    "statement": stmt,
-                    "quantifiers": ["forall n >= 1"],
-                    "assumption_ids": [],
-                    "proof_policy": "reviewed",
-                    "scope": {"kind": "named", "name": "round8_regression"}
-                },
-                "assumption_ids": [],
-                "root_obligation": "obligation-000001",
-                "root_attack_slug": "n-live",
-                "requested_outcome": "proof",
-                "proof_policy": "reviewed",
-                "required_deliverables": ["proof.tex"],
-                "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2}
-            },
-            "state": {
-                "proof_status": proof_status,
-                "execution_status": if proof_status == "open" { "active" } else { "resolved" },
-                "openness": {"status": "recorded", "outcome": "supported_open", "statement_digest": stmt_digest},
-                "closure_digest": null,
-                "root_resolution_eligible": root_eligible,
-                "root_resolution_outcome": if root_eligible { json!("proof") } else { Value::Null },
-                "root_witness_kind": if root_eligible { json!("direct_proof") } else { Value::Null },
-                "root_witness_acceptance_ids": if root_eligible { json!(["acceptance-000001"]) } else { json!([]) },
-                "root_witness_route_ids": []
-            },
-            "obligations": [{"id": "obligation-000001", "status": if root_eligible { "accepted" } else { "open" }, "proof_policy": "reviewed", "claim": {"statement": stmt, "assumption_ids": []}}],
-            "routes": [],
-            "checkpoints": [],
-            "acceptances": if root_eligible {
-                json!([{
-                    "id": "acceptance-000001",
-                    "obligation_id": "obligation-000001",
-                    "status": "accepted",
-                    "outcome": "proof",
-                    "standard": "reviewed",
-                    "witness_eligible": true,
-                    "dependency_ids": [],
-                    "claim": {"statement": stmt, "assumption_ids": []}
-                }])
-            } else {
-                json!([])
-            },
-            "retreats": [],
-            "failed_strategies": [],
-            "nodes": [],
-            "totals": {"moves": 1, "runs": 1, "elapsed_seconds": null, "workers": 1, "timeout_seconds": 60, "historical_usage": "known"},
-            "tag": extra_tag
-        })
-    };
-
-    // Transition 1: Start with UNRESOLVED native_attempt, record problem_attempt(resolved=false).
-    let att_open = mk_native_attempt("open", false, "v1-open");
-    let dig_open = compute_canonical_digest(&att_open)?;
-    let ws_rev = store.mutate_serialized("test.seed_open", json!({}), "seed-open", |tx, _| {
-        tx.put_record("native_attempt", &dig_open, att_open.clone())?;
-        tx.put_record(
-            "native_attempt_current",
-            &ptr_key,
-            json!({
-                "attack_root": attack_root,
-                "objective_id": objective_id,
-                "native_attempt_digest": dig_open,
-                "recorded_revision": 1
-            }),
-        )?;
-        Ok(json!({}))
-    })?["revision"]
+            "target_id": pid,
+            "kind": "proposal",
+            "decision": "approve",
+            "reviewer": {"id": "rev-asg-live-prop", "attestation_id": "review-assignment:asg-live-prop"}
+        }),
+        Some(tree_rev),
+        "live-rev-prop",
+    )?["revision"]
         .as_u64()
-        .ok_or("rev")?;
+        .ok_or("tree_rev")?;
+    let adm_res = run_tree("admit", Some(&pid), json!({}), Some(tree_rev), "live-adm")?;
+    tree_rev = adm_res["revision"].as_u64().ok_or("tree_rev")?;
+    let root_nid = adm_res["result"]["node_id"]
+        .as_str()
+        .ok_or("nid")?
+        .to_string();
+    tree_rev = run_tree(
+        "begin",
+        Some(&root_nid),
+        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        Some(tree_rev),
+        "live-beg",
+    )?["revision"]
+        .as_u64()
+        .ok_or("tree_rev")?;
+
+    // Transition 1: Deliver genuine UNRESOLVED native_attempt, record problem_attempt(resolved=false).
+    let del_open = run_tree(
+        "deliver-attempt",
+        None,
+        json!({"workspace": ws.to_string_lossy()}),
+        Some(tree_rev),
+        "live-del-open",
+    )?;
+    tree_rev = del_open["revision"].as_u64().ok_or("tree_rev")?;
+    let dig_open = del_open["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig_open")?
+        .to_string();
+    ws_rev = store.load_snapshot()?.revision;
 
     let _ = record_problem_attempt(
         &ws,
@@ -1149,6 +1186,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         ws_rev,
         "pa-1",
     )?;
+    ws_rev = store.load_snapshot()?.revision;
 
     let has_blocker = |readiness: &Value, code: &str| -> bool {
         readiness["obligations"]
@@ -1162,25 +1200,110 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         "unresolved solver attempt must not emit problem_attempt_resolved: {r1}"
     );
 
-    // Advance native_attempt_current to a RESOLVED snapshot WITHOUT recording a new problem_attempt!
-    let att_resolved = mk_native_attempt("proved", true, "v2-resolved");
-    let dig_resolved = compute_canonical_digest(&att_resolved)?;
-    let ws_rev = store.mutate_serialized("test.advance_res", json!({}), "adv-res", |tx, _| {
-        tx.put_record("native_attempt", &dig_resolved, att_resolved.clone())?;
-        tx.put_record(
-            "native_attempt_current",
-            &ptr_key,
-            json!({
-                "attack_root": attack_root,
-                "objective_id": objective_id,
-                "native_attempt_digest": dig_resolved,
-                "recorded_revision": 2
-            }),
-        )?;
-        Ok(json!({}))
-    })?["revision"]
+    // Advance native_attempt_current to a genuinely delivered RESOLVED snapshot WITHOUT recording a new problem_attempt!
+    let ev_live_dir = attack_root.join("n-live/deterministic/step-live");
+    fs::create_dir_all(&ev_live_dir)?;
+    let ev_log = b"reviewed step ok\n";
+    fs::write(ev_live_dir.join("inspection.log"), ev_log)?;
+    let ev_res_bytes = serde_json::to_vec(&json!({
+        "step": "step-live",
+        "kind": "certificate",
+        "status": "evidence",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(ev_log)
+    }))?;
+    fs::write(ev_live_dir.join("result.json"), &ev_res_bytes)?;
+    let ev_live_sha = compute_sha256_hex(&ev_res_bytes);
+    let ck_res = run_tree(
+        "checkpoint",
+        Some(&root_nid),
+        json!({
+            "kind": "proof",
+            "standard": "reviewed",
+            "obligation_id": "obligation-000001",
+            "claim": root_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [ev_live_sha]
+        }),
+        Some(tree_rev),
+        "live-ckpt",
+    )?;
+    tree_rev = ck_res["revision"].as_u64().ok_or("tree_rev")?;
+    let ck_id = ck_res["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ck_id")?
+        .to_string();
+    let pkt_c = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&ck_id),
+            spec: json!({}),
+            workspace_root: Some(&ws),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    )?;
+    let pkt_c_sha = pkt_c["checkpoint_sha256"]
+        .as_str()
+        .ok_or("pkt_c")?
+        .to_string();
+    attest_workspace_review(
+        &ws,
+        &mut ws_rev,
+        &WsReviewSpec {
+            asg_id: "asg-live-ckpt",
+            run_id: "run-live-ckpt",
+            target_id: &ck_id,
+            review_role: "result",
+            packet: &pkt_c,
+            packet_sha: &pkt_c_sha,
+            contract_digest: &cdig,
+            output: json!({"decision": "approve"}),
+        },
+    )?;
+    tree_rev = run_tree(
+        "review",
+        None,
+        json!({
+            "target_id": ck_id,
+            "kind": "result",
+            "decision": "approve",
+            "reviewer": {"id": "rev-asg-live-ckpt", "attestation_id": "review-assignment:asg-live-ckpt"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(tree_rev),
+        "live-rev-ckpt",
+    )?["revision"]
         .as_u64()
-        .ok_or("rev")?;
+        .ok_or("tree_rev")?;
+    tree_rev = run_tree(
+        "accept",
+        Some(&ck_id),
+        json!({"outcome": "proof", "classification": "analytical", "standard": "reviewed", "dependency_ids": []}),
+        Some(tree_rev),
+        "live-acc",
+    )?["revision"]
+        .as_u64()
+        .ok_or("tree_rev")?;
+    let del_res = run_tree(
+        "deliver-attempt",
+        None,
+        json!({"workspace": ws.to_string_lossy()}),
+        Some(tree_rev),
+        "live-del-res",
+    )?;
+    let dig_resolved = del_res["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig_res")?
+        .to_string();
+    let att_resolved = del_res["result"]["summary"].clone();
+    let ptr_key = compute_canonical_digest(&json!({
+        "attack_root": att_resolved["attack_root"],
+        "objective_id": att_resolved["objective_id"],
+    }))?;
+    ws_rev = store.load_snapshot()?.revision;
 
     let r2 = assess_problem_post_readiness(&ws)?;
     assert!(
@@ -1211,7 +1334,7 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
     );
 
     // Transition 2: Now record problem_attempt(resolved=true) on dig_resolved, then advance
-    // native_attempt_current to an INVALIDATED snapshot WITHOUT recording a new problem_attempt!
+    // native_attempt_current to an INVALIDATED v2 snapshot WITHOUT recording a new problem_attempt!
     let _ = record_problem_attempt(
         &ws,
         json!({
@@ -1230,7 +1353,14 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
         "problem_attempt_resolved"
     ));
 
-    let att_invalid = mk_native_attempt("invalidated", false, "v3-invalid");
+    let mut att_invalid = att_resolved.clone();
+    att_invalid["state"]["proof_status"] = json!("invalidated");
+    att_invalid["state"]["execution_status"] = json!("active");
+    att_invalid["state"]["root_resolution_eligible"] = json!(false);
+    att_invalid["state"]["root_resolution_outcome"] = Value::Null;
+    att_invalid["state"]["root_witness_kind"] = Value::Null;
+    att_invalid["state"]["root_witness_acceptance_ids"] = json!([]);
+    att_invalid["state"]["root_witness_route_ids"] = json!([]);
     let dig_invalid = compute_canonical_digest(&att_invalid)?;
     let _ = store.mutate_serialized("test.advance_inv", json!({}), "adv-inv", |tx, _| {
         tx.put_record("native_attempt", &dig_invalid, att_invalid.clone())?;
@@ -1238,10 +1368,11 @@ fn round8_p0_b_p1_a_live_readiness_recomputes_solver_resolution_and_auxiliary_cl
             "native_attempt_current",
             &ptr_key,
             json!({
-                "attack_root": attack_root,
-                "objective_id": objective_id,
+                "attack_root": att_invalid["attack_root"],
+                "objective_id": att_invalid["objective_id"],
                 "native_attempt_digest": dig_invalid,
-                "recorded_revision": 3
+                "summary_policy_version": 2,
+                "recorded_revision": 99
             }),
         )?;
         Ok(json!({}))
@@ -1700,26 +1831,72 @@ fn round8_p1_b_p1_c_strict_outcomes_and_claim_id_aliases() -> TestResult {
         "attack_root": "/tmp/att-p1b",
         "objective_id": "obj-p1b"
     }))?;
+    let sub_claim = json!({
+        "statement": "Sublemma Q.",
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "sublemma_q"}
+    });
+    let sub_cid = exactory_core::math_search::compute_claim_identity(&sub_claim)?;
+    let sub_cand = json!({
+        "outcome": "proof",
+        "claim_identity": sub_cid,
+        "classification": "analytical",
+        "standard": "reviewed",
+        "dependency_ids": []
+    });
+    let sub_cand_dig = compute_canonical_digest(&sub_cand)?;
+    let sub_ck_sha = compute_canonical_digest(
+        &json!({"checkpoint_id": "checkpoint-000002", "cand": sub_cand_dig}),
+    )?;
     let att_val = json!({
         "schema_version": 1,
+        "summary_policy_version": 2,
         "objective_id": "obj-p1b",
         "attack_root": "/tmp/att-p1b",
         "contract": build_contract("n-p1b", stmt, "reviewed"),
-        "state": {"proof_status": "open", "execution_status": "active", "closure_digest": null, "root_resolution_eligible": false},
+        "state": {
+            "proof_status": "open",
+            "execution_status": "active",
+            "closure_digest": null,
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": false,
+            "root_resolution_outcome": null,
+            "root_witness_kind": null,
+            "root_witness_acceptance_ids": [],
+            "root_witness_route_ids": []
+        },
         "obligations": [
-            {"id": "obligation-000001", "status": "open", "claim": {"statement": stmt}},
-            {"id": "obligation-000002", "status": "accepted", "claim": {"statement": "Sublemma Q."}}
+            {"id": "obligation-000001", "status": "open", "proof_policy": "reviewed", "claim": {"statement": stmt, "quantifiers": ["forall n >= 1"], "assumption_ids": ["A1"], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "round8_regression"}}},
+            {"id": "obligation-000002", "status": "accepted", "proof_policy": "reviewed", "claim": sub_claim}
         ],
-        "checkpoints": [],
+        "routes": [],
+        "checkpoints": [{
+            "id": "checkpoint-000002",
+            "obligation_id": "obligation-000002",
+            "kind": "proof",
+            "claim": sub_claim,
+            "claim_identity": sub_cid,
+            "checkpoint_sha256": sub_ck_sha,
+            "result_candidate": sub_cand,
+            "result_candidate_digest": sub_cand_dig
+        }],
         "acceptances": [
             {
                 "id": "acc-sub-ok",
                 "obligation_id": "obligation-000002",
+                "checkpoint_id": "checkpoint-000002",
                 "status": "accepted",
                 "outcome": "proof",
+                "classification": "analytical",
                 "standard": "reviewed",
                 "witness_eligible": true,
-                "dependency_ids": []
+                "dependency_ids": [],
+                "claim": sub_claim,
+                "claim_identity": sub_cid,
+                "checkpoint_sha256": sub_ck_sha,
+                "result_candidate_digest": sub_cand_dig
             }
         ],
         "retreats": [],
@@ -2576,6 +2753,14 @@ async fn round8_p1_g_p1_h_p1_i_p1_j_execution_recovery_drain_probes_and_preplan_
             .get_record("execution_prelaunch", "adm-p1g")
             .cloned()
             .ok_or("prelaunch")?;
+        let src_adm = snap
+            .get_record("execution_admission", "adm-p1g")
+            .cloned()
+            .ok_or("admission")?;
+        let src_bind = snap
+            .get_record("execution_binding", "adm-p1g")
+            .cloned()
+            .ok_or("binding")?;
         let mut sealed_pre = pre;
         sealed_pre["status"] = json!("terminal_sealed");
         if let Some(obj) = sealed_pre.as_object_mut() {
@@ -2608,6 +2793,8 @@ async fn round8_p1_g_p1_h_p1_i_p1_j_execution_recovery_drain_probes_and_preplan_
             }
         }
         let rev2 = st2.mutate_serialized("test.seed_sealed", json!({}), "seed-s", |tx, _| {
+            tx.put_record("execution_admission", "adm-p1g", src_adm)?;
+            tx.put_record("execution_binding", "adm-p1g", src_bind)?;
             tx.put_record("execution_prelaunch", "adm-p1g", sealed_pre)?;
             Ok(json!({}))
         })?["revision"]

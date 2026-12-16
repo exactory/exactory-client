@@ -8314,13 +8314,12 @@ async fn round16_p1_8_p2_1_colab_sealed_result_tampering_invalid_status_and_genu
                 "worker": h_worker
             }))?,
         )?;
+        // Exact 0.95.0 (2a9b4dd3) STARTED-<nonce> schema: ONLY job_sha256 and worker_nonce.
         fs::write(
             h_job_dir.join(format!("STARTED-{h_nonce}")),
             encode_canonical_json(&json!({
-                "admission_id": "adm-0950-hist",
                 "job_sha256": h_job_sha,
-                "worker_nonce": h_nonce,
-                "worker": h_worker
+                "worker_nonce": h_nonce
             }))?,
         )?;
         let h_stdout = b"{\"ok\": true}\n";

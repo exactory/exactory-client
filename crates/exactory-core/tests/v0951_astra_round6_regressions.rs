@@ -3184,7 +3184,7 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
     let good_obs_summary = json!({
         "cycle_id": "c1",
         "admission_id": "adm-good",
-        "execution_id": "launched-good",
+        "run_id": "run-good-1",
         "generation_id": "gen-good-1",
         "log_artifact": good_log_ref_val,
         "missing_outputs": [],
@@ -3236,6 +3236,8 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
                     "cycle_id": "c1",
                     "run_id": "run-good-1",
                     "generation_id": "gen-good-1",
+                    "status": "completed",
+                    "execution_id": "launched-run-good-1",
                     "binding_digest": good_binding_digest,
                     "protocol_version": 2,
                     "terminal_receipt": good_receipt_ref_val.clone()
@@ -3243,9 +3245,9 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
             )?;
             tx.put_record(
                 "execution",
-                "launched-good",
+                "launched-run-good-1",
                 json!({
-                    "id": "launched-good",
+                    "id": "launched-run-good-1",
                     "admission_id": "adm-good",
                     "cycle_id": "c1",
                     "run_id": "run-good-1",
@@ -3266,7 +3268,7 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
                 json!({
                     "id": "adm-good",
                     "admission_id": "adm-good",
-                    "execution_id": "launched-good",
+                    "execution_id": "launched-run-good-1",
                     "generation_id": "gen-good-1",
                     "summary": good_obs_summary
                 }),
@@ -3284,7 +3286,7 @@ fn round6_p1_b_p1_c_research_missing_evidence_and_managed_vs_imported_execution(
             "id": "asmt-good-managed",
             "cycle_id": "c1",
             "disposition": "supported",
-            "execution_ids": ["launched-good"]
+            "execution_ids": ["launched-run-good-1"]
         }),
         rev,
         "a-good-m",

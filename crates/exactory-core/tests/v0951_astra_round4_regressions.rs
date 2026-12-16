@@ -2240,6 +2240,10 @@ async fn round4_reg07_p1_a_crash_after_terminal_seal_and_before_summary_recovers
         .get_record("execution_binding", "adm-p1a")
         .ok_or("missing src binding")?
         .clone();
+    let src_admission = src_snap
+        .get_record("execution_admission", "adm-p1a")
+        .ok_or("missing src admission")?
+        .clone();
     let run_id = src_prelaunch["run_id"]
         .as_str()
         .ok_or("run_id")?
@@ -2332,6 +2336,7 @@ async fn round4_reg07_p1_a_crash_after_terminal_seal_and_before_summary_recovers
             r0,
             "req-seal",
             |tx| {
+                tx.put_record("execution_admission", "adm-p1a", src_admission.clone())?;
                 tx.put_record("execution_binding", "adm-p1a", src_binding.clone())?;
                 tx.put_record("execution_prelaunch", "adm-p1a", sealed_pre)?;
                 Ok(json!({}))
@@ -3770,6 +3775,7 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
     let mut stripped_v2 = actual_sum.clone();
     if let Some(root_obj) = stripped_v2.as_object_mut() {
         root_obj.remove("routes");
+        root_obj.remove("summary_policy_version");
     }
     if let Some(st) = stripped_v2["state"].as_object_mut() {
         st.remove("root_resolution_eligible");
@@ -3777,6 +3783,7 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
         st.remove("root_witness_acceptance_ids");
         st.remove("root_witness_route_ids");
         st.remove("root_witness_kind");
+        st.remove("witness_mode");
     }
     if let Some(obs) = stripped_v2["obligations"].as_array_mut() {
         for ob in obs {
@@ -3785,11 +3792,28 @@ fn round4_reg12_p1_g_genuine_v0950_golden_fixture_exact_digests_and_destination(
             }
         }
     }
+    if let Some(cks) = stripped_v2["checkpoints"].as_array_mut() {
+        for ck in cks {
+            if let Some(m) = ck.as_object_mut() {
+                m.remove("obligation_id");
+                m.remove("claim_identity");
+                m.remove("checkpoint_sha256");
+                m.remove("result_candidate");
+                m.remove("result_candidate_digest");
+                m.remove("route_id");
+            }
+        }
+    }
     if let Some(accs) = stripped_v2["acceptances"].as_array_mut() {
         for acc in accs {
             if let Some(m) = acc.as_object_mut() {
                 m.remove("dependency_ids");
                 m.remove("witness_eligible");
+                m.remove("claim_identity");
+                m.remove("checkpoint_sha256");
+                m.remove("result_candidate_digest");
+                m.remove("review_id");
+                m.remove("review_assignment_id");
             }
         }
     }

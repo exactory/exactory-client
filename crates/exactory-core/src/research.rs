@@ -606,32 +606,108 @@ fn matches_exact_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
         && crate::acquisition::extract_normalized_doi(trimmed_candidate) == target_doi
 }
 
-fn matches_exact_evidence_version_id(record: &Value, version_id: &str) -> bool {
-    if let Some(rec_ver) = record
-        .get("version_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return matches_exact_identifier_or_doi(rec_ver, version_id);
+/// Authoritatively checks whether `record` (stored under optional `record_key`) matches
+/// `expected_version_id` under exact scholarly revision semantics (P1-5).
+/// - Rejects non-string/malformed `version_id` or `requested_identifier` fields.
+/// - Checks ALL present revision-bearing aliases (`version_id`, `requested_identifier`) for
+///   agreement with `expected_version_id` and with each other (optional `allowed_bridge_doi`
+///   permits a DOI-based `requested_identifier` only when a matched `work` bridges that exact DOI
+///   to `version_id`).
+/// - Falls back to `record_key` ONLY when BOTH `version_id` and `requested_identifier` are absent.
+pub(crate) fn extract_work_doi(work: &Value) -> Option<String> {
+    let raw = work.get("doi").and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
     }
-    record
-        .get("requested_identifier")
+    if let Some(prefixed) = crate::acquisition::extract_normalized_doi(raw) {
+        return Some(prefixed);
+    }
+    let lower = raw.to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("https://doi.org/")
+        .or_else(|| lower.strip_prefix("http://doi.org/"))
+        .unwrap_or(&lower)
+        .trim();
+    if bare.starts_with("10.") && bare.contains('/') {
+        Some(bare.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn matches_authoritative_record_exact_version_with_doi_bridge(
+    record_key: Option<&str>,
+    record: &Value,
+    expected_version_id: &str,
+    allowed_bridge_doi: Option<&str>,
+) -> bool {
+    let raw_ver = record.get("version_id").filter(|v| !v.is_null());
+    let explicit_ver = raw_ver
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|cand| matches_exact_identifier_or_doi(cand, version_id))
+        .filter(|s| !s.is_empty());
+    if raw_ver.is_some() && explicit_ver.is_none() {
+        return false;
+    }
+    let raw_req = record.get("requested_identifier").filter(|v| !v.is_null());
+    let requested_id = raw_req
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if raw_req.is_some() && requested_id.is_none() {
+        return false;
+    }
+    let matches_req_alias = |rq: &str, target: &str| -> bool {
+        if matches_exact_identifier_or_doi(rq, target) {
+            return true;
+        }
+        if let Some(bridge_doi) = allowed_bridge_doi
+            && let Some(rq_doi) = crate::acquisition::extract_normalized_doi(rq)
+        {
+            return rq_doi.eq_ignore_ascii_case(bridge_doi);
+        }
+        false
+    };
+    match (explicit_ver, requested_id) {
+        (Some(ev), Some(rq)) => {
+            matches_exact_identifier_or_doi(ev, expected_version_id)
+                && matches_req_alias(rq, expected_version_id)
+                && matches_req_alias(rq, ev)
+        }
+        (Some(ev), None) => matches_exact_identifier_or_doi(ev, expected_version_id),
+        (None, Some(rq)) => matches_req_alias(rq, expected_version_id),
+        (None, None) => record_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|k| matches_exact_identifier_or_doi(k, expected_version_id)),
+    }
+}
+
+pub(crate) fn matches_authoritative_record_exact_version(
+    record_key: Option<&str>,
+    record: &Value,
+    expected_version_id: &str,
+) -> bool {
+    matches_authoritative_record_exact_version_with_doi_bridge(
+        record_key,
+        record,
+        expected_version_id,
+        None,
+    )
+}
+
+fn matches_exact_evidence_version_id(record: &Value, version_id: &str) -> bool {
+    matches_authoritative_record_exact_version(None, record, version_id)
 }
 
 fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -> bool {
-    // P1-6: Full-text capture admission enforces exact revision preservation so a captured v1
-    // document cannot satisfy the full-text prerequisite for a v2 reading.
+    // P1-5, P1-6: Full-text capture admission enforces exact revision preservation across
+    // direct-key, capture-scan, source-scan, and work-linked paths with zero versionless shortcuts.
     if tx
         .get_record("fulltext_capture", version_id)
         .is_some_and(|rec| {
             is_usable_fulltext_capture(rec)
-                && (rec.get("version_id").is_none()
-                    || matches_exact_evidence_version_id(rec, version_id))
+                && matches_authoritative_record_exact_version(Some(version_id), rec, version_id)
         })
     {
         return true;
@@ -639,37 +715,37 @@ fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -
     let captures = tx.list_kind("fulltext_capture");
     if captures.iter().any(|(key, rec)| {
         is_usable_fulltext_capture(rec)
-            && (matches_exact_evidence_version_id(rec, version_id)
-                || (rec.get("version_id").is_none()
-                    && rec.get("requested_identifier").is_none()
-                    && matches_exact_identifier_or_doi(key, version_id)))
+            && matches_authoritative_record_exact_version(Some(key.as_str()), rec, version_id)
     }) {
         return true;
     }
-    if tx.list_kind("source").values().any(|rec| {
+    if tx.list_kind("source").iter().any(|(sid, rec)| {
         rec.get("provider").and_then(Value::as_str) == Some("fulltext")
             && is_usable_fulltext_capture(rec)
-            && matches_exact_evidence_version_id(rec, version_id)
+            && matches_authoritative_record_exact_version(Some(sid.as_str()), rec, version_id)
     }) {
         return true;
     }
     tx.list_kind("work").iter().any(|(work_id, work)| {
-        let work_matches = if let Some(wvid) = work
+        if !matches_authoritative_record_exact_version(Some(work_id.as_str()), work, version_id) {
+            return false;
+        }
+        let work_doi = extract_work_doi(work);
+        let work_target_vid = work
             .get("version_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            matches_exact_identifier_or_doi(wvid, version_id)
-        } else {
-            matches_exact_identifier_or_doi(work_id, version_id)
-        };
-        work_matches
-            && captures.get(work_id).is_some_and(|cap| {
-                is_usable_fulltext_capture(cap)
-                    && (cap.get("version_id").is_none()
-                        || matches_exact_evidence_version_id(cap, version_id))
-            })
+            .unwrap_or(work_id.as_str());
+        captures.get(work_id).is_some_and(|cap| {
+            is_usable_fulltext_capture(cap)
+                && matches_authoritative_record_exact_version_with_doi_bridge(
+                    Some(work_id.as_str()),
+                    cap,
+                    work_target_vid,
+                    work_doi.as_deref(),
+                )
+        })
     })
 }
 
@@ -702,6 +778,20 @@ fn collect_artifact_sha256s_for_record(record: &Value, out: &mut BTreeSet<String
     }
 }
 
+struct ResolvedReadingEvidenceRecord {
+    version_ids: Vec<String>,
+    source_ids: BTreeSet<String>,
+    artifact_sha256s: BTreeSet<String>,
+}
+
+impl ResolvedReadingEvidenceRecord {
+    fn matches_version(&self, candidate: &str) -> bool {
+        self.version_ids
+            .iter()
+            .any(|expected| matches_exact_identifier_or_doi(candidate, expected))
+    }
+}
+
 fn validate_reading_inspections_binding(
     tx: &crate::store::StoreTx,
     version_id: &str,
@@ -710,97 +800,217 @@ fn validate_reading_inspections_binding(
     let Some(inspections) = reading_obj.get("inspections").and_then(Value::as_array) else {
         return Ok(());
     };
-    let mut linked_ids: Vec<String> = vec![version_id.to_string()];
-    let mut linked_source_ids: BTreeSet<String> = BTreeSet::new();
-    let mut linked_sha256s: BTreeSet<String> = BTreeSet::new();
+    // P1-5: Resolve each matched work, fulltext_capture, and source into its own coupled
+    // record (version_ids, source_ids, artifact_sha256s). Never allow a work-linked source
+    // carrying a disagreeing explicit revision to contribute source IDs or artifact hashes,
+    // and require each inspection link's present fields to bind against ONE resolved record.
+    let mut resolved_records: Vec<ResolvedReadingEvidenceRecord> = Vec::new();
+    let mut matched_work_links: BTreeMap<String, (Vec<String>, Option<String>)> = BTreeMap::new();
+    let mut matched_work_by_source_id: BTreeMap<String, (Vec<String>, Option<String>)> =
+        BTreeMap::new();
+    let mut reading_allowed_vids: Vec<String> = vec![version_id.to_string()];
+
     for (work_id, work) in tx.list_kind("work") {
-        let matches_work = if let Some(wvid) = work
+        if !matches_authoritative_record_exact_version(Some(work_id.as_str()), &work, version_id) {
+            continue;
+        }
+        let mut work_vids = vec![version_id.to_string(), work_id.clone()];
+        if let Some(wvid) = work
             .get("version_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            matches_exact_identifier_or_doi(wvid, version_id)
-        } else {
-            matches_exact_identifier_or_doi(&work_id, version_id)
-        };
-        if matches_work {
-            linked_ids.push(work_id);
-            if let Some(wvid) = work.get("version_id").and_then(Value::as_str) {
-                linked_ids.push(wvid.to_string());
-            }
-            if let Some(sid) = work.get("source_id").and_then(Value::as_str) {
-                linked_source_ids.insert(sid.to_string());
-            }
-            collect_artifact_sha256s_for_record(&work, &mut linked_sha256s);
+            work_vids.push(wvid.to_string());
         }
-    }
-    let matches_any_linked_id = |candidate: &str| {
-        linked_ids
-            .iter()
-            .any(|expected| matches_exact_identifier_or_doi(candidate, expected))
-    };
-    for (key, capture) in tx.list_kind("fulltext_capture") {
-        if linked_ids
-            .iter()
-            .any(|expected| matches_exact_evidence_version_id(&capture, expected))
-            || (capture.get("version_id").is_none()
-                && capture.get("requested_identifier").is_none()
-                && matches_any_linked_id(&key))
+        for v in &work_vids {
+            if !reading_allowed_vids.contains(v) {
+                reading_allowed_vids.push(v.clone());
+            }
+        }
+        let work_doi = extract_work_doi(&work);
+        let mut work_sids = BTreeSet::new();
+        if let Some(sid) = work
+            .get("source_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            if let Some(sid) = capture.get("id").and_then(Value::as_str) {
-                linked_source_ids.insert(sid.to_string());
-            }
-            collect_artifact_sha256s_for_record(&capture, &mut linked_sha256s);
+            work_sids.insert(sid.to_string());
+            matched_work_by_source_id
+                .insert(sid.to_string(), (work_vids.clone(), work_doi.clone()));
         }
+        matched_work_links.insert(work_id.clone(), (work_vids.clone(), work_doi));
+        let mut work_shas = BTreeSet::new();
+        collect_artifact_sha256s_for_record(&work, &mut work_shas);
+        resolved_records.push(ResolvedReadingEvidenceRecord {
+            version_ids: work_vids,
+            source_ids: work_sids,
+            artifact_sha256s: work_shas,
+        });
     }
-    for (sid, src) in tx.list_kind("source") {
-        let matches_src = linked_source_ids.contains(&sid)
-            || linked_ids
-                .iter()
-                .any(|expected| matches_exact_evidence_version_id(&src, expected));
-        if matches_src {
-            linked_source_ids.insert(sid);
-            collect_artifact_sha256s_for_record(&src, &mut linked_sha256s);
+
+    for (key, capture) in tx.list_kind("fulltext_capture") {
+        let mut cap_vids: Option<Vec<String>> = None;
+        if matches_authoritative_record_exact_version(Some(key.as_str()), &capture, version_id) {
+            let mut vids = vec![version_id.to_string(), key.clone()];
+            if let Some(cvid) = capture
+                .get("version_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                vids.push(cvid.to_string());
+            }
+            cap_vids = Some(vids);
+        } else if let Some((work_vids, work_doi)) = matched_work_links.get(&key)
+            && work_vids.iter().any(|wv| {
+                matches_authoritative_record_exact_version_with_doi_bridge(
+                    Some(key.as_str()),
+                    &capture,
+                    wv,
+                    work_doi.as_deref(),
+                )
+            })
+        {
+            cap_vids = Some(work_vids.clone());
         }
+        let Some(vids) = cap_vids else {
+            continue;
+        };
+        let mut sids = BTreeSet::new();
+        if let Some(sid) = capture
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sids.insert(sid.to_string());
+        }
+        let mut shas = BTreeSet::new();
+        collect_artifact_sha256s_for_record(&capture, &mut shas);
+        resolved_records.push(ResolvedReadingEvidenceRecord {
+            version_ids: vids,
+            source_ids: sids,
+            artifact_sha256s: shas,
+        });
+    }
+
+    for (sid, src) in tx.list_kind("source") {
+        let has_explicit_rev = src.get("version_id").is_some_and(|v| !v.is_null())
+            || src
+                .get("requested_identifier")
+                .is_some_and(|v| !v.is_null());
+        let src_vids: Option<Vec<String>> = if let Some((work_vids, work_doi)) =
+            matched_work_by_source_id.get(&sid)
+        {
+            if !has_explicit_rev
+                || work_vids.iter().any(|wv| {
+                    matches_authoritative_record_exact_version_with_doi_bridge(
+                        Some(sid.as_str()),
+                        &src,
+                        wv,
+                        work_doi.as_deref(),
+                    )
+                })
+            {
+                Some(work_vids.clone())
+            } else {
+                // Explicit revision on work-linked source contradicts reading version_id: refuse!
+                None
+            }
+        } else if matches_authoritative_record_exact_version(Some(sid.as_str()), &src, version_id) {
+            let mut vids = vec![version_id.to_string()];
+            if let Some(svid) = src
+                .get("version_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                vids.push(svid.to_string());
+            }
+            Some(vids)
+        } else {
+            None
+        };
+        let Some(vids) = src_vids else {
+            continue;
+        };
+        let mut sids = BTreeSet::new();
+        sids.insert(sid.clone());
+        if let Some(rec_id) = src
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sids.insert(rec_id.to_string());
+        }
+        let mut shas = BTreeSet::new();
+        collect_artifact_sha256s_for_record(&src, &mut shas);
+        resolved_records.push(ResolvedReadingEvidenceRecord {
+            version_ids: vids,
+            source_ids: sids,
+            artifact_sha256s: shas,
+        });
     }
 
     for (idx, item) in inspections.iter().enumerate() {
         let Some(link) = item.get("link").and_then(Value::as_object) else {
             continue;
         };
-        if let Some(link_vid) = link
+        let link_vid = link
             .get("version_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !matches_any_linked_id(link_vid)
-        {
-            return Err(CoreError::Validation(format!(
-                "reading_inspection_mismatch: inspections[{idx}].link.version_id '{link_vid}' does not match reading version_id '{version_id}'"
-            )));
-        }
-        if let Some(link_sid) = link
+            .filter(|s| !s.is_empty());
+        let link_sid = link
             .get("source_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !linked_source_ids.contains(link_sid)
-        {
-            return Err(CoreError::Validation(format!(
-                "reading_inspection_mismatch: inspections[{idx}].link.source_id '{link_sid}' does not belong to reading version_id '{version_id}'"
-            )));
-        }
-        if let Some(link_sha) = link
+            .filter(|s| !s.is_empty());
+        let link_sha = link
             .get("artifact")
             .and_then(|a| a.get("sha256"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !linked_sha256s.contains(&link_sha.to_ascii_lowercase())
+            .map(str::to_ascii_lowercase);
+        if let Some(v) = link_vid
+            && !reading_allowed_vids
+                .iter()
+                .any(|allowed| matches_exact_identifier_or_doi(v, allowed))
         {
             return Err(CoreError::Validation(format!(
-                "reading_inspection_mismatch: inspections[{idx}].link.artifact.sha256 '{link_sha}' is not linked to any captured artifact for '{version_id}'"
+                "reading_inspection_mismatch: inspections[{idx}].link.version_id '{v}' does not match reading version_id '{version_id}'"
+            )));
+        }
+        if link_sid.is_none() && link_sha.is_none() {
+            continue;
+        }
+        let coupled_match = resolved_records.iter().any(|rec| {
+            let vid_ok = link_vid.is_none_or(|v| rec.matches_version(v));
+            let sid_ok = link_sid.is_none_or(|s| rec.source_ids.contains(s));
+            let sha_ok = link_sha
+                .as_deref()
+                .is_none_or(|h| rec.artifact_sha256s.contains(h));
+            vid_ok && sid_ok && sha_ok
+        });
+        if !coupled_match {
+            if let Some(s) = link_sid
+                && !resolved_records.iter().any(|r| r.source_ids.contains(s))
+            {
+                return Err(CoreError::Validation(format!(
+                    "reading_inspection_mismatch: inspections[{idx}].link.source_id '{s}' does not belong to reading version_id '{version_id}'"
+                )));
+            }
+            if let Some(ref h) = link_sha {
+                return Err(CoreError::Validation(format!(
+                    "reading_inspection_mismatch: inspections[{idx}].link.artifact.sha256 '{h}' is not linked to the same exact-version evidence record for '{version_id}'"
+                )));
+            }
+            return Err(CoreError::Validation(format!(
+                "reading_inspection_mismatch: inspections[{idx}].link does not bind consistently to a single exact-version evidence record for '{version_id}'"
             )));
         }
     }
@@ -3171,6 +3381,11 @@ fn is_managed_execution_observation_successful<'a>(
     if obs.pointer("/summary/ok").and_then(Value::as_bool) != Some(true) {
         return false;
     }
+    if let Some(obs_id_val) = obs.get("id").filter(|v| !v.is_null())
+        && obs_id_val.as_str().map(str::trim) != Some(obs_key)
+    {
+        return false;
+    }
     let Ok(Some(obs_adm)) = read_consistent_optional_str(
         obs.get("admission_id"),
         obs.pointer("/summary/admission_id"),
@@ -3203,30 +3418,19 @@ fn is_managed_execution_observation_successful<'a>(
     if !is_valid_cycle_record(cycle_rec) {
         return false;
     }
-    let Some(adm_rec) = lookup_record("execution_admission", obs_adm) else {
-        return false;
-    };
-    if adm_rec
-        .get("cycle_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        != Some(obs_cycle)
-    {
-        return false;
-    }
     let Some(exec_rec) = lookup_record("execution", obs_exec) else {
         return false;
     };
     if has_unverified_historical_recovery_standing(exec_rec) {
         return false;
     }
-    // P1-4, P1-5: Require authenticated binding and CAS terminal_receipt verification
-    // unconditionally for EVERY managed execution observation (never skipping on missing
-    // execution_binding or forged imported-origin markers), and authenticate obs.summary against
-    // terminal_receipt.summary_sha256.
+    // P1-4, P1-5: Require complete managed identity consistency (admission, binding, prelaunch,
+    // canonical launched-{run_id} execution, and observation) plus CAS terminal_receipt verification
+    // unconditionally for EVERY managed execution observation.
     if !verify_managed_v2_execution_against_terminal_receipt(
+        Some(obs_exec),
         exec_rec,
-        Some(obs),
+        Some((obs_key, obs)),
         artifacts,
         lookup_record,
     ) {
@@ -3456,6 +3660,12 @@ enum ResolvedArtifactData {
     Multiple,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutionRecordKind {
+    Managed,
+    ImportedResult,
+}
+
 #[derive(Clone, Debug)]
 struct ResolvedExecutionOutput<'a> {
     output_key: String,
@@ -3463,7 +3673,9 @@ struct ResolvedExecutionOutput<'a> {
     requirement_id: Option<String>,
     requirement_contradicted: bool,
     bytes: Vec<u8>,
+    execution_key: String,
     execution_record: &'a Value,
+    record_kind: ExecutionRecordKind,
 }
 
 #[derive(Default, Debug)]
@@ -3643,15 +3855,18 @@ pub(crate) fn is_historical_v1_runtime_version(ver: &str) -> bool {
 
 struct AuthenticatedManagedExecution<'a> {
     binding: &'a Value,
-    prelaunch: Option<&'a Value>,
+    prelaunch: &'a Value,
     binding_digest: String,
+    canonical_exec_id: String,
     is_v2: bool,
 }
 
-/// Recomputes and authenticates the immutable `execution_binding` digest against committed
-/// admission, prelaunch, and terminal records, and classifies whether a managed execution
-/// uses protocol v2 (`0.95.1+`) versus a positively identified historical `0.95.0` record (P1-4, P1-5, P1-6).
+/// Recomputes and authenticates the complete managed identity graph (`execution_admission`,
+/// `execution_binding`, `execution_prelaunch`, and canonical `launched-{run_id}` `execution`)
+/// via the shared typed validators in `execution.rs`, and classifies protocol v2 (`0.95.1+`)
+/// versus positively identified historical `0.95.0` records (P1-3, P1-4, P1-5).
 fn authenticate_managed_execution_binding_and_protocol<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<AuthenticatedManagedExecution<'a>> {
@@ -3660,43 +3875,34 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let binding = lookup_record("execution_binding", adm_id)?;
-    if binding
-        .get("admission_id")
+    let exec_run_id = exec_rec
+        .get("run_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        != Some(adm_id)
+        .filter(|s| !s.is_empty())?;
+    let canonical_exec_id = format!("launched-{exec_run_id}");
+    if exec_rec.get("id").and_then(Value::as_str).map(str::trim) != Some(canonical_exec_id.as_str())
     {
         return None;
     }
-    let binding_digest = crate::execution::verify_execution_binding_digest(binding).ok()?;
-    // P1-3, P1-4: Require execution_admission unconditionally and verify its binding_digest.
+    if expected_exec_key.is_some_and(|key| key != canonical_exec_id.as_str()) {
+        return None;
+    }
+    let binding = lookup_record("execution_binding", adm_id)?;
     let adm_rec = lookup_record("execution_admission", adm_id)?;
-    if adm_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str()) {
-        return None;
-    }
-    let prelaunch = lookup_record("execution_prelaunch", adm_id);
-    if let Some(pre_rec) = prelaunch
-        && pre_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str())
-    {
-        return None;
-    }
-    if let Some(exec_dig) = exec_rec.get("binding_digest").filter(|v| !v.is_null())
-        && exec_dig.as_str() != Some(binding_digest.as_str())
-    {
-        return None;
-    }
+    let prelaunch = lookup_record("execution_prelaunch", adm_id)?;
 
-    let has_v2_prelaunch_marker = prelaunch.is_some_and(|p| {
-        p.get("protocol_version").is_some()
-            || p.get("launch_supervision").is_some()
-            || p.get("prospective_plan_pinned").is_some()
-            || p.get("prospective_plan_id").is_some()
-            || p.get("prospective_plan_digest").is_some()
-            || p.get("prospective_validation_requirement_ids").is_some()
-            || p.get("prospective_non_validation_requirement_ids")
-                .is_some()
-    });
+    let has_v2_prelaunch_marker = prelaunch.get("protocol_version").is_some()
+        || prelaunch.get("launch_supervision").is_some()
+        || prelaunch.get("prospective_plan_pinned").is_some()
+        || prelaunch.get("prospective_plan_id").is_some()
+        || prelaunch.get("prospective_plan_digest").is_some()
+        || prelaunch
+            .get("prospective_validation_requirement_ids")
+            .is_some()
+        || prelaunch
+            .get("prospective_non_validation_requirement_ids")
+            .is_some();
     let has_v2_exec_marker = exec_rec.get("protocol_version").is_some()
         || exec_rec.get("evidence_standing").is_some()
         || exec_rec.get("authenticated_completion").is_some()
@@ -3718,56 +3924,51 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
             .pointer("/terminal/runtime/kind")
             .and_then(Value::as_str)
             .is_none_or(|k| k == "exactory-rust");
-    let is_positive_historical_v1 = prelaunch.is_some()
-        && has_historical_runtime
+    let is_positive_historical_v1 = has_historical_runtime
         && !has_v2_prelaunch_marker
         && !has_v2_exec_marker
         && !has_v2_binding_marker;
     let is_v2 = !is_positive_historical_v1;
 
+    let identity = crate::execution::validate_managed_admission_binding_identity(
+        adm_id, binding, adm_rec, is_v2,
+    )
+    .ok()?;
+    let pre_run_id = crate::execution::validate_managed_prelaunch_identity(
+        &identity,
+        prelaunch,
+        is_v2,
+        is_v2.then_some(canonical_exec_id.as_str()),
+    )
+    .ok()?;
+    if pre_run_id != exec_run_id {
+        return None;
+    }
+    if exec_rec
+        .get("cycle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        != Some(identity.cycle_id.as_str())
+    {
+        return None;
+    }
+    if let Some(exec_dig) = exec_rec.get("binding_digest").filter(|v| !v.is_null())
+        && exec_dig.as_str() != Some(identity.binding_digest.as_str())
+    {
+        return None;
+    }
+
     if is_v2 {
         // P1-4, P1-5: Managed v2 executions MUST carry a present, matching terminal.binding_digest
-        // and complete non-empty execution identity fields (cycle_id, run_id, generation_id).
+        // and matching generation_id across prelaunch and execution.
         if exec_rec
             .pointer("/terminal/binding_digest")
             .and_then(Value::as_str)
-            != Some(binding_digest.as_str())
+            != Some(identity.binding_digest.as_str())
         {
             return None;
         }
-        let pre_rec = prelaunch?;
-        let exec_cycle = exec_rec
-            .get("cycle_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        if binding
-            .get("cycle_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some(exec_cycle)
-            || adm_rec
-                .get("cycle_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(exec_cycle)
-            || pre_rec
-                .get("cycle_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(exec_cycle)
-        {
-            return None;
-        }
-        let exec_run_id = exec_rec
-            .get("run_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        if pre_rec.get("run_id").and_then(Value::as_str).map(str::trim) != Some(exec_run_id) {
-            return None;
-        }
-        let pre_gen = pre_rec
+        let pre_gen = prelaunch
             .get("generation_id")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -3783,7 +3984,7 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
     } else if let Some(term_dig) = exec_rec
         .pointer("/terminal/binding_digest")
         .filter(|v| !v.is_null())
-        && term_dig.as_str() != Some(binding_digest.as_str())
+        && term_dig.as_str() != Some(identity.binding_digest.as_str())
     {
         return None;
     }
@@ -3791,29 +3992,35 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
     Some(AuthenticatedManagedExecution {
         binding,
         prelaunch,
-        binding_digest,
+        binding_digest: identity.binding_digest,
+        canonical_exec_id,
         is_v2,
     })
 }
 
 /// Resolves and authenticates the prelaunch-pinned CAS `terminal_receipt` for a managed v2
-/// execution (P1-4, P1-5), strictly classifying managed `"execution"` records versus imported
-/// `"execution_result"` records by authoritative record kind rather than mutable origin fields.
+/// execution (P1-3, P1-4, P1-5), strictly branching on typed `ExecutionRecordKind` rather than
+/// mutable origin or provenance fields.
 fn load_authenticated_managed_v2_terminal_receipt<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
-    is_imported_result_kind: bool,
+    record_kind: ExecutionRecordKind,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> Result<Option<Value>, ()> {
-    if is_imported_result_kind {
+) -> Result<Option<(Value, String)>, ()> {
+    if record_kind == ExecutionRecordKind::ImportedResult {
         return Ok(None);
     }
-    let auth =
-        authenticate_managed_execution_binding_and_protocol(exec_rec, lookup_record).ok_or(())?;
+    let auth = authenticate_managed_execution_binding_and_protocol(
+        expected_exec_key,
+        exec_rec,
+        lookup_record,
+    )
+    .ok_or(())?;
     if !auth.is_v2 {
         return Ok(None);
     }
-    let prelaunch = auth.prelaunch.ok_or(())?;
+    let prelaunch = auth.prelaunch;
     let receipt_val = prelaunch
         .get("terminal_receipt")
         .filter(|v| v.is_object())
@@ -3909,7 +4116,7 @@ fn load_authenticated_managed_v2_terminal_receipt<'a>(
     {
         return Err(());
     }
-    Ok(Some(receipt_doc))
+    Ok(Some((receipt_doc, auth.canonical_exec_id)))
 }
 
 fn verify_output_descriptor_against_terminal_receipt(
@@ -3969,17 +4176,22 @@ fn verify_output_descriptor_against_terminal_receipt(
 /// `summary_sha256`, `generation_id`, mandatory verified `log_artifact`, outputs, and CAS bytes
 /// (P1-4, P1-5).
 fn verify_managed_v2_execution_against_terminal_receipt<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
-    obs_rec: Option<&Value>,
+    obs_rec: Option<(&str, &Value)>,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
-    let Ok(receipt_opt) =
-        load_authenticated_managed_v2_terminal_receipt(exec_rec, false, artifacts, lookup_record)
-    else {
+    let Ok(receipt_opt) = load_authenticated_managed_v2_terminal_receipt(
+        expected_exec_key,
+        exec_rec,
+        ExecutionRecordKind::Managed,
+        artifacts,
+        lookup_record,
+    ) else {
         return false;
     };
-    let Some(receipt_doc) = receipt_opt else {
+    let Some((receipt_doc, canonical_exec_id)) = receipt_opt else {
         return true;
     };
     // P1-5: Require complete, matching, CAS-verified log_artifact on every managed v2 execution.
@@ -3998,9 +4210,34 @@ fn verify_managed_v2_execution_against_terminal_receipt<'a>(
     if exec_log != rec_log || artifacts.verify_any(&rec_log).is_err() {
         return false;
     }
-    // P1-5: Authenticate the live execution_observation summary against terminal_receipt.summary_sha256
-    // and enforce mandatory generation_id, log_artifact, missing_outputs, and drain consistency.
-    if let Some(obs) = obs_rec {
+    // P1-4, P1-5: Authenticate the live execution_observation identity (id, admission_id,
+    // canonical execution_id) and summary against terminal_receipt.summary_sha256, generation_id,
+    // log_artifact, missing_outputs, and stream drain consistency.
+    if let Some((obs_key, obs)) = obs_rec {
+        let exec_run_id = exec_rec
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let exec_cycle_id = exec_rec
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if obs.get("id").and_then(Value::as_str).map(str::trim) != Some(obs_key)
+            || obs
+                .get("admission_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(obs_key)
+            || obs
+                .get("execution_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(canonical_exec_id.as_str())
+        {
+            return false;
+        }
         let Some(expected_summary_sha) = receipt_doc
             .get("summary_sha256")
             .and_then(Value::as_str)
@@ -4011,6 +4248,28 @@ fn verify_managed_v2_execution_against_terminal_receipt<'a>(
         let Some(obs_summary) = obs.get("summary").filter(|v| v.is_object()) else {
             return false;
         };
+        if obs_summary
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(obs_key)
+            || obs_summary
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != exec_run_id
+            || obs_summary
+                .get("cycle_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != exec_cycle_id
+            || obs_summary
+                .get("execution_id")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| v.as_str().map(str::trim) != Some(canonical_exec_id.as_str()))
+        {
+            return false;
+        }
         let Ok(live_summary_sha) = crate::store::compute_canonical_digest(obs_summary) else {
             return false;
         };
@@ -4076,7 +4335,9 @@ fn verify_managed_v2_execution_against_terminal_receipt<'a>(
                     return false;
                 };
                 let (req_id, contradicted) = resolve_authoritative_output_requirement_id(
+                    Some(canonical_exec_id.as_str()),
                     exec_rec,
+                    ExecutionRecordKind::Managed,
                     key,
                     decl_path.as_deref(),
                     req_opt,
@@ -4116,6 +4377,12 @@ fn parse_optional_strict_non_empty_str<'a>(
     }
 }
 
+struct ExecutionRecordRef<'a> {
+    key: Option<&'a str>,
+    record: &'a Value,
+    kind: ExecutionRecordKind,
+}
+
 /// Resolves the prospective validation requirements strictly for the governing `cycle_plan`
 /// of a specific cited execution (P1-2, P1-3, P1-4). For protocol v2 managed executions,
 /// requires complete, mutually consistent prelaunch and execution prospective plan pins and
@@ -4125,15 +4392,20 @@ fn resolve_planned_requirements_for_execution<'a>(
     cycle: Option<&Value>,
     plans: &BTreeMap<String, Value>,
     admissions: &BTreeMap<String, Value>,
-    exec_rec: &Value,
+    exec_ref: ExecutionRecordRef<'_>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<PlannedRequirementsIndex> {
-    let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
-        || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
-    if !is_imported {
-        let auth = authenticate_managed_execution_binding_and_protocol(exec_rec, lookup_record)?;
+    let expected_exec_key = exec_ref.key;
+    let exec_rec = exec_ref.record;
+    let record_kind = exec_ref.kind;
+    if record_kind == ExecutionRecordKind::Managed {
+        let auth = authenticate_managed_execution_binding_and_protocol(
+            expected_exec_key,
+            exec_rec,
+            lookup_record,
+        )?;
         if auth.is_v2 {
-            let prelaunch_rec = auth.prelaunch?;
+            let prelaunch_rec = auth.prelaunch;
             if prelaunch_rec
                 .get("prospective_plan_pinned")
                 .and_then(Value::as_bool)
@@ -4294,21 +4566,18 @@ fn resolve_local_or_probe_artifact<'a>(
 fn resolve_cited_managed_execution_record<'a>(
     eid: &str,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
-) -> Option<&'a Value> {
+) -> Option<(String, &'a Value)> {
     if let Some(exec_rec) = lookup_record("execution", eid) {
-        return Some(exec_rec);
+        return Some((eid.to_string(), exec_rec));
     }
     if let Some(obs_rec) = lookup_record("execution_observation", eid) {
-        if let Some(exec_id) = obs_rec
+        let exec_id = obs_rec
             .get("execution_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Some(exec_rec) = lookup_record("execution", exec_id)
-        {
-            return Some(exec_rec);
-        }
-        return Some(obs_rec);
+            .filter(|s| !s.is_empty())?;
+        let exec_rec = lookup_record("execution", exec_id)?;
+        return Some((exec_id.to_string(), exec_rec));
     }
     None
 }
@@ -4322,18 +4591,21 @@ enum BindingOutputRequirementLookup {
 }
 
 fn lookup_binding_output_requirement_id<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
+    record_kind: ExecutionRecordKind,
     output_key: &str,
     declared_path: Option<&str>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> BindingOutputRequirementLookup {
-    let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
-        || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
-    if is_imported {
+    if record_kind == ExecutionRecordKind::ImportedResult {
         return BindingOutputRequirementLookup::ImportedOrLegacyUnstructured;
     }
-    let Some(auth) = authenticate_managed_execution_binding_and_protocol(exec_rec, lookup_record)
-    else {
+    let Some(auth) = authenticate_managed_execution_binding_and_protocol(
+        expected_exec_key,
+        exec_rec,
+        lookup_record,
+    ) else {
         return BindingOutputRequirementLookup::MissingOrInvalidBinding;
     };
     let binding = auth.binding;
@@ -4424,13 +4696,22 @@ fn lookup_binding_output_requirement_id<'a>(
 }
 
 fn resolve_authoritative_output_requirement_id<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
+    record_kind: ExecutionRecordKind,
     output_key: &str,
     declared_path: Option<&str>,
     recorded_req: Option<String>,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> (Option<String>, bool) {
-    match lookup_binding_output_requirement_id(exec_rec, output_key, declared_path, lookup_record) {
+    match lookup_binding_output_requirement_id(
+        expected_exec_key,
+        exec_rec,
+        record_kind,
+        output_key,
+        declared_path,
+        lookup_record,
+    ) {
         BindingOutputRequirementLookup::ImportedOrLegacyUnstructured => (recorded_req, false),
         BindingOutputRequirementLookup::MissingOrInvalidBinding
         | BindingOutputRequirementLookup::ContradictedOrAmbiguous => (None, true),
@@ -4471,14 +4752,16 @@ fn parse_execution_output_descriptor(
 }
 
 fn collect_execution_recorded_outputs<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
-    is_imported_result_kind: bool,
+    record_kind: ExecutionRecordKind,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Vec<(String, ArtifactRef, Option<String>, bool)> {
     let Ok(v2_receipt_opt) = load_authenticated_managed_v2_terminal_receipt(
+        expected_exec_key,
         exec_rec,
-        is_imported_result_kind,
+        record_kind,
         artifacts,
         lookup_record,
     ) else {
@@ -4490,13 +4773,15 @@ fn collect_execution_recorded_outputs<'a>(
             for (key, val) in map {
                 if let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(val) {
                     let (req_id, contradicted) = resolve_authoritative_output_requirement_id(
+                        expected_exec_key,
                         exec_rec,
+                        record_kind,
                         key,
                         decl_path.as_deref(),
                         req_opt,
                         lookup_record,
                     );
-                    if let Some(ref receipt_doc) = v2_receipt_opt
+                    if let Some((ref receipt_doc, _)) = v2_receipt_opt
                         && !verify_output_descriptor_against_terminal_receipt(
                             receipt_doc,
                             key,
@@ -4534,13 +4819,15 @@ fn collect_execution_recorded_outputs<'a>(
                 };
                 if let Some((aref, req_opt, decl_path)) = parse_execution_output_descriptor(entry) {
                     let (req_id, contradicted) = resolve_authoritative_output_requirement_id(
+                        expected_exec_key,
                         exec_rec,
+                        record_kind,
                         output_key,
                         decl_path.as_deref(),
                         req_opt,
                         lookup_record,
                     );
-                    if let Some(ref receipt_doc) = v2_receipt_opt
+                    if let Some((ref receipt_doc, _)) = v2_receipt_opt
                         && !verify_output_descriptor_against_terminal_receipt(
                             receipt_doc,
                             output_key,
@@ -4562,8 +4849,9 @@ fn collect_execution_recorded_outputs<'a>(
 }
 
 fn resolve_execution_log_artifact<'a>(
+    expected_exec_key: Option<&str>,
     exec_rec: &Value,
-    is_imported_result_kind: bool,
+    record_kind: ExecutionRecordKind,
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<ArtifactRef> {
@@ -4573,12 +4861,13 @@ fn resolve_execution_log_artifact<'a>(
         .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
     // P1-4: Propagate every receipt-loading failure instead of falling through on Err(()).
     match load_authenticated_managed_v2_terminal_receipt(
+        expected_exec_key,
         exec_rec,
-        is_imported_result_kind,
+        record_kind,
         artifacts,
         lookup_record,
     ) {
-        Ok(Some(receipt_doc)) => {
+        Ok(Some((receipt_doc, _))) => {
             let receipt_log = receipt_doc
                 .get("log_artifact")
                 .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())?;
@@ -5189,7 +5478,7 @@ fn validate_structured_evidence_item<'a>(
 
     let is_result_evidence = declared_kind == Some(StructuredEvidenceKind::Result);
     let mut has_verified_binding = false;
-    let mut resolved_exec: Option<(&'a Value, bool)> = None;
+    let mut resolved_exec: Option<(String, &'a Value, ExecutionRecordKind)> = None;
 
     if let Some(exec_val) = item_obj.get("execution_id") {
         let eid = exec_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
@@ -5198,8 +5487,8 @@ fn validate_structured_evidence_item<'a>(
                 if !declared_exec_ids.is_empty() && !declared_exec_ids.contains(eid) {
                     return None;
                 }
-                let rec = resolve_cited_managed_execution_record(eid, lookup_record)?;
-                resolved_exec = Some((rec, false));
+                let (exec_key, rec) = resolve_cited_managed_execution_record(eid, lookup_record)?;
+                resolved_exec = Some((exec_key, rec, ExecutionRecordKind::Managed));
                 if !is_result_evidence {
                     has_verified_binding = true;
                 }
@@ -5209,7 +5498,7 @@ fn validate_structured_evidence_item<'a>(
                     return None;
                 }
                 let rec = lookup_record("execution_result", eid)?;
-                resolved_exec = Some((rec, true));
+                resolved_exec = Some((eid.to_string(), rec, ExecutionRecordKind::ImportedResult));
                 if !is_result_evidence {
                     has_verified_binding = true;
                 }
@@ -5225,10 +5514,11 @@ fn validate_structured_evidence_item<'a>(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        let (exec_rec, is_imported_kind) = resolved_exec?;
+        let (exec_key, exec_rec, record_kind) = resolved_exec.as_ref()?;
         let recorded_outputs = collect_execution_recorded_outputs(
+            Some(exec_key.as_str()),
             exec_rec,
-            is_imported_kind,
+            *record_kind,
             artifacts,
             lookup_record,
         );
@@ -5246,7 +5536,9 @@ fn validate_structured_evidence_item<'a>(
             requirement_id: req_id,
             requirement_contradicted: req_contradicted,
             bytes,
+            execution_key: exec_key.clone(),
             execution_record: exec_rec,
+            record_kind: *record_kind,
         });
         has_verified_binding = true;
     }
@@ -5378,15 +5670,21 @@ fn validate_structured_evidence_item<'a>(
             }
         }
         bound_execution_output = Some(out);
-    } else if let Some((exec_rec, is_imported_kind)) = resolved_exec {
+    } else if let Some((exec_key, exec_rec, record_kind)) = resolved_exec {
         let recorded_outputs = collect_execution_recorded_outputs(
+            Some(exec_key.as_str()),
             exec_rec,
-            is_imported_kind,
+            record_kind,
             artifacts,
             lookup_record,
         );
-        let log_aref =
-            resolve_execution_log_artifact(exec_rec, is_imported_kind, artifacts, lookup_record);
+        let log_aref = resolve_execution_log_artifact(
+            Some(exec_key.as_str()),
+            exec_rec,
+            record_kind,
+            artifacts,
+            lookup_record,
+        );
         if let Some((exp_aref, exp_bytes)) = explicit_artifact_ref.as_ref() {
             if let Some((out_key, out_aref, req_id, req_contradicted)) = recorded_outputs
                 .iter()
@@ -5398,7 +5696,9 @@ fn validate_structured_evidence_item<'a>(
                     requirement_id: req_id.clone(),
                     requirement_contradicted: *req_contradicted,
                     bytes: exp_bytes.clone(),
+                    execution_key: exec_key.clone(),
                     execution_record: exec_rec,
+                    record_kind,
                 });
             } else if log_aref.as_ref() != Some(exp_aref) {
                 return None;
@@ -5416,7 +5716,9 @@ fn validate_structured_evidence_item<'a>(
                             requirement_id: req_id.clone(),
                             requirement_contradicted: *req_contradicted,
                             bytes: aid_bytes.clone(),
+                            execution_key: exec_key.clone(),
                             execution_record: exec_rec,
+                            record_kind,
                         });
                     } else if log_aref.as_ref() != Some(aid_aref) {
                         return None;
@@ -5436,7 +5738,9 @@ fn validate_structured_evidence_item<'a>(
                     requirement_id: req_id.clone(),
                     requirement_contradicted: *req_contradicted,
                     bytes,
+                    execution_key: exec_key.clone(),
                     execution_record: exec_rec,
+                    record_kind,
                 });
             } else if log_aref.as_ref().map(|a| a.sha256.as_str()) != Some(sha.as_str()) {
                 return None;
@@ -5836,7 +6140,11 @@ fn is_positive_validity_check_object_with_lookup<'a>(
             cycle_rec,
             plans,
             admissions,
-            out.execution_record,
+            ExecutionRecordRef {
+                key: Some(out.execution_key.as_str()),
+                record: out.execution_record,
+                kind: out.record_kind,
+            },
             lookup_record,
         ) else {
             return false;

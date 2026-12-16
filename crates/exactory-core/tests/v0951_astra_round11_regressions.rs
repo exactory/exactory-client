@@ -1165,70 +1165,162 @@ fn round11_p1_1_conditional_native_root_cannot_resolve_unconditional_parent() ->
     let td = tempdir()?;
     let stmt = "For every integer n >= 1, root property R_r11(n) holds.";
 
+    let deliver_cond_attempt = |ws_path: &Path,
+                                att_dir: &Path,
+                                init_rev: u64,
+                                tag: &str|
+     -> Result<(u64, String), Box<dyn Error>> {
+        let mut ws_r = init_rev;
+        let run_t = |cmd: &str, tgt: Option<&str>, spec: Value, rev: Option<u64>, req: &str| {
+            execute_search_command(
+                att_dir,
+                &SearchCommandRequest {
+                    command: cmd,
+                    target: tgt,
+                    spec,
+                    workspace_root: Some(ws_path),
+                    expected_revision: rev,
+                    request_id: Some(req),
+                    is_check: false,
+                },
+            )
+        };
+        let cond_contract = build_contract("n-cond", stmt, "reviewed", &["A1"]);
+        let init_r = run_t("init", None, cond_contract, None, &format!("i-{tag}"))?;
+        let mut trev = init_r["revision"].as_u64().ok_or("trev")?;
+        let cdig = init_r["result"]["contract_digest"]
+            .as_str()
+            .ok_or("cdig")?
+            .to_string();
+        let root_claim = json!({
+            "statement": stmt,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": ["A1"],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "round11_regression"}
+        });
+        let prop_r = run_t(
+            "propose",
+            None,
+            build_proposal("direct", "n-cond", root_claim.clone()),
+            Some(trev),
+            &format!("p-{tag}"),
+        )?;
+        trev = prop_r["revision"].as_u64().ok_or("trev")?;
+        let pid = prop_r["result"]["proposal_id"]
+            .as_str()
+            .ok_or("pid")?
+            .to_string();
+        let _ = record_attested_review(
+            att_dir,
+            ws_path,
+            &mut ws_r,
+            &mut trev,
+            &AttestedReviewSpec {
+                asg_id: &format!("asg-p-{tag}"),
+                run_id: &format!("run-p-{tag}"),
+                review_role: "proposal",
+                target_id: &pid,
+                contract_digest: &cdig,
+            },
+        )?;
+        let adm_r = run_t(
+            "admit",
+            Some(&pid),
+            json!({}),
+            Some(trev),
+            &format!("a-{tag}"),
+        )?;
+        trev = adm_r["revision"].as_u64().ok_or("trev")?;
+        let nid = adm_r["result"]["node_id"]
+            .as_str()
+            .ok_or("nid")?
+            .to_string();
+        trev = run_t(
+            "begin",
+            Some(&nid),
+            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            Some(trev),
+            &format!("beg-{tag}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("trev")?;
+        let ev_dir = att_dir.join("n-cond/deterministic/step-cond");
+        fs::create_dir_all(&ev_dir)?;
+        let ev_log = b"reviewed step ok\n";
+        fs::write(ev_dir.join("inspection.log"), ev_log)?;
+        let ev_bytes = serde_json::to_vec(&json!({
+            "step": "step-cond",
+            "kind": "certificate",
+            "status": "evidence",
+            "exit_code": 0,
+            "log_sha256": compute_sha256_hex(ev_log)
+        }))?;
+        fs::write(ev_dir.join("result.json"), &ev_bytes)?;
+        let ev_sha = compute_sha256_hex(&ev_bytes);
+        let ck_r = run_t(
+            "checkpoint",
+            Some(&nid),
+            json!({
+                "kind": "proof",
+                "standard": "reviewed",
+                "obligation_id": "obligation-000001",
+                "claim": root_claim,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [ev_sha]
+            }),
+            Some(trev),
+            &format!("c-{tag}"),
+        )?;
+        trev = ck_r["revision"].as_u64().ok_or("trev")?;
+        let cid = ck_r["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("cid")?
+            .to_string();
+        let _ = record_attested_review(
+            att_dir,
+            ws_path,
+            &mut ws_r,
+            &mut trev,
+            &AttestedReviewSpec {
+                asg_id: &format!("asg-c-{tag}"),
+                run_id: &format!("run-c-{tag}"),
+                review_role: "result",
+                target_id: &cid,
+                contract_digest: &cdig,
+            },
+        )?;
+        trev = run_t(
+                "accept",
+                Some(&cid),
+                json!({"outcome": "proof", "classification": "analytical", "standard": "reviewed", "dependency_ids": []}),
+                Some(trev),
+                &format!("acc-{tag}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("trev")?;
+        let del = run_t(
+            "deliver-attempt",
+            None,
+            json!({"workspace": ws_path.to_string_lossy()}),
+            Some(trev),
+            &format!("del-{tag}"),
+        )?;
+        let dig = del["result"]["native_attempt_digest"]
+            .as_str()
+            .ok_or("dig")?
+            .to_string();
+        let cur_rev = ResearchStore::open(ws_path, false)?
+            .load_snapshot()?
+            .revision;
+        Ok((cur_rev, dig))
+    };
+
     // Workspace A: UNCONDITIONAL parent statement (no assumption_ids).
     let ws_uncond = td.path().join("ws-uncond");
-    let _ = init_problem_with_openai_route(&ws_uncond, stmt, None)?;
-    let store_u = ResearchStore::open(&ws_uncond, false)?;
-    let cond_contract = build_contract("n-cond", stmt, "reviewed", &["A1"]);
-    let stmt_dig = compute_canonical_digest(&json!({"statement": stmt}))?;
-    let att_cond = json!({
-        "objective_id": "obj-cond",
-        "attack_root": "/tmp/att-cond",
-        "contract": cond_contract,
-        "state": {
-            "proof_status": "proved",
-            "execution_status": "resolved",
-            "openness": {"status": "recorded", "outcome": "supported_open", "statement_digest": stmt_dig},
-            "closure_digest": null,
-            "root_resolution_eligible": true,
-            "root_resolution_outcome": "proof",
-            "root_witness_kind": "direct_proof",
-            "root_witness_acceptance_ids": ["acceptance-000001"],
-            "root_witness_route_ids": []
-        },
-        "obligations": [{
-            "id": "obligation-000001",
-            "status": "accepted",
-            "proof_policy": "reviewed",
-            "claim": {"statement": stmt, "assumption_ids": ["A1"]}
-        }],
-        "routes": [],
-        "checkpoints": [],
-        "acceptances": [{
-            "id": "acceptance-000001",
-            "obligation_id": "obligation-000001",
-            "status": "accepted",
-            "outcome": "proof",
-            "standard": "reviewed",
-            "witness_eligible": true,
-            "dependency_ids": [],
-            "claim": {"statement": stmt, "assumption_ids": ["A1"]}
-        }],
-        "retreats": [],
-        "failed_strategies": [],
-        "nodes": []
-    });
-    let dig_cond = compute_canonical_digest(&att_cond)?;
-    let ptr_key = compute_canonical_digest(&json!({
-        "attack_root": "/tmp/att-cond",
-        "objective_id": "obj-cond"
-    }))?;
-    let ws_rev = store_u.mutate_serialized("test.seed_p11", json!({}), "seed-p11", |tx, _| {
-        tx.put_record("native_attempt", &dig_cond, att_cond.clone())?;
-        tx.put_record(
-            "native_attempt_current",
-            &ptr_key,
-            json!({
-                "attack_root": "/tmp/att-cond",
-                "objective_id": "obj-cond",
-                "native_attempt_digest": dig_cond,
-                "recorded_revision": 1
-            }),
-        )?;
-        Ok(json!({}))
-    })?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
+    let init_u = init_problem_with_openai_route(&ws_uncond, stmt, None)?;
+    let (ws_rev, dig_cond) =
+        deliver_cond_attempt(&ws_uncond, &td.path().join("att-cond-u"), init_u, "u")?;
 
     // Claiming resolved=true on unconditional parent MUST FAIL with problem_attempt_assumption_mismatch!
     let err_res = record_problem_attempt(
@@ -1279,32 +1371,16 @@ fn round11_p1_1_conditional_native_root_cannot_resolve_unconditional_parent() ->
 
     // Positive control: Workspace B declares matching parent assumption_ids: ["A1"] -> DOES resolve!
     let ws_cond = td.path().join("ws-cond");
-    let _ = init_problem_with_openai_route(&ws_cond, stmt, Some(&["A1"]))?;
-    let store_c = ResearchStore::open(&ws_cond, false)?;
-    let ws_rev_c =
-        store_c.mutate_serialized("test.seed_p11c", json!({}), "seed-p11c", |tx, _| {
-            tx.put_record("native_attempt", &dig_cond, att_cond.clone())?;
-            tx.put_record(
-                "native_attempt_current",
-                &ptr_key,
-                json!({
-                    "attack_root": "/tmp/att-cond",
-                    "objective_id": "obj-cond",
-                    "native_attempt_digest": dig_cond,
-                    "recorded_revision": 1
-                }),
-            )?;
-            Ok(json!({}))
-        })?["revision"]
-            .as_u64()
-            .ok_or("rev")?;
+    let init_c = init_problem_with_openai_route(&ws_cond, stmt, Some(&["A1"]))?;
+    let (ws_rev_c, dig_cond_c) =
+        deliver_cond_attempt(&ws_cond, &td.path().join("att-cond-c"), init_c, "c")?;
     let _ = record_problem_attempt(
         &ws_cond,
         json!({
             "id": "pa-cond-ok",
             "statement_id": "stmt-1",
             "kind": "solver",
-            "solver": {"native_attempt_digest": dig_cond, "applicability": "direct"},
+            "solver": {"native_attempt_digest": dig_cond_c, "applicability": "direct"},
             "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
             "proportion": {"extension_reason": null}
         }),
@@ -2027,6 +2103,14 @@ async fn round11_p1_6_same_inode_recovery_temp_mutation_leaves_no_corrupt_dest_a
 
     // Seed a clean pre-finalization terminal_sealed workspace (missing terminal.json, summary.json, and observation).
     let snap = store.load_snapshot()?;
+    let src_adm = snap
+        .get_record("execution_admission", "adm-p16")
+        .ok_or("adm")?
+        .clone();
+    let src_bind = snap
+        .get_record("execution_binding", "adm-p16")
+        .ok_or("bind")?
+        .clone();
     let pre = snap
         .get_record("execution_prelaunch", "adm-p16")
         .ok_or("pre")?
@@ -2058,6 +2142,8 @@ async fn round11_p1_6_same_inode_recovery_temp_mutation_leaves_no_corrupt_dest_a
         }
     }
     let cur_rev = store_rec.mutate_serialized("test.seed_p16", json!({}), "s-p16", |tx, _| {
+        tx.put_record("execution_admission", "adm-p16", src_adm.clone())?;
+        tx.put_record("execution_binding", "adm-p16", src_bind.clone())?;
         tx.put_record("execution_prelaunch", "adm-p16", sealed_pre.clone())?;
         Ok(json!({}))
     })?["revision"]

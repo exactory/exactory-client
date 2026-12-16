@@ -1237,84 +1237,143 @@ fn round12_p1_1_counterexample_assumptions_both_directions_and_proof_contrast() 
         let td = tempdir()?;
         let ws = td.path().join("ws");
         let stmt = format!("For every n >= 1, property P_{label}(n) holds.");
-        let _init_ws_rev = init_problem_with_openai_route(&ws, &stmt, Some(parent_assumptions))?;
-        let store = ResearchStore::open(&ws, false)?;
-        let attack_root = format!("/tmp/r12-p11-{label}");
-        let obj_id = "objective-000001";
-        let ptr_key = compute_canonical_digest(&json!({
-            "attack_root": attack_root,
-            "objective_id": obj_id
-        }))?;
-        let proof_status = if outcome == "proof" {
-            "proved"
-        } else {
-            "disproved"
-        };
-        let native_doc = json!({
-            "schema_version": 1,
-            "objective_id": obj_id,
-            "attack_root": attack_root,
-            "contract": {
-                "schema_version": 1,
-                "original_claim": {
-                    "statement": stmt,
-                    "quantifiers": ["forall n >= 1"],
-                    "assumption_ids": native_assumptions,
-                    "proof_policy": "reviewed",
-                    "scope": {"kind": "named", "name": label}
+        let mut ws_rev = init_problem_with_openai_route(&ws, &stmt, Some(parent_assumptions))?;
+        let att_dir = td.path().join(format!("att-{label}"));
+        let run_t = |cmd: &str, tgt: Option<&str>, spec: Value, rev: Option<u64>, req: &str| {
+            execute_search_command(
+                &att_dir,
+                &SearchCommandRequest {
+                    command: cmd,
+                    target: tgt,
+                    spec,
+                    workspace_root: Some(&ws),
+                    expected_revision: rev,
+                    request_id: Some(req),
+                    is_check: false,
                 },
-                "assumption_ids": native_assumptions,
-                "root_obligation": "obligation-000001",
-                "root_attack_slug": "n-root",
-                "requested_outcome": "proof",
-                "proof_policy": "reviewed",
-                "required_deliverables": ["proof.tex"],
-                "resource_policy": {"max_total_moves": 16, "max_total_runs": 16, "max_workers": 1}
+            )
+        };
+        let contract = build_contract("n-root", &stmt, "reviewed", native_assumptions);
+        let init_r = run_t("init", None, contract, None, "r12-init")?;
+        let mut trev = init_r["revision"].as_u64().ok_or("trev")?;
+        let cdig = init_r["result"]["contract_digest"]
+            .as_str()
+            .ok_or("cdig")?
+            .to_string();
+        let root_claim = json!({
+            "statement": stmt,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": native_assumptions,
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "round12_regression"}
+        });
+        let prop_r = run_t(
+            "propose",
+            None,
+            build_proposal("direct", "n-root", root_claim.clone()),
+            Some(trev),
+            "r12-prop",
+        )?;
+        trev = prop_r["revision"].as_u64().ok_or("trev")?;
+        let pid = prop_r["result"]["proposal_id"]
+            .as_str()
+            .ok_or("pid")?
+            .to_string();
+        let _ = record_attested_review(
+            &att_dir,
+            &ws,
+            &mut ws_rev,
+            &mut trev,
+            &AttestedReviewSpec {
+                asg_id: "asg-r12-prop",
+                run_id: "run-r12-prop",
+                review_role: "proposal",
+                target_id: &pid,
+                contract_digest: &cdig,
             },
-            "state": {
-                "proof_status": proof_status,
-                "execution_status": "resolved",
-                "root_resolution_eligible": true,
-                "root_resolution_outcome": outcome,
-                "root_witness_kind": if outcome == "proof" { "direct_proof" } else { "direct_counterexample" },
-                "root_witness_acceptance_ids": ["acc-1"],
-                "root_witness_route_ids": []
-            },
-            "obligations": [{
-                "id": "obligation-000001",
-                "status": "accepted",
-                "proof_policy": "reviewed",
-                "claim": {"statement": stmt, "assumption_ids": native_assumptions}
-            }],
-            "routes": [],
-            "acceptances": [{
-                "id": "acc-1",
-                "obligation_id": "obligation-000001",
-                "status": "accepted",
+        )?;
+        let adm_r = run_t("admit", Some(&pid), json!({}), Some(trev), "r12-adm")?;
+        trev = adm_r["revision"].as_u64().ok_or("trev")?;
+        let nid = adm_r["result"]["node_id"]
+            .as_str()
+            .ok_or("nid")?
+            .to_string();
+        trev = run_t(
+            "begin",
+            Some(&nid),
+            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            Some(trev),
+            "r12-beg",
+        )?["revision"]
+            .as_u64()
+            .ok_or("trev")?;
+        let ev_dir = att_dir.join("n-root/deterministic/step-r12");
+        fs::create_dir_all(&ev_dir)?;
+        let ev_log = b"reviewed step ok\n";
+        fs::write(ev_dir.join("inspection.log"), ev_log)?;
+        let ev_bytes = serde_json::to_vec(&json!({
+            "step": "step-r12",
+            "kind": "certificate",
+            "status": "evidence",
+            "exit_code": 0,
+            "log_sha256": compute_sha256_hex(ev_log)
+        }))?;
+        fs::write(ev_dir.join("result.json"), &ev_bytes)?;
+        let ev_sha = compute_sha256_hex(&ev_bytes);
+        let ck_r = run_t(
+            "checkpoint",
+            Some(&nid),
+            json!({
+                "kind": "proof",
                 "outcome": outcome,
                 "standard": "reviewed",
-                "witness_eligible": true,
-                "dependency_ids": [],
-                "claim": {"statement": stmt, "assumption_ids": native_assumptions}
-            }]
-        });
-        let dig = compute_canonical_digest(&native_doc)?;
-        let ws_rev = store.mutate_serialized("test.seed_p11", json!({}), "s-p11", |tx, _| {
-            tx.put_record("native_attempt", &dig, native_doc.clone())?;
-            tx.put_record(
-                "native_attempt_current",
-                &ptr_key,
-                json!({
-                    "attack_root": attack_root,
-                    "objective_id": obj_id,
-                    "native_attempt_digest": dig,
-                    "recorded_revision": 1
-                }),
-            )?;
-            Ok(json!({}))
-        })?["revision"]
+                "obligation_id": "obligation-000001",
+                "claim": root_claim,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [ev_sha]
+            }),
+            Some(trev),
+            "r12-ckpt",
+        )?;
+        trev = ck_r["revision"].as_u64().ok_or("trev")?;
+        let cid = ck_r["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("cid")?
+            .to_string();
+        let _ = record_attested_review(
+            &att_dir,
+            &ws,
+            &mut ws_rev,
+            &mut trev,
+            &AttestedReviewSpec {
+                asg_id: "asg-r12-ckpt",
+                run_id: "run-r12-ckpt",
+                review_role: "result",
+                target_id: &cid,
+                contract_digest: &cdig,
+            },
+        )?;
+        trev = run_t(
+            "accept",
+            Some(&cid),
+            json!({"outcome": outcome, "classification": "analytical", "standard": "reviewed", "dependency_ids": []}),
+            Some(trev),
+            "r12-acc",
+        )?["revision"]
             .as_u64()
-            .ok_or("rev")?;
+            .ok_or("trev")?;
+        let del = run_t(
+            "deliver-attempt",
+            None,
+            json!({"workspace": ws.to_string_lossy()}),
+            Some(trev),
+            "r12-del",
+        )?;
+        let dig = del["result"]["native_attempt_digest"]
+            .as_str()
+            .ok_or("dig")?
+            .to_string();
+        ws_rev = ResearchStore::open(&ws, false)?.load_snapshot()?.revision;
 
         let attempt_res = record_problem_attempt(
             &ws,

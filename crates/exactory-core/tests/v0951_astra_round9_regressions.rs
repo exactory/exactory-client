@@ -2837,8 +2837,16 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
         .await?;
         let run_id = sum["run_id"].as_str().ok_or("run_id")?.to_string();
         let src_run_dir = ws_src.join("research/runs").join(&run_id);
-        let mut sealed_pre = st_src
-            .load_snapshot()?
+        let snap_src = st_src.load_snapshot()?;
+        let src_adm = snap_src
+            .get_record("execution_admission", "adm-p1b")
+            .cloned()
+            .ok_or("admission")?;
+        let src_bind = snap_src
+            .get_record("execution_binding", "adm-p1b")
+            .cloned()
+            .ok_or("binding")?;
+        let mut sealed_pre = snap_src
             .get_record("execution_prelaunch", "adm-p1b")
             .cloned()
             .ok_or("prelaunch")?;
@@ -2868,6 +2876,8 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
                 }
             }
             let rev = st.mutate_serialized("test.seed", json!({}), "s", |tx, _| {
+                tx.put_record("execution_admission", "adm-p1b", src_adm.clone())?;
+                tx.put_record("execution_binding", "adm-p1b", src_bind.clone())?;
                 tx.put_record("execution_prelaunch", "adm-p1b", sealed_pre.clone())?;
                 Ok(json!({}))
             })?["revision"]
@@ -3487,19 +3497,108 @@ fn round9_p2_a_complete_solver_and_literature_outcome_validation() -> TestResult
         "attack_root": attack_root,
         "objective_id": "objective-000001"
     }))?;
+    let sub_claim = json!({
+        "statement": "Sublemma S",
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "sublemma_s"}
+    });
+    let sub_cid = exactory_core::math_search::compute_claim_identity(&sub_claim)?;
+    let proof_cand = json!({
+        "outcome": "proof",
+        "claim_identity": sub_cid,
+        "classification": "analytical",
+        "standard": "reviewed",
+        "dependency_ids": []
+    });
+    let proof_cand_dig = compute_canonical_digest(&proof_cand)?;
+    let proof_ck_sha =
+        compute_canonical_digest(&json!({"ckpt": "checkpoint-000002", "cand": proof_cand_dig}))?;
+    let obs_cand = json!({
+        "outcome": "obstruction",
+        "claim_identity": sub_cid,
+        "classification": "analytical",
+        "standard": "reviewed",
+        "dependency_ids": []
+    });
+    let obs_cand_dig = compute_canonical_digest(&obs_cand)?;
+    let obs_ck_sha =
+        compute_canonical_digest(&json!({"ckpt": "checkpoint-000003", "cand": obs_cand_dig}))?;
     let native_att = json!({
         "schema_version": 1,
+        "summary_policy_version": 2,
         "objective_id": "objective-000001",
         "attack_root": attack_root,
         "contract": build_contract("n-p2a", stmt, "reviewed"),
-        "state": {"proof_status": "open", "execution_status": "active", "root_resolution_eligible": false},
+        "state": {
+            "proof_status": "open",
+            "execution_status": "active",
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": false,
+            "root_resolution_outcome": null,
+            "root_witness_kind": null,
+            "root_witness_acceptance_ids": [],
+            "root_witness_route_ids": []
+        },
         "obligations": [
-            {"id": "obligation-000001", "status": "open", "claim": {"statement": stmt}},
-            {"id": "obligation-000002", "status": "accepted", "claim": {"statement": "Sublemma S"}}
+            {"id": "obligation-000001", "status": "open", "proof_policy": "reviewed", "claim": {"statement": stmt, "quantifiers": ["forall n >= 1"], "assumption_ids": [], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "round9_regression"}}},
+            {"id": "obligation-000002", "status": "accepted", "proof_policy": "reviewed", "claim": sub_claim}
+        ],
+        "routes": [],
+        "checkpoints": [
+            {
+                "id": "checkpoint-000002",
+                "obligation_id": "obligation-000002",
+                "kind": "proof",
+                "claim": sub_claim,
+                "claim_identity": sub_cid,
+                "checkpoint_sha256": proof_ck_sha,
+                "result_candidate": proof_cand,
+                "result_candidate_digest": proof_cand_dig
+            },
+            {
+                "id": "checkpoint-000003",
+                "obligation_id": "obligation-000002",
+                "kind": "obstruction",
+                "claim": sub_claim,
+                "claim_identity": sub_cid,
+                "checkpoint_sha256": obs_ck_sha,
+                "result_candidate": obs_cand,
+                "result_candidate_digest": obs_cand_dig
+            }
         ],
         "acceptances": [
-            {"id": "acc-sub", "obligation_id": "obligation-000002", "status": "accepted", "outcome": "proof", "witness_eligible": true},
-            {"id": "acc-obs", "obligation_id": "obligation-000002", "status": "accepted", "outcome": "obstruction", "witness_eligible": true}
+            {
+                "id": "acc-sub",
+                "obligation_id": "obligation-000002",
+                "checkpoint_id": "checkpoint-000002",
+                "status": "accepted",
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "witness_eligible": true,
+                "dependency_ids": [],
+                "claim": sub_claim,
+                "claim_identity": sub_cid,
+                "checkpoint_sha256": proof_ck_sha,
+                "result_candidate_digest": proof_cand_dig
+            },
+            {
+                "id": "acc-obs",
+                "obligation_id": "obligation-000002",
+                "checkpoint_id": "checkpoint-000003",
+                "status": "accepted",
+                "outcome": "obstruction",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "witness_eligible": true,
+                "dependency_ids": [],
+                "claim": sub_claim,
+                "claim_identity": sub_cid,
+                "checkpoint_sha256": obs_ck_sha,
+                "result_candidate_digest": obs_cand_dig
+            }
         ],
         "totals": {"moves": 1, "runs": 1, "elapsed_seconds": null, "workers": 1, "timeout_seconds": 60, "historical_usage": "known"}
     });

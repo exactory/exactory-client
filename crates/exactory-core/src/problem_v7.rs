@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::CLI_VERSION_STR;
-use crate::acquisition::extract_normalized_doi;
 use crate::config::has_matching_origin;
 use crate::error::{CoreError, CoreResult};
 use crate::fs_atomic::{compute_sha256_hex, read_regular_file_capped, write_atomic_bytes};
@@ -24,12 +23,15 @@ use crate::math_search::{
     resolve_review_attestation_in_snapshot, validate_formal_semantics_value,
     verify_authenticated_step_verification_record_in_verifier_dir,
 };
+use crate::research::{
+    matches_authoritative_record_exact_version,
+    matches_authoritative_record_exact_version_with_doi_bridge,
+};
 pub use crate::review::PerformerIndependence;
 use crate::review::{
     IndependenceStanding, IsolationAssuranceTier, assess_assignment_state, assess_route_state,
     is_context_evidence_verified, resolve_model_lineage, validate_authoring_provenance,
 };
-use crate::sources::{find_scholarly_source_by_prefix, match_exact_evidence_version_id};
 use crate::store::{
     ArtifactRef, ArtifactStore, StoreSnapshot, compute_canonical_digest, validate_media_type,
     validate_sha256_hex,
@@ -313,50 +315,12 @@ fn is_usable_fulltext_capture(record: &Value) -> bool {
             || record.get("original").is_some_and(|v| !v.is_null()))
 }
 
-fn matches_exact_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
-    let trimmed_candidate = candidate.trim();
-    let trimmed_version = version_id.trim();
-    if trimmed_candidate.is_empty() || trimmed_version.is_empty() {
-        return false;
-    }
-    if trimmed_candidate == trimmed_version {
-        return true;
-    }
-    if let (Some((cand_spec, _)), Some((target_spec, _))) = (
-        find_scholarly_source_by_prefix(trimmed_candidate),
-        find_scholarly_source_by_prefix(trimmed_version),
-    ) && cand_spec.source_id == target_spec.source_id
-        && match_exact_evidence_version_id(cand_spec, trimmed_candidate, trimmed_version)
-    {
-        return true;
-    }
-    let target_doi = extract_normalized_doi(trimmed_version);
-    target_doi.is_some() && extract_normalized_doi(trimmed_candidate) == target_doi
-}
-
-fn matches_capture_version_id(record: &Value, version_id: &str) -> bool {
-    if let Some(rec_ver) = record
-        .get("version_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return matches_exact_identifier_or_doi(rec_ver, version_id);
-    }
-    record
-        .get("requested_identifier")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|cand| matches_exact_identifier_or_doi(cand, version_id))
-}
-
 fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool {
     if snap
         .get_record("fulltext_capture", version_id)
         .is_some_and(|rec| {
             is_usable_fulltext_capture(rec)
-                && (rec.get("version_id").is_none() || matches_capture_version_id(rec, version_id))
+                && matches_authoritative_record_exact_version(Some(version_id), rec, version_id)
         })
     {
         return true;
@@ -364,19 +328,24 @@ fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool
     if let Some(captures) = snap.records.get("fulltext_capture")
         && captures.iter().any(|(key, stored)| {
             is_usable_fulltext_capture(&stored.value)
-                && (matches_capture_version_id(&stored.value, version_id)
-                    || (stored.value.get("version_id").is_none()
-                        && stored.value.get("requested_identifier").is_none()
-                        && matches_exact_identifier_or_doi(key, version_id)))
+                && matches_authoritative_record_exact_version(
+                    Some(key.as_str()),
+                    &stored.value,
+                    version_id,
+                )
         })
     {
         return true;
     }
     if let Some(sources) = snap.records.get("source")
-        && sources.values().any(|stored| {
+        && sources.iter().any(|(sid, stored)| {
             stored.value.get("provider").and_then(Value::as_str) == Some("fulltext")
                 && is_usable_fulltext_capture(&stored.value)
-                && matches_capture_version_id(&stored.value, version_id)
+                && matches_authoritative_record_exact_version(
+                    Some(sid.as_str()),
+                    &stored.value,
+                    version_id,
+                )
         })
     {
         return true;
@@ -386,23 +355,30 @@ fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool
         snap.records.get("fulltext_capture"),
     ) {
         return works.iter().any(|(work_id, stored)| {
-            let work_matches = if let Some(wvid) = stored
+            if !matches_authoritative_record_exact_version(
+                Some(work_id.as_str()),
+                &stored.value,
+                version_id,
+            ) {
+                return false;
+            }
+            let work_doi = crate::research::extract_work_doi(&stored.value);
+            let work_target_vid = stored
                 .value
                 .get("version_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                matches_exact_identifier_or_doi(wvid, version_id)
-            } else {
-                matches_exact_identifier_or_doi(work_id, version_id)
-            };
-            work_matches
-                && captures.get(work_id).is_some_and(|cap| {
-                    is_usable_fulltext_capture(&cap.value)
-                        && (cap.value.get("version_id").is_none()
-                            || matches_capture_version_id(&cap.value, version_id))
-                })
+                .unwrap_or(work_id.as_str());
+            captures.get(work_id).is_some_and(|cap| {
+                is_usable_fulltext_capture(&cap.value)
+                    && matches_authoritative_record_exact_version_with_doi_bridge(
+                        Some(work_id.as_str()),
+                        &cap.value,
+                        work_target_vid,
+                        work_doi.as_deref(),
+                    )
+            })
         });
     }
     false
@@ -711,13 +687,14 @@ fn collect_unique_link_str<'a>(
     Ok(values.into_iter().next())
 }
 
-fn validate_live_native_acceptance_review_standing(
+pub(crate) fn validate_live_native_acceptance_review_standing(
     field_prefix: &str,
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     native: &Value,
     acc: &Value,
     require_cross_family: bool,
+    require_link: bool,
 ) -> CoreResult<Option<(serde_json::Map<String, Value>, String)>> {
     let matching_links = collect_native_acceptance_review_links(snap, native, acc);
     let expected_invocation_id = acc
@@ -725,10 +702,11 @@ fn validate_live_native_acceptance_review_standing(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let is_delivered_attempt = native
-        .pointer("/provenance/actor_id")
-        .and_then(Value::as_str)
-        == Some("search-controller")
+    let is_delivered_attempt = require_link
+        || native
+            .pointer("/provenance/actor_id")
+            .and_then(Value::as_str)
+            == Some("search-controller")
         || native
             .pointer("/provenance/delivery_integrity_id")
             .is_some_and(|v| !v.is_null())
@@ -767,6 +745,17 @@ fn validate_live_native_acceptance_review_standing(
         )));
     }
     let assignment_id = assignment_ids.into_iter().next().unwrap_or("");
+    if let Some(exp_asg) = acc
+        .get("review_assignment_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && exp_asg != assignment_id
+    {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_mismatch: {field_prefix} native acceptance '{acc_id}' review_assignment_id '{exp_asg}' disagrees with delivery link '{assignment_id}'"
+        )));
+    }
     let assignment = snap
         .get_record("review_assignment", assignment_id)
         .ok_or_else(|| {
@@ -1111,6 +1100,388 @@ fn validate_live_native_acceptance_review_standing(
         .map(|obj| (obj, output_ref.sha256)))
 }
 
+fn collect_native_route_review_links<'a>(
+    snap: &'a StoreSnapshot,
+    native: &Value,
+    route_id: &str,
+    review_id: &str,
+) -> Vec<&'a Value> {
+    let Some(links) = snap.records.get("native_route_review") else {
+        return Vec::new();
+    };
+    let attack_root = native
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    links
+        .values()
+        .map(|stored| &stored.value)
+        .filter(|link| {
+            if link.get("route_id").and_then(Value::as_str).map(str::trim) != Some(route_id) {
+                return false;
+            }
+            if link.get("review_id").and_then(Value::as_str).map(str::trim) != Some(review_id) {
+                return false;
+            }
+            if let Some(root) = attack_root
+                && link
+                    .get("attack_root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(root)
+            {
+                return false;
+            }
+            if let Some(obj_id) = objective_id
+                && link
+                    .get("objective_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(obj_id)
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+pub(crate) fn validate_live_native_route_review_standing(
+    field_prefix: &str,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    native: &Value,
+    route: &Value,
+    required_policy: &str,
+) -> CoreResult<()> {
+    let route_id = route
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_invalid: {field_prefix} route missing id"
+            ))
+        })?;
+    let est = route
+        .get("establishment")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_invalid: {field_prefix} route '{route_id}' missing establishment object"
+            ))
+        })?;
+    if est.get("kind").and_then(Value::as_str) != Some("route_review") {
+        return Ok(());
+    }
+    let review_id = est
+        .get("review_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_invalid: {field_prefix} route_review '{route_id}' missing establishment.review_id"
+            ))
+        })?;
+    let matching_links = collect_native_route_review_links(snap, native, route_id, review_id);
+    if matching_links.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_link_missing: {field_prefix} delivered route '{route_id}' review '{review_id}' has no native_route_review assignment link in workspace store"
+        )));
+    }
+    let assignment_id = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/assignment_id",
+        "review.assignment_id",
+    )?
+    .ok_or_else(|| {
+        CoreError::Validation(format!(
+            "native_route_review_link_invalid: {field_prefix} native_route_review link for route '{route_id}' is missing review.assignment_id"
+        ))
+    })?;
+    if let Some(exp_asg) = est
+        .get("review_assignment_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && exp_asg != assignment_id
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_link_mismatch: {field_prefix} route '{route_id}' review_assignment_id '{exp_asg}' disagrees with delivery link '{assignment_id}'"
+        )));
+    }
+    let assignment = snap
+        .get_record("review_assignment", assignment_id)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_assignment_missing: {field_prefix} route '{route_id}' links to missing review_assignment '{assignment_id}'"
+            ))
+        })?;
+    if is_assignment_superseded(snap, assignment_id, assignment) {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_assignment_superseded: {field_prefix} review_assignment '{assignment_id}' for route '{route_id}' has been superseded"
+        )));
+    }
+    let link_invocation_id = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/invocation_id",
+        "review.invocation_id",
+    )?;
+    let link_output_digest = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/output_digest",
+        "review.output_digest",
+    )?;
+    let link_reviewer_id = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/reviewer_id",
+        "review.reviewer_id",
+    )?;
+    let link_packet_sha = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/packet_sha256",
+        "review.packet_sha256",
+    )?;
+    let link_contract_digest = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/contract_digest",
+        "review.contract_digest",
+    )?;
+    let link_classification = collect_unique_link_str(
+        field_prefix,
+        route_id,
+        &matching_links,
+        "/review/classification",
+        "review.classification",
+    )?;
+    let is_strict_link = matching_links.iter().any(|link| {
+        link.pointer("/review/strict_envelope")
+            .and_then(Value::as_bool)
+            == Some(true)
+    });
+    let est_packet_sha = est
+        .get("packet_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(l_sha), Some(e_sha)) = (link_packet_sha, est_packet_sha)
+        && l_sha != e_sha
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_packet_mismatch: {field_prefix} route '{route_id}' packet_sha256 '{e_sha}' disagrees with delivery link '{l_sha}'"
+        )));
+    }
+    let effective_packet_sha = link_packet_sha.or(est_packet_sha).unwrap_or("");
+    if effective_packet_sha.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_packet_missing: {field_prefix} route '{route_id}' is missing packet_sha256 binding"
+        )));
+    }
+    let computed_contract_digest = native
+        .get("contract")
+        .filter(|v| v.is_object())
+        .and_then(|c| compute_canonical_digest(c).ok());
+    if let (Some(l_cd), Some(c_cd)) = (link_contract_digest, &computed_contract_digest)
+        && l_cd != c_cd.as_str()
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_contract_mismatch: {field_prefix} route '{route_id}' delivery link contract_digest '{l_cd}' disagrees with native attempt contract '{c_cd}'"
+        )));
+    }
+    let effective_contract_digest = link_contract_digest
+        .or(computed_contract_digest.as_deref())
+        .unwrap_or("");
+    let effective_reviewer_id = link_reviewer_id
+        .or_else(|| {
+            assignment
+                .get("reviewer_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_reviewer_missing: {field_prefix} review_assignment '{assignment_id}' for route '{route_id}' lacks reviewer_id"
+            ))
+        })?;
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let asg_state = assess_assignment_state(snap, assignment_id)?;
+    if !asg_state
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_assignment_unready: {field_prefix} review_assignment '{assignment_id}' for route '{route_id}' is no longer ready (obligations: {})",
+            asg_state["obligations"]
+        )));
+    }
+    let attestation_id = format!("review-assignment:{assignment_id}");
+    let lookup = AttestationLookup {
+        attestation_id: &attestation_id,
+        reviewer_id: effective_reviewer_id,
+        role: "result",
+        target_id: route_id,
+        objective_id,
+        checkpoint_sha256: "",
+        packet_sha256: effective_packet_sha,
+        contract_digest: effective_contract_digest,
+        require_strict_envelope: is_strict_link,
+    };
+    let verified = resolve_review_attestation_in_snapshot(snap, artifacts, &lookup).map_err(|e| {
+        CoreError::Validation(format!(
+            "native_route_review_attestation_invalid: {field_prefix} live attestation revalidation failed for route '{route_id}': {e}"
+        ))
+    })?;
+    if let Some(exp_inv) = est
+        .get("attestation_invocation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && verified.invocation_id != exp_inv
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_attempt_mismatch: {field_prefix} route '{route_id}' bound attempt '{exp_inv}', but review_assignment '{assignment_id}' now resolves '{}'",
+            verified.invocation_id
+        )));
+    }
+    if let Some(link_inv) = link_invocation_id
+        && verified.invocation_id != link_inv
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_attempt_mismatch: {field_prefix} delivery link for route '{route_id}' bound attempt '{link_inv}', but review_assignment '{assignment_id}' now resolves '{}'",
+            verified.invocation_id
+        )));
+    }
+    let est_out_dig = est
+        .get("attestation_output_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(e_out), Some(l_out)) = (est_out_dig, link_output_digest)
+        && e_out != l_out
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_output_mismatch: {field_prefix} route '{route_id}' attestation_output_digest '{e_out}' disagrees with delivery link '{l_out}'"
+        )));
+    }
+    let expected_out_dig = est_out_dig.or(link_output_digest);
+    if let Some(exp_out) = expected_out_dig
+        && verified.output_digest.as_deref() != Some(exp_out)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_output_mismatch: {field_prefix} output artifact digest {:?} differs from delivered '{exp_out}'",
+            verified.output_digest
+        )));
+    }
+    let output_val = asg_state
+        .get("output")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_output_missing: {field_prefix} review_assignment '{assignment_id}' for route '{route_id}' has no verified output artifact"
+            ))
+        })?;
+    let output_ref: ArtifactRef = serde_json::from_value(output_val.clone()).map_err(|e| {
+        CoreError::Validation(format!(
+            "native_route_review_output_invalid: {field_prefix} invalid output artifact reference on review_assignment '{assignment_id}': {e}"
+        ))
+    })?;
+    if let Some(exp_out) = expected_out_dig
+        && output_ref.sha256 != exp_out
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_output_mismatch: {field_prefix} selected output artifact digest '{}' differs from delivered '{exp_out}'",
+            output_ref.sha256
+        )));
+    }
+    let output_bytes = artifacts.read_verified(&output_ref).map_err(|e| {
+        CoreError::Validation(format!(
+            "native_route_review_output_invalid: {field_prefix} failed to verify output CAS artifact for route '{route_id}': {e}"
+        ))
+    })?;
+    let parsed_output = std::str::from_utf8(&output_bytes)
+        .ok()
+        .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok())
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_route_review_output_invalid: {field_prefix} verified output for route '{route_id}' must be a structured JSON object"
+            ))
+        })?;
+    if !has_consistent_affirmative_claim_decision(&parsed_output) {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_output_rejected: {field_prefix} verified output for route '{route_id}' does not affirmatively approve the route"
+        )));
+    }
+    if let Some(raw_obj) = parsed_output.get("blocking_objections") {
+        match raw_obj {
+            Value::Array(items) if items.is_empty() => {}
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "native_route_review_output_rejected: {field_prefix} verified output for route '{route_id}' contains blocking objections"
+                )));
+            }
+        }
+    }
+    if let Some(out_target) = parsed_output
+        .get("target_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && out_target != route_id
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_target_mismatch: {field_prefix} verified output target_id '{out_target}' disagrees with route '{route_id}'"
+        )));
+    }
+    let est_cls = est
+        .get("classification")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(l_cls), Some(e_cls)) = (link_classification, est_cls)
+        && l_cls != e_cls
+    {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_classification_mismatch: {field_prefix} route '{route_id}' classification '{e_cls}' disagrees with delivery link '{l_cls}'"
+        )));
+    }
+    if required_policy == "certificate" {
+        let effective_cls = link_classification.or(est_cls);
+        if effective_cls != Some("analytical") {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_policy_violation: {field_prefix} route '{route_id}' under certificate policy requires analytical classification, got {effective_cls:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct AuthenticatedLeanAcceptanceCheck<'a> {
     pub(crate) field: &'a str,
     pub(crate) entry: &'a Value,
@@ -1425,7 +1796,7 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
             )));
         };
         let live_review_output = validate_live_native_acceptance_review_standing(
-            field, snap, art_store, parent, entry, false,
+            field, snap, art_store, parent, entry, false, false,
         )?;
         if acc_corr == FORMAL_CORRESPONDENCE_REVIEW_ATTESTED {
             let (out_obj, out_sha) = live_review_output.ok_or_else(|| {
@@ -3168,6 +3539,7 @@ fn validate_cross_family_native_acceptance_standing(
         native,
         acc,
         true,
+        false,
     )?;
     Ok(())
 }
