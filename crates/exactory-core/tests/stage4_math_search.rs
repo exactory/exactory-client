@@ -490,7 +490,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     prev = seed_attested_assignment(
         "rev-1",
         "native_math",
-        json!({"target_id": prop_id, "packet_sha256": prop_sha}),
+        json!({"target_id": prop_id, "packet_sha256": prop_sha, "native_packet": prop_packet["packet"]}),
         json!({
             "decision": "approve",
             "target_id": prop_id,
@@ -578,7 +578,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     prev = seed_attested_assignment(
         "rev-2",
         "result",
-        json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha}),
+        json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha, "native_packet": ckpt_packet["packet"]}),
         json!({
             "decision": "approve",
             "target_id": ckpt_id,
@@ -633,7 +633,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     prev = seed_attested_assignment(
         "rev-3",
         "result",
-        json!({"objective_id": "objective-000001", "packet_sha256": obj_sha}),
+        json!({"objective_id": "objective-000001", "packet_sha256": obj_sha, "native_packet": obj_packet["packet"]}),
         json!({
             "decision": "approve",
             "target_id": "objective-000001",

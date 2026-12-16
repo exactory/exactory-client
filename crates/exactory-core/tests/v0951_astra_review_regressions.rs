@@ -1321,7 +1321,7 @@ fn criterion3_imported_review_boundary_output_decision_binding_and_provenance() 
     )?["revision"]
         .as_u64()
         .ok_or("srev")?;
-    let prop_pkt_sha = execute_search_command(
+    let prop_pkt_out = execute_search_command(
         &attack_root,
         &SearchCommandRequest {
             command: "review-packet",
@@ -1332,7 +1332,8 @@ fn criterion3_imported_review_boundary_output_decision_binding_and_provenance() 
             request_id: None,
             is_check: false,
         },
-    )?["packet_sha256"]
+    )?;
+    let prop_pkt_sha = prop_pkt_out["packet_sha256"]
         .as_str()
         .ok_or("packet_sha256")?
         .to_string();
@@ -1343,7 +1344,7 @@ fn criterion3_imported_review_boundary_output_decision_binding_and_provenance() 
             run_id: "run-prop-reject",
             role: "native_math",
             reviewer_id: "rev-1",
-            context: json!({"target_id": "proposal-000001", "packet_sha256": prop_pkt_sha}),
+            context: json!({"target_id": "proposal-000001", "packet_sha256": prop_pkt_sha, "native_packet": prop_pkt_out["packet"]}),
             output_json: json!({
                 "decision": "reject",
                 "target_id": "proposal-000001",
@@ -1553,7 +1554,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-prop",
                     role: "native_math",
                     reviewer_id: "rev-prop",
-                    context: json!({"target_id": prop_id, "packet_sha256": prop_pkt_sha}),
+                    context: json!({"target_id": prop_id, "packet_sha256": prop_pkt_sha, "native_packet": prop_pkt["packet"]}),
                     output_json: json!({
                         "decision": "approve",
                         "target_id": prop_id,
@@ -1677,7 +1678,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-acc",
                     role: "result",
                     reviewer_id: "rev-acc",
-                    context: json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha}),
+                    context: json!({"checkpoint_sha256": ckpt_sha, "packet_sha256": ckpt_sha, "native_packet": ckpt_pkt["packet"]}),
                     output_json: json!({
                         "decision": "approve",
                         "target_id": ckpt_id,
@@ -1785,7 +1786,7 @@ fn criterion4_option_b_delivery_lineage_supersession_and_destination_idempotency
                     run_id: "run-cls",
                     role: "result",
                     reviewer_id: "rev-cls",
-                    context: json!({"objective_id": "objective-000001", "packet_sha256": cls_sha}),
+                    context: json!({"objective_id": "objective-000001", "packet_sha256": cls_sha, "native_packet": cls_pkt["packet"]}),
                     output_json: json!({
                         "decision": "approve",
                         "target_id": "objective-000001",
@@ -2218,11 +2219,13 @@ fn criterion6_frozen_0950_tree_replays_with_exact_original_digests() -> TestResu
     });
     let expected_v0950_closure_digest = compute_canonical_digest(&expected_v0950_closure)?;
 
+    let contract_digest = compute_canonical_digest(&contract)?;
     let make_v0950_ev = |seq: u64,
                          req: &str,
                          cmd: &str,
                          target: Option<&str>,
-                         spec: Value|
+                         spec: Value,
+                         result: Value|
      -> Result<Value, Box<dyn Error>> {
         let dig = compute_canonical_digest(&spec)?;
         Ok(json!({
@@ -2234,7 +2237,7 @@ fn criterion6_frozen_0950_tree_replays_with_exact_original_digests() -> TestResu
                 "target": target,
                 "spec_digest": dig,
                 "spec": spec,
-                "result": {}
+                "result": result
             }
         }))
     };
@@ -2245,19 +2248,19 @@ fn criterion6_frozen_0950_tree_replays_with_exact_original_digests() -> TestResu
         "objective_id": "objective-000001",
         "contract": contract,
         "events": [
-            make_v0950_ev(1, "r1", "init", None, contract)?,
-            make_v0950_ev(2, "r2", "focus", None, focus_spec)?,
-            make_v0950_ev(3, "r3", "propose", None, prop_spec)?,
-            make_v0950_ev(4, "r4", "review", None, rev_prop_approve)?,
-            make_v0950_ev(5, "r5", "review", None, rev_prop_later_reject)?,
-            make_v0950_ev(6, "r6", "admit", Some("proposal-000001"), json!({}))?,
-            make_v0950_ev(7, "r7", "begin", Some("node-000001"), begin_spec)?,
-            make_v0950_ev(8, "r8", "checkpoint", Some("node-000001"), ckpt_spec)?,
-            make_v0950_ev(9, "r9", "review", None, rev_res_approve)?,
-            make_v0950_ev(10, "r10", "review", None, rev_res_later_reject)?,
-            make_v0950_ev(11, "r11", "accept", Some("checkpoint-000001"), acc_spec)?,
-            make_v0950_ev(12, "r12", "review", None, rev_cls)?,
-            make_v0950_ev(13, "r13", "complete", None, comp_spec)?,
+            make_v0950_ev(1, "r1", "init", None, contract, json!({"objective_id": "objective-000001", "contract_digest": contract_digest, "root_obligation": "obligation-000001"}))?,
+            make_v0950_ev(2, "r2", "focus", None, focus_spec, json!({"focus": "focused", "session_id": "codex:s0"}))?,
+            make_v0950_ev(3, "r3", "propose", None, prop_spec, json!({"proposal_id": "proposal-000001", "obligation_id": "obligation-000001"}))?,
+            make_v0950_ev(4, "r4", "review", None, rev_prop_approve, json!({"review_id": "review-000001"}))?,
+            make_v0950_ev(5, "r5", "review", None, rev_prop_later_reject, json!({"review_id": "review-000002"}))?,
+            make_v0950_ev(6, "r6", "admit", Some("proposal-000001"), json!({}), json!({"node_id": "node-000001", "account_id": "account-000001", "slug": "node-a"}))?,
+            make_v0950_ev(7, "r7", "begin", Some("node-000001"), begin_spec, json!({"node_id": "node-000001", "move_id": "move-node-000001-1"}))?,
+            make_v0950_ev(8, "r8", "checkpoint", Some("node-000001"), ckpt_spec, json!({"checkpoint_id": "checkpoint-000001"}))?,
+            make_v0950_ev(9, "r9", "review", None, rev_res_approve, json!({"review_id": "review-000003"}))?,
+            make_v0950_ev(10, "r10", "review", None, rev_res_later_reject, json!({"review_id": "review-000004"}))?,
+            make_v0950_ev(11, "r11", "accept", Some("checkpoint-000001"), acc_spec, json!({"acceptance_id": "acceptance-000001", "claims_openness": true}))?,
+            make_v0950_ev(12, "r12", "review", None, rev_cls, json!({"review_id": "review-000005"}))?,
+            make_v0950_ev(13, "r13", "complete", None, comp_spec, json!({"proof_status": "proved", "execution_status": "resolved", "closure_digest": expected_v0950_closure_digest}))?,
         ]
     });
     fs::write(
@@ -2335,10 +2338,39 @@ fn criterion7_corrupt_handoff_metadata_and_event_spec_digest_fail_closed() -> Te
         .ok_or("rev")?;
     assert_eq!(rev, 2);
 
-    // Strip handoff_sha256 & verified_scripts from tree.json admission to simulate missing metadata.
+    // Strip handoff_sha256 & verified_scripts from tree.json admission alone -> replay fails closed with result mismatch (P1-4).
     let tree_path = attack_root.join(".search/tree.json");
     let mut tree_doc: Value = serde_json::from_slice(&fs::read(&tree_path)?)?;
     tree_doc["events"][1]["payload"]["admission"] = json!({});
+    write_atomic_bytes(&tree_path, &serde_json::to_vec(&tree_doc)?, false)?;
+    let replay_result_err = execute_search_command(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+    );
+    assert!(
+        replay_result_err
+            .err()
+            .is_some_and(|e| e.to_string().contains("tree_event_result_mismatch")),
+        "stripping admission without matching result must fail replay"
+    );
+
+    // Strip matching result metadata as well (simulating an unattested legacy handoff) -> audit catches handoff_metadata_missing.
+    tree_doc["events"][1]["payload"]["result"] = json!({
+        "handoff_id": "handoff-000001",
+        "handoff_path": "handoffs/h.md",
+        "handoff_sha256": Value::Null,
+        "verified_scripts": [],
+        "proof_status": "open",
+        "execution_status": "needs_replan"
+    });
     write_atomic_bytes(&tree_path, &serde_json::to_vec(&tree_doc)?, false)?;
 
     let audit = execute_search_command(

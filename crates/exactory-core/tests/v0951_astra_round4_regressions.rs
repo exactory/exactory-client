@@ -16,10 +16,13 @@ use exactory_core::execution::{
     record_cycle_plan, record_execution_admission, run_admitted_experiment,
 };
 use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
-use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
+use exactory_core::gates::{
+    GateDecision, ToolAction, evaluate_attack_files_gate,
+    evaluate_attack_files_gate_with_plugin_root,
+};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, WorkspaceAttestationResolver, compute_attack_status,
+    SearchCommandRequest, WorkspaceAttestationResolver, check_attack_unit, compute_attack_status,
     execute_search_command, execute_search_command_with_resolver, finish_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
@@ -386,10 +389,15 @@ fn record_ws_attested_review(
     } else {
         "result"
     };
+    let native_packet = pkt
+        .get("packet")
+        .cloned()
+        .ok_or_else(|| format!("missing packet object in {pkt}"))?;
     let mut asg_ctx = json!({
         "target_id": params.target_id,
         "contract_digest": contract_digest,
-        "packet_sha256": pkt_sha
+        "packet_sha256": pkt_sha,
+        "native_packet": native_packet
     });
     if is_checkpoint && let Some(obj) = asg_ctx.as_object_mut() {
         obj.insert("checkpoint_sha256".into(), json!(pkt_sha));
@@ -492,20 +500,48 @@ fn snapshot_tree_metadata(root: &Path) -> Result<TreeMetadataSnapshot, Box<dyn E
 }
 
 fn setup_native_unit_ready(attack_root: &Path, slug: &str, unit_num: u64) -> TestResult {
-    let unit_dir = attack_root
-        .join(slug)
-        .join("units")
-        .join(unit_num.to_string());
+    let attack_dir = attack_root.join(slug);
+    let unit_dir = attack_dir.join("units").join(unit_num.to_string());
     fs::create_dir_all(&unit_dir)?;
+    fs::write(
+        attack_dir.join("units").join("INVENTORY.md"),
+        format!("# Inventory\n- Unit {unit_num}\n"),
+    )?;
+    let journal_path = attack_dir.join("journal.jsonl");
+    if !journal_path.is_file() || fs::read_to_string(&journal_path)?.trim().is_empty() {
+        fs::write(
+            &journal_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&json!({
+                    "move": 1,
+                    "pass": 1,
+                    "walk": "analytic",
+                    "step_cites": [],
+                    "costs_paid": [],
+                    "strategy": "analytic",
+                    "entry": "e1",
+                    "trigger_features": ["f1"],
+                    "action": "establish unit",
+                    "steps": [],
+                    "output": "proved",
+                    "failure_signal_fired": false,
+                    "problem_changed": false,
+                    "closes": true
+                }))?
+            ),
+        )?;
+    }
     let unit_bytes = serde_json::to_vec(&json!({
-        "kind": "lemma",
-        "statement": format!("Unit {unit_num} statement")
+        "statement": format!("Unit {unit_num} statement"),
+        "form": "full-proof",
+        "novelty": "new",
+        "evidence": [],
+        "moves": [1],
+        "costs": []
     }))?;
     fs::write(unit_dir.join("unit.json"), &unit_bytes)?;
-    fs::write(
-        unit_dir.join("check-unit.json"),
-        serde_json::to_vec(&json!({"unit_sha256": compute_sha256_hex(&unit_bytes)}))?,
-    )?;
+    let _ = check_attack_unit(attack_root, slug, unit_num)?;
     fs::write(unit_dir.join("draft.md"), b"Complete draft\n")?;
     fs::write(unit_dir.join("evaluation.md"), b"Complete evaluation\n")?;
     Ok(())
@@ -635,7 +671,9 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
         "reconcile must refuse while spawned child PID is alive"
     );
 
-    // Now remove spawn.json to simulate crash between durable execution.spawn and PID write.
+    // Now remove spawn.json when store prelaunch has NO child_pid (ownership never established):
+    // preview/reconcile remain recovery_required AND confirm_terminated is REFUSED with
+    // execution_ownership_unestablished!
     fs::remove_file(run_dir.join("spawn.json"))?;
     let rec_ambig = reconcile_experiment_run(
         ws.path(),
@@ -648,10 +686,10 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
         json!("recovery_required"),
         "ambiguous spawned run without PID or confirmation must remain recovery_required: {rec_ambig}"
     );
+    assert_eq!(rec_ambig["result"]["ownership_established"], json!(false));
     let rev = rec_ambig["revision"].as_u64().ok_or("rev")?;
 
-    // Explicit confirm_terminated + termination_evidence transitions cleanly to reconciled.
-    let rec_confirmed = reconcile_experiment_run(
+    let unest_err = reconcile_experiment_run(
         ws.path(),
         json!({
             "admission_id": "adm-p0a",
@@ -660,9 +698,57 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
             "termination_evidence": "verified process table shows no running worker"
         }),
         rev,
+        "req-rec-confirm-unest",
+    );
+    assert!(
+        unest_err
+            .err()
+            .is_some_and(|e| e.to_string().contains("execution_ownership_unestablished")),
+        "unestablished spawned ownership must refuse confirm_terminated"
+    );
+
+    // Once child_pid IS durably established in store (matching a now-dead PID), explicit confirmation
+    // succeeds even if spawn.json was deleted.
+    let rev = store.mutate(
+        "test.record_established_pid",
+        json!({}),
+        rev,
+        "req-est-pid",
+        |tx| {
+            tx.put_record(
+                "execution_prelaunch",
+                "adm-p0a",
+                json!({
+                    "id": "adm-p0a",
+                    "admission_id": "adm-p0a",
+                    "run_id": run_id,
+                    "generation_id": "gen-1",
+                    "status": "spawned",
+                    "child_pid": live_pid,
+                    "binding_digest": binding_digest
+                }),
+            )?;
+            Ok(json!({}))
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let rec_confirmed = reconcile_experiment_run(
+        ws.path(),
+        json!({
+            "admission_id": "adm-p0a",
+            "reason": "operator verified termination",
+            "confirm_terminated": true,
+            "termination_evidence": "verified dead pid via process table"
+        }),
+        rev,
         "req-rec-confirm",
     )?;
     assert_eq!(rec_confirmed["result"]["status"], json!("reconciled"));
+    assert_eq!(
+        rec_confirmed["result"]["ownership_established"],
+        json!(true)
+    );
 
     // Non-NotFound I/O error on run_dir (replace directory ancestor with a regular file so ENOTDIR occurs).
     let ws2 = tempdir()?;
@@ -4465,15 +4551,28 @@ fn round4_reg17_p1_l_interpreter_script_operand_resolution_and_untrusted_paths()
         plugin_root.join(".claude-plugin/plugin.json"),
         br#"{"name":"exactory","version":"0.95.1"}"#,
     )?;
-    let d_allowed = evaluate_attack_files_gate(
+    // Arbitrary forged plugin manifest outside trusted installation root MUST still be DENIED!
+    let d_forged = evaluate_attack_files_gate(
         &attack_root,
         &ToolAction::RunCommand {
             command: format!("python3 {} status", plugin_script.display()),
         },
     );
     assert!(
+        matches!(d_forged, GateDecision::Deny { .. }),
+        "forged plugin manifest outside trusted installation root must be DENIED: {d_forged:?}"
+    );
+    // Genuine script inside independently established trusted plugin root -> ALLOWED!
+    let d_allowed = evaluate_attack_files_gate_with_plugin_root(
+        &attack_root,
+        &ToolAction::RunCommand {
+            command: format!("python3 {} status", plugin_script.display()),
+        },
+        Some(&plugin_root),
+    );
+    assert!(
         matches!(d_allowed, GateDecision::Allow),
-        "installed plugin skills/math-solver/scripts/attack.py must be ALLOWED: {d_allowed:?}"
+        "installed plugin skills/math-solver/scripts/attack.py under trusted plugin root must be ALLOWED: {d_allowed:?}"
     );
     Ok(())
 }

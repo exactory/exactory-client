@@ -15,8 +15,8 @@ use exactory_core::fs_atomic::{compute_sha256_hex, write_atomic_bytes};
 use exactory_core::gates::{GateDecision, ToolAction, evaluate_attack_files_gate};
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    SearchCommandRequest, add_journal_move, execute_search_command, finish_attack, plan_attack,
-    rank_attack,
+    SearchCommandRequest, add_journal_move, check_attack_unit, execute_search_command,
+    finish_attack, plan_attack, rank_attack,
 };
 use exactory_core::problem::{init_problem_workspace, record_problem_statement};
 use exactory_core::problem_v7::validate_auxiliary_claims;
@@ -286,11 +286,11 @@ fn write_step_evidence(
     Ok(compute_sha256_hex(&res_bytes))
 }
 
-fn fetch_packet_sha(
+fn fetch_packet_and_sha(
     attack_root: &Path,
     ws_root: &Path,
     target: &str,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<(Value, String), Box<dyn Error>> {
     let pkt = execute_search_command(
         attack_root,
         &SearchCommandRequest {
@@ -308,10 +308,23 @@ fn fetch_packet_sha(
     } else {
         "packet_sha256"
     };
-    Ok(pkt[key]
+    let sha = pkt[key]
         .as_str()
         .ok_or_else(|| format!("missing {key} in {pkt}"))?
-        .to_string())
+        .to_string();
+    let native_packet = pkt
+        .get("packet")
+        .cloned()
+        .ok_or_else(|| format!("missing packet object in {pkt}"))?;
+    Ok((native_packet, sha))
+}
+
+fn fetch_packet_sha(
+    attack_root: &Path,
+    ws_root: &Path,
+    target: &str,
+) -> Result<String, Box<dyn Error>> {
+    Ok(fetch_packet_and_sha(attack_root, ws_root, target)?.1)
 }
 
 async fn wait_for_file(path: &Path, timeout: Duration) -> Result<(), Box<dyn Error>> {
@@ -714,9 +727,44 @@ async fn round3_req2_normal_vs_recovered_finalization_parity_and_tamper_rejectio
         .cloned()
         .ok_or("missing normal execution")?;
 
-    // Roll back ONLY store-v2.json to the authentic pre-observe state while keeping disk terminal artifacts!
+    // (1) Rolling back to unsealed pre-seal `spawned` state (no store-pinned terminal_receipt)
+    // MUST NOT accept disk terminal.json as recovered_terminal (P0-1); preview reports recovery_required!
     write_atomic_bytes(&store_path, &pre_observe_store_bytes, false)?;
-    let rev_sim = store.load_snapshot()?.revision;
+    let rev_unsealed = store.load_snapshot()?.revision;
+    let preview_unsealed = preview_reconcile_experiment_run(
+        ws.path(),
+        json!({"admission_id": "adm-parity-1"}),
+        rev_unsealed,
+        "__check__",
+    )?;
+    assert_eq!(
+        preview_unsealed["preview"]["status"],
+        json!("recovery_required")
+    );
+
+    // (2) Advance store to the authentic `terminal_sealed` state (with real pinned CAS terminal_receipt)
+    // before `execution.observe` commits -> preview and reconcile recover exact parity!
+    let mut sealed_pre = snap_normal
+        .get_record("execution_prelaunch", "adm-parity-1")
+        .cloned()
+        .ok_or("missing normal prelaunch")?;
+    sealed_pre["status"] = json!("terminal_sealed");
+    if let Some(obj) = sealed_pre.as_object_mut() {
+        obj.remove("execution_id");
+    }
+    let rev_sim = store.mutate(
+        "execution.seal_terminal",
+        sealed_pre.clone(),
+        rev_unsealed,
+        "req-seal-parity",
+        |tx| {
+            tx.put_record("execution_prelaunch", "adm-parity-1", sealed_pre)?;
+            Ok(json!({}))
+        },
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let sealed_store_bytes = fs::read(&store_path)?;
 
     // Preview (--check) must inspect real research/runs/<run_id> without mutating store.
     let preview = preview_reconcile_experiment_run(
@@ -758,7 +806,7 @@ async fn round3_req2_normal_vs_recovered_finalization_parity_and_tamper_rejectio
     let orig_output_bytes = fs::read(run_dir.join("work/results/metric.json"))?;
     let orig_config_bytes = fs::read(run_dir.join("config.json"))?;
 
-    write_atomic_bytes(&store_path, &pre_observe_store_bytes, false)?;
+    write_atomic_bytes(&store_path, &sealed_store_bytes, false)?;
     let rev_tamper = store.load_snapshot()?.revision;
 
     // (1) Tampered summary.json metric
@@ -828,7 +876,7 @@ async fn round3_req2_normal_vs_recovered_finalization_parity_and_tamper_rejectio
             .load_snapshot()?
             .get_record("execution_prelaunch", "adm-parity-1")
             .and_then(|r| r.get("status")),
-        Some(&json!("spawned")),
+        Some(&json!("terminal_sealed")),
         "failed terminal verification must never mark execution_prelaunch as reconciled"
     );
     Ok(())
@@ -1499,7 +1547,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         .as_str()
         .ok_or("pid")?
         .to_string();
-    let p_sub_sha = fetch_packet_sha(&attack_root, ws.path(), &p_sub_id)?;
+    let (p_sub_pkt, p_sub_sha) = fetch_packet_and_sha(&attack_root, ws.path(), &p_sub_id)?;
     p_rev = seed_review_assignment(
         ws.path(),
         SeededReview {
@@ -1507,7 +1555,11 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
             run_id: "run-psub",
             role: "native_math",
             reviewer_id: "rev-psub",
-            context: json!({"target_id": p_sub_id, "packet_sha256": p_sub_sha}),
+            context: json!({
+                "target_id": p_sub_id,
+                "packet_sha256": p_sub_sha,
+                "native_packet": p_sub_pkt
+            }),
             output_bytes: serde_json::to_vec(&json!({
                 "decision": "approve",
                 "target_id": p_sub_id,
@@ -1562,7 +1614,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         .as_str()
         .ok_or("cid")?
         .to_string();
-    let ck_sub_sha = fetch_packet_sha(&attack_root, ws.path(), &ck_sub_id)?;
+    let (ck_sub_pkt, ck_sub_sha) = fetch_packet_and_sha(&attack_root, ws.path(), &ck_sub_id)?;
     p_rev = seed_review_assignment(
         ws.path(),
         SeededReview {
@@ -1570,7 +1622,11 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
             run_id: "run-cksub",
             role: "result",
             reviewer_id: "rev-cksub",
-            context: json!({"checkpoint_sha256": ck_sub_sha, "packet_sha256": ck_sub_sha}),
+            context: json!({
+                "checkpoint_sha256": ck_sub_sha,
+                "packet_sha256": ck_sub_sha,
+                "native_packet": ck_sub_pkt
+            }),
             output_bytes: serde_json::to_vec(&json!({
                 "decision": "approve",
                 "target_id": ck_sub_id,
@@ -1658,7 +1714,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
     );
 
     // Closure review is assignment-backed.
-    let cls_sha = fetch_packet_sha(&attack_root, ws.path(), "objective-000001")?;
+    let (cls_pkt, cls_sha) = fetch_packet_and_sha(&attack_root, ws.path(), "objective-000001")?;
     p_rev = seed_review_assignment(
         ws.path(),
         SeededReview {
@@ -1666,7 +1722,11 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
             run_id: "run-cls",
             role: "result",
             reviewer_id: "rev-cls",
-            context: json!({"objective_id": "objective-000001", "packet_sha256": cls_sha}),
+            context: json!({
+                "objective_id": "objective-000001",
+                "packet_sha256": cls_sha,
+                "native_packet": cls_pkt
+            }),
             output_bytes: serde_json::to_vec(&json!({
                 "decision": "approve",
                 "target_id": "objective-000001",
@@ -1821,7 +1881,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         (&pr_root_id, "asg-pr1", "run-pr1", "rev-pr1", "rv-pr1"),
         (&pr_sub_id, "asg-pr2", "run-pr2", "rev-pr2", "rv-pr2"),
     ] {
-        let sha = fetch_packet_sha(&ar2, ws2.path(), pid)?;
+        let (pkt, sha) = fetch_packet_and_sha(&ar2, ws2.path(), pid)?;
         p_rev2 = seed_review_assignment(
             ws2.path(),
             SeededReview {
@@ -1829,7 +1889,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
                 run_id,
                 role: "native_math",
                 reviewer_id: rev_id,
-                context: json!({"target_id": pid, "packet_sha256": sha}),
+                context: json!({"target_id": pid, "packet_sha256": sha, "native_packet": pkt}),
                 output_bytes: serde_json::to_vec(&json!({
                     "decision": "approve",
                     "target_id": pid,
@@ -1912,7 +1972,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         (&ck_s_id, "asg-cs", "run-cs", "rev-cs", "rv-cs"),
         (&ck_r_id, "asg-cr", "run-cr", "rev-cr", "rv-cr"),
     ] {
-        let sha = fetch_packet_sha(&ar2, ws2.path(), cid)?;
+        let (pkt, sha) = fetch_packet_and_sha(&ar2, ws2.path(), cid)?;
         p_rev2 = seed_review_assignment(
             ws2.path(),
             SeededReview {
@@ -1920,7 +1980,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
                 run_id,
                 role: "result",
                 reviewer_id: rev_id,
-                context: json!({"checkpoint_sha256": sha, "packet_sha256": sha}),
+                context: json!({"checkpoint_sha256": sha, "packet_sha256": sha, "native_packet": pkt}),
                 output_bytes: serde_json::to_vec(&json!({
                     "decision": "approve",
                     "target_id": cid,
@@ -1965,7 +2025,7 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
         .ok_or("a")?
         .to_string();
 
-    let cls2_sha = fetch_packet_sha(&ar2, ws2.path(), "objective-000001")?;
+    let (cls2_pkt, cls2_sha) = fetch_packet_and_sha(&ar2, ws2.path(), "objective-000001")?;
     let _ = seed_review_assignment(
         ws2.path(),
         SeededReview {
@@ -1973,7 +2033,11 @@ fn round3_req4_complete_transitive_route_provenance_invalidation_and_packet_stab
             run_id: "run-cls2",
             role: "result",
             reviewer_id: "rev-cls2",
-            context: json!({"objective_id": "objective-000001", "packet_sha256": cls2_sha}),
+            context: json!({
+                "objective_id": "objective-000001",
+                "packet_sha256": cls2_sha,
+                "native_packet": cls2_pkt
+            }),
             output_bytes: serde_json::to_vec(&json!({
                 "decision": "approve",
                 "target_id": "objective-000001",
@@ -2066,7 +2130,7 @@ fn round3_req5_semantic_referee_binding_and_isolated_artifact_strictness() -> Te
         .as_str()
         .ok_or("pid")?
         .to_string();
-    let pkt_sha = fetch_packet_sha(&attack_root, ws.path(), &pid)?;
+    let (pkt_obj, pkt_sha) = fetch_packet_and_sha(&attack_root, ws.path(), &pid)?;
 
     // (a) Plain-text referee output refused on v2 approval.
     p_rev = seed_review_assignment(
@@ -2076,7 +2140,7 @@ fn round3_req5_semantic_referee_binding_and_isolated_artifact_strictness() -> Te
             run_id: "run-text",
             role: "native_math",
             reviewer_id: "rev-text",
-            context: json!({"target_id": pid, "packet_sha256": pkt_sha}),
+            context: json!({"target_id": pid, "packet_sha256": pkt_sha, "native_packet": pkt_obj}),
             output_bytes: b"Looks good to me, approve.".to_vec(),
             media_type: "text/plain",
         },
@@ -2100,8 +2164,9 @@ fn round3_req5_semantic_referee_binding_and_isolated_artifact_strictness() -> Te
             .contains("attestation_output_not_structured_json")
     }));
 
-    // (b) Assignment missing packet_sha256 refused.
-    p_rev = seed_review_assignment(
+    // (b) Digest-only assignment missing full native_packet is refused at assignment creation,
+    // and a tampered store assignment missing packet_sha256/native_packet is refused at review time.
+    let nopkt_asg_err = seed_review_assignment(
         ws.path(),
         SeededReview {
             asg_id: "asg-nopkt",
@@ -2118,24 +2183,12 @@ fn round3_req5_semantic_referee_binding_and_isolated_artifact_strictness() -> Te
             media_type: "application/json",
         },
         p_rev,
-    )?;
-    let nopkt_err = run(
-        "review",
-        None,
-        json!({
-            "target_id": pid,
-            "kind": "proposal",
-            "decision": "approve",
-            "reviewer": {"id": "rev-nopkt", "attestation_id": "review-assignment:asg-nopkt"},
-            "findings": {"statement": "ok"}
-        }),
-        rev,
-        "rv-nopkt",
     );
     assert!(
-        nopkt_err
+        nopkt_asg_err
             .err()
-            .is_some_and(|e| e.to_string().contains("attestation_packet_missing"))
+            .is_some_and(|e| e.to_string().contains("review_subject_missing")),
+        "native_math assignment without native_packet must fail closed at creation"
     );
 
     // (c) Caller claiming supported_open absent from verified referee JSON refused.
@@ -2146,7 +2199,7 @@ fn round3_req5_semantic_referee_binding_and_isolated_artifact_strictness() -> Te
             run_id: "run-no-open",
             role: "native_math",
             reviewer_id: "rev-no-open",
-            context: json!({"target_id": pid, "packet_sha256": pkt_sha}),
+            context: json!({"target_id": pid, "packet_sha256": pkt_sha, "native_packet": pkt_obj}),
             output_bytes: serde_json::to_vec(&json!({
                 "decision": "approve",
                 "target_id": pid,
@@ -2451,26 +2504,54 @@ fn round3_req6_exact_0950_golden_replay_multiple_approvals_delivery_and_metadata
             }
         }))
     };
+    let contract_digest = compute_canonical_digest(&contract)?;
     let frozen_tree = json!({
         "schema_version": 1,
         "objective_id": "objective-000001",
         "contract": contract,
         "events": [
-            mk_ev(1, "r1", "init", None, contract, json!({}))?,
-            mk_ev(2, "r2", "focus", None, json!({"session_id": "codex:s0", "focus_request_id": "f0"}), json!({}))?,
-            mk_ev(3, "r3", "propose", None, prop_spec, json!({}))?,
-            mk_ev(4, "r4", "review", None, rev_prop, json!({}))?,
-            mk_ev(5, "r5", "admit", Some("proposal-000001"), json!({}), json!({}))?,
-            mk_ev(6, "r6", "begin", Some("node-000001"), json!({"move": 1, "author_id": "author-1", "runs_used": 1}), json!({}))?,
-            mk_ev(7, "r7", "checkpoint", Some("node-000001"), ckpt_spec, json!({}))?,
-            mk_ev(8, "r8", "review", None, rev_res_1, json!({}))?,
-            mk_ev(9, "r9", "review", None, rev_res_2, json!({}))?,
-            mk_ev(10, "r10", "accept", Some("checkpoint-000001"), acc_spec, json!({}))?,
-            mk_ev(11, "r11", "review", None, rev_cls_1, json!({}))?,
-            mk_ev(12, "r12", "review", None, rev_cls_2, json!({}))?,
-            mk_ev(13, "r13", "complete", None, comp_spec, json!({}))?,
+            mk_ev(1, "r1", "init", None, contract, json!({
+                "contract_digest": contract_digest,
+                "objective_id": "objective-000001",
+                "root_obligation": "obligation-000001"
+            }))?,
+            mk_ev(2, "r2", "focus", None, json!({"session_id": "codex:s0", "focus_request_id": "f0"}), json!({
+                "focus": "focused",
+                "session_id": "codex:s0"
+            }))?,
+            mk_ev(3, "r3", "propose", None, prop_spec, json!({
+                "obligation_id": "obligation-000001",
+                "proposal_id": "proposal-000001"
+            }))?,
+            mk_ev(4, "r4", "review", None, rev_prop, json!({"review_id": "review-000001"}))?,
+            mk_ev(5, "r5", "admit", Some("proposal-000001"), json!({}), json!({
+                "account_id": "account-000001",
+                "node_id": "node-000001",
+                "slug": "node-a"
+            }))?,
+            mk_ev(6, "r6", "begin", Some("node-000001"), json!({"move": 1, "author_id": "author-1", "runs_used": 1}), json!({
+                "move_id": "move-node-000001-1",
+                "node_id": "node-000001"
+            }))?,
+            mk_ev(7, "r7", "checkpoint", Some("node-000001"), ckpt_spec, json!({"checkpoint_id": "checkpoint-000001"}))?,
+            mk_ev(8, "r8", "review", None, rev_res_1, json!({"review_id": "review-000002"}))?,
+            mk_ev(9, "r9", "review", None, rev_res_2, json!({"review_id": "review-000003"}))?,
+            mk_ev(10, "r10", "accept", Some("checkpoint-000001"), acc_spec, json!({
+                "acceptance_id": "acceptance-000001",
+                "claims_openness": true
+            }))?,
+            mk_ev(11, "r11", "review", None, rev_cls_1, json!({"review_id": "review-000004"}))?,
+            mk_ev(12, "r12", "review", None, rev_cls_2, json!({"review_id": "review-000005"}))?,
+            mk_ev(13, "r13", "complete", None, comp_spec, json!({
+                "closure_digest": expected_cls_digest,
+                "execution_status": "resolved",
+                "proof_status": "proved"
+            }))?,
             // Historical 0.95.0 deliver-attempt event without delivery_workspace field:
-            mk_ev(14, "r14-del", "deliver-attempt", None, del_spec.clone(), json!({"native_attempt_digest": "b".repeat(64)}))?,
+            mk_ev(14, "r14-del", "deliver-attempt", None, del_spec.clone(), json!({
+                "native_attempt_digest": "b".repeat(64),
+                "objective_id": "objective-000001"
+            }))?,
         ]
     });
     let tree_path = attack_root.join(".search/tree.json");
@@ -2848,12 +2929,42 @@ fn round3_req7_recoverable_projections_reconcile_check_typed_finish_receipts_and
     // Tamper FINISHED.json with a semantically valid but DIFFERENT receipt (valid unit 1) -> finish_receipt_drift!
     let lvl1_u1 = attack_root.join("lvl1/units/1");
     fs::create_dir_all(&lvl1_u1)?;
-    let unit1_bytes = br#"{"kind":"lemma","statement":"u1"}"#;
-    fs::write(lvl1_u1.join("unit.json"), unit1_bytes)?;
     fs::write(
-        lvl1_u1.join("check-unit.json"),
-        serde_json::to_vec(&json!({"unit_sha256": compute_sha256_hex(unit1_bytes)}))?,
+        attack_root.join("lvl1/units/INVENTORY.md"),
+        b"# Inventory\n- Unit 1\n",
     )?;
+    fs::write(
+        attack_root.join("lvl1/journal.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&json!({
+                "move": 1,
+                "pass": 1,
+                "walk": "algebraic",
+                "step_cites": [],
+                "costs_paid": [],
+                "strategy": "algebraic",
+                "entry": "e1",
+                "trigger_features": ["f1"],
+                "action": "prove u1",
+                "steps": [],
+                "output": "proved",
+                "failure_signal_fired": false,
+                "problem_changed": false,
+                "closes": true
+            }))?
+        ),
+    )?;
+    let unit1_bytes = serde_json::to_vec(&json!({
+        "statement": "u1",
+        "form": "full-proof",
+        "novelty": "new",
+        "evidence": [],
+        "moves": [1],
+        "costs": []
+    }))?;
+    fs::write(lvl1_u1.join("unit.json"), &unit1_bytes)?;
+    let _ = check_attack_unit(&attack_root, "lvl1", 1)?;
     fs::write(lvl1_u1.join("draft.md"), b"Draft unit 1\n")?;
     fs::write(lvl1_u1.join("evaluation.md"), b"Evaluation unit 1\n")?;
     write_atomic_bytes(

@@ -654,6 +654,10 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
         captured[0]["review_subject"]["packet_sha256"],
         json!(ck_sha)
     );
+    assert_eq!(
+        captured[0]["review_subject"]["native_packet"], pkt_out["packet"],
+        "provider-visible native_packet must match canonical review-packet body verbatim"
+    );
     drop(captured);
 
     // Feed the live assignment into math_search review, accept, and audit via WorkspaceAttestationResolver!
@@ -725,6 +729,123 @@ async fn problem_result_assignment_delivers_native_review_subject_to_live_provid
         audit["ok"],
         json!(true),
         "audit after live provider review must be clean: {audit}"
+    );
+
+    // P0-5 negative provider-subject binding checks:
+    // (a) Digest-only assignment without full native_packet fails closed at assignment creation.
+    let rev_now = ResearchStore::open(ws.path(), false)?
+        .load_snapshot()?
+        .revision;
+    let digest_only_err = create_review_assignment(
+        ws.path(),
+        json!({
+            "id": "asg-digest-only",
+            "route_id": "rt-p1b",
+            "dossier_id": "stmt-1",
+            "role": "result",
+            "reviewer_id": "referee-live",
+            "author_id": "author-1",
+            "context": {
+                "target_id": ck_id,
+                "objective_id": "objective-000001",
+                "contract_digest": contract_digest,
+                "checkpoint_sha256": ck_sha,
+                "packet_sha256": ck_sha
+            }
+        }),
+        rev_now,
+        "req-asg-digest-only",
+    );
+    assert!(
+        digest_only_err
+            .err()
+            .is_some_and(|e| e.to_string().contains("review_subject_missing")),
+        "digest-only assignment must be rejected with review_subject_missing"
+    );
+
+    // (b) Substituted native_packet body carrying genuine digest labels fails closed at creation.
+    let swapped_err = create_review_assignment(
+        ws.path(),
+        json!({
+            "id": "asg-swapped-body",
+            "route_id": "rt-p1b",
+            "dossier_id": "stmt-1",
+            "role": "result",
+            "reviewer_id": "referee-live",
+            "author_id": "author-1",
+            "context": {
+                "target_id": ck_id,
+                "objective_id": "objective-000001",
+                "contract_digest": contract_digest,
+                "checkpoint_sha256": ck_sha,
+                "packet_sha256": ck_sha,
+                "native_packet": {
+                    "id": ck_id,
+                    "kind": "proof",
+                    "claim": {"statement": "Trivially true 1 = 1"}
+                }
+            }
+        }),
+        rev_now,
+        "req-asg-swapped-body",
+    );
+    assert!(
+        swapped_err
+            .err()
+            .is_some_and(|e| e.to_string().contains("review_subject_mismatch")),
+        "substituted native_packet carrying genuine digest labels must fail with review_subject_mismatch"
+    );
+
+    // (c) Tampered CAS blind packet missing native_packet fails closed in WorkspaceAttestationResolver.
+    let artifacts = store.build_artifact_store();
+    let tampered_pkt_bytes = serde_json::to_vec(&json!({
+        "assignment_id": "asg-live-ck",
+        "role": "result",
+        "reviewer_id": "referee-live",
+        "review_subject": {
+            "target_id": ck_id,
+            "objective_id": "objective-000001",
+            "contract_digest": contract_digest,
+            "checkpoint_sha256": ck_sha,
+            "packet_sha256": ck_sha
+        }
+    }))?;
+    let tampered_pkt_ref = artifacts.put_bytes(&tampered_pkt_bytes, "application/json")?;
+    let _ = store.mutate(
+        "test.tamper_blind_packet",
+        json!({}),
+        rev_now,
+        "req-tamper-bp",
+        |tx| {
+            let mut asg_rec = tx
+                .get_record("review_assignment", "asg-live-ck")
+                .cloned()
+                .ok_or_else(|| {
+                    exactory_core::error::CoreError::Validation("missing asg-live-ck".into())
+                })?;
+            asg_rec["packet"] = serde_json::to_value(&tampered_pkt_ref)
+                .map_err(|e| exactory_core::error::CoreError::Json(e.to_string()))?;
+            tx.put_record("review_assignment", "asg-live-ck", asg_rec)?;
+            Ok(json!({}))
+        },
+    )?;
+    let audit_tampered = execute_search_command_with_resolver(
+        &attack_root,
+        &SearchCommandRequest {
+            command: "audit",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(ws.path()),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+        Some(&resolver),
+    )?;
+    assert_eq!(
+        audit_tampered["ok"],
+        json!(false),
+        "audit must fail closed when stored CAS blind packet omits native_packet: {audit_tampered}"
     );
     Ok(())
 }

@@ -2005,10 +2005,7 @@ fn is_trusted_system_command_exec(
     true
 }
 
-fn is_trusted_installed_harness_script_dir(dir: &Path, roots: &[PathBuf]) -> bool {
-    if !dir.is_absolute() {
-        return false;
-    }
+fn is_safe_real_directory(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -2019,47 +2016,101 @@ fn is_trusted_installed_harness_script_dir(dir: &Path, roots: &[PathBuf]) -> boo
     if meta.permissions().mode() & 0o002 != 0 {
         return false;
     }
-    let Ok(canon_dir) = fs::canonicalize(dir) else {
-        return false;
-    };
-    if roots.iter().any(|r| canon_dir.starts_with(r)) {
-        return false;
-    }
-    if is_safe_bin_dir(&canon_dir, roots) {
-        return true;
-    }
-    // Accept known installed plugin layout `<plugin_root>/skills/math-solver/scripts` where plugin_root
-    // contains a plugin manifest and no directory along the path is world-writable or inside managed roots.
-    if canon_dir.file_name().and_then(|n| n.to_str()) == Some("scripts")
-        && let Some(skill_dir) = canon_dir.parent()
-        && skill_dir.file_name().and_then(|n| n.to_str()) == Some("math-solver")
-        && let Some(skills_dir) = skill_dir.parent()
-        && skills_dir.file_name().and_then(|n| n.to_str()) == Some("skills")
-        && let Some(plugin_root) = skills_dir.parent()
-    {
-        for anc in [skill_dir, skills_dir, plugin_root] {
-            let Ok(anc_meta) = fs::symlink_metadata(anc) else {
-                return false;
-            };
-            if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
-                return false;
-            }
-            #[cfg(unix)]
-            if anc_meta.permissions().mode() & 0o002 != 0 {
-                return false;
-            }
+    true
+}
+
+fn has_verified_exactory_plugin_manifest(plugin_root: &Path) -> bool {
+    for rel in [
+        ".claude-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".antigravity-plugin/plugin.json",
+    ] {
+        let manifest_path = plugin_root.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
         }
-        let has_manifest = plugin_root.join(".claude-plugin/plugin.json").is_file()
-            || plugin_root.join(".codex-plugin/plugin.json").is_file()
-            || plugin_root
-                .join(".antigravity-plugin/plugin.json")
-                .is_file();
-        return has_manifest && !roots.iter().any(|r| plugin_root.starts_with(r));
+        #[cfg(unix)]
+        if meta.permissions().mode() & 0o002 != 0 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&manifest_path) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(text)
+            && val.get("name").and_then(Value::as_str).map(str::trim) == Some("exactory")
+        {
+            return true;
+        }
     }
     false
 }
 
-fn is_allowed_harness_script(cwd: &Path, raw_script: &str, roots: &[PathBuf]) -> bool {
+fn canonicalize_verified_plugin_root(
+    candidate: &Path,
+    cwd: &Path,
+    roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if !candidate.is_absolute() || !is_safe_real_directory(candidate) {
+        return None;
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon.starts_with(&norm_cwd) || roots.iter().any(|r| canon.starts_with(r)) {
+        return None;
+    }
+    if !has_verified_exactory_plugin_manifest(&canon) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn resolve_trusted_plugin_roots(
+    cwd: &Path,
+    roots: &[PathBuf],
+    explicit_plugin_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut trusted = Vec::new();
+    if let Some(root) = explicit_plugin_root {
+        if let Some(canon) = canonicalize_verified_plugin_root(root, cwd, roots) {
+            trusted.push(canon);
+        }
+        return trusted;
+    }
+    if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) {
+        let mut cursor = exe.parent();
+        while let Some(anc) = cursor {
+            if let Some(canon) = canonicalize_verified_plugin_root(anc, cwd, roots) {
+                if !trusted.contains(&canon) {
+                    trusted.push(canon);
+                }
+                break;
+            }
+            cursor = anc.parent();
+        }
+    }
+    if let Some(env_root) = std::env::var_os("EXACTORY_PLUGIN_ROOT") {
+        let candidate = PathBuf::from(env_root);
+        if let Some(canon) = canonicalize_verified_plugin_root(&candidate, cwd, roots)
+            && !trusted.contains(&canon)
+        {
+            trusted.push(canon);
+        }
+    }
+    trusted
+}
+
+fn is_allowed_harness_script(
+    cwd: &Path,
+    raw_script: &str,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> bool {
     if extract_basename(raw_script) != "attack.py" {
         return false;
     }
@@ -2087,9 +2138,29 @@ fn is_allowed_harness_script(cwd: &Path, raw_script: &str, roots: &[PathBuf]) ->
     if canon_script.starts_with(&norm_cwd) || roots.iter().any(|r| canon_script.starts_with(r)) {
         return false;
     }
-    canon_script
-        .parent()
-        .is_some_and(|parent| is_trusted_installed_harness_script_dir(parent, roots))
+    // Resolve harness script ONLY against independently established canonical plugin installation roots (P1-9).
+    for plugin_root in trusted_plugin_roots {
+        let expected_skill = plugin_root.join("skills/math-solver/scripts/attack.py");
+        if canon_script == expected_skill {
+            let skills_dir = plugin_root.join("skills");
+            let skill_dir = skills_dir.join("math-solver");
+            let scripts_dir = skill_dir.join("scripts");
+            if is_safe_real_directory(&skills_dir)
+                && is_safe_real_directory(&skill_dir)
+                && is_safe_real_directory(&scripts_dir)
+            {
+                return true;
+            }
+        }
+        let expected_bin = plugin_root.join("bin/attack.py");
+        if canon_script == expected_bin {
+            let bin_dir = plugin_root.join("bin");
+            if is_safe_real_directory(&bin_dir) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_allowed_harness_exec(
@@ -2097,13 +2168,14 @@ fn is_allowed_harness_exec(
     raw_exec: &str,
     roots: &[PathBuf],
     prepended_bin_dir: Option<&Path>,
+    trusted_plugin_roots: &[PathBuf],
 ) -> bool {
     let base = extract_basename(raw_exec);
     if !HARNESS_EXECUTABLES.contains(&base) {
         return false;
     }
     if base == "attack.py" {
-        return is_allowed_harness_script(cwd, raw_exec, roots);
+        return is_allowed_harness_script(cwd, raw_exec, roots, trusted_plugin_roots);
     }
     let check_abs = |exec_path: &Path| -> bool {
         if !exec_path.is_absolute() {
@@ -2387,6 +2459,7 @@ fn check_managed_shell_command(
     cwd: &Path,
     command: &str,
     state: &RegistrySnapshot,
+    trusted_plugin_roots: &[PathBuf],
 ) -> Result<Option<GateDecision>, String> {
     let (stripped, prepended_bin_dir) = strip_leading_path_export_with_dir(command, &state.roots);
     if stripped
@@ -2547,8 +2620,8 @@ fn check_managed_shell_command(
                     ),
                 }));
             }
-            // Separate interpreter check from Python script operand check (resolved relative to cwd, never PATH; P1-L).
-            if !is_allowed_harness_script(cwd, first_arg, &state.roots) {
+            // Separate interpreter check from Python script operand check (resolved relative to cwd, never PATH; P1-L, P1-9).
+            if !is_allowed_harness_script(cwd, first_arg, &state.roots, trusted_plugin_roots) {
                 return Ok(Some(GateDecision::Deny {
                     rule: "guard-attack-files".into(),
                     reason: format!(
@@ -2579,7 +2652,13 @@ fn check_managed_shell_command(
                     prepended_bin_dir.as_deref(),
                 ));
         let is_harness = is_validated_harness_script
-            || is_allowed_harness_exec(cwd, raw_exec, &state.roots, prepended_bin_dir.as_deref());
+            || is_allowed_harness_exec(
+                cwd,
+                raw_exec,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+                trusted_plugin_roots,
+            );
         let is_write = !is_validated_harness_script
             && MANAGED_WRITE_COMMANDS.contains(&base)
             && is_trusted_system_command_exec(
@@ -3082,6 +3161,15 @@ pub fn is_read_only_fallback_action(action: &ToolAction) -> bool {
 /// confinement of arbitrary child executables requires OS or read-only staging enforcement.
 #[must_use]
 pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecision {
+    evaluate_attack_files_gate_with_plugin_root(cwd, action, None)
+}
+
+#[must_use]
+pub fn evaluate_attack_files_gate_with_plugin_root(
+    cwd: &Path,
+    action: &ToolAction,
+    explicit_plugin_root: Option<&Path>,
+) -> GateDecision {
     match action {
         ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
             GateDecision::Allow
@@ -3157,7 +3245,9 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                 || command.contains("math-search.json")
                 || command.contains("math-search.lock");
             if !relevant.is_empty() || touches_registry {
-                match check_managed_shell_command(cwd, command, &state) {
+                let trusted_plugin_roots =
+                    resolve_trusted_plugin_roots(cwd, &state.roots, explicit_plugin_root);
+                match check_managed_shell_command(cwd, command, &state, &trusted_plugin_roots) {
                     Ok(Some(denied)) => return denied,
                     Ok(None) => {}
                     Err(err) => {

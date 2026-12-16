@@ -41,6 +41,7 @@ struct AssignmentSpec<'a> {
 struct SearchFixture {
     checkpoint_id: String,
     checkpoint_sha256: String,
+    checkpoint_packet: Value,
     step_dir: PathBuf,
     log_bytes: Vec<u8>,
     log_sha256: String,
@@ -432,7 +433,7 @@ fn setup_search_checkpoint(
                 run_id: "run-prop-1",
                 role: "native_math",
                 reviewer_id: "prop-rev-1",
-                context: json!({"target_id": prop_id, "packet_sha256": prop_sha}),
+                context: json!({"target_id": prop_id, "packet_sha256": prop_sha, "native_packet": prop_pkt["packet"]}),
             },
             &prop_out_ref,
             ws_rev,
@@ -562,6 +563,7 @@ fn setup_search_checkpoint(
     Ok(SearchFixture {
         checkpoint_id,
         checkpoint_sha256,
+        checkpoint_packet: ckpt_packet["packet"].clone(),
         step_dir,
         log_bytes,
         log_sha256,
@@ -1048,7 +1050,7 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256}),
+            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256, "native_packet": fixture.checkpoint_packet}),
         },
         &res_out_ref,
         ws_rev,
@@ -1078,7 +1080,7 @@ fn math_search_accept_verifies_attestation_and_confined_digests() -> TestResult 
         (
             "missing-checkpoint-binding",
             "review-assignment:asg-res-unbound",
-            "attestation_checkpoint_missing",
+            "attestation_subject_missing",
         ),
     ] {
         let req_id = format!("req-bad-rev-{label}");
@@ -1313,7 +1315,7 @@ fn math_search_audit_reports_post_accept_disk_drift() -> TestResult {
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256}),
+            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256, "native_packet": fixture.checkpoint_packet}),
         },
         &res_out_ref,
         ws_rev,
@@ -1654,7 +1656,7 @@ fn deliver_attempt_forwards_authoring_provenance_and_standing() -> TestResult {
             run_id: "run-res-1",
             role: "result",
             reviewer_id: "rev-1",
-            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256}),
+            context: json!({"checkpoint_sha256": fixture.checkpoint_sha256, "packet_sha256": fixture.checkpoint_sha256, "native_packet": fixture.checkpoint_packet}),
         },
         &res_out_ref,
         ws_rev,

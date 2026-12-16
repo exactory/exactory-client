@@ -3004,15 +3004,6 @@ fn has_successful_observation(snap: &StoreSnapshot) -> bool {
         })
 }
 
-const NEGATIVE_ASSESSMENT_DISPOSITIONS: &[&str] = &[
-    "failed",
-    "rejected",
-    "invalidated",
-    "abandoned",
-    "refuted",
-    "unsound",
-];
-
 fn is_valid_cycle_record(cyc: &Value) -> bool {
     if let Some(status) = cyc
         .get("status")
@@ -3031,10 +3022,129 @@ fn is_valid_cycle_record(cyc: &Value) -> bool {
         || cyc.get("objective").is_some_and(Value::is_object)
 }
 
-fn is_valid_positive_assessment_with_obs_lookup<'a>(
+const POSITIVE_ASSESSMENT_DISPOSITIONS: &[&str] = &[
+    "complete",
+    "completed",
+    "confirmed",
+    "supported",
+    "validated",
+    "passed",
+    "accepted",
+    "ready",
+    "verified",
+    "proceed",
+    "advance",
+    "achieved",
+    "resolved",
+];
+
+const NON_POSITIVE_OBJECTIVE_STATUSES: &[&str] = &[
+    "failed",
+    "refuted",
+    "rejected",
+    "invalid",
+    "unresolved",
+    "pending",
+    "blocked",
+    "abandoned",
+    "incomplete",
+];
+
+fn is_cited_execution_successful<'a>(
+    expected_cycle_id: &str,
+    eid: &str,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    let trimmed = eid.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Managed executions are recorded in `execution` (keyed by `launched-<run_id>`) and observed in
+    // `execution_observation` (keyed by `admission_id`), while imported results live in `execution_result` (P1-8).
+    if let Some(exec_rec) = lookup_record("execution", trimmed) {
+        if exec_rec
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_cycle_id)
+        {
+            return false;
+        }
+        if exec_rec
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some("completed")
+        {
+            return false;
+        }
+        let Some(adm_id) = exec_rec
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Some(obs) = lookup_record("execution_observation", adm_id) else {
+            return false;
+        };
+        if let Some(obs_cycle) = obs
+            .pointer("/summary/cycle_id")
+            .or_else(|| obs.get("cycle_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && obs_cycle != expected_cycle_id
+        {
+            return false;
+        }
+        return obs.pointer("/summary/ok").and_then(Value::as_bool) == Some(true);
+    }
+    if let Some(obs) = lookup_record("execution_observation", trimmed) {
+        if obs
+            .pointer("/summary/cycle_id")
+            .or_else(|| obs.get("cycle_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_cycle_id)
+        {
+            return false;
+        }
+        return match obs.pointer("/summary/ok").and_then(Value::as_bool) {
+            Some(flag) => flag,
+            None => obs.get("ok").and_then(Value::as_bool) == Some(true),
+        };
+    }
+    if let Some(imported) = lookup_record("execution_result", trimmed) {
+        if imported
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(expected_cycle_id)
+        {
+            return false;
+        }
+        if imported
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some("completed")
+        {
+            return false;
+        }
+        return imported
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_none_or(|code| code == 0);
+    }
+    false
+}
+
+fn is_valid_positive_assessment_with_lookup<'a>(
     assessment: &Value,
     expected_cycle_id: &str,
-    mut lookup_obs: impl FnMut(&str) -> Option<&'a Value>,
+    mut lookup_record: impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> bool {
     if assessment
         .get("cycle_id")
@@ -3044,39 +3154,56 @@ fn is_valid_positive_assessment_with_obs_lookup<'a>(
     {
         return false;
     }
-    if let Some(disp) = assessment
+    let Some(disp) = assessment
         .get("disposition")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && NEGATIVE_ASSESSMENT_DISPOSITIONS.contains(&disp.to_ascii_lowercase().as_str())
+    else {
+        return false;
+    };
+    if !POSITIVE_ASSESSMENT_DISPOSITIONS.contains(&disp.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    if let Some(obj_status) = assessment
+        .get("objective_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && NON_POSITIVE_OBJECTIVE_STATUSES.contains(&obj_status.to_ascii_lowercase().as_str())
     {
         return false;
     }
+    if let Some(res_val) = assessment.get("result").filter(|v| !v.is_null()) {
+        let Some(res_obj) = res_val.as_object() else {
+            return false;
+        };
+        if res_obj.is_empty() {
+            return false;
+        }
+    }
     if let Some(vc_val) = assessment.get("validity_checks").filter(|v| !v.is_null()) {
         if let Some(checks) = vc_val.as_array() {
-            if !checks.is_empty() {
-                let mut has_passed = false;
-                for chk in checks {
-                    let st = chk
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if st == "failed" || st == "rejected" || st == "invalid" {
-                        return false;
-                    }
-                    if chk.get("passed").and_then(Value::as_bool) == Some(false) {
-                        return false;
-                    }
-                    if st == "passed"
-                        || st == "verified"
-                        || chk.get("passed").and_then(Value::as_bool) == Some(true)
-                    {
-                        has_passed = true;
-                    }
+            if checks.is_empty() {
+                return false;
+            }
+            for chk in checks {
+                let Some(chk_obj) = chk.as_object() else {
+                    return false;
+                };
+                if chk_obj.get("passed").and_then(Value::as_bool) == Some(false) {
+                    return false;
                 }
-                if !has_passed {
+                let st = chk_obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let check_positive = matches!(st.as_str(), "passed" | "verified")
+                    || (st.is_empty()
+                        && chk_obj.get("passed").and_then(Value::as_bool) == Some(true));
+                if !check_positive {
                     return false;
                 }
             }
@@ -3084,37 +3211,35 @@ fn is_valid_positive_assessment_with_obs_lookup<'a>(
             if vc_obj.get("passed").and_then(Value::as_bool) == Some(false) {
                 return false;
             }
-            if let Some(st) = vc_obj.get("status").and_then(Value::as_str).map(str::trim)
-                && matches!(st, "failed" | "rejected" | "invalid")
-            {
+            let st = vc_obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let obj_positive = matches!(st.as_str(), "passed" | "verified")
+                || (st.is_empty() && vc_obj.get("passed").and_then(Value::as_bool) == Some(true));
+            if !obj_positive {
                 return false;
             }
-        } else if vc_val.as_bool() == Some(false) {
+        } else if vc_val.as_bool() != Some(true) {
             return false;
         }
     }
-    if let Some(exec_ids) = assessment.get("execution_ids").and_then(Value::as_array) {
-        for eid in exec_ids.iter().filter_map(Value::as_str).map(str::trim) {
-            if let Some(obs) = lookup_obs(eid) {
-                let ok_flag = match obs.pointer("/summary/ok").and_then(Value::as_bool) {
-                    Some(flag) => flag,
-                    None => obs.get("ok").and_then(Value::as_bool) == Some(true),
-                };
-                if !ok_flag {
-                    return false;
-                }
+    if let Some(raw_exec_ids) = assessment.get("execution_ids").filter(|v| !v.is_null()) {
+        let Some(exec_ids) = raw_exec_ids.as_array() else {
+            return false;
+        };
+        for item in exec_ids {
+            let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if !is_cited_execution_successful(expected_cycle_id, eid, &mut lookup_record) {
+                return false;
             }
         }
     }
-    assessment
-        .get("disposition")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-        || assessment.get("result").is_some_and(Value::is_object)
-        || assessment
-            .get("findings")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
+    true
 }
 
 fn is_valid_positive_assessment_record(
@@ -3122,8 +3247,8 @@ fn is_valid_positive_assessment_record(
     assessment: &Value,
     expected_cycle_id: &str,
 ) -> bool {
-    is_valid_positive_assessment_with_obs_lookup(assessment, expected_cycle_id, |eid| {
-        snap.get_record("execution_observation", eid)
+    is_valid_positive_assessment_with_lookup(assessment, expected_cycle_id, |kind, id| {
+        snap.get_record(kind, id)
     })
 }
 
@@ -3192,16 +3317,17 @@ fn has_valid_checkpoint(snap: &StoreSnapshot, artifacts: &ArtifactStore) -> bool
             if !is_valid_cycle_record(cycle) {
                 return false;
             }
-            let has_resolved_assessment = cp_obj
+            let assessment_id_opt = cp_obj
                 .get("assessment_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|aid| snap.get_record("cycle_assessment", aid))
-                .is_some_and(|ass| is_valid_positive_assessment_record(snap, ass, cycle_id));
-            let has_verified_artifacts =
-                verify_checkpoint_evidence_artifacts(artifacts, cp_obj).unwrap_or(false);
-            has_resolved_assessment || has_verified_artifacts
+                .filter(|s| !s.is_empty());
+            if let Some(aid) = assessment_id_opt {
+                return snap
+                    .get_record("cycle_assessment", aid)
+                    .is_some_and(|ass| is_valid_positive_assessment_record(snap, ass, cycle_id));
+            }
+            verify_checkpoint_evidence_artifacts(artifacts, cp_obj).unwrap_or(false)
         })
     })
 }
@@ -3431,9 +3557,11 @@ pub fn record_checkpoint(
     let store = ResearchStore::open(workspace, false)?;
     let artifacts = store.build_artifact_store();
     let has_verified_artifacts = verify_checkpoint_evidence_artifacts(&artifacts, obj)?;
-    if assessment_id_opt.is_none() && !has_verified_artifacts {
+    // Unresolved/non-positive checkpoints may omit assessment_id and evidence_artifacts (P2-4);
+    // validated or readiness-selected checkpoints require positive evidence (P1-8).
+    if is_positive_checkpoint && assessment_id_opt.is_none() && !has_verified_artifacts {
         return Err(CoreError::Validation(
-            "checkpoint_evidence_required: checkpoint requires resolved 'assessment_id' or verified 'evidence_artifacts'".into(),
+            "checkpoint_evidence_required: positive or readiness-selected checkpoint requires resolved 'assessment_id' or verified 'evidence_artifacts'".into(),
         ));
     }
     store.mutate(
@@ -3469,9 +3597,8 @@ pub fn record_checkpoint(
                     )));
                 }
                 if is_positive_checkpoint
-                    && !has_verified_artifacts
-                    && !is_valid_positive_assessment_with_obs_lookup(&ass, &cycle_id, |eid| {
-                        tx.get_record("execution_observation", eid)
+                    && !is_valid_positive_assessment_with_lookup(&ass, &cycle_id, |kind, key| {
+                        tx.get_record(kind, key)
                     })
                 {
                     return Err(CoreError::Validation(format!(

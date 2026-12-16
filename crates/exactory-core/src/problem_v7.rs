@@ -997,27 +997,50 @@ fn resolve_active_verified_route(snap: &StoreSnapshot, route_id: &str) -> Option
     Some((adapter, lineage.model_family))
 }
 
-fn collect_workspace_author_families(snap: &StoreSnapshot) -> BTreeSet<String> {
-    let mut families = BTreeSet::new();
-    for kind in ["problem_statement", "problem_meta"] {
-        let Some(records) = snap.records.get(kind) else {
-            continue;
-        };
-        for stored in records.values() {
-            let Some(raw) = stored.value.get("authoring_provenance") else {
-                continue;
-            };
-            if let Ok(lineages) = validate_authoring_provenance(raw) {
-                for entry in lineages {
-                    let family = entry.model_family.trim().to_ascii_lowercase();
-                    if !family.is_empty() && family != "unknown" {
-                        families.insert(family);
-                    }
-                }
-            }
-        }
+fn parse_strict_author_families(raw: &Value) -> Option<BTreeSet<String>> {
+    let lineages = validate_authoring_provenance(raw).ok()?;
+    if lineages.is_empty() {
+        return None;
     }
-    families
+    let mut families = BTreeSet::new();
+    for entry in lineages {
+        let family = entry.model_family.trim().to_ascii_lowercase();
+        if family.is_empty() || family == "unknown" {
+            // Incomplete or unknown lineage fails closed so known co-authors never mask unknown ones (P0-6).
+            return None;
+        }
+        families.insert(family);
+    }
+    if families.is_empty() {
+        None
+    } else {
+        Some(families)
+    }
+}
+
+fn resolve_current_subject_author_families(snap: &StoreSnapshot) -> Option<BTreeSet<String>> {
+    // Resolve authors strictly for the current subject (selected/latest statement, or workspace meta only
+    // when no statement exists) so historical statements can never mask missing current provenance (P0-6).
+    let current_subject = if let Some(sel) = snap.get_record("problem_selection", "current") {
+        let sid = sel
+            .get("statement_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        snap.get_record("problem_statement", sid)?
+    } else if snap
+        .records
+        .get("problem_statement")
+        .is_some_and(|m| !m.is_empty())
+    {
+        snap.find_latest_record("problem_statement")?
+    } else {
+        snap.get_record("problem_meta", "workspace")?
+    };
+    let raw = current_subject
+        .get("authoring_provenance")
+        .filter(|v| !v.is_null())?;
+    parse_strict_author_families(raw)
 }
 
 const AFFIRMATIVE_CLAIM_DECISIONS: &[&str] = &[
@@ -1036,12 +1059,11 @@ fn is_affirmative_claim_decision(val: Option<&Value>) -> bool {
     })
 }
 
-fn has_non_empty_blocking_objections(obj: &serde_json::Map<String, Value>) -> bool {
-    match obj.get("blocking_objections") {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(_) => true,
-    }
+fn has_explicit_empty_blocking_objections(obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        obj.get("blocking_objections"),
+        Some(Value::Array(items)) if items.is_empty()
+    )
 }
 
 pub fn compute_auxiliary_claim_digest(claim: &AuxiliaryClaim) -> CoreResult<String> {
@@ -1149,6 +1171,15 @@ fn review_entry_matches_claim_support(
     }
 }
 
+fn extract_entry_claim_id(entry: &serde_json::Map<String, Value>) -> Option<&str> {
+    entry
+        .get("claim_id")
+        .or_else(|| entry.get("auxiliary_claim_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn review_entry_affirmatively_approves_claim(
     entry: &serde_json::Map<String, Value>,
     claim: &AuxiliaryClaim,
@@ -1156,19 +1187,13 @@ fn review_entry_affirmatively_approves_claim(
     expected_stmt_norm: &str,
     expected_stmt_sha: &str,
 ) -> bool {
-    if has_non_empty_blocking_objections(entry) {
+    if !has_explicit_empty_blocking_objections(entry) {
         return false;
     }
     if !is_affirmative_claim_decision(entry.get("decision").or_else(|| entry.get("verdict"))) {
         return false;
     }
-    let Some(entry_claim_id) = entry
-        .get("claim_id")
-        .or_else(|| entry.get("auxiliary_claim_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(entry_claim_id) = extract_entry_claim_id(entry) else {
         return false;
     };
     if entry_claim_id != claim.id.trim() {
@@ -1218,11 +1243,10 @@ fn has_verified_claim_bound_review(
     if trimmed_id.is_empty() {
         return false;
     }
-    // Fail closed when workspace author lineage is unknown (P0-F).
-    let author_families = collect_workspace_author_families(snap);
-    if author_families.is_empty() {
+    // Fail closed when current subject author lineage is missing or incomplete (P0-6).
+    let Some(author_families) = resolve_current_subject_author_families(snap) else {
         return false;
-    }
+    };
     let Ok(expected_claim_digest) = compute_auxiliary_claim_digest(claim) else {
         return false;
     };
@@ -1302,51 +1326,138 @@ fn has_verified_claim_bound_review(
         let Some(output_obj) = parsed.as_object() else {
             return false;
         };
-        if has_non_empty_blocking_objections(output_obj) {
+        if !has_explicit_empty_blocking_objections(output_obj) {
             return false;
         }
-        if let Some(top_decision) = output_obj
-            .get("decision")
-            .or_else(|| output_obj.get("verdict"))
-            .filter(|v| !v.is_null())
-            && !is_affirmative_claim_decision(Some(top_decision))
-        {
-            return false;
-        }
-        if review_entry_affirmatively_approves_claim(
-            output_obj,
-            claim,
-            &expected_claim_digest,
-            &expected_stmt_norm,
-            &expected_stmt_sha,
+        if !is_affirmative_claim_decision(
+            output_obj
+                .get("decision")
+                .or_else(|| output_obj.get("verdict")),
         ) {
-            return true;
+            return false;
+        }
+        // Scan ALL entries addressing this claim across top-level, claims, and claim_reviews;
+        // require exactly one unambiguous affirmative entry (P0-6).
+        let mut matching_entries: Vec<&serde_json::Map<String, Value>> = Vec::new();
+        if extract_entry_claim_id(output_obj) == Some(trimmed_id) {
+            matching_entries.push(output_obj);
         }
         for list_key in ["claims", "claim_reviews"] {
-            if let Some(items) = output_obj.get(list_key).and_then(Value::as_array)
-                && items.iter().any(|item| {
-                    item.as_object().is_some_and(|entry| {
-                        review_entry_affirmatively_approves_claim(
-                            entry,
-                            claim,
-                            &expected_claim_digest,
-                            &expected_stmt_norm,
-                            &expected_stmt_sha,
-                        )
-                    })
-                })
-            {
-                return true;
+            if let Some(raw_list) = output_obj.get(list_key).filter(|v| !v.is_null()) {
+                let Some(items) = raw_list.as_array() else {
+                    return false;
+                };
+                for item in items {
+                    let Some(entry) = item.as_object() else {
+                        return false;
+                    };
+                    if extract_entry_claim_id(entry) == Some(trimmed_id) {
+                        matching_entries.push(entry);
+                    }
+                }
             }
         }
-        false
+        matching_entries.len() == 1
+            && review_entry_affirmatively_approves_claim(
+                matching_entries[0],
+                claim,
+                &expected_claim_digest,
+                &expected_stmt_norm,
+                &expected_stmt_sha,
+            )
     })
+}
+
+fn extract_claim_statement_text(val: &Value) -> Option<String> {
+    val.as_str()
+        .or_else(|| val.get("statement").and_then(Value::as_str))
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_native_acceptance_proved_claim(native: &Value, acc: &Value) -> Option<String> {
+    if acc.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof") {
+        return None;
+    }
+    if let Some(direct) = acc
+        .get("claim")
+        .and_then(extract_claim_statement_text)
+        .or_else(|| acc.get("statement").and_then(extract_claim_statement_text))
+    {
+        return Some(direct);
+    }
+    let scopes: Vec<&Value> = native
+        .get("summary")
+        .filter(|v| v.is_object())
+        .into_iter()
+        .chain(std::iter::once(native))
+        .collect();
+    if let Some(oid) = acc
+        .get("obligation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for scope in &scopes {
+            if let Some(ob_claim) = scope
+                .get("obligations")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(oid))
+                })
+                .and_then(|o| o.get("claim"))
+                .and_then(extract_claim_statement_text)
+            {
+                return Some(ob_claim);
+            }
+            let root_ob = scope
+                .pointer("/contract/root_obligation")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if (oid == "root" || Some(oid) == root_ob)
+                && let Some(root_claim) = scope
+                    .pointer("/contract/original_claim")
+                    .and_then(extract_claim_statement_text)
+                    .or_else(|| {
+                        scope
+                            .pointer("/contract/claim")
+                            .and_then(extract_claim_statement_text)
+                    })
+            {
+                return Some(root_claim);
+            }
+        }
+    }
+    if let Some(cid) = acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for scope in &scopes {
+            if let Some(ck_claim) = scope
+                .get("checkpoints")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| c.get("id").and_then(Value::as_str).map(str::trim) == Some(cid))
+                })
+                .and_then(|c| c.get("claim"))
+                .and_then(extract_claim_statement_text)
+            {
+                return Some(ck_claim);
+            }
+        }
+    }
+    None
 }
 
 fn validate_cross_family_native_acceptance(
     field_prefix: &str,
     native: &Value,
     acc: &Value,
+    claim: &AuxiliaryClaim,
 ) -> CoreResult<()> {
     if has_disallowed_standing(native) || has_disallowed_standing(acc) {
         return Err(CoreError::Validation(format!(
@@ -1382,6 +1493,19 @@ fn validate_cross_family_native_acceptance(
             ))
         })?;
     let _ = parse_isolation_assurance_tier_value(field_prefix, raw_tier)?;
+    // Bind native proof support to the exact canonical claim statement and positive proof outcome (P0-6).
+    let expected_stmt = collapse_whitespace(&claim.statement);
+    let proved_stmt = resolve_native_acceptance_proved_claim(native, acc).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "cross_family_claim_mismatch: {field_prefix} native solver entry is not an accepted proof bound to a canonical claim statement"
+        ))
+    })?;
+    if proved_stmt != expected_stmt {
+        return Err(CoreError::Validation(format!(
+            "cross_family_claim_mismatch: {field_prefix} native solver proof statement does not match auxiliary claim '{}'",
+            claim.id
+        )));
+    }
     Ok(())
 }
 
@@ -1405,20 +1529,37 @@ fn validate_cross_family_attested_claim(
                     .get("acceptances")
                     .and_then(Value::as_array)
                     .map_or(&[][..], Vec::as_slice);
-                let accepted: Vec<&Value> = acceptances
-                    .iter()
-                    .filter(|acc| {
-                        acc.get("status").and_then(Value::as_str).map(str::trim)
-                            == Some(ACCEPTED_STATUS_VALUE)
-                    })
-                    .collect();
-                if accepted.is_empty() {
+                let expected_stmt = collapse_whitespace(&claim.statement);
+                let mut matching_proofs = Vec::new();
+                for acc in acceptances {
+                    if acc.get("status").and_then(Value::as_str).map(str::trim)
+                        == Some(ACCEPTED_STATUS_VALUE)
+                    {
+                        if has_disallowed_standing(acc) {
+                            return Err(CoreError::Validation(format!(
+                                "cross_family_standing_conflict: {field_prefix} native_attempt '{target_id}' contains disallowed local standing"
+                            )));
+                        }
+                        if resolve_native_acceptance_proved_claim(native_attempt, acc).as_deref()
+                            == Some(expected_stmt.as_str())
+                        {
+                            matching_proofs.push(acc);
+                        }
+                    }
+                }
+                if matching_proofs.is_empty() {
                     return Err(CoreError::Validation(format!(
-                        "cross_family_standing_conflict: {field_prefix} native_attempt '{target_id}' has no accepted solver proof entries"
+                        "cross_family_claim_mismatch: {field_prefix} native_attempt '{target_id}' has no accepted proof matching auxiliary claim '{}'",
+                        claim.id
                     )));
                 }
-                for acc in accepted {
-                    validate_cross_family_native_acceptance(field_prefix, native_attempt, acc)?;
+                for acc in matching_proofs {
+                    validate_cross_family_native_acceptance(
+                        field_prefix,
+                        native_attempt,
+                        acc,
+                        claim,
+                    )?;
                 }
                 return Ok(());
             }
@@ -1445,7 +1586,7 @@ fn validate_cross_family_attested_claim(
                     )));
                 }
                 let (_, native, acc) = current_matches[0];
-                return validate_cross_family_native_acceptance(field_prefix, native, acc);
+                return validate_cross_family_native_acceptance(field_prefix, native, acc, claim);
             }
             if !has_verified_claim_bound_review(snap, artifacts, claim) {
                 return Err(CoreError::Validation(format!(

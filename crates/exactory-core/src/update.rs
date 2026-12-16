@@ -1186,29 +1186,52 @@ fn format_plugin_sync_mismatch_notice(manifest_version: &str, current_version: &
     )
 }
 
-async fn probe_installed_exactory_version(native_path: &Path) -> Option<String> {
+enum InstalledVersionProbe {
+    Parsed(String),
+    HealthyUnrecognized(String),
+    MissingOrBroken,
+}
+
+async fn probe_installed_exactory_version(native_path: &Path) -> InstalledVersionProbe {
     let mut cmd = tokio::process::Command::new(native_path);
+    // Clear multicall routing metadata so probing a healthy binary under `bin/exactory-math`
+    // or another wrapper reports the base CLI version rather than subcommand output (P2-2).
     cmd.arg("--version")
+        .env_remove("EXACTORY_INVOKED_AS")
+        .env_remove("EXACTORY_PLUGIN_ROOT")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+        return InstalledVersionProbe::MissingOrBroken;
+    };
     if !output.status.success() {
-        return None;
+        return InstalledVersionProbe::MissingOrBroken;
     }
-    let line = std::str::from_utf8(&output.stdout)
-        .ok()?
+    let Ok(stdout_text) = std::str::from_utf8(&output.stdout) else {
+        return InstalledVersionProbe::HealthyUnrecognized("<non-utf8>".into());
+    };
+    let line = stdout_text
         .lines()
-        .next()?
-        .trim();
-    let raw_ver = line.strip_prefix("exactory ")?.trim();
-    let ver = raw_ver.strip_prefix('v').unwrap_or(raw_ver).trim();
-    let parsed = Version::parse(ver).ok()?;
-    Some(parsed.to_string())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let raw_ver_opt = line.strip_prefix("exactory ").or_else(|| {
+        line.strip_prefix("exactory-")
+            .and_then(|rest| rest.split_once(' ').map(|(_, ver)| ver))
+    });
+    if let Some(raw_ver) = raw_ver_opt {
+        let ver = raw_ver
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(raw_ver.trim())
+            .trim();
+        if let Ok(parsed) = Version::parse(ver) {
+            return InstalledVersionProbe::Parsed(parsed.to_string());
+        }
+    }
+    InstalledVersionProbe::HealthyUnrecognized(line.to_string())
 }
 
 async fn check_installed_target_not_downgraded(
@@ -1228,28 +1251,32 @@ async fn check_installed_target_not_downgraded(
         .ok()?
         .sha256_hex;
     let verified_installed: String = match state.find_target_record(native_path) {
-        Some(record) => match record.last_installed_sha256.as_deref() {
-            Some(recorded_sha) => {
-                // Recorded SHA-256 must match on-disk executable exactly; mismatch triggers reinstall.
-                if recorded_sha != actual_sha.as_str() {
-                    return None;
+        Some(record)
+            if record.last_installed_sha256.as_deref() == Some(actual_sha.as_str())
+                && record.last_installed_version.is_some() =>
+        {
+            record.last_installed_version.clone()?
+        }
+        _ => {
+            // Probe live executable whenever target is unrecorded, hashless, or replaced on disk (P2-2).
+            match probe_installed_exactory_version(native_path).await {
+                InstalledVersionProbe::Parsed(live_ver) => {
+                    state.record_target_installed(native_path, &live_ver, now_unix);
+                    let _ = save_update_state(state_dir, state, now_unix);
+                    live_ver
                 }
-                record.last_installed_version.clone()?
+                InstalledVersionProbe::HealthyUnrecognized(banner) => {
+                    return Some(PluginStartupSyncOutcome::Failed {
+                        notice: format!(
+                            "refusing to overwrite healthy executable at '{}' with unrecognized --version output '{}'",
+                            native_path.display(),
+                            banner
+                        ),
+                        cooldown_secs: None,
+                    });
+                }
+                InstalledVersionProbe::MissingOrBroken => return None,
             }
-            None => {
-                // Historical hashless version record migration (P2-C): recover live SemVer from healthy executable.
-                let live_ver = probe_installed_exactory_version(native_path).await?;
-                state.record_target_installed(native_path, &live_ver, now_unix);
-                let _ = save_update_state(state_dir, state, now_unix);
-                live_ver
-            }
-        },
-        None => {
-            // Unrecorded healthy executable already on disk: probe version before replacing so we never downgrade (P2-C).
-            let live_ver = probe_installed_exactory_version(native_path).await?;
-            state.record_target_installed(native_path, &live_ver, now_unix);
-            let _ = save_update_state(state_dir, state, now_unix);
-            live_ver
         }
     };
     if !should_sync_plugin_version(manifest_version, &verified_installed) {

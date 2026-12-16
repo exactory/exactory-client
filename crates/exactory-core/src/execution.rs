@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Notify;
 use unicode_normalization::UnicodeNormalization;
@@ -37,6 +37,7 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_DRAIN_GRACE_SECS: u64 = 5;
 const METRIC_JSON_MAX_DEPTH: usize = 32;
 const BINDING_LAYOUT_VERSION_V2: u64 = 2;
+const EXECUTION_PROTOCOL_VERSION_V2: u64 = 2;
 pub const SUPPORTED_EXECUTION_BACKENDS: &[&str] = &["local", "colab"];
 
 #[derive(Debug, Clone)]
@@ -127,6 +128,40 @@ fn check_path_exists_strict(path: &Path) -> CoreResult<bool> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpawnProcessIdentity {
+    pid: u32,
+    start_time: Option<String>,
+}
+
+fn read_process_start_time(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 fn is_process_pid_alive(pid: u32) -> CoreResult<bool> {
     if pid == 0 {
         return Ok(false);
@@ -161,9 +196,39 @@ fn is_process_pid_alive(pid: u32) -> CoreResult<bool> {
     }
 }
 
-fn read_spawn_marker_pid(run_dir: &Path, prelaunch: &Value) -> CoreResult<Option<u32>> {
-    let mut pid: Option<u32> = None;
-    if let Some(bytes) = read_confined_regular_file(run_dir, "spawn.json")? {
+fn is_spawned_process_alive(identity: &SpawnProcessIdentity) -> CoreResult<bool> {
+    if !is_process_pid_alive(identity.pid)? {
+        return Ok(false);
+    }
+    if let Some(expected_start) = identity.start_time.as_deref()
+        && let Some(actual_start) = read_process_start_time(identity.pid)
+        && actual_start != expected_start
+    {
+        // PID was recycled by an unrelated process started at a different timestamp.
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn read_spawn_marker_identity(
+    run_dir: Option<&Path>,
+    prelaunch: &Value,
+) -> CoreResult<Option<SpawnProcessIdentity>> {
+    let expected_run_id = prelaunch
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected_gen_id = prelaunch
+        .get("generation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut marker_pid: Option<u32> = None;
+    let mut marker_start: Option<String> = None;
+    if let Some(dir) = run_dir
+        && let Some(bytes) = read_confined_regular_file(dir, "spawn.json")?
+    {
         let text = std::str::from_utf8(&bytes).map_err(|e| {
             CoreError::Validation(format!(
                 "execution_spawn_marker_invalid: spawn.json invalid UTF-8: {e}"
@@ -175,6 +240,43 @@ fn read_spawn_marker_pid(run_dir: &Path, prelaunch: &Value) -> CoreResult<Option
                 "execution_spawn_marker_invalid: spawn.json must be a JSON object".into(),
             )
         })?;
+        // Validate generation-bound process ownership identity in spawn.json (P0-2).
+        if let Some(exp_run) = expected_run_id {
+            let marker_run = obj
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if marker_run != Some(exp_run) {
+                return Err(CoreError::Validation(format!(
+                    "execution_spawn_marker_mismatch: spawn.json run_id {:?} does not match prelaunch run_id '{exp_run}'",
+                    marker_run
+                )));
+            }
+        }
+        if let Some(exp_gen) = expected_gen_id {
+            let marker_gen = obj
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if marker_gen != Some(exp_gen) {
+                return Err(CoreError::Validation(format!(
+                    "execution_spawn_marker_mismatch: spawn.json generation_id {:?} does not match prelaunch generation_id '{exp_gen}'",
+                    marker_gen
+                )));
+            }
+        }
+        let marker_status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !matches!(marker_status, "spawning" | "spawned") {
+            return Err(CoreError::Validation(format!(
+                "execution_spawn_marker_mismatch: spawn.json has unexpected status '{marker_status}'"
+            )));
+        }
         if let Some(pid_val) = obj.get("pid").filter(|v| !v.is_null()) {
             let parsed = pid_val
                 .as_u64()
@@ -186,12 +288,23 @@ fn read_spawn_marker_pid(run_dir: &Path, prelaunch: &Value) -> CoreResult<Option
                             .into(),
                     )
                 })?;
-            pid = Some(parsed);
+            marker_pid = Some(parsed);
+        }
+        if let Some(st_val) = obj.get("start_time").filter(|v| !v.is_null()) {
+            let st_str = st_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "execution_spawn_marker_invalid: spawn.json start_time must be a non-empty string"
+                            .into(),
+                    )
+                })?;
+            marker_start = Some(st_str.to_string());
         }
     }
-    if pid.is_none()
-        && let Some(pid_val) = prelaunch.get("child_pid").filter(|v| !v.is_null())
-    {
+    let store_pid = if let Some(pid_val) = prelaunch.get("child_pid").filter(|v| !v.is_null()) {
         let parsed = pid_val
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -202,9 +315,45 @@ fn read_spawn_marker_pid(run_dir: &Path, prelaunch: &Value) -> CoreResult<Option
                         .into(),
                 )
             })?;
-        pid = Some(parsed);
+        Some(parsed)
+    } else {
+        None
+    };
+    let store_start = if let Some(st_val) =
+        prelaunch.get("child_start_time").filter(|v| !v.is_null())
+    {
+        let st_str = st_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_spawn_marker_invalid: prelaunch child_start_time must be a non-empty string"
+                        .into(),
+                )
+            })?;
+        Some(st_str.to_string())
+    } else {
+        None
+    };
+    if let (Some(mp), Some(sp)) = (marker_pid, store_pid)
+        && mp != sp
+    {
+        return Err(CoreError::Validation(format!(
+            "execution_spawn_marker_mismatch: spawn.json pid '{mp}' does not match prelaunch child_pid '{sp}'"
+        )));
     }
-    Ok(pid)
+    if let (Some(ms), Some(ss)) = (marker_start.as_deref(), store_start.as_deref())
+        && ms != ss
+    {
+        return Err(CoreError::Validation(format!(
+            "execution_spawn_marker_mismatch: spawn.json start_time '{ms}' does not match prelaunch child_start_time '{ss}'"
+        )));
+    }
+    Ok(store_pid.or(marker_pid).map(|pid| SpawnProcessIdentity {
+        pid,
+        start_time: store_start.or(marker_start),
+    }))
 }
 
 fn validate_staging_and_output_namespaces(
@@ -246,14 +395,17 @@ fn validate_staging_and_output_namespaces(
             )));
         }
         let metric_exact_declared = declared_outputs.iter().any(|p| p == metric_rel);
-        if !metric_exact_declared
-            && output_collision_pool
+        if !metric_exact_declared {
+            if output_collision_pool
                 .iter()
                 .any(|existing| paths_collide_in_stage_tree(existing, metric_rel))
-        {
-            return Err(CoreError::Validation(format!(
-                "output_collision: metric_output '{metric_rel}' collides with a different declared output path"
-            )));
+            {
+                return Err(CoreError::Validation(format!(
+                    "output_collision: metric_output '{metric_rel}' collides with a different declared output path"
+                )));
+            }
+            // Include explicit metric_output in the effective output pool before checking implicit metric collisions (P2-1).
+            output_collision_pool.push(metric_rel.to_string());
         }
     }
     // Always reserve the implicit fallback metric output path `results/{stem}.json` against staged inputs
@@ -398,10 +550,13 @@ pub struct ColabScanResult {
     pub executed: Option<String>,
 }
 
+type SpawnPersistHook<'a> = Box<dyn FnOnce(u32, Option<String>) -> CoreResult<()> + Send + 'a>;
+
 struct SpawnMarkerSpec<'a> {
     path: &'a Path,
     run_id: &'a str,
     generation_id: &'a str,
+    on_pid_persisted: Option<SpawnPersistHook<'a>>,
 }
 
 struct CappedCommandParams<'a> {
@@ -425,6 +580,8 @@ struct CommandOutcome {
     status: String,
     exit_code: Option<i32>,
     duration_s: f64,
+    spawned_pid: Option<u32>,
+    spawned_start_time: Option<String>,
 }
 
 fn validate_positive_timeout(timeout_seconds: f64) -> CoreResult<Duration> {
@@ -707,6 +864,55 @@ fn verify_no_symlink_components(base: &Path, rel: &str) -> CoreResult<PathBuf> {
     Ok(cur)
 }
 
+fn normalize_experiment_script_for_binding(
+    workspace: &Path,
+    raw: &str,
+    bound_script: &str,
+    is_layout_v2: bool,
+) -> CoreResult<String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(CoreError::Usage(format!(
+            "invalid relative path for script: '{raw}'"
+        )));
+    }
+    let exp_root = workspace.join("experiment");
+    let candidate = Path::new(raw);
+    let lexical = if candidate.is_absolute() {
+        let stripped = candidate.strip_prefix(&exp_root).or_else(|_| {
+            let canon_exp = fs::canonicalize(&exp_root).map_err(|_| ())?;
+            candidate.strip_prefix(&canon_exp).map_err(|_| ())
+        });
+        let rel_path = stripped.map_err(|_| {
+            CoreError::Usage(format!(
+                "script path escapes experiment/: {}",
+                candidate.display()
+            ))
+        })?;
+        let rel_str = rel_path
+            .to_str()
+            .ok_or_else(|| CoreError::Usage(format!("script path is not valid UTF-8: '{raw}'")))?;
+        normalize_safe_rel_path("script", rel_str, false)?
+    } else {
+        normalize_safe_rel_path("script", raw, false)?
+    };
+    let effective_bound = if is_layout_v2 {
+        bound_script
+    } else {
+        bound_script
+            .strip_prefix("experiment/")
+            .unwrap_or(bound_script)
+    };
+    if lexical == effective_bound {
+        return Ok(effective_bound.to_string());
+    }
+    if let Some(stripped) = lexical.strip_prefix("experiment/")
+        && stripped == effective_bound
+    {
+        return Ok(effective_bound.to_string());
+    }
+    Ok(lexical)
+}
+
 fn normalize_experiment_script_rel(workspace: &Path, raw: &str) -> CoreResult<String> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
         return Err(CoreError::Usage(format!(
@@ -901,10 +1107,35 @@ async fn pump_capped_stream<R: AsyncRead + Unpin>(
 }
 
 async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<CommandOutcome> {
-    let mut cmd = Command::new(params.program);
-    cmd.args(params.args)
-        .current_dir(params.work_dir)
-        .stdin(Stdio::null())
+    // Supervised launch handshake (P0-2): when spawn_marker is provided on Unix, start a minimal POSIX
+    // stdin-gated wrapper that blocks before `exec "$@"` until `spawn.json` is durably written with the
+    // exact PID and released via `"GO\n"`. If the launcher dies before PID persistence, EOF on stdin causes
+    // the child to exit 126 without running the workload.
+    #[cfg(unix)]
+    let use_supervised_gate = params.spawn_marker.is_some();
+    #[cfg(not(unix))]
+    let use_supervised_gate = false;
+
+    let mut cmd = if use_supervised_gate {
+        let mut gate_cmd = Command::new("/bin/sh");
+        gate_cmd
+            .arg("-c")
+            .arg("IFS= read -r g && [ \"$g\" = \"GO\" ] || exit 126; exec \"$@\" </dev/null")
+            .arg("_")
+            .arg(params.program)
+            .args(params.args);
+        gate_cmd
+    } else {
+        let mut direct_cmd = Command::new(params.program);
+        direct_cmd.args(params.args);
+        direct_cmd
+    };
+    cmd.current_dir(params.work_dir)
+        .stdin(if use_supervised_gate {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -915,20 +1146,67 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
     } else {
         cmd.env_remove("EXACTORY_LAB_SEED");
     }
+    if let Some(ref marker) = params.spawn_marker {
+        cmd.env("EXACTORY_RUN_ID", marker.run_id);
+        cmd.env("EXACTORY_GENERATION_ID", marker.generation_id);
+    }
 
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|err| {
         CoreError::Validation(format!("failed to spawn '{}': {err}", params.program))
     })?;
 
+    let spawned_pid = child.id().filter(|pid| *pid > 0);
+    let spawned_start_time = spawned_pid.and_then(read_process_start_time);
     if let Some(marker) = params.spawn_marker {
-        let marker_doc = json!({
+        let Some(child_pid) = spawned_pid else {
+            drop(child.stdin.take());
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(CoreError::Validation(
+                "execution_spawn_failed: spawned child process returned no valid PID".into(),
+            ));
+        };
+        let mut marker_doc = json!({
+            "protocol_version": EXECUTION_PROTOCOL_VERSION_V2,
             "run_id": marker.run_id,
             "generation_id": marker.generation_id,
             "status": "spawned",
-            "pid": child.id(),
+            "pid": child_pid,
         });
-        let _ = write_canonical_json_file(marker.path, &marker_doc, true)?;
+        if let (Some(st), Some(obj)) = (spawned_start_time.as_deref(), marker_doc.as_object_mut()) {
+            obj.insert("start_time".into(), Value::String(st.to_string()));
+        }
+        if let Err(err) = write_canonical_json_file(marker.path, &marker_doc, true) {
+            drop(child.stdin.take());
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+        if let Some(persist_fn) = marker.on_pid_persisted
+            && let Err(err) = persist_fn(child_pid, spawned_start_time.clone())
+        {
+            drop(child.stdin.take());
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+    }
+    if use_supervised_gate {
+        let mut gate_stdin = child.stdin.take().ok_or_else(|| {
+            CoreError::Validation("supervised launch gate stdin pipe unavailable".into())
+        })?;
+        if let Err(err) = gate_stdin.write_all(b"GO\n").await {
+            drop(gate_stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(CoreError::Validation(format!(
+                "failed to release supervised launch gate: {err}"
+            )));
+        }
+        let _ = gate_stdin.flush().await;
+        let _ = gate_stdin.shutdown().await;
+        drop(gate_stdin);
     }
 
     let stdout_pipe = child
@@ -1020,6 +1298,8 @@ async fn execute_capped_command(params: CappedCommandParams<'_>) -> CoreResult<C
         status: status.to_string(),
         exit_code,
         duration_s: started.elapsed().as_secs_f64(),
+        spawned_pid,
+        spawned_start_time,
     })
 }
 
@@ -1270,12 +1550,75 @@ fn validate_typed_admission_command_shape(cmd: &Value) -> CoreResult<()> {
         ));
     };
     if let Some(argv) = argv_opt {
+        if argv.len() < 2 {
+            return Err(CoreError::Validation(
+                "command_argv_invalid: execution_admission command.argv must include non-empty interpreter and script".into(),
+            ));
+        }
         for (idx, item) in argv.iter().enumerate() {
-            if item.as_str().is_none() {
-                return Err(CoreError::Validation(format!(
+            let s = item.as_str().ok_or_else(|| {
+                CoreError::Validation(format!(
                     "execution_admission_invalid: execution_admission command.argv[{idx}] must be a string"
+                ))
+            })?;
+            if idx < 2 && s.trim().is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "command_argv_invalid: execution_admission command.argv[{idx}] must be a non-empty string"
                 )));
             }
+        }
+    }
+    if let Some(cmd_obj) = cmd.as_object()
+        && let Some(inputs_val) = cmd_obj.get("inputs").filter(|v| !v.is_null())
+    {
+        validate_admitted_inputs_shape(inputs_val)?;
+    }
+    Ok(())
+}
+
+fn validate_admitted_inputs_shape(inputs_val: &Value) -> CoreResult<()> {
+    let arr = inputs_val.as_array().ok_or_else(|| {
+        CoreError::Validation(
+            "execution_admission_invalid: execution_admission inputs must be an array".into(),
+        )
+    })?;
+    for (idx, item) in arr.iter().enumerate() {
+        if let Some(s) = item.as_str() {
+            if s.trim().is_empty() {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_invalid: inputs[{idx}] must be a non-empty string"
+                )));
+            }
+        } else if let Some(obj) = item.as_object() {
+            let has_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_sha = if let Some(sha_val) = obj.get("sha256").filter(|v| !v.is_null()) {
+                let sha = sha_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "execution_admission_invalid: inputs[{idx}].sha256 must be a valid SHA-256 hex string"
+                        ))
+                    })?;
+                crate::store::validate_sha256_hex(sha)?;
+                true
+            } else {
+                false
+            };
+            if !has_path && !has_sha {
+                return Err(CoreError::Validation(format!(
+                    "execution_admission_invalid: inputs[{idx}] must specify 'path' or 'sha256'"
+                )));
+            }
+        } else {
+            return Err(CoreError::Validation(format!(
+                "execution_admission_invalid: inputs[{idx}] must be a string or object"
+            )));
         }
     }
     Ok(())
@@ -1419,6 +1762,7 @@ struct BindingVerificationContext<'a> {
     seed: Option<i64>,
     interpreter: Option<&'a str>,
     extra_args: Option<&'a [String]>,
+    bound_input_digests: Option<&'a BTreeMap<String, String>>,
 }
 
 struct VerifiedAdmissionCommand {
@@ -1467,7 +1811,112 @@ fn verify_binding_against_admission(
         .map(str::to_string);
     let mut resolved_args = ctx.extra_args.map(<[String]>::to_vec).unwrap_or_default();
 
-    let Some(cmd) = existing_admission.get("command").filter(|v| !v.is_null()) else {
+    let cmd_opt = existing_admission.get("command").filter(|v| !v.is_null());
+    let cmd_obj_opt = cmd_opt.and_then(Value::as_object);
+
+    // Enforce explicit null and integer seed identity across command.seed and top-level seed (P1-7).
+    if let Some(seed_val) = cmd_obj_opt
+        .and_then(|o| o.get("seed"))
+        .or_else(|| existing_admission.get("seed"))
+    {
+        if seed_val.is_null() {
+            if ctx.seed.is_some() {
+                return Err(CoreError::Validation(format!(
+                    "seed_mismatch: bind-run seed {:?} violates explicit null execution_admission seed",
+                    ctx.seed
+                )));
+            }
+        } else {
+            let expected_seed = seed_val.as_i64().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_admission_invalid: execution_admission seed must be an integer or null"
+                        .into(),
+                )
+            })?;
+            if ctx.seed != Some(expected_seed) {
+                return Err(CoreError::Validation(format!(
+                    "seed_mismatch: bind-run seed {:?} does not match execution_admission seed {expected_seed}",
+                    ctx.seed
+                )));
+            }
+        }
+    }
+
+    // Verify admitted input artifact identities across command.inputs and top-level inputs (P1-7).
+    let admitted_inputs_val = cmd_obj_opt
+        .and_then(|o| o.get("inputs"))
+        .filter(|v| !v.is_null())
+        .or_else(|| existing_admission.get("inputs").filter(|v| !v.is_null()));
+    if let (Some(adm_inputs_val), Some(bound_digests)) =
+        (admitted_inputs_val, ctx.bound_input_digests)
+    {
+        validate_admitted_inputs_shape(adm_inputs_val)?;
+        let adm_arr = adm_inputs_val.as_array().ok_or_else(|| {
+            CoreError::Validation(
+                "execution_admission_invalid: admitted inputs must be an array".into(),
+            )
+        })?;
+        if bound_digests.len() != adm_arr.len() {
+            return Err(CoreError::Validation(format!(
+                "input_mismatch: bind-run supplies {} input(s), but execution_admission admits {}",
+                bound_digests.len(),
+                adm_arr.len()
+            )));
+        }
+        let mut remaining: BTreeMap<String, String> = bound_digests.clone();
+        for item in adm_arr {
+            if let Some(raw_path) = item.as_str() {
+                let norm_p = normalize_safe_rel_path("input", raw_path, false)?;
+                if remaining.remove(&norm_p).is_none() {
+                    return Err(CoreError::Validation(format!(
+                        "input_mismatch: admitted input '{norm_p}' is missing from bind-run inputs"
+                    )));
+                }
+            } else if let Some(obj) = item.as_object() {
+                let req_sha = obj
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let req_path = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let is_cas_ref = req_path.is_some_and(|p| p.starts_with("research/sources/"));
+                if let Some(p) = req_path
+                    && !is_cas_ref
+                {
+                    let norm_p = normalize_safe_rel_path("input", p, false)?;
+                    let Some(actual_sha) = remaining.remove(&norm_p) else {
+                        return Err(CoreError::Validation(format!(
+                            "input_mismatch: admitted input '{norm_p}' is missing from bind-run inputs"
+                        )));
+                    };
+                    if let Some(exp_sha) = req_sha
+                        && actual_sha != exp_sha
+                    {
+                        return Err(CoreError::Validation(format!(
+                            "input_digest_mismatch: bind-run input '{norm_p}' SHA-256 '{actual_sha}' does not match admitted '{exp_sha}'"
+                        )));
+                    }
+                } else if let Some(exp_sha) = req_sha {
+                    let matched_key = remaining
+                        .iter()
+                        .find(|(_, sha)| sha.as_str() == exp_sha)
+                        .map(|(k, _)| k.clone());
+                    let Some(k) = matched_key else {
+                        return Err(CoreError::Validation(format!(
+                            "input_digest_mismatch: no bound input matches admitted artifact SHA-256 '{exp_sha}'"
+                        )));
+                    };
+                    remaining.remove(&k);
+                }
+            }
+        }
+    }
+
+    let Some(cmd) = cmd_opt else {
         return Ok(VerifiedAdmissionCommand {
             resolved_plan_id,
             resolved_interpreter,
@@ -1498,19 +1947,6 @@ fn verify_binding_against_admission(
                         ctx.script_rel, ctx.program_sha256
                     )));
                 }
-            }
-        }
-        if let Some(seed_val) = cmd_obj.get("seed").filter(|v| !v.is_null()) {
-            let expected_seed = seed_val.as_i64().ok_or_else(|| {
-                CoreError::Validation(
-                    "execution_admission_invalid: execution_admission command.seed must be an integer".into(),
-                )
-            })?;
-            if ctx.seed != Some(expected_seed) {
-                return Err(CoreError::Validation(format!(
-                    "seed_mismatch: bind-run seed {:?} does not match execution_admission command.seed {expected_seed}",
-                    ctx.seed
-                )));
             }
         }
         match cmd_obj.get("argv").filter(|v| !v.is_null()) {
@@ -1687,6 +2123,28 @@ pub fn record_execution_admission(
             if let Some(cmd) = payload.get("command").filter(|v| !v.is_null()) {
                 validate_typed_admission_command_shape(cmd)?;
             }
+            if let Some(inputs_val) = payload.get("inputs").filter(|v| !v.is_null()) {
+                validate_admitted_inputs_shape(inputs_val)?;
+            }
+            if let Some(seed_val) = payload.get("seed").filter(|v| !v.is_null())
+                && seed_val.as_i64().is_none()
+            {
+                return Err(CoreError::Validation(
+                    "execution_admission_invalid: seed must be an integer or null".into(),
+                ));
+            }
+            if let Some(pd_val) = payload.get("plan_digest").filter(|v| !v.is_null()) {
+                let pd_str = pd_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "execution_admission_invalid: plan_digest must be a valid SHA-256 hex string".into(),
+                        )
+                    })?;
+                crate::store::validate_sha256_hex(pd_str)?;
+            }
             let plans = tx.list_kind("cycle_plan");
             if let Some((_, plan_val)) =
                 resolve_committed_cycle_plan(&plans, &payload, &cycle_id, &id)?
@@ -1809,7 +2267,11 @@ fn verify_and_build_execution_finalization(
         )));
     }
 
-    // 2. Read and strictly validate terminal.json + independently pinned completion receipt (P1-A).
+    // 2. Read and strictly validate terminal.json + independently pinned completion receipt (P0-1, P1-A).
+    let protocol_version = prelaunch
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
     let pinned_receipt: Option<(ArtifactRef, Value)> = match prelaunch
         .get("terminal_receipt")
         .filter(|v| !v.is_null())
@@ -1835,6 +2297,11 @@ fn verify_and_build_execution_finalization(
         }
         None => None,
     };
+    if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 && pinned_receipt.is_none() {
+        return Err(CoreError::Validation(
+            "execution_terminal_evidence_invalid: v2 execution requires independently store-pinned terminal_receipt".into(),
+        ));
+    }
 
     let disk_term_opt = read_confined_regular_file(run_dir, "terminal.json")?;
     let terminal_missing_on_disk = disk_term_opt.is_none();
@@ -2461,6 +2928,10 @@ pub fn preview_reconcile_experiment_run(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("claimed");
+    let protocol_version = existing
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
     let has_pinned_receipt = existing
         .get("terminal_receipt")
         .is_some_and(|v| !v.is_null());
@@ -2471,7 +2942,30 @@ pub fn preview_reconcile_experiment_run(
     } else {
         inspect_interrupted_run_dir(&run_dir)?
     };
-    if has_terminal || has_pinned_receipt {
+    // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
+    let run_dir_opt = if run_id.is_empty() {
+        None
+    } else {
+        Some(run_dir.as_path())
+    };
+    let is_sealed_terminal = existing_status == "terminal_sealed" && has_pinned_receipt;
+    if !is_sealed_terminal {
+        let spawn_ident = read_spawn_marker_identity(run_dir_opt, existing)?;
+        if let Some(ref ident) = spawn_ident
+            && is_spawned_process_alive(ident)?
+        {
+            return Err(CoreError::Validation(format!(
+                "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {} is still running",
+                ident.pid
+            )));
+        }
+    }
+    let can_recover_terminal = if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
+        is_sealed_terminal
+    } else {
+        has_terminal || has_pinned_receipt
+    };
+    if can_recover_terminal {
         let artifacts = store.build_artifact_store();
         let verified = verify_and_build_execution_finalization(&run_dir, existing, &artifacts)?;
         return Ok(json!({
@@ -2491,16 +2985,19 @@ pub fn preview_reconcile_experiment_run(
     let was_spawned =
         stage == "spawned" || matches!(existing_status, "spawned" | "recovery_required");
     if was_spawned {
-        let spawn_pid = if run_id.is_empty() {
-            None
-        } else {
-            read_spawn_marker_pid(&run_dir, existing)?
-        };
-        if let Some(pid) = spawn_pid
-            && is_process_pid_alive(pid)?
+        let spawn_ident = read_spawn_marker_identity(run_dir_opt, existing)?;
+        let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
+        if let Some(ref ident) = spawn_ident
+            && is_spawned_process_alive(ident)?
         {
             return Err(CoreError::Validation(format!(
-                "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {pid} is still running"
+                "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {} is still running",
+                ident.pid
+            )));
+        }
+        if spawn_pid.is_none() && confirm.confirm_terminated {
+            return Err(CoreError::Validation(format!(
+                "execution_ownership_unestablished: cannot release spawned execution for admission '{admission_id}' because generation process ownership (child_pid) was never established; record remains in recovery_required"
             )));
         }
         if !confirm.confirm_terminated {
@@ -2513,6 +3010,7 @@ pub fn preview_reconcile_experiment_run(
                     "status": "recovery_required",
                     "interrupted_stage": "spawned",
                     "spawn_pid": spawn_pid,
+                    "ownership_established": spawn_pid.is_some(),
                 }
             }));
         }
@@ -2526,6 +3024,7 @@ pub fn preview_reconcile_experiment_run(
             "admission_id": admission_id,
             "status": "reconciled",
             "interrupted_stage": stage,
+            "ownership_established": true,
         }
     }))
 }
@@ -2594,6 +3093,10 @@ pub fn reconcile_experiment_run(
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("claimed");
+            let protocol_version = existing
+                .get("protocol_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
             let has_pinned_receipt = existing
                 .get("terminal_receipt")
                 .is_some_and(|v| !v.is_null());
@@ -2618,7 +3121,24 @@ pub fn reconcile_experiment_run(
                 None => (false, "claimed"),
             };
 
-            if has_terminal_or_summary || has_pinned_receipt {
+            // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1).
+            let is_sealed_terminal = existing_status == "terminal_sealed" && has_pinned_receipt;
+            if !is_sealed_terminal
+                && let Some(ref ident) = read_spawn_marker_identity(run_dir.as_deref(), &existing)?
+                && is_spawned_process_alive(ident)?
+            {
+                return Err(CoreError::Validation(format!(
+                    "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {} is still running",
+                    ident.pid
+                )));
+            }
+
+            let can_recover_terminal = if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
+                is_sealed_terminal
+            } else {
+                has_terminal_or_summary || has_pinned_receipt
+            };
+            if can_recover_terminal {
                 let rdir = run_dir.as_ref().ok_or_else(|| {
                     CoreError::Validation(
                         "execution_terminal_evidence_invalid: missing run directory for terminal recovery".into(),
@@ -2682,15 +3202,19 @@ pub fn reconcile_experiment_run(
             let was_spawned = interrupted_stage == "spawned"
                 || matches!(existing_status, "spawned" | "recovery_required");
             if was_spawned {
-                let spawn_pid = match run_dir {
-                    Some(ref rdir) => read_spawn_marker_pid(rdir, &existing)?,
-                    None => None,
-                };
-                if let Some(pid) = spawn_pid
-                    && is_process_pid_alive(pid)?
+                let spawn_ident = read_spawn_marker_identity(run_dir.as_deref(), &existing)?;
+                let spawn_pid = spawn_ident.as_ref().map(|i| i.pid);
+                if let Some(ref ident) = spawn_ident
+                    && is_spawned_process_alive(ident)?
                 {
                     return Err(CoreError::Validation(format!(
-                        "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {pid} is still running"
+                        "execution_in_progress: cannot reconcile admission '{admission_id}' while spawned child process {} is still running",
+                        ident.pid
+                    )));
+                }
+                if spawn_pid.is_none() && confirm.confirm_terminated {
+                    return Err(CoreError::Validation(format!(
+                        "execution_ownership_unestablished: cannot release spawned execution for admission '{admission_id}' because generation process ownership (child_pid) was never established; record remains in recovery_required"
                     )));
                 }
                 if !confirm.confirm_terminated {
@@ -2698,8 +3222,11 @@ pub fn reconcile_experiment_run(
                     blocked.insert("status".into(), Value::String("recovery_required".into()));
                     blocked.insert("interrupted_stage".into(), Value::String("spawned".into()));
                     blocked.insert("reconcile_reason".into(), Value::String(reason));
-                    if let Some(pid) = spawn_pid {
-                        blocked.insert("child_pid".into(), Value::from(pid));
+                    if let Some(ref ident) = spawn_ident {
+                        blocked.insert("child_pid".into(), Value::from(ident.pid));
+                        if let Some(ref st) = ident.start_time {
+                            blocked.insert("child_start_time".into(), Value::String(st.clone()));
+                        }
                     }
                     let blocked_val = Value::Object(blocked);
                     tx.put_record("execution_prelaunch", &admission_id, blocked_val.clone())?;
@@ -2721,6 +3248,7 @@ pub fn reconcile_experiment_run(
                         "status": "recovery_required",
                         "interrupted_stage": "spawned",
                         "spawn_pid": spawn_pid,
+                        "ownership_established": spawn_pid.is_some(),
                         "prelaunch": blocked_val,
                     }));
                 }
@@ -2756,6 +3284,7 @@ pub fn reconcile_experiment_run(
                 "admission_id": admission_id,
                 "status": "reconciled",
                 "interrupted_stage": interrupted_stage,
+                "ownership_established": true,
                 "prelaunch": updated_val,
             }))
         },
@@ -2937,6 +3466,7 @@ pub fn bind_experiment_run_request(
                     seed: binding.seed,
                     interpreter: binding.interpreter.as_deref(),
                     extra_args: binding.args.as_deref(),
+                    bound_input_digests: Some(&input_digests),
                 },
                 adm,
                 cycle_plans,
@@ -3151,7 +3681,17 @@ pub async fn run_admitted_experiment(
                 .collect()
         })
         .unwrap_or_default();
-    let normalized_opt_script = normalize_experiment_script_rel(workspace, &options.script)?;
+    let binding_is_layout_v2 = binding_val
+        .get("layout_version")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v >= BINDING_LAYOUT_VERSION_V2);
+    // Resolve replay identity deterministically from persisted binding before consulting live disk (P1-10).
+    let normalized_opt_script = normalize_experiment_script_for_binding(
+        workspace,
+        &options.script,
+        &binding.script,
+        binding_is_layout_v2,
+    )?;
 
     let invocation_identity = json!({
         "admission_id": options.admission_id,
@@ -3349,6 +3889,7 @@ pub async fn run_admitted_experiment(
     let config_sha256 = compute_canonical_digest(&config_doc)?;
 
     let prelaunch_doc = json!({
+        "protocol_version": EXECUTION_PROTOCOL_VERSION_V2,
         "id": options.admission_id,
         "admission_id": options.admission_id,
         "cycle_id": binding.cycle_id,
@@ -3443,6 +3984,12 @@ pub async fn run_admitted_experiment(
                 )));
             }
             let tx_plans = tx.list_kind("cycle_plan");
+            let live_input_digests: BTreeMap<String, String> = binding
+                .inputs
+                .iter()
+                .zip(verified_inputs.iter())
+                .map(|(norm_in, (_, bytes))| (norm_in.clone(), compute_sha256_hex(bytes)))
+                .collect();
             let _ = verify_binding_against_admission(
                 &BindingVerificationContext {
                     workspace,
@@ -3453,6 +4000,7 @@ pub async fn run_admitted_experiment(
                     seed: options.seed,
                     interpreter: Some(interpreter.as_str()),
                     extra_args: Some(bound_args.as_slice()),
+                    bound_input_digests: Some(&live_input_digests),
                 },
                 existing_adm,
                 &tx_plans,
@@ -3602,54 +4150,61 @@ pub async fn run_admitted_experiment(
     }
     let _ = write_canonical_json_file(&run_dir.join("config.json"), &config_doc, false)?;
 
-    // Persist durable spawn transition BEFORE spawning the child so launcher loss can never leave
-    // an unrecorded live child reclaimable as pre-spawn (P0-A).
+    // Supervised launch handshake (P0-2): persist generation-bound child_pid both to `spawn.json`
+    // and to `store-v2.json` (`execution.spawn`) WHILE the child wrapper is blocked on stdin BEFORE
+    // releasing `"GO\n"` to `exec` the experiment workload. If the launcher dies before PID persistence,
+    // pipe EOF terminates the gated child (exit 126) without executing the workload.
     let spawn_marker_path = run_dir.join("spawn.json");
-    let pre_spawn_marker = json!({
-        "run_id": active_run_id,
-        "generation_id": active_generation_id,
-        "status": "spawning",
-    });
-    let _ = write_canonical_json_file(&spawn_marker_path, &pre_spawn_marker, true)?;
     let spawn_req = format!("{}:spawn:{active_generation_id}", options.request_id);
-    let mut spawned_prelaunch = prelaunch_doc.clone();
-    if let Some(obj) = spawned_prelaunch.as_object_mut() {
-        obj.insert("status".into(), Value::String("spawned".into()));
-    }
-    let _ = store.mutate_serialized(
-        "execution.spawn",
-        spawned_prelaunch.clone(),
-        &spawn_req,
-        |tx, _| {
-            let current_pre = tx.get_record("execution_prelaunch", &options.admission_id);
-            let owner_ok = current_pre.is_some_and(|rec| {
-                rec.get("status").and_then(Value::as_str) == Some("claimed")
-                    && rec.get("generation_id").and_then(Value::as_str)
-                        == Some(active_generation_id.as_str())
-            });
-            if !owner_ok {
-                return Err(CoreError::Validation(format!(
-                    "execution_stale_generation: generation '{active_generation_id}' lost ownership of admission '{}' before spawn",
-                    options.admission_id
-                )));
+    let spawn_admission_id = options.admission_id.clone();
+    let spawn_gen_id = active_generation_id.clone();
+    let spawn_prelaunch_base = prelaunch_doc.clone();
+    let spawn_store = &store;
+    let persist_spawn_pid: SpawnPersistHook<'_> = Box::new(
+        move |child_pid: u32, child_start_time: Option<String>| -> CoreResult<()> {
+            let mut spawned_prelaunch = spawn_prelaunch_base;
+            if let Some(obj) = spawned_prelaunch.as_object_mut() {
+                obj.insert("status".into(), Value::String("spawned".into()));
+                obj.insert("child_pid".into(), Value::from(child_pid));
+                if let Some(st) = child_start_time {
+                    obj.insert("child_start_time".into(), Value::String(st));
+                }
             }
-            if tx
-                .get_record("execution_observation", &options.admission_id)
-                .is_some()
-            {
-                return Err(CoreError::Validation(format!(
-                    "execution_stale_generation: admission '{}' already has a committed observation before spawn",
-                    options.admission_id
-                )));
-            }
-            tx.put_record(
-                "execution_prelaunch",
-                &options.admission_id,
-                spawned_prelaunch.clone(),
-            )?;
-            Ok(spawned_prelaunch.clone())
+            let _ = spawn_store.mutate_serialized(
+            "execution.spawn",
+            spawned_prelaunch.clone(),
+            &spawn_req,
+            |tx, _| {
+                let current_pre = tx.get_record("execution_prelaunch", &spawn_admission_id);
+                let owner_ok = current_pre.is_some_and(|rec| {
+                    rec.get("status").and_then(Value::as_str) == Some("claimed")
+                        && rec.get("generation_id").and_then(Value::as_str)
+                            == Some(spawn_gen_id.as_str())
+                });
+                if !owner_ok {
+                    return Err(CoreError::Validation(format!(
+                        "execution_stale_generation: generation '{spawn_gen_id}' lost ownership of admission '{spawn_admission_id}' before spawn"
+                    )));
+                }
+                if tx
+                    .get_record("execution_observation", &spawn_admission_id)
+                    .is_some()
+                {
+                    return Err(CoreError::Validation(format!(
+                        "execution_stale_generation: admission '{spawn_admission_id}' already has a committed observation before spawn"
+                    )));
+                }
+                tx.put_record(
+                    "execution_prelaunch",
+                    &spawn_admission_id,
+                    spawned_prelaunch.clone(),
+                )?;
+                Ok(spawned_prelaunch.clone())
+            },
+        )?;
+            Ok(())
         },
-    )?;
+    );
 
     let stdout_path = run_dir.join("stdout");
     let stderr_path = run_dir.join("stderr");
@@ -3668,6 +4223,7 @@ pub async fn run_admitted_experiment(
             path: &spawn_marker_path,
             run_id: &active_run_id,
             generation_id: &active_generation_id,
+            on_pid_persisted: Some(persist_spawn_pid),
         }),
     })
     .await?;
@@ -3819,9 +4375,15 @@ pub async fn run_admitted_experiment(
         "{}:seal_terminal:{active_generation_id}",
         options.request_id
     );
-    let mut sealed_prelaunch = spawned_prelaunch.clone();
+    let mut sealed_prelaunch = prelaunch_doc.clone();
     if let Some(obj) = sealed_prelaunch.as_object_mut() {
         obj.insert("status".into(), Value::String("terminal_sealed".into()));
+        if let Some(pid) = outcome.spawned_pid {
+            obj.insert("child_pid".into(), Value::from(pid));
+        }
+        if let Some(ref st) = outcome.spawned_start_time {
+            obj.insert("child_start_time".into(), Value::String(st.clone()));
+        }
         obj.insert(
             "terminal_receipt".into(),
             serde_json::to_value(&receipt_ref).map_err(|e| CoreError::Json(e.to_string()))?,
@@ -4602,5 +5164,152 @@ pub async fn serve_colab_loop(
             () = tokio::time::sleep(sleep_dur) => {}
             _ = tokio::signal::ctrl_c() => return Ok(last),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervised_launch_handshake_blocks_workload_until_pid_persisted_and_aborts_on_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempdir()?;
+        let work_dir = td.path().join("work");
+        fs::create_dir_all(&work_dir)?;
+        let side_effect = work_dir.join("ran.txt");
+        let script = work_dir.join("touch.py");
+        fs::write(
+            &script,
+            "import pathlib; pathlib.Path('ran.txt').write_text('executed')\n",
+        )?;
+
+        // (1) Failure inside on_pid_persisted before "GO\n" prevents workload execution completely.
+        let marker_abort = td.path().join("spawn_abort.json");
+        let err = execute_capped_command(CappedCommandParams {
+            program: "python3",
+            args: &["touch.py".into()],
+            work_dir: &work_dir,
+            stdout_path: &td.path().join("out1"),
+            stderr_path: &td.path().join("err1"),
+            timeout_seconds: 10.0,
+            stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+            seed: None,
+            spawn_marker: Some(SpawnMarkerSpec {
+                path: &marker_abort,
+                run_id: "run-abort",
+                generation_id: "gen-abort",
+                on_pid_persisted: Some(Box::new(|pid, start_time| {
+                    assert!(pid > 0);
+                    assert!(start_time.is_some());
+                    Err(CoreError::Validation(
+                        "simulated_launcher_crash_before_release".into(),
+                    ))
+                })),
+            }),
+        })
+        .await;
+        assert!(
+            err.err()
+                .is_some_and(|e| e.to_string().contains("simulated_launcher_crash")),
+            "abort callback must propagate failure"
+        );
+        assert!(
+            !side_effect.exists(),
+            "workload must never execute when launcher fails before releasing GO gate"
+        );
+
+        // (1b) Abrupt launcher death (stdin pipe closed before "GO\n" without calling kill)
+        // causes the POSIX wrapper to exit 126 without running the workload.
+        let mut raw_gate = Command::new("/bin/sh");
+        raw_gate
+            .arg("-c")
+            .arg("IFS= read -r g && [ \"$g\" = \"GO\" ] || exit 126; exec \"$@\" </dev/null")
+            .arg("_")
+            .arg("python3")
+            .arg("touch.py")
+            .current_dir(&work_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut raw_child = raw_gate.spawn()?;
+        drop(raw_child.stdin.take());
+        let raw_status = raw_child.wait().await?;
+        assert_eq!(
+            raw_status.code(),
+            Some(126),
+            "gated wrapper must exit 126 on abrupt launcher pipe EOF"
+        );
+        assert!(
+            !side_effect.exists(),
+            "workload must never execute after abrupt launcher EOF before GO"
+        );
+
+        // (2) Successful handshake persists spawn.json + callback BEFORE workload starts, then releases.
+        let marker_ok = td.path().join("spawn_ok.json");
+        let saw_no_side_effect_before_release = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_no_side_effect_before_release);
+        let side_effect_check = side_effect.clone();
+        let marker_check = marker_ok.clone();
+        let outcome = execute_capped_command(CappedCommandParams {
+            program: "python3",
+            args: &["touch.py".into()],
+            work_dir: &work_dir,
+            stdout_path: &td.path().join("out2"),
+            stderr_path: &td.path().join("err2"),
+            timeout_seconds: 10.0,
+            stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+            seed: Some(42),
+            spawn_marker: Some(SpawnMarkerSpec {
+                path: &marker_ok,
+                run_id: "run-ok",
+                generation_id: "gen-ok",
+                on_pid_persisted: Some(Box::new(move |pid, start_time| {
+                    let raw = fs::read(&marker_check)
+                        .map_err(|e| CoreError::format_io(&marker_check, e))?;
+                    let marker_doc: Value =
+                        serde_json::from_slice(&raw).map_err(|e| CoreError::Json(e.to_string()))?;
+                    assert_eq!(marker_doc["protocol_version"], json!(2));
+                    assert_eq!(marker_doc["run_id"], json!("run-ok"));
+                    assert_eq!(marker_doc["generation_id"], json!("gen-ok"));
+                    assert_eq!(marker_doc["status"], json!("spawned"));
+                    assert_eq!(marker_doc["pid"], json!(pid));
+                    assert_eq!(marker_doc["start_time"].as_str(), start_time.as_deref());
+                    if !side_effect_check.exists() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })),
+            }),
+        })
+        .await?;
+        assert_eq!(outcome.status, "completed");
+        assert!(outcome.spawned_pid.is_some());
+        assert!(outcome.spawned_start_time.is_some());
+        assert!(
+            saw_no_side_effect_before_release.load(Ordering::SeqCst),
+            "workload must remain blocked on stdin gate until PID and store persistence finish"
+        );
+        assert!(
+            side_effect.is_file(),
+            "workload must execute once GO gate is released"
+        );
+
+        // (3) Generation-bound start_time detects PID recycling while matching start_time reports alive.
+        let self_pid = std::process::id();
+        let actual_start = read_process_start_time(self_pid);
+        assert!(actual_start.is_some());
+        assert!(is_spawned_process_alive(&SpawnProcessIdentity {
+            pid: self_pid,
+            start_time: actual_start,
+        })?);
+        assert!(!is_spawned_process_alive(&SpawnProcessIdentity {
+            pid: self_pid,
+            start_time: Some("Mon Jan  1 00:00:00 1990".into()),
+        })?);
+        Ok(())
     }
 }

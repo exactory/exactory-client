@@ -25,6 +25,7 @@ use crate::store::{
     validate_sha256_hex,
 };
 use crate::update::is_executable_file;
+use crate::validation::{DEFAULT_JSON_MAX_DEPTH, parse_strict_json};
 
 pub const REVIEW_PROTOCOL: &str = "exactory-independent-review-v1";
 pub const PROBLEM_REVIEW_PROTOCOL: &str = "exactory-problem-review-v5";
@@ -2560,6 +2561,7 @@ struct BlindPacketInput<'a> {
     problem_values: &'a BTreeMap<String, Value>,
     form_outcomes: &'a BTreeMap<String, Value>,
     events: &'a [StoreEvent],
+    artifacts: Option<&'a ArtifactStore>,
     role: &'a str,
     dossier_id: Option<&'a str>,
     reviewer_id: &'a str,
@@ -2802,6 +2804,7 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
         problem_values,
         form_outcomes,
         events,
+        artifacts,
         role,
         dossier_id,
         reviewer_id,
@@ -3056,7 +3059,9 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
                     if let Some(fe) = forming_evidence {
                         map.insert("forming_evidence".into(), fe);
                     }
-                    if let Some(subject_map) = extract_review_subject_fields(ctx_obj) {
+                    if let Some(subject_map) =
+                        build_verified_review_subject(role, ctx_obj, artifacts)?
+                    {
                         for top_key in [
                             "target_id",
                             "objective_id",
@@ -3087,7 +3092,7 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
         "reviewer_id": reviewer_id,
         "context": context,
     });
-    if let Some(subject_map) = extract_review_subject_fields(ctx_obj)
+    if let Some(subject_map) = build_verified_review_subject(role, ctx_obj, artifacts)?
         && let Some(map) = packet.as_object_mut()
     {
         map.insert("review_subject".into(), Value::Object(subject_map));
@@ -3095,15 +3100,17 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
     Ok(packet)
 }
 
-const REVIEW_SUBJECT_CONTEXT_KEYS: &[&str] = &[
+const NATIVE_MATH_SUBJECT_TRIGGER_KEYS: &[&str] = &[
+    "native_packet",
+    "native_packet_ref",
     "target_id",
-    "objective_id",
-    "contract_digest",
     "checkpoint_sha256",
     "packet_sha256",
     "blind_packet_sha256",
-    "native_packet",
     "result_candidate",
+];
+
+const AUXILIARY_REVIEW_SUBJECT_KEYS: &[&str] = &[
     "claim_id",
     "claim_digest",
     "claim_statement",
@@ -3113,14 +3120,337 @@ const REVIEW_SUBJECT_CONTEXT_KEYS: &[&str] = &[
     "locator",
 ];
 
-fn extract_review_subject_fields(ctx_obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+fn is_cas_artifact_ref_object(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.len() == 4
+        && obj.get("sha256").is_some_and(Value::is_string)
+        && obj.get("path").is_some_and(Value::is_string)
+        && obj.get("size").is_some_and(Value::is_u64)
+        && obj.get("media_type").is_some_and(Value::is_string)
+}
+
+fn read_cas_native_packet(
+    raw_ref: &Value,
+    artifacts: Option<&ArtifactStore>,
+    field_name: &str,
+) -> CoreResult<(Value, Value)> {
+    let aref: ArtifactRef = serde_json::from_value(raw_ref.clone()).map_err(|err| {
+        CoreError::Validation(format!(
+            "review_subject_invalid: context.{field_name} is not a valid ArtifactRef: {err}"
+        ))
+    })?;
+    let store = artifacts.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "review_subject_invalid: cannot resolve CAS context.{field_name} without artifact store"
+        ))
+    })?;
+    let bytes = store.read_verified(&aref).map_err(|err| {
+        CoreError::Validation(format!(
+            "review_subject_invalid: context.{field_name} failed CAS verification: {err}"
+        ))
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "review_subject_invalid: context.{field_name} is not valid UTF-8: {err}"
+        ))
+    })?;
+    let parsed = parse_strict_json(text.trim(), DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
+        CoreError::Validation(format!(
+            "review_subject_invalid: context.{field_name} is not valid JSON: {err}"
+        ))
+    })?;
+    if !parsed.is_object() {
+        return Err(CoreError::Validation(format!(
+            "review_subject_invalid: context.{field_name} CAS payload must be a JSON object"
+        )));
+    }
+    Ok((parsed, raw_ref.clone()))
+}
+
+fn build_verified_review_subject(
+    role: &str,
+    ctx_obj: &Map<String, Value>,
+    artifacts: Option<&ArtifactStore>,
+) -> CoreResult<Option<Map<String, Value>>> {
+    let requires_native_subject = role == "native_math"
+        || NATIVE_MATH_SUBJECT_TRIGGER_KEYS
+            .iter()
+            .any(|key| ctx_obj.get(*key).is_some_and(|v| !v.is_null()));
+
+    if !requires_native_subject {
+        let mut subject = Map::new();
+        for key in AUXILIARY_REVIEW_SUBJECT_KEYS {
+            if let Some(val) = ctx_obj.get(*key).filter(|v| !v.is_null()) {
+                subject.insert((*key).to_string(), val.clone());
+            }
+        }
+        return Ok((!subject.is_empty()).then_some(subject));
+    }
+
+    // Strict semantic binding (P0-5): native math review assignments MUST supply the complete
+    // native_packet (inline object or verified CAS ArtifactRef); digest-only labels are forbidden.
+    let mut cas_ref_val: Option<Value> = None;
+    let inline_or_ref = match ctx_obj.get("native_packet").filter(|v| !v.is_null()) {
+        Some(val) if is_cas_artifact_ref_object(val) => {
+            let (parsed, ref_v) = read_cas_native_packet(val, artifacts, "native_packet")?;
+            cas_ref_val = Some(ref_v);
+            Some(parsed)
+        }
+        Some(val) => {
+            let obj = val.as_object().ok_or_else(|| {
+                CoreError::Validation(
+                    "review_subject_invalid: context.native_packet must be a JSON object or ArtifactRef".into(),
+                )
+            })?;
+            if obj.is_empty() {
+                return Err(CoreError::Validation(
+                    "review_subject_invalid: context.native_packet must not be empty".into(),
+                ));
+            }
+            Some(val.clone())
+        }
+        None => None,
+    };
+    let ref_packet = match ctx_obj.get("native_packet_ref").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let (parsed, ref_v) = read_cas_native_packet(val, artifacts, "native_packet_ref")?;
+            cas_ref_val = Some(ref_v);
+            Some(parsed)
+        }
+        None => None,
+    };
+    let native_packet = match (inline_or_ref, ref_packet) {
+        (Some(p1), Some(p2)) => {
+            if compute_canonical_digest(&p1)? != compute_canonical_digest(&p2)? {
+                return Err(CoreError::Validation(
+                    "review_subject_mismatch: context.native_packet disagrees with context.native_packet_ref".into(),
+                ));
+            }
+            p1
+        }
+        (Some(p), None) | (None, Some(p)) => p,
+        (None, None) => {
+            return Err(CoreError::Validation(
+                "review_subject_missing: native math review assignment requires full 'native_packet' or verified CAS 'native_packet_ref' (digest-only assignments are forbidden)".into(),
+            ));
+        }
+    };
+
+    let computed_digest = compute_canonical_digest(&native_packet)?;
+    let pkt_obj = native_packet.as_object().ok_or_else(|| {
+        CoreError::Validation("review_subject_invalid: native_packet must be a JSON object".into())
+    })?;
+    let is_checkpoint_pkt = pkt_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().starts_with("checkpoint-"))
+        && pkt_obj.get("kind").is_some_and(Value::is_string)
+        && pkt_obj.get("claim").is_some_and(Value::is_object);
+    let is_closure_pkt =
+        pkt_obj.get("kind").and_then(Value::as_str) == Some("objective_closure_candidate");
+    let pkt_target_id: Option<&str> = if is_checkpoint_pkt {
+        pkt_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else if is_closure_pkt {
+        pkt_obj
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        pkt_obj
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let pkt_objective_id = pkt_obj
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pkt_contract_digest = pkt_obj
+        .get("contract_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Validate EVERY caller-supplied label against the verified canonical native_packet (P0-5).
+    if let Some(ctx_target) = ctx_obj
+        .get("target_id")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "review_subject_invalid: context.target_id must be a non-empty string"
+                            .into(),
+                    )
+                })
+        })
+        .transpose()?
+        && pkt_target_id != Some(ctx_target)
+    {
+        return Err(CoreError::Validation(format!(
+            "review_subject_mismatch: context.target_id '{ctx_target}' does not match native_packet target {:?}",
+            pkt_target_id
+        )));
+    }
+    if let Some(ctx_obj_id) = ctx_obj
+        .get("objective_id")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "review_subject_invalid: context.objective_id must be a non-empty string"
+                            .into(),
+                    )
+                })
+        })
+        .transpose()?
+        && let Some(pkt_oid) = pkt_objective_id
+        && pkt_oid != ctx_obj_id
+    {
+        return Err(CoreError::Validation(format!(
+            "review_subject_mismatch: context.objective_id '{ctx_obj_id}' does not match native_packet objective_id '{pkt_oid}'"
+        )));
+    }
+    if let Some(ctx_contract) = ctx_obj
+        .get("contract_digest")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "review_subject_invalid: context.contract_digest must be a non-empty string"
+                            .into(),
+                    )
+                })
+        })
+        .transpose()?
+        && let Some(pkt_cd) = pkt_contract_digest
+        && pkt_cd != ctx_contract
+    {
+        return Err(CoreError::Validation(format!(
+            "review_subject_mismatch: context.contract_digest '{ctx_contract}' does not match native_packet contract_digest '{pkt_cd}'"
+        )));
+    }
+    if let Some(ctx_ckpt_sha) = ctx_obj
+        .get("checkpoint_sha256")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "review_subject_invalid: context.checkpoint_sha256 must be a non-empty string".into(),
+                    )
+                })
+        })
+        .transpose()?
+    {
+        if !is_checkpoint_pkt {
+            return Err(CoreError::Validation(
+                "review_subject_mismatch: context.checkpoint_sha256 requires a checkpoint native_packet".into(),
+            ));
+        }
+        if ctx_ckpt_sha != computed_digest {
+            return Err(CoreError::Validation(format!(
+                "review_subject_mismatch: context.checkpoint_sha256 '{ctx_ckpt_sha}' does not match native_packet canonical digest '{computed_digest}'"
+            )));
+        }
+    }
+    for pkt_key in ["packet_sha256", "blind_packet_sha256"] {
+        if let Some(ctx_pkt_sha) = ctx_obj
+            .get(pkt_key)
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "review_subject_invalid: context.{pkt_key} must be a non-empty string"
+                        ))
+                    })
+            })
+            .transpose()?
+            && ctx_pkt_sha != computed_digest
+        {
+            return Err(CoreError::Validation(format!(
+                "review_subject_mismatch: context.{pkt_key} '{ctx_pkt_sha}' does not match native_packet canonical digest '{computed_digest}'"
+            )));
+        }
+    }
+    if let Some(ctx_cand) = ctx_obj.get("result_candidate").filter(|v| !v.is_null()) {
+        let Some(pkt_cand) = pkt_obj.get("result_candidate").filter(|v| !v.is_null()) else {
+            return Err(CoreError::Validation(
+                "review_subject_mismatch: context.result_candidate is absent from native_packet"
+                    .into(),
+            ));
+        };
+        if compute_canonical_digest(ctx_cand)? != compute_canonical_digest(pkt_cand)? {
+            return Err(CoreError::Validation(
+                "review_subject_mismatch: context.result_candidate disagrees with native_packet.result_candidate".into(),
+            ));
+        }
+    }
+
     let mut subject = Map::new();
-    for key in REVIEW_SUBJECT_CONTEXT_KEYS {
+    subject.insert("native_packet".into(), native_packet.clone());
+    subject.insert(
+        "packet_sha256".into(),
+        Value::String(computed_digest.clone()),
+    );
+    if is_checkpoint_pkt {
+        subject.insert("checkpoint_sha256".into(), Value::String(computed_digest));
+    }
+    if let Some(tid) = pkt_target_id {
+        subject.insert("target_id".into(), Value::String(tid.to_string()));
+    }
+    if let Some(oid) = pkt_objective_id.or_else(|| {
+        ctx_obj
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        subject.insert("objective_id".into(), Value::String(oid.to_string()));
+    }
+    if let Some(cd) = pkt_contract_digest.or_else(|| {
+        ctx_obj
+            .get("contract_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        subject.insert("contract_digest".into(), Value::String(cd.to_string()));
+    }
+    if let Some(pkt_cand) = pkt_obj.get("result_candidate").filter(|v| !v.is_null()) {
+        subject.insert("result_candidate".into(), pkt_cand.clone());
+    }
+    if let Some(ref_v) = cas_ref_val {
+        subject.insert("native_packet_ref".into(), ref_v);
+    }
+    for key in AUXILIARY_REVIEW_SUBJECT_KEYS {
         if let Some(val) = ctx_obj.get(*key).filter(|v| !v.is_null()) {
             subject.insert((*key).to_string(), val.clone());
         }
     }
-    (!subject.is_empty()).then_some(subject)
+    Ok(Some(subject))
 }
 
 pub(crate) fn compute_carry_set_digest(
@@ -3147,6 +3477,7 @@ pub fn build_strategy_packet(
     context: Value,
 ) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
+    let artifacts = store.build_artifact_store();
     let snap = store.load_snapshot()?;
     let candidates = find_current_candidates(&snap);
     let stmt = find_current_statement(&snap);
@@ -3163,6 +3494,7 @@ pub fn build_strategy_packet(
         problem_values: &snap.list_kind("problem_value"),
         form_outcomes: &snap.list_kind("form_outcome"),
         events: &snap.events,
+        artifacts: Some(&artifacts),
         role,
         dossier_id,
         reviewer_id,
@@ -3593,6 +3925,7 @@ pub fn create_review_assignment(
                 problem_values: &problem_values,
                 form_outcomes: &form_outcomes,
                 events: &snapshot_events,
+                artifacts: Some(&artifacts),
                 role: &role,
                 dossier_id: dossier_id.as_deref(),
                 reviewer_id: &reviewer_id,
@@ -7086,6 +7419,7 @@ mod tests {
             problem_values: &problem_values,
             form_outcomes: &form_outcomes,
             events: &events,
+            artifacts: None,
             role: "slate",
             dossier_id: Some("dos-1"),
             reviewer_id: "rev-1",
@@ -7163,6 +7497,7 @@ mod tests {
                 problem_values: &problem_values,
                 form_outcomes: &form_outcomes,
                 events: &events,
+                artifacts: None,
                 role: "slate",
                 dossier_id: Some("dos-1"),
                 reviewer_id: "rev-1",
