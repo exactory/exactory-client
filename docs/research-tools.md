@@ -27,7 +27,7 @@ with actual evidence before recording a call.
 | Read | Exact works and versions, abstract or full-text depth, required units and supplements; acquisition and reading allowance. State the number of abstract-only and full readings. | `acquire`, `fulltext`, `fulltext-start`, `fulltext-resume`, `fulltext-status`, `visual`, `bundle`, `read`, `read-batch`, `require-fulltext`, `availability`, `defer-source`, `resume-source`. | Original bytes and extraction provenance, `source_bundle` unit and bibliography inventories, `reading` inspections and notes, `fulltext_requirement` dependencies, availability and source-deferral history. A capture establishes acquisition; a reading establishes only its inspected coverage. An unavailable unit remains a gap. |
 | Expand | Exact roots, references or citing works, number of levels and reading depth at each level; request, byte and reading allowance. | `roots`, `expand`, `acquire`, `import-response`, `search`, and the reading commands. | `literature_scope` selects exact roots and collections. Captured bibliography occurrences and provider responses preserve the source network and identity conflicts. `expand` acquires an unresolved identifier. The caller repeats expansion for the stated levels and records citing-work captures through search. Direction and levels are caller instructions, not additional `expand` flags. |
 | Ideate | Question, candidate count, credible alternatives, evidence, distinguishing tests, failure signals and resource demand. In a problem record: the question of the call with its places, the move, the inputs, and the amounts of forms, nearest alternatives, expected relations and compared pairs. For an import: the source record, its revision and the candidates that are taken up. | In a study: `intent`, `strategy`, `research-lead`, `work-item`. In a problem record: `forming`, `form-outcome`, `forming-import`. | `research_intent`, `strategy_dossier`, `research_lead` and `research_work_item` retain proposed questions, comparisons, provenance, dispositions, actual execution status and dependencies. Candidate count is the caller's requested depth. Committing a direction uses the orchestration's decision gate. `forming_call` retains the question, the move, the inputs, the amounts as the performer reports them, every form that the call produced, the probes that it used, the stopping reason, the performer and the measured usage. `form_outcome` retains how one form, one expected relation or one planned check ended, with its evidence. `problem_forming_import` retains a verified snapshot of the forming history of another problem record, and lists each record of it with its origin, its original id, its date and its standing. See [Forming calls and outcomes](#forming-calls-and-outcomes). |
-| Probe | Exact question, Python program, pinned inputs, timeout and experiment allowance; for a run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`, `probe-intent`, `probe`. | `probe_intent` pins the program and inputs and reserves time; `probe_launch` retains the frozen local launch; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A disclosed run adds `program_run` to the intent and the outcome; without a read output its files and streams are sealed unread. See the two-phase contract below. |
+| Probe | Exact question, Python program, pinned inputs, timeout and experiment allowance; for a run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`. | `probe_intent` pins the program and inputs and reserves time; `probe_launch` retains the frozen local launch; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A disclosed run adds `program_run` to the intent and the outcome; without a read output its files and streams are sealed unread. See the two-phase contract below. |
 | Run | Current admitted prospective plan, pinned program and inputs, exact runtime, outputs, validation and resource reservation. In a problem record, optionally the test declaration of the plan: the alternative with the outcome that it excludes, the account of prior knowledge and the search for the outcome in print. | `cycle`, `admit`, `bind-run`, `exactory-lab run`, `reconcile-run`, `assess`, `checkpoint`. | `cycle_plan`, `execution_admission`, binding and execution observations, `cycle_assessment` and checkpoints preserve authority, original outcomes, sealed outputs, actual usage, validity, scope, failures and next questions. Acceptance of a result uses the orchestration's gate. A plan with a test declaration keeps the declaration, frozen before the execution. See [Run](#run). |
 | Synthesis notes | Exact supporting sources, field and applicability, claim scope, rationale, innovation cases and context; reading and analysis allowance. Innovation calls state candidate and case counts. | `standards`, `rationale`, `innovation`, `context`. | Selected immutable `synthesis` sections bind their own evidence and assessments. Innovation retains the effective candidate and case amounts. Notes inform claims; the direction gate checks the standards it needs. |
 | Challenges ahead | Ultimate and nearer goals, advance criteria, exact full-read evidence and reason for a changed direction; source and analysis allowance. | `grand-challenge`. | `grand_challenge` and its current selection retain goals, criteria and evidence for the study. This study record is distinct from a challenge posted on exactory. It belongs to ai-science's direction minimum. |
@@ -104,30 +104,19 @@ The two managed operation payloads are:
 }
 ```
 
-The descriptors above illustrate the shape. Use held artifacts and their actual
-hashes and sizes. `outputs` lists the output artifact descriptors. Save the first
-payload as `probe-intent.json` and the observed second payload as `probe.json`.
-The launcher normally performs these mutations; the managed interfaces are:
+The descriptors above illustrate the shape recorded by `exactory-lab probe`.
+The launcher pins the program and inputs, commits `probe_intent`, `probe_launch`,
+`probe_artifact`, and `probe` records directly, and retains terminal evidence
+under `research/probes/ID/<run-tag>/`. `exactory-lab probe --check` is refused
+with `check_unsupported` before the launcher reads anything, because the launcher
+runs a program. A check of `artifact` on a probe path is refused with
+`check_unsupported`, because that pin commits in two steps.
 
-```sh
-exactory-research probe-intent --file probe-intent.json --expected-revision REVISION --request-id intent-finite-example-001
-exactory-research probe --file probe.json --expected-revision REVISION --request-id outcome-finite-example-001
-```
-
-Both accept `--check`, which reports the first refusal of the payload, for
-example `probe_intent_missing` for an outcome without an intent, and reserves and
-charges nothing. `exactory-lab probe --check` is refused with `check_unsupported`
-before the launcher reads anything, because the launcher runs a program. A check
-of `artifact` on a probe path is refused with `check_unsupported`, because that
-pin commits in two steps.
-
-The launcher persists `supervision.json` with the worker and program start
-identities, process group and frozen deadline. An independent watchdog enforces
-that deadline after worker loss even without another CLI invocation. It writes
-`supervisor-timeout.json` before terminating the program group and
-`supervisor-terminal.json` after verifying termination. A later retry reconciles
-the outcome and budget using those receipts; the watchdog's terminal file alone
-does not release the reservation.
+Each `exactory-lab probe` run acquires a per-probe exclusive lock, writes its
+artifacts inside an isolated per-run directory, enforces the timeout and stream
+limit directly, and records `terminal.json` before committing the `probe` record.
+An interrupted run retains its `probe_launch` record and fails replay with
+`probe_interrupted_recovery_required` until recovered.
 
 A probe can disclose a run of the program that a later plan admits, so that the
 plan accounts for what was known before it. Add `--cycle-id ID` and

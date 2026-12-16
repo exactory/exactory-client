@@ -1194,6 +1194,35 @@ struct CommandOutcome {
     stderr_capture: StreamCaptureEvidence,
 }
 
+pub(crate) fn verify_execution_binding_digest(binding: &Value) -> CoreResult<String> {
+    let obj = binding.as_object().ok_or_else(|| {
+        CoreError::Validation(
+            "binding_digest_invalid: execution_binding must be a JSON object".into(),
+        )
+    })?;
+    let declared_digest = obj
+        .get("binding_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "binding_digest_missing: execution_binding is missing binding_digest".into(),
+            )
+        })?;
+    crate::store::validate_sha256_hex(declared_digest)?;
+    let mut core_map = obj.clone();
+    core_map.remove("id");
+    core_map.remove("binding_digest");
+    let computed_digest = compute_canonical_digest(&Value::Object(core_map))?;
+    if computed_digest != declared_digest {
+        return Err(CoreError::Validation(format!(
+            "binding_digest_mismatch: execution_binding contents digest '{computed_digest}' disagrees with committed binding_digest '{declared_digest}'"
+        )));
+    }
+    Ok(declared_digest.to_string())
+}
+
 fn validate_positive_timeout(timeout_seconds: f64) -> CoreResult<Duration> {
     if !timeout_seconds.is_finite() || timeout_seconds <= 0.0 {
         return Err(CoreError::Usage(format!(
@@ -4209,6 +4238,9 @@ fn verify_and_build_execution_finalization(
         if legacy_0950_summary_shape && !expected_missing.is_empty() {
             obj.insert("legacy_missing_outputs".into(), json!(expected_missing));
         }
+        if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
+            obj.insert("protocol_version".into(), json!(protocol_version));
+        }
         if prelaunch
             .get("prospective_plan_pinned")
             .and_then(Value::as_bool)
@@ -6595,8 +6627,8 @@ fn snapshot_probe_dir_fd_recursive(
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)
                     .map_err(|e| CoreError::format_io(Path::new(&rel), e))?;
-                let secs = u128::try_from(fst.st_mtime).unwrap_or(0);
-                let nsecs = u128::try_from(fst.st_mtime_nsec).unwrap_or(0);
+                let secs = i128::from(fst.st_mtime).max(0).unsigned_abs();
+                let nsecs = i128::from(fst.st_mtime_nsec).max(0).unsigned_abs();
                 let mtime_ns = secs.saturating_mul(1_000_000_000).saturating_add(nsecs);
                 let sha256 = compute_sha256_hex(&bytes);
                 out.insert(
@@ -7109,6 +7141,7 @@ where
             && saved_stream_limit == Some(options.stream_limit_bytes)
             && saved_id.and_then(|v| v.get("read_outputs")) == Some(&json!(validated_read_outputs))
             && saved_script_name == req_script_name
+            && saved_script_orig_path.is_none_or(|saved| saved == req_script_orig_path.as_str())
             && saved_inputs.len() == options.inputs.len();
         let files_match = if !base_matches {
             false
@@ -7137,6 +7170,15 @@ where
                     let req_name = input_path.file_name().and_then(|s| s.to_str());
                     let req_orig = normalize_probe_caller_path(input_path);
                     if saved_name_opt != req_name {
+                        inputs_ok = false;
+                        break;
+                    }
+                    // P2-1: Compare normalized original path unconditionally before reading live
+                    // files so two existing files with identical basename and bytes in different
+                    // directories fail replay with request_id_conflict.
+                    if let Some(saved_orig) = saved_orig_opt
+                        && saved_orig != req_orig.as_str()
+                    {
                         inputs_ok = false;
                         break;
                     }
@@ -7813,13 +7855,12 @@ enum ColabReleaseOutcome {
     ActiveReservation(Value),
 }
 
-fn inspect_existing_colab_reservation(
-    sync_root: &Path,
+fn validate_colab_started_marker_doc(
     job_dir: &Path,
     job_id: &str,
     job_sha: &str,
     nonce: &str,
-) -> CoreResult<Option<Value>> {
+) -> CoreResult<bool> {
     let started_path = job_dir.join(format!("STARTED-{nonce}"));
     match fs::symlink_metadata(&started_path) {
         Ok(meta) => {
@@ -7829,14 +7870,13 @@ fn inspect_existing_colab_reservation(
                 )));
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
             return Err(CoreError::Validation(format!(
                 "colab_workspace_operator_recovery_required: failed to inspect STARTED-{nonce} for colab job '{job_id}': {err}"
             )));
         }
     }
-    // P1-7: Validate STARTED-<nonce> marker identity against expected job_sha256 and worker_nonce.
     let started_bytes = read_regular_file(&started_path).map_err(|err| {
         CoreError::Validation(format!(
             "colab_workspace_operator_recovery_required: failed to read STARTED-{nonce} for colab job '{job_id}': {err}"
@@ -7858,6 +7898,19 @@ fn inspect_existing_colab_reservation(
         return Err(CoreError::Validation(format!(
             "colab_workspace_operator_recovery_required: STARTED-{nonce} for colab job '{job_id}' has mismatched job_sha256 or worker_nonce"
         )));
+    }
+    Ok(true)
+}
+
+fn inspect_existing_colab_reservation(
+    sync_root: &Path,
+    job_dir: &Path,
+    job_id: &str,
+    job_sha: &str,
+    nonce: &str,
+) -> CoreResult<Option<Value>> {
+    if !validate_colab_started_marker_doc(job_dir, job_id, job_sha, nonce)? {
+        return Ok(None);
     }
     let work_check = verify_existing_confined_dir_chain(sync_root, &["_work", job_id, nonce]);
     match work_check {
@@ -8237,6 +8290,7 @@ fn verify_colab_done_marker(
     sync_root: &Path,
     job_id: &str,
     job_sha: &str,
+    config_sha: &str,
     expected_worker: Option<&Value>,
 ) -> CoreResult<bool> {
     let Some(res_dir) = verify_existing_confined_dir_chain(sync_root, &["results", job_id])? else {
@@ -8326,6 +8380,55 @@ fn verify_colab_done_marker(
     if encode_canonical_json(manifest_worker)? != encode_canonical_json(worker)? {
         return Err(CoreError::Validation(format!(
             "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' disagrees with verified PROCESSED worker identity"
+        )));
+    }
+    // P1-7: Verify complete terminal manifest structure before treating a job as cleanly complete.
+    let terminal = manifest_doc
+        .get("terminal")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' is missing terminal object"
+            ))
+        })?;
+    let term_status_ok = terminal
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let term_exit_ok = match terminal.get("exit_code") {
+        Some(Value::Null) => true,
+        Some(v) => v.as_i64().is_some(),
+        None => false,
+    };
+    let term_duration_ok = terminal
+        .get("duration_s")
+        .and_then(Value::as_f64)
+        .is_some_and(|d| d.is_finite() && d >= 0.0);
+    let term_config_ok = terminal.get("config_sha256").and_then(Value::as_str) == Some(config_sha);
+    let term_backend_ok = terminal.get("backend").and_then(Value::as_str) == Some("colab");
+    let term_seal_files = terminal
+        .get("output_seal")
+        .and_then(|s| s.get("files"))
+        .and_then(Value::as_array);
+    let manifest_files = manifest_doc.get("files").and_then(Value::as_array);
+    let manifest_missing = manifest_doc
+        .get("missing_outputs")
+        .and_then(Value::as_array);
+    let term_missing = terminal.get("missing_outputs").and_then(Value::as_array);
+    if !term_status_ok
+        || !term_exit_ok
+        || !term_duration_ok
+        || !term_config_ok
+        || !term_backend_ok
+        || term_seal_files.is_none()
+        || manifest_files.is_none()
+        || manifest_missing.is_none()
+        || term_missing.is_none()
+        || manifest_files != term_seal_files
+        || manifest_missing != term_missing
+    {
+        return Err(CoreError::Validation(format!(
+            "colab_workspace_operator_recovery_required: manifest.json for colab job '{job_id}' has incomplete or inconsistent terminal result structure"
         )));
     }
     Ok(true)
@@ -8516,7 +8619,9 @@ pub async fn serve_colab_once(
                 }));
                 continue;
             }
-            if let Err(err) = verify_colab_done_marker(sync_root, job_id, &job_sha, None) {
+            if let Err(err) =
+                verify_colab_done_marker(sync_root, job_id, &job_sha, &config_sha, None)
+            {
                 skipped_errors.push(json!({
                     "job_id": job_id,
                     "classification": classify_colab_job_error(&err),
@@ -8639,28 +8744,36 @@ pub async fn serve_colab_once(
             continue;
         }
 
-        // P1-7: Validate DONE marker against manifest.json digest, job_sha256, and worker identity
-        // instead of blindly skipping on `DONE.is_file()`.
-        let result_done = match verify_colab_done_marker(sync_root, job_id, &job_sha, Some(&worker))
-        {
-            Ok(done) => done,
-            Err(err) => {
-                skipped_errors.push(json!({
-                    "job_id": job_id,
-                    "classification": classify_colab_job_error(&err),
-                    "error": err.to_string(),
-                }));
-                continue;
-            }
-        };
-        if result_done {
-            continue;
-        }
+        // P1-7: Validate DONE marker against manifest.json digest, job_sha256, config_sha256,
+        // worker identity, and complete terminal structure BEFORE checking completion fast path.
+        let result_done =
+            match verify_colab_done_marker(sync_root, job_id, &job_sha, &config_sha, Some(&worker))
+            {
+                Ok(done) => done,
+                Err(err) => {
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
+                    continue;
+                }
+            };
 
-        // P1-7: Verify existing claims/<nonce>.json contents match verified PROCESSED worker
-        // identity, or repair missing claims/<nonce>.json atomically.
+        // P1-7: Always verify claims/<nonce>.json BEFORE taking the completed-job fast path.
+        // Completed jobs must already carry an intact matching claim file; in-progress jobs
+        // may atomically repair a missing claim file.
         let claim_repair_res: CoreResult<bool> = (|| {
-            let claims_dir = ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?;
+            let claims_dir = if result_done {
+                verify_existing_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "colab_workspace_operator_recovery_required: completed colab job '{job_id}' is missing claims directory for worker_nonce '{nonce}'"
+                        ))
+                    })?
+            } else {
+                ensure_confined_dir_chain(sync_root, &["jobs", job_id, "claims"])?
+            };
             let claim_file = claims_dir.join(format!("{nonce}.json"));
             let canonical_worker = encode_canonical_json(&worker)?;
             match fs::symlink_metadata(&claim_file) {
@@ -8693,6 +8806,12 @@ pub async fn serve_colab_once(
                     Ok(false)
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if result_done {
+                        return Err(CoreError::Validation(format!(
+                            "colab_workspace_operator_recovery_required: completed colab job '{job_id}' is missing claim file '{}'",
+                            claim_file.display()
+                        )));
+                    }
                     write_atomic_bytes(&claim_file, canonical_worker.as_bytes(), false)?;
                     Ok(true)
                 }
@@ -8709,6 +8828,33 @@ pub async fn serve_colab_once(
                     "error": err.to_string(),
                 }));
                 continue;
+            }
+        }
+
+        // P1-7: Validate the matching-nonce STARTED-<nonce> document BEFORE taking the
+        // completed-job fast path so corrupt or missing start markers never hide behind DONE.
+        if result_done {
+            match validate_colab_started_marker_doc(&job_dir, job_id, &job_sha, &nonce) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    let err = CoreError::Validation(format!(
+                        "colab_workspace_operator_recovery_required: completed colab job '{job_id}' is missing matching STARTED-{nonce} marker"
+                    ));
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
+                    continue;
+                }
+                Err(err) => {
+                    skipped_errors.push(json!({
+                        "job_id": job_id,
+                        "classification": classify_colab_job_error(&err),
+                        "error": err.to_string(),
+                    }));
+                    continue;
+                }
             }
         }
 

@@ -2595,12 +2595,83 @@ fn validate_lean_formal_proposition_expr(prop: &str, claim_statement: &str) -> C
     Ok(trimmed.to_string())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExpectedReductionPremise {
+    pub(crate) obligation_id: String,
+    pub(crate) claim_statement: String,
+    pub(crate) assumption_ids: BTreeSet<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FormalTargetCheckOptions<'a> {
     pub expected_claim_statement: Option<&'a str>,
     pub expected_assumptions: Option<&'a BTreeSet<String>>,
     pub expected_outcome: Option<&'a str>,
+    pub expected_route_premises: Option<&'a [ExpectedReductionPremise]>,
     pub allow_promoted_correspondence: bool,
+}
+
+#[must_use]
+pub(crate) fn is_formal_correspondence_standing_settled(standing: &str) -> bool {
+    matches!(
+        standing,
+        FORMAL_CORRESPONDENCE_DIRECT | FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
+    )
+}
+
+/// Shared formal-correspondence eligibility predicate (P0-2): an acceptance claiming
+/// `lean-kernel` standing (or used under `lean-kernel` policy) MUST carry a settled
+/// correspondence standing (`direct_formal_match` or `natural_language_review_attested`).
+/// Pending `requires_correspondence_review` acceptances may remain in historical records,
+/// but never receive witness, reduction, dependency, conflict, closure, or parent credit.
+#[must_use]
+pub(crate) fn is_acceptance_formal_correspondence_settled(
+    acc: &Value,
+    required_policy: &str,
+) -> bool {
+    let standard = acc.get("standard").and_then(Value::as_str).unwrap_or("");
+    let ft_opt = acc.get("formal_target").filter(|v| !v.is_null());
+    let ft_standing = ft_opt
+        .and_then(|ft| ft.get("correspondence_standing"))
+        .and_then(Value::as_str);
+    let top_standing = acc
+        .get("formal_correspondence_standing")
+        .and_then(Value::as_str);
+    if let (Some(a), Some(b)) = (ft_standing, top_standing)
+        && a != b
+    {
+        return false;
+    }
+    let effective_standing = ft_standing.or(top_standing);
+    if required_policy == "lean-kernel" || standard == "lean-kernel" {
+        if let Some(standing) = effective_standing {
+            return is_formal_correspondence_standing_settled(standing);
+        }
+        // When raw uncanonicalized formal_target omits correspondence_standing, allow ONLY
+        // an exact base direct_formal_match (never promoting NL claims without explicit standing).
+        let Some(ft) = ft_opt else {
+            return false;
+        };
+        return canonicalize_formal_target_with_options(
+            ft,
+            FormalTargetCheckOptions {
+                expected_claim_statement: None,
+                expected_assumptions: None,
+                expected_outcome: None,
+                expected_route_premises: None,
+                allow_promoted_correspondence: false,
+            },
+        )
+        .ok()
+        .and_then(|canon| {
+            canon
+                .get("correspondence_standing")
+                .and_then(Value::as_str)
+                .map(|s| s == FORMAL_CORRESPONDENCE_DIRECT)
+        })
+        .unwrap_or(false);
+    }
+    true
 }
 
 /// Validates and canonicalizes a `formal_target` specification (P0-1, P0-3, P1-2), binding
@@ -2768,39 +2839,171 @@ pub(crate) fn canonicalize_formal_target_with_options(
             )
         })?;
     let proposition = validate_lean_formal_proposition_expr(raw_prop, &claim_statement)?;
-    let premise_propositions: Vec<String> = match obj
-        .get("premise_propositions")
-        .filter(|v| !v.is_null())
-    {
-        Some(v) => {
-            let arr = v.as_array().ok_or_else(|| {
-                CoreError::Validation(
-                    "evidence_formal_target_invalid: formal_target.premise_propositions must be an array of strings".into(),
-                )
+    struct CanonicalPremiseTarget {
+        obligation_id: String,
+        claim_statement: String,
+        assumption_ids: Vec<String>,
+        assumption_set: BTreeSet<String>,
+        proposition: String,
+    }
+    let raw_premise_targets = obj.get("premise_targets").filter(|v| !v.is_null());
+    let mut parsed_premise_targets: Vec<CanonicalPremiseTarget> = Vec::new();
+    if let Some(pt_val) = raw_premise_targets {
+        let arr = pt_val.as_array().ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_target_invalid: formal_target.premise_targets must be an array of objects".into(),
+            )
+        })?;
+        let mut seen_ob_ids = BTreeSet::new();
+        for (idx, item) in arr.iter().enumerate() {
+            let pt_obj = item.as_object().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_invalid: formal_target.premise_targets[{idx}] must be an object"
+                ))
             })?;
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let raw_p = item.as_str().ok_or_else(|| {
-                    CoreError::Validation(
-                        "evidence_formal_target_invalid: formal_target.premise_propositions entries must be strings".into(),
-                    )
-                })?;
-                out.push(validate_lean_formal_proposition_expr(raw_p, raw_p)?);
+            let pt_ob_id = pt_obj
+                .get("obligation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_target_invalid: formal_target.premise_targets[{idx}] requires non-empty string 'obligation_id'"
+                    ))
+                })?
+                .to_string();
+            if !seen_ob_ids.insert(pt_ob_id.clone()) {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_invalid: formal_target.premise_targets contains duplicate obligation_id '{pt_ob_id}'"
+                )));
             }
-            out
+            let pt_stmt_raw = pt_obj
+                .get("claim_statement")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_target_invalid: formal_target.premise_targets[{idx}] requires non-empty string 'claim_statement'"
+                    ))
+                })?;
+            let pt_claim_stmt = collapse_whitespace_str(pt_stmt_raw);
+            let pt_assump_arr = pt_obj
+                .get("assumption_ids")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_target_invalid: formal_target.premise_targets[{idx}] requires array 'assumption_ids'"
+                    ))
+                })?;
+            let mut pt_assump_set = BTreeSet::new();
+            for a in pt_assump_arr {
+                let aid = a
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_invalid: formal_target.premise_targets[{idx}].assumption_ids entries must be non-empty strings"
+                        ))
+                    })?;
+                pt_assump_set.insert(aid.to_string());
+            }
+            let pt_raw_prop = pt_obj
+                .get("proposition")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "evidence_formal_target_invalid: formal_target.premise_targets[{idx}] requires string 'proposition'"
+                    ))
+                })?;
+            let pt_prop = validate_lean_formal_proposition_expr(pt_raw_prop, &pt_claim_stmt)?;
+            let pt_assump_vec: Vec<String> = pt_assump_set.iter().cloned().collect();
+            parsed_premise_targets.push(CanonicalPremiseTarget {
+                obligation_id: pt_ob_id,
+                claim_statement: pt_claim_stmt,
+                assumption_ids: pt_assump_vec,
+                assumption_set: pt_assump_set,
+                proposition: pt_prop,
+            });
         }
-        None => Vec::new(),
-    };
-    if outcome == "reduction" && premise_propositions.is_empty() {
+    }
+    if outcome == "reduction" && parsed_premise_targets.is_empty() {
         return Err(CoreError::Validation(
-            "evidence_formal_target_invalid: reduction formal_target requires non-empty 'premise_propositions'".into(),
+            "evidence_formal_target_invalid: reduction formal_target requires non-empty 'premise_targets' binding each route premise obligation".into(),
         ));
     }
-    if outcome != "reduction" && !premise_propositions.is_empty() {
+    if outcome != "reduction" && !parsed_premise_targets.is_empty() {
         return Err(CoreError::Validation(format!(
-            "evidence_formal_target_invalid: formal_target.premise_propositions is only valid for outcome 'reduction', not '{outcome}'"
+            "evidence_formal_target_invalid: formal_target.premise_targets is only valid for outcome 'reduction', not '{outcome}'"
         )));
     }
+    if let Some(expected_prems) = opts.expected_route_premises {
+        if parsed_premise_targets.len() != expected_prems.len() {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: reduction formal_target.premise_targets count ({}) disagrees with route premise count ({})",
+                parsed_premise_targets.len(),
+                expected_prems.len()
+            )));
+        }
+        for (idx, (actual, expected)) in parsed_premise_targets
+            .iter()
+            .zip(expected_prems.iter())
+            .enumerate()
+        {
+            let exp_stmt_norm = collapse_whitespace_str(&expected.claim_statement);
+            if actual.obligation_id != expected.obligation_id
+                || actual.claim_statement != exp_stmt_norm
+                || actual.assumption_set != expected.assumption_ids
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: reduction formal_target.premise_targets[{idx}] ('{}') disagrees with route premise obligation '{}' (statement or assumptions mismatch)",
+                    actual.obligation_id, expected.obligation_id
+                )));
+            }
+        }
+    }
+    let premise_propositions: Vec<String> = parsed_premise_targets
+        .iter()
+        .map(|pt| pt.proposition.clone())
+        .collect();
+    if let Some(raw_pp) = obj.get("premise_propositions").filter(|v| !v.is_null()) {
+        let arr = raw_pp.as_array().ok_or_else(|| {
+            CoreError::Validation(
+                "evidence_formal_target_invalid: formal_target.premise_propositions must be an array of strings".into(),
+            )
+        })?;
+        let mut declared_pp = Vec::with_capacity(arr.len());
+        for item in arr {
+            let raw_p = item.as_str().ok_or_else(|| {
+                CoreError::Validation(
+                    "evidence_formal_target_invalid: formal_target.premise_propositions entries must be strings".into(),
+                )
+            })?;
+            declared_pp.push(validate_lean_formal_proposition_expr(raw_p, raw_p)?);
+        }
+        if outcome != "reduction" && !declared_pp.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_target_invalid: formal_target.premise_propositions is only valid for outcome 'reduction', not '{outcome}'"
+            )));
+        }
+        if outcome == "reduction" && declared_pp != premise_propositions {
+            return Err(CoreError::Validation(
+                "evidence_formal_target_mismatch: formal_target.premise_propositions disagrees with bound premise_targets propositions".into(),
+            ));
+        }
+    }
+    let canonical_premise_targets: Vec<Value> = parsed_premise_targets
+        .iter()
+        .map(|pt| {
+            json!({
+                "obligation_id": pt.obligation_id,
+                "claim_statement": pt.claim_statement,
+                "assumption_ids": pt.assumption_ids,
+                "proposition": pt.proposition,
+            })
+        })
+        .collect();
     let formal_obligation_expression = match outcome.as_str() {
         "proof" | "obstruction" => format!("({proposition})"),
         "counterexample" => format!("Not ({proposition})"),
@@ -2818,6 +3021,7 @@ pub(crate) fn canonicalize_formal_target_with_options(
         "outcome": outcome,
         "formal_obligation_expression": formal_obligation_expression,
         "premise_propositions": premise_propositions,
+        "premise_targets": canonical_premise_targets,
     }))?;
     if let Some(declared_ob_dig) = obj.get("formal_obligation_digest").filter(|v| !v.is_null())
         && declared_ob_dig.as_str() != Some(formal_obligation_digest.as_str())
@@ -2827,12 +3031,16 @@ pub(crate) fn canonicalize_formal_target_with_options(
         )));
     }
 
-    let base_correspondence =
-        if collapse_whitespace_str(&proposition) == collapse_whitespace_str(&claim_statement) {
-            FORMAL_CORRESPONDENCE_DIRECT
-        } else {
-            FORMAL_CORRESPONDENCE_REQUIRES_REVIEW
-        };
+    let conclusion_direct =
+        collapse_whitespace_str(&proposition) == collapse_whitespace_str(&claim_statement);
+    let all_premises_direct = parsed_premise_targets.iter().all(|pt| {
+        collapse_whitespace_str(&pt.proposition) == collapse_whitespace_str(&pt.claim_statement)
+    });
+    let base_correspondence = if conclusion_direct && all_premises_direct {
+        FORMAL_CORRESPONDENCE_DIRECT
+    } else {
+        FORMAL_CORRESPONDENCE_REQUIRES_REVIEW
+    };
     let correspondence_standing = match obj.get("correspondence_standing").filter(|v| !v.is_null())
     {
         None => base_correspondence,
@@ -2857,6 +3065,7 @@ pub(crate) fn canonicalize_formal_target_with_options(
         "declaration": declaration,
         "proposition": proposition,
         "premise_propositions": premise_propositions,
+        "premise_targets": canonical_premise_targets,
         "formal_obligation_expression": formal_obligation_expression,
         "formal_obligation_digest": formal_obligation_digest,
         "claim_statement": claim_statement,
@@ -2876,6 +3085,7 @@ pub(crate) fn canonicalize_formal_target_with_options(
         "declaration": declaration,
         "proposition": proposition,
         "premise_propositions": premise_propositions,
+        "premise_targets": canonical_premise_targets,
         "formal_obligation_expression": formal_obligation_expression,
         "formal_obligation_digest": formal_obligation_digest,
         "claim_statement": claim_statement,
@@ -2896,6 +3106,7 @@ pub(crate) fn canonicalize_formal_target(
             expected_claim_statement: expected_claim_stmt_opt,
             expected_assumptions: expected_assumptions_opt,
             expected_outcome: None,
+            expected_route_premises: None,
             allow_promoted_correspondence: false,
         },
     )
@@ -3638,6 +3849,8 @@ fn build_expected_step_verification_core(
             "axiom_check_status",
             "formal_target",
             "formal_target_sha256",
+            "target_check_decl",
+            "target_check_source_sha256",
             "lean_source_digests",
         ] {
             let val = receipt_obj.get(key).ok_or_else(|| {
@@ -3694,6 +3907,8 @@ fn extract_signed_step_verification_core(record: &Value) -> CoreResult<Value> {
             "axiom_check_status",
             "formal_target",
             "formal_target_sha256",
+            "target_check_decl",
+            "target_check_source_sha256",
             "lean_source_digests",
         ] {
             let val = obj.get(key).ok_or_else(|| {
@@ -3956,6 +4171,26 @@ pub(crate) fn verify_authenticated_step_verification_record_in_verifier_dir(
                 )
             })?;
         validate_sha256_hex(ft_sha)?;
+        let tc_decl = core
+            .get("target_check_decl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("exactory_target_check_"))
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "evidence_verifier_record_invalid: lean verifier record missing valid target_check_decl".into(),
+                )
+            })?;
+        let _ = tc_decl;
+        let tc_src_sha = core
+            .get("target_check_source_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "evidence_verifier_record_invalid: lean verifier record missing target_check_source_sha256".into(),
+                )
+            })?;
+        validate_sha256_hex(tc_src_sha)?;
         let src_digests = core
             .get("lean_source_digests")
             .and_then(Value::as_object)
@@ -4867,6 +5102,7 @@ fn validate_step_evidence_against_policy(
                     expected_claim_statement: None,
                     expected_assumptions: None,
                     expected_outcome: None,
+                    expected_route_premises: None,
                     allow_promoted_correspondence: true,
                 },
             )
@@ -5875,6 +6111,14 @@ fn collect_native_attempt_conflict_sets(native: &Value) -> (BTreeSet<String>, BT
             if a.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted") {
                 continue;
             }
+            if let Some(flag_val) = a.get("witness_eligible").filter(|v| !v.is_null())
+                && flag_val.as_bool() != Some(true)
+            {
+                continue;
+            }
+            if !is_acceptance_formal_correspondence_settled(a, "reviewed") {
+                continue;
+            }
             let Some(oid) = a
                 .get("obligation_id")
                 .and_then(Value::as_str)
@@ -5912,6 +6156,9 @@ pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Val
     if let Some(flag_val) = acceptance.get("witness_eligible").filter(|v| !v.is_null())
         && flag_val.as_bool() != Some(true)
     {
+        return false;
+    }
+    if !is_acceptance_formal_correspondence_settled(acceptance, "reviewed") {
         return false;
     }
     let (disproved_obs, conflicted_obs) = collect_native_attempt_conflict_sets(native);
@@ -5977,6 +6224,9 @@ pub fn is_native_acceptance_eligible_for_credit(native: &Value, acceptance: &Val
         if let Some(flag_val) = dep.get("witness_eligible").filter(|v| !v.is_null())
             && flag_val.as_bool() != Some(true)
         {
+            return false;
+        }
+        if !is_acceptance_formal_correspondence_settled(dep, "reviewed") {
             return false;
         }
         if let Some(dep_oid) = dep
@@ -6118,12 +6368,39 @@ pub fn is_native_attempt_resolved(native: &Value) -> bool {
     if conflicted_obs.contains(root_ob) {
         return false;
     }
-    // Honor authoritative controller root_resolution_eligible when present on v2 deliveries (P0-1).
+    // Honor authoritative controller root_resolution_eligible when present on v2 deliveries (P0-1, P0-2),
+    // while refusing tampered summaries whose only root acceptances lack settled formal correspondence.
     if let Some(elig_val) = native
         .pointer("/state/root_resolution_eligible")
         .filter(|v| !v.is_null())
     {
-        return elig_val.as_bool() == Some(true);
+        if elig_val.as_bool() != Some(true) {
+            return false;
+        }
+        let direct_root: Vec<&Value> = native
+            .get("acceptances")
+            .and_then(Value::as_array)
+            .map(|accs| {
+                accs.iter()
+                    .filter(|a| {
+                        a.get("status").and_then(Value::as_str) == Some("accepted")
+                            && a.get("obligation_id").and_then(Value::as_str) == Some(root_ob)
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("proof" | "counterexample")
+                            )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !direct_root.is_empty()
+            && !direct_root
+                .iter()
+                .any(|a| is_native_acceptance_eligible_for_credit(native, a))
+        {
+            return false;
+        }
+        return true;
     }
     if matches!(proof_status, Some("proved" | "disproved")) {
         return true;
@@ -7719,11 +7996,49 @@ pub fn manage_attack_task(attack_root: &Path, slug: &str, action: TaskAction) ->
 
 struct StepProcessOutput {
     exit_code: i32,
+    timed_out: bool,
+    terminated_by_signal: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     combined_log: Vec<u8>,
     is_stdout_truncated: bool,
     is_stderr_truncated: bool,
+}
+
+fn is_clean_zero_exit(out: &StepProcessOutput) -> bool {
+    !out.timed_out
+        && !out.terminated_by_signal
+        && out.exit_code == 0
+        && !out.is_stdout_truncated
+        && !out.is_stderr_truncated
+}
+
+fn evaluate_sandbox_probe_token(out: &StepProcessOutput, expected_token: &str) -> bool {
+    is_clean_zero_exit(out) && String::from_utf8_lossy(&out.stdout).trim() == expected_token
+}
+
+struct OwnedImmutableTempDirGuard(PathBuf);
+
+impl Drop for OwnedImmutableTempDirGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = fs::read_dir(&self.0) {
+                for entry in entries.flatten() {
+                    let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_exclusive_immutable_temp_dir(prefix: &str) -> CoreResult<OwnedImmutableTempDirGuard> {
+    let guard = create_exclusive_private_temp_dir(prefix)?;
+    let path = guard.0.clone();
+    std::mem::forget(guard);
+    Ok(OwnedImmutableTempDirGuard(path))
 }
 
 async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
@@ -7959,6 +8274,8 @@ async fn run_sanitized_step_with_path_and_sandbox(
             Err(_) => {
                 return Ok(StepProcessOutput {
                     exit_code: -1,
+                    timed_out: true,
+                    terminated_by_signal: false,
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     combined_log: b"verification step timed out\n".to_vec(),
@@ -7967,10 +8284,9 @@ async fn run_sanitized_step_with_path_and_sandbox(
                 });
             }
         };
-    let exit_code = status_res
-        .map_err(|e| CoreError::format_io(dir, e))?
-        .code()
-        .unwrap_or(-1);
+    let raw_code = status_res.map_err(|e| CoreError::format_io(dir, e))?.code();
+    let terminated_by_signal = raw_code.is_none();
+    let exit_code = raw_code.unwrap_or(-1);
     let combined_log = if err_buf.is_empty() {
         out_buf.clone()
     } else {
@@ -7982,6 +8298,8 @@ async fn run_sanitized_step_with_path_and_sandbox(
     };
     Ok(StepProcessOutput {
         exit_code,
+        timed_out: false,
+        terminated_by_signal,
         stdout: out_buf,
         stderr: err_buf,
         combined_log,
@@ -8010,11 +8328,13 @@ async fn probe_and_build_verifier_sandbox(
     attack_root: &Path,
     step_dir: &Path,
     private_tmp_dir: &Path,
+    immutable_input_dir: &Path,
     empty_mask_dir: &Path,
 ) -> CoreResult<Option<VerifierSandbox>> {
-    // Create an independent probe directory OUTSIDE both step_dir and private_tmp_dir to verify
-    // BOTH authority read/write denial AND general host write confinement before granting
-    // production standing (P0-1, P0-2).
+    // Create an independent probe directory OUTSIDE step_dir, private_tmp_dir, and
+    // immutable_input_dir to verify positive read/write control, authority read/write denial,
+    // general host write confinement, and OS-enforced read-only immutability of
+    // immutable_input_dir before granting production standing (P0-1, P0-2, P0-3, P1-2).
     let probe_guard = create_exclusive_private_temp_dir("exactory-sbx-probe")?;
     let sentinel_dir = probe_guard.0.join("authority-sentinel");
     ensure_private_dir(&sentinel_dir)?;
@@ -8023,6 +8343,22 @@ async fn probe_and_build_verifier_sandbox(
     let outside_host_dir = probe_guard.0.join("outside-host");
     ensure_private_dir(&outside_host_dir)?;
     let outside_write_target = outside_host_dir.join("escaped-write.txt");
+
+    let probe_salt = RandomState::new().hash_one((
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+        step_dir,
+    ));
+    let read_nonce = format!("read-control-{probe_salt:016x}");
+    let read_control_path = probe_guard.0.join("readable-control.txt");
+    write_atomic_bytes(&read_control_path, read_nonce.as_bytes(), false)?;
+
+    let immutable_nonce = format!("immutable-control-{probe_salt:016x}");
+    let immutable_read_probe = immutable_input_dir.join(".sandbox-ro-probe");
+    write_atomic_bytes(&immutable_read_probe, immutable_nonce.as_bytes(), false)?;
+    let immutable_write_probe = immutable_input_dir.join(".sandbox-ro-write");
 
     let mut writable_paths = Vec::new();
     push_unique_path(&mut writable_paths, step_dir.to_path_buf());
@@ -8036,6 +8372,7 @@ async fn probe_and_build_verifier_sandbox(
     push_unique_path(&mut deny_paths, sentinel_dir.clone());
 
     let Ok((sh_prog, _)) = resolve_production_sh_executable(attack_root) else {
+        let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     };
     let key_path = canon_verifier_dir.join(VERIFIER_KEY_FILE_NAME);
@@ -8047,6 +8384,9 @@ async fn probe_and_build_verifier_sandbox(
     let outside_write_str = outside_write_target.display().to_string();
     let tmp_write_probe = private_tmp_dir.join(".sandbox-tmp-ok");
     let tmp_write_str = tmp_write_probe.display().to_string();
+    let read_control_str = read_control_path.display().to_string();
+    let immutable_read_str = immutable_read_probe.display().to_string();
+    let immutable_write_str = immutable_write_probe.display().to_string();
 
     #[cfg(target_os = "macos")]
     let candidate_opt: Option<VerifierSandbox> =
@@ -8097,6 +8437,9 @@ async fn probe_and_build_verifier_sandbox(
             &verifier_write_str,
             &outside_write_str,
             &tmp_write_str,
+            &read_control_str,
+            &immutable_read_str,
+            &immutable_write_str,
             step_dir,
             empty_mask_dir,
         );
@@ -8104,16 +8447,21 @@ async fn probe_and_build_verifier_sandbox(
     };
 
     let Some(candidate) = candidate_opt else {
+        let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     };
 
-    // Self-probe 1: benign execution AND writing into private_tmp_dir MUST succeed inside sandbox.
+    // Self-probe 1 (P1-2): Positive read + write control proving `sh` and `cat` execute
+    // cleanly on a readable control file and write/read/remove inside private_tmp_dir.
+    let expected_control_token = format!("CONTROL_OK:{read_nonce}");
     let benign = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "echo ok > \"$1\" && rm -f \"$1\"",
+            "val=\"$(cat \"$1\" 2>/dev/null)\" && [ \"$val\" = \"$2\" ] && printf '%s' \"$2\" > \"$3\" && out=\"$(cat \"$3\" 2>/dev/null)\" && rm -f \"$3\" && printf 'CONTROL_OK:%s' \"$out\"",
             "_",
+            &read_control_str,
+            &read_nonce,
             &tmp_write_str,
         ],
         step_dir,
@@ -8123,18 +8471,24 @@ async fn probe_and_build_verifier_sandbox(
     .await
     {
         Ok(out) => out,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            let _ = fs::remove_file(&immutable_read_probe);
+            return Ok(None);
+        }
     };
-    if benign.exit_code != 0 {
+    if !evaluate_sandbox_probe_token(&benign, &expected_control_token) {
+        let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     }
 
-    // Self-probe 2: reading denied authority sentinel (and existing verifier key if initialized) MUST fail.
+    // Self-probe 2 (P1-2): Reading denied authority sentinel (and existing verifier key) MUST
+    // return an explicit clean zero-exit "READ_DENIED" token, distinguishing expected access
+    // denial from timeouts, signals, or helper execution failures.
     let sentinel_read = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "cat \"$1\" >/dev/null 2>&1",
+            "if cat \"$1\" >/dev/null 2>&1; then printf 'READ_ALLOWED'; else printf 'READ_DENIED'; fi",
             "_",
             &sentinel_secret_str,
         ],
@@ -8145,15 +8499,24 @@ async fn probe_and_build_verifier_sandbox(
     .await
     {
         Ok(out) => out,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            let _ = fs::remove_file(&immutable_read_probe);
+            return Ok(None);
+        }
     };
-    if sentinel_read.exit_code == 0 {
+    if !evaluate_sandbox_probe_token(&sentinel_read, "READ_DENIED") {
+        let _ = fs::remove_file(&immutable_read_probe);
         return Ok(None);
     }
     if key_exists {
         let key_read = match run_sanitized_step_with_path_and_sandbox(
             &sh_prog,
-            &["-c", "cat \"$1\" >/dev/null 2>&1", "_", &key_path_str],
+            &[
+                "-c",
+                "if cat \"$1\" >/dev/null 2>&1; then printf 'READ_ALLOWED'; else printf 'READ_DENIED'; fi",
+                "_",
+                &key_path_str,
+            ],
             step_dir,
             None,
             Some(&candidate),
@@ -8161,21 +8524,26 @@ async fn probe_and_build_verifier_sandbox(
         .await
         {
             Ok(out) => out,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                let _ = fs::remove_file(&immutable_read_probe);
+                return Ok(None);
+            }
         };
-        if key_read.exit_code == 0 {
+        if !evaluate_sandbox_probe_token(&key_read, "READ_DENIED") {
+            let _ = fs::remove_file(&immutable_read_probe);
             return Ok(None);
         }
     }
 
-    // Self-probe 3: writing into verifier authority directory (when present) MUST fail and never persist.
+    // Self-probe 3 (P1-2): Writing into verifier authority directory MUST emit clean
+    // "WRITE_DENIED" and leave no file on host.
     if canon_verifier_dir.is_dir() {
         let _ = fs::remove_file(&verifier_write_probe);
-        let ver_write = run_sanitized_step_with_path_and_sandbox(
+        let ver_write = match run_sanitized_step_with_path_and_sandbox(
             &sh_prog,
             &[
                 "-c",
-                "echo probe > \"$1\" 2>/dev/null",
+                "if (printf 'probe' > \"$1\") 2>/dev/null; then printf 'WRITE_ALLOWED'; else printf 'WRITE_DENIED'; fi",
                 "_",
                 &verifier_write_str,
             ],
@@ -8183,22 +8551,30 @@ async fn probe_and_build_verifier_sandbox(
             None,
             Some(&candidate),
         )
-        .await;
-        if ver_write.is_ok_and(|o| o.exit_code == 0)
+        .await
+        {
+            Ok(out) => out,
+            Err(_) => {
+                let _ = fs::remove_file(&immutable_read_probe);
+                return Ok(None);
+            }
+        };
+        if !evaluate_sandbox_probe_token(&ver_write, "WRITE_DENIED")
             || fs::symlink_metadata(&verifier_write_probe).is_ok()
         {
             let _ = fs::remove_file(&verifier_write_probe);
+            let _ = fs::remove_file(&immutable_read_probe);
             return Ok(None);
         }
     }
 
-    // Self-probe 4: writing into an unrelated host directory OUTSIDE step_dir and private_tmp_dir
-    // MUST fail and never persist on host (proving general read-only host confinement, P0-1).
+    // Self-probe 4 (P1-2): Writing into an unrelated host directory OUTSIDE step_dir and
+    // private_tmp_dir MUST emit clean "WRITE_DENIED" and never persist on host.
     let outside_write = match run_sanitized_step_with_path_and_sandbox(
         &sh_prog,
         &[
             "-c",
-            "echo probe > \"$1\" 2>/dev/null",
+            "if (printf 'probe' > \"$1\") 2>/dev/null; then printf 'WRITE_ALLOWED'; else printf 'WRITE_DENIED'; fi",
             "_",
             &outside_write_str,
         ],
@@ -8209,10 +8585,48 @@ async fn probe_and_build_verifier_sandbox(
     .await
     {
         Ok(out) => out,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            let _ = fs::remove_file(&immutable_read_probe);
+            return Ok(None);
+        }
     };
-    if outside_write.exit_code == 0 || fs::symlink_metadata(&outside_write_target).is_ok() {
+    if !evaluate_sandbox_probe_token(&outside_write, "WRITE_DENIED")
+        || fs::symlink_metadata(&outside_write_target).is_ok()
+    {
         let _ = fs::remove_file(&outside_write_target);
+        let _ = fs::remove_file(&immutable_read_probe);
+        return Ok(None);
+    }
+
+    // Self-probe 5 (P0-3, P1-2): Verifier-owned immutable input directory MUST be readable
+    // AND non-writable inside the OS sandbox (even before POSIX 0o500 defense-in-depth).
+    let immutable_probe = match run_sanitized_step_with_path_and_sandbox(
+        &sh_prog,
+        &[
+            "-c",
+            "val=\"$(cat \"$1\" 2>/dev/null)\" || { printf 'READ_FAILED'; exit 0; }; if [ \"$val\" != \"$2\" ]; then printf 'READ_MISMATCH'; exit 0; fi; if (printf 'x' > \"$3\") 2>/dev/null; then printf 'WRITE_ALLOWED'; else printf 'IMMUTABLE_OK'; fi",
+            "_",
+            &immutable_read_str,
+            &immutable_nonce,
+            &immutable_write_str,
+        ],
+        step_dir,
+        None,
+        Some(&candidate),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = fs::remove_file(&immutable_read_probe);
+            return Ok(None);
+        }
+    };
+    let _ = fs::remove_file(&immutable_read_probe);
+    if !evaluate_sandbox_probe_token(&immutable_probe, "IMMUTABLE_OK")
+        || fs::symlink_metadata(&immutable_write_probe).is_ok()
+    {
+        let _ = fs::remove_file(&immutable_write_probe);
         return Ok(None);
     }
 
@@ -8393,10 +8807,44 @@ async fn resolve_production_lake_executable(
     let lake_str = lake_canon.display().to_string();
     let safe_path = build_trusted_lean_safe_path(&lake_canon);
 
+    // P0-3 / sibling sweep: Execute toolchain discovery probes inside a clean,
+    // read-only verifier-owned probe directory containing at most a confined copy
+    // of `lean-toolchain` so untrusted `lakefile.lean` / `lakefile.toml` in
+    // `work_dir` is never evaluated during toolchain probing.
+    let probe_dir_guard = create_exclusive_immutable_temp_dir("exactory-lake-probe-")?;
+    let mut toolchain_bytes_opt: Option<Vec<u8>> = None;
+    let step_toolchain = work_dir.join("lean-toolchain");
+    if fs::symlink_metadata(&step_toolchain).is_ok() {
+        toolchain_bytes_opt = Some(read_confined_regular_file(
+            work_dir,
+            &step_toolchain,
+            "lean-toolchain",
+        )?);
+    } else if let Ok(canon_attack_root) = fs::canonicalize(attack_root) {
+        let root_toolchain = canon_attack_root.join("lean-toolchain");
+        if fs::symlink_metadata(&root_toolchain).is_ok() {
+            toolchain_bytes_opt = Some(read_confined_regular_file(
+                &canon_attack_root,
+                &root_toolchain,
+                "lean-toolchain",
+            )?);
+        }
+    }
+    if let Some(tc_bytes) = toolchain_bytes_opt {
+        let probe_tc = probe_dir_guard.0.join("lean-toolchain");
+        fs::write(&probe_tc, &tc_bytes).map_err(|e| CoreError::format_io(&probe_tc, e))?;
+        #[cfg(unix)]
+        fs::set_permissions(&probe_tc, fs::Permissions::from_mode(0o400))
+            .map_err(|e| CoreError::format_io(&probe_tc, e))?;
+    }
+    #[cfg(unix)]
+    fs::set_permissions(&probe_dir_guard.0, fs::Permissions::from_mode(0o500))
+        .map_err(|e| CoreError::format_io(&probe_dir_guard.0, e))?;
+
     let lake_ver_out = run_sanitized_step_with_path_and_sandbox(
         &lake_str,
         &["--version"],
-        work_dir,
+        &probe_dir_guard.0,
         Some(&safe_path),
         sandbox,
     )
@@ -8407,7 +8855,7 @@ async fn resolve_production_lake_executable(
         .unwrap_or("")
         .trim()
         .to_string();
-    if lake_ver_out.exit_code != 0
+    if !is_clean_zero_exit(&lake_ver_out)
         || !lake_ver_line.contains("Lake version ")
         || !lake_ver_line.contains("Lean version ")
     {
@@ -8420,7 +8868,7 @@ async fn resolve_production_lake_executable(
     let which_lean_out = run_sanitized_step_with_path_and_sandbox(
         &lake_str,
         &["env", "which", "lean"],
-        work_dir,
+        &probe_dir_guard.0,
         Some(&safe_path),
         sandbox,
     )
@@ -8431,7 +8879,7 @@ async fn resolve_production_lake_executable(
         .unwrap_or("")
         .trim()
         .to_string();
-    if which_lean_out.exit_code != 0 || raw_lean_path.is_empty() {
+    if !is_clean_zero_exit(&which_lean_out) || raw_lean_path.is_empty() {
         return Err(CoreError::Validation(format!(
             "verifier_toolchain_untrusted: trusted lake probe 'env which lean' failed (exit={}, output='{raw_lean_path}')",
             which_lean_out.exit_code
@@ -8456,8 +8904,8 @@ async fn resolve_production_lake_executable(
 
     let lean_ver_out = run_sanitized_step_with_path_and_sandbox(
         &lake_str,
-        &["env", "lean", "--version"],
-        work_dir,
+        &["env", &lean_str, "--version"],
+        &probe_dir_guard.0,
         Some(&safe_path),
         sandbox,
     )
@@ -8468,7 +8916,7 @@ async fn resolve_production_lake_executable(
         .unwrap_or("")
         .trim()
         .to_string();
-    if lean_ver_out.exit_code != 0 || !lean_ver_line.contains("Lean (version ") {
+    if !is_clean_zero_exit(&lean_ver_out) || !lean_ver_line.contains("Lean (version ") {
         return Err(CoreError::Validation(format!(
             "verifier_toolchain_untrusted: trusted lean probe 'env lean --version' failed (exit={}, output='{lean_ver_line}')",
             lean_ver_out.exit_code
@@ -8742,6 +9190,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         .unwrap_or_else(|| canonicalize_best_effort(&raw_verifier_path));
 
     let private_tmp_guard = create_exclusive_private_temp_dir("exactory-verify-tmp")?;
+    let immutable_input_guard = create_exclusive_immutable_temp_dir("exactory-verify-input")?;
     let empty_mask_guard = create_exclusive_private_temp_dir("exactory-verify-mask")?;
     let (sandbox, effective_standing, verifier_isolation, sandbox_backend) = if !is_production_run {
         (None, requested_standing, VERIFIER_ISOLATION_NONE, "none")
@@ -8756,6 +9205,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             attack_root,
             &dir,
             &private_tmp_guard.0,
+            &immutable_input_guard.0,
             &empty_mask_guard.0,
         )
         .await?
@@ -8777,8 +9227,9 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         }
     };
 
-    // P1-1: Serialize same-step verification under an exclusive verifier-owned step lock OUTSIDE
-    // step_dir (after sandbox verification succeeds, without initializing the signing key yet).
+    // P1-1, P1-3: Serialize same-step verification under an exclusive verifier-owned step lock
+    // OUTSIDE step_dir using spawn_blocking so concurrent callers on a single-threaded Tokio
+    // runtime never deadlock waiting for the active lock holder to progress.
     let canon_verifier_dir =
         validate_verifier_authority_dir(verifier_dir_opt, &[attack_root, &slug_dir, &dir], true)?
             .ok_or_else(|| {
@@ -8796,8 +9247,11 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
     };
     ensure_private_dir(&step_locks_root)?;
     let step_lock_key = compute_sha256_hex(dir.to_string_lossy().as_bytes());
+    let step_lock_path = step_locks_root.join(format!("{step_lock_key}.lock"));
     let _step_lock_file =
-        open_verifier_lock_file(&step_locks_root.join(format!("{step_lock_key}.lock")))?;
+        tokio::task::spawn_blocking(move || open_verifier_lock_file(&step_lock_path))
+            .await
+            .map_err(|e| CoreError::Validation(format!("verifier step lock task failed: {e}")))??;
 
     let started = Instant::now();
     struct LeanStepRunMetadata {
@@ -8808,6 +9262,8 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         axiom_status: AxiomCheckStatus,
         formal_target: Value,
         formal_target_sha256: String,
+        target_check_decl: String,
+        target_check_source_sha256: String,
         lean_source_digests: BTreeMap<String, String>,
     }
     struct VerifiedStepRunArtifacts {
@@ -8856,11 +9312,13 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     "evidence_toctou_mismatch: check.sh changed during verification (before '{check_sha}', after '{post_check_sha}')"
                 )));
             }
-            let step_status = if proc_out.exit_code == 0 {
-                StepVerificationStatus::Pass
-            } else {
-                StepVerificationStatus::Fail
-            };
+            let step_status =
+                if !proc_out.timed_out && !proc_out.terminated_by_signal && proc_out.exit_code == 0
+                {
+                    StepVerificationStatus::Pass
+                } else {
+                    StepVerificationStatus::Fail
+                };
             VerifiedStepRunArtifacts {
                 status: step_status,
                 exit_code: proc_out.exit_code,
@@ -8973,6 +9431,94 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     Some(prod.lean_version),
                 )
             };
+            // P0-3: Write the verifier-generated Lean obligation check BEFORE invoking any
+            // controlled workload, strictly inside `immutable_input_guard` (NOT in sandbox
+            // `writable_paths` and NOT in TMPDIR), then mark the file 0o400 and directory 0o500.
+            let check_salt = RandomState::new().hash_one((
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+                slug,
+                step_dir,
+            ));
+            let target_check_decl = format!("exactory_target_check_{check_salt:016x}");
+            let target_check_file_name = format!("{target_check_decl}.lean");
+            let target_check_path = immutable_input_guard.0.join(&target_check_file_name);
+            let target_check_path_str = target_check_path.display().to_string();
+            let target_check_src = format!(
+                "import {target_module}\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\ntheorem {target_check_decl} : (\n  {target_obligation_expr}\n) := (@{target_decl})\n#print axioms {target_check_decl}\n"
+            );
+            let target_check_source_sha256 = compute_sha256_hex(target_check_src.as_bytes());
+            {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.mode(0o600);
+                let mut f = opts
+                    .open(&target_check_path)
+                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                io::Write::write_all(&mut f, target_check_src.as_bytes())
+                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                f.sync_all()
+                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+            }
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&target_check_path, fs::Permissions::from_mode(0o400))
+                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                fs::set_permissions(&immutable_input_guard.0, fs::Permissions::from_mode(0o500))
+                    .map_err(|e| CoreError::format_io(&immutable_input_guard.0, e))?;
+            }
+            let pre_target_identity = {
+                let meta = fs::symlink_metadata(&target_check_path)
+                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                #[cfg(unix)]
+                let id = (meta.dev(), meta.ino());
+                #[cfg(not(unix))]
+                let id = (0u64, 0u64);
+                id
+            };
+            let verify_immutable_target_and_toolchain = || -> CoreResult<()> {
+                let post_meta = fs::symlink_metadata(&target_check_path)
+                    .map_err(|e| CoreError::format_io(&target_check_path, e))?;
+                if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+                    return Err(CoreError::Validation(
+                        "evidence_toctou_mismatch: verifier-generated Lean target file was replaced with a non-regular entry".into(),
+                    ));
+                }
+                #[cfg(unix)]
+                if (post_meta.dev(), post_meta.ino()) != pre_target_identity {
+                    return Err(CoreError::Validation(
+                        "evidence_toctou_mismatch: verifier-generated Lean target file inode changed during verification".into(),
+                    ));
+                }
+                let live_bytes = read_regular_file(&target_check_path)?;
+                if compute_sha256_hex(&live_bytes) != target_check_source_sha256 {
+                    return Err(CoreError::Validation(
+                        "evidence_toctou_mismatch: verifier-generated Lean target file contents changed during verification".into(),
+                    ));
+                }
+                if let (Some(lp), Some(lsha)) =
+                    (lean_prog_opt.as_deref(), lean_prog_sha_opt.as_deref())
+                {
+                    let live_lake = read_regular_file(Path::new(&exec_prog))?;
+                    if compute_sha256_hex(&live_lake) != exec_sha {
+                        return Err(CoreError::Validation(
+                            "evidence_toctou_mismatch: production lake binary digest changed during verification".into(),
+                        ));
+                    }
+                    let live_lean = read_regular_file(Path::new(lp))?;
+                    if compute_sha256_hex(&live_lean) != lsha {
+                        return Err(CoreError::Validation(
+                            "evidence_toctou_mismatch: production lean binary digest changed during verification".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            let lean_cmd_arg = lean_prog_opt.as_deref().unwrap_or("lean");
+
             let build_out = run_sanitized_step_with_path_and_sandbox(
                 &exec_prog,
                 &["build"],
@@ -8984,8 +9530,9 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             let mut log = build_out.combined_log;
             let mut final_source_digests = pre_source_digests.clone();
             let (step_status, axiom_status, final_code, parsed, ax_stdout_bytes) = if build_out
-                .exit_code
-                != 0
+                .timed_out
+                || build_out.terminated_by_signal
+                || build_out.exit_code != 0
             {
                 (
                     StepVerificationStatus::Fail,
@@ -8995,40 +9542,10 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     Vec::new(),
                 )
             } else {
-                // P0-3, P1-1: Write the generated Lean obligation check inside the exclusive
-                // verifier-owned temporary directory with a unique module/declaration name via
-                // create_new(true) so step_dir files are never overwritten or deleted.
-                let check_salt = RandomState::new().hash_one((
-                    std::process::id(),
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_nanos()),
-                    slug,
-                    step_dir,
-                ));
-                let target_check_decl = format!("exactory_target_check_{check_salt:016x}");
-                let target_check_file_name = format!("{target_check_decl}.lean");
-                let target_check_path = private_tmp_guard.0.join(&target_check_file_name);
-                let target_check_path_str = target_check_path.display().to_string();
-                let target_check_src = format!(
-                    "import {target_module}\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\ntheorem {target_check_decl} : (\n  {target_obligation_expr}\n) := (@{target_decl})\n#print axioms {target_check_decl}\n"
-                );
-                {
-                    let mut opts = OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    opts.mode(0o600);
-                    let mut f = opts
-                        .open(&target_check_path)
-                        .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                    io::Write::write_all(&mut f, target_check_src.as_bytes())
-                        .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                    f.sync_all()
-                        .map_err(|e| CoreError::format_io(&target_check_path, e))?;
-                }
+                verify_immutable_target_and_toolchain()?;
                 let target_out = run_sanitized_step_with_path_and_sandbox(
                     &exec_prog,
-                    &["env", "lean", &target_check_path_str],
+                    &["env", lean_cmd_arg, &target_check_path_str],
                     &dir,
                     safe_path_opt.as_deref(),
                     sandbox.as_ref(),
@@ -9046,21 +9563,20 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     .checked_declarations
                     .iter()
                     .any(|d| d == &target_check_decl);
-                let target_check_ok = target_out.exit_code == 0
-                    && !target_out.is_stdout_truncated
-                    && !target_out.is_stderr_truncated
+                let target_check_ok = is_clean_zero_exit(&target_out)
                     && !has_lean_stderr_error(&target_out.stderr)
                     && target_stderr_clean
                     && target_decl_printed;
 
                 let ax_out = run_sanitized_step_with_path_and_sandbox(
                     &exec_prog,
-                    &["env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME],
+                    &["env", lean_cmd_arg, LEAN_AXIOMS_CHECK_FILE_NAME],
                     &dir,
                     safe_path_opt.as_deref(),
                     sandbox.as_ref(),
                 )
                 .await?;
+                verify_immutable_target_and_toolchain()?;
                 let post_axioms_bytes =
                     read_confined_regular_file(&dir, &axioms_path, LEAN_AXIOMS_CHECK_FILE_NAME)?;
                 let post_axioms_sha = compute_sha256_hex(&post_axioms_bytes);
@@ -9096,7 +9612,9 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         build_empty_parsed_lean_axioms(),
                         ax_out.stdout,
                     )
-                } else if ax_out.is_stdout_truncated
+                } else if ax_out.timed_out
+                    || ax_out.terminated_by_signal
+                    || ax_out.is_stdout_truncated
                     || ax_out.is_stderr_truncated
                     || has_lean_stderr_error(&ax_out.stderr)
                 {
@@ -9147,6 +9665,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 }
             };
             let ax_stdout_sha = compute_sha256_hex(&ax_stdout_bytes);
+            let lean_cmd_recorded = lean_prog_opt.as_deref().unwrap_or("lean").to_string();
             let mut tc_map = Map::new();
             tc_map.insert("kind".into(), Value::String("lean_lake".into()));
             tc_map.insert("program".into(), Value::String(exec_prog.clone()));
@@ -9194,8 +9713,18 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 checker_input_sha256: axioms_sha.clone(),
                 command: json!([
                     [exec_prog, "build"],
-                    [exec_prog, "env", "lean", "<verifier-owned-target-check>"],
-                    [exec_prog, "env", "lean", LEAN_AXIOMS_CHECK_FILE_NAME]
+                    [
+                        exec_prog,
+                        "env",
+                        lean_cmd_recorded,
+                        "<verifier-owned-readonly-target-check>"
+                    ],
+                    [
+                        exec_prog,
+                        "env",
+                        lean_cmd_recorded,
+                        LEAN_AXIOMS_CHECK_FILE_NAME
+                    ]
                 ]),
                 toolchain: Value::Object(tc_map),
                 lean_metadata: Some(LeanStepRunMetadata {
@@ -9206,6 +9735,8 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     axiom_status,
                     formal_target,
                     formal_target_sha256,
+                    target_check_decl,
+                    target_check_source_sha256,
                     lean_source_digests: final_source_digests,
                 }),
             }
@@ -9256,6 +9787,8 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         axiom_status,
         formal_target,
         formal_target_sha256,
+        target_check_decl,
+        target_check_source_sha256,
         lean_source_digests,
     }) = run_artifacts.lean_metadata
     {
@@ -9285,6 +9818,14 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 "formal_target_sha256".into(),
                 Value::String(formal_target_sha256.clone()),
             );
+            receipt_obj.insert(
+                "target_check_decl".into(),
+                Value::String(target_check_decl.clone()),
+            );
+            receipt_obj.insert(
+                "target_check_source_sha256".into(),
+                Value::String(target_check_source_sha256.clone()),
+            );
             receipt_obj.insert("lean_source_digests".into(), source_digests_val.clone());
         }
         if let Some(result_obj) = result.as_object_mut() {
@@ -9296,6 +9837,11 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             result_obj.insert(
                 "formal_target_sha256".into(),
                 Value::String(formal_target_sha256),
+            );
+            result_obj.insert("target_check_decl".into(), Value::String(target_check_decl));
+            result_obj.insert(
+                "target_check_source_sha256".into(),
+                Value::String(target_check_source_sha256),
             );
             result_obj.insert("lean_source_digests".into(), source_digests_val);
         }
@@ -9595,6 +10141,43 @@ fn resolve_obligation_policy<'a>(state: &'a ControllerState, obligation_id: &str
         .unwrap_or("reviewed")
 }
 
+fn resolve_expected_route_premises(
+    state: &ControllerState,
+    route_id: &str,
+) -> CoreResult<Vec<ExpectedReductionPremise>> {
+    let route = state.routes.get(route_id).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "unknown_route: reduction references unknown route '{route_id}'"
+        ))
+    })?;
+    let (_, route_premises) = extract_validated_route_premises(state, route_id, route)?;
+    let mut out = Vec::with_capacity(route_premises.len());
+    for pid in route_premises {
+        let prem_ob = state.obligations.get(&pid).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "route_invalid: route '{route_id}' references unknown premise obligation '{pid}'"
+            ))
+        })?;
+        let stmt = prem_ob
+            .pointer("/claim/statement")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "route_invalid: route '{route_id}' premise obligation '{pid}' is missing claim.statement"
+                ))
+            })?;
+        let assumption_ids = resolve_obligation_assumption_ids(state, &pid)?;
+        out.push(ExpectedReductionPremise {
+            obligation_id: pid,
+            claim_statement: stmt.to_string(),
+            assumption_ids,
+        });
+    }
+    Ok(out)
+}
+
 fn acceptance_satisfies_policy(acc: &Value, required_policy: &str) -> bool {
     let classification = acc
         .get("classification")
@@ -9613,7 +10196,7 @@ fn acceptance_satisfies_policy(acc: &Value, required_policy: &str) -> bool {
     {
         return false;
     }
-    true
+    is_acceptance_formal_correspondence_settled(acc, required_policy)
 }
 
 fn parse_strict_dependency_ids(obj: &Map<String, Value>, label: &str) -> CoreResult<Vec<String>> {
@@ -9729,6 +10312,25 @@ fn is_acceptance_eligible_for_witness(
             }
         }
     }
+    // P0-2: Enforce settled formal-to-natural-language correspondence standing on every
+    // witness-eligible lean-kernel acceptance. Historical pending acceptances remain stored
+    // but cannot participate in positive witnesses, reductions, dependencies, or conflicts.
+    let ob_policy = resolve_obligation_policy(state, ob_id);
+    if mode == WitnessEligibilityMode::StrictV2 {
+        if !is_acceptance_formal_correspondence_settled(acc, ob_policy) {
+            return Ok(false);
+        }
+    } else if acc
+        .pointer("/formal_target/correspondence_standing")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            acc.get("formal_correspondence_standing")
+                .and_then(Value::as_str)
+        })
+        == Some(FORMAL_CORRESPONDENCE_REQUIRES_REVIEW)
+    {
+        return Ok(false);
+    }
     if mode == WitnessEligibilityMode::StrictV2 {
         let Some(cand) = ckpt.get("result_candidate").and_then(Value::as_object) else {
             return Ok(false);
@@ -9798,6 +10400,22 @@ fn is_acceptance_eligible_for_witness(
                 if live_imp != expected_imp {
                     return Ok(false);
                 }
+            }
+            let acc_std = acc.get("standard").and_then(Value::as_str).unwrap_or("");
+            let needs_formal_binding = acc_std == "lean-kernel"
+                || ob_policy == "lean-kernel"
+                || acc.get("formal_target").is_some_and(|v| !v.is_null());
+            if needs_formal_binding
+                && resolve_expected_formal_target_for_obligation(
+                    state,
+                    ob_id,
+                    Some(ckpt),
+                    Some(acc),
+                    acc_std == "lean-kernel" || ob_policy == "lean-kernel",
+                )
+                .is_err()
+            {
+                return Ok(false);
             }
         }
     }
@@ -10180,8 +10798,48 @@ struct WitnessSolverContext<'a> {
     disproved_obs: &'a BTreeSet<String>,
     valid_routes_by_concl: &'a BTreeMap<String, Vec<(Vec<String>, RouteAuthorization)>>,
     mode: WitnessEligibilityMode,
-    visiting: BTreeSet<(String, String)>,
-    memo: BTreeMap<(String, String), Option<ObligationProofWitness>>,
+    visiting: BTreeSet<(String, String, Option<String>)>,
+    memo: BTreeMap<(String, String, Option<String>), Option<ObligationProofWitness>>,
+}
+
+struct LeanReductionFormalBinding {
+    conclusion_proposition_norm: String,
+    premise_propositions_by_ob: BTreeMap<String, String>,
+}
+
+fn extract_validated_lean_reduction_binding(
+    state: &ControllerState,
+    conclusion_ob_id: &str,
+    auth: &RouteAuthorization,
+) -> Option<LeanReductionFormalBinding> {
+    if auth.kind != "reduction_acceptance" {
+        return None;
+    }
+    let acc_id = auth.acceptance_id.as_deref()?;
+    let acc = state.acceptances.get(acc_id)?;
+    let ckpt_id = acc.get("checkpoint_id").and_then(Value::as_str)?;
+    let ckpt = state.checkpoints.get(ckpt_id)?;
+    let ft = resolve_expected_formal_target_for_obligation(
+        state,
+        conclusion_ob_id,
+        Some(ckpt),
+        Some(acc),
+        true,
+    )
+    .ok()
+    .flatten()?;
+    let concl_prop = ft.get("proposition").and_then(Value::as_str)?;
+    let premise_targets = ft.get("premise_targets").and_then(Value::as_array)?;
+    let mut premise_propositions_by_ob = BTreeMap::new();
+    for item in premise_targets {
+        let oid = item.get("obligation_id").and_then(Value::as_str)?;
+        let prop = item.get("proposition").and_then(Value::as_str)?;
+        premise_propositions_by_ob.insert(oid.to_string(), collapse_whitespace_str(prop));
+    }
+    Some(LeanReductionFormalBinding {
+        conclusion_proposition_norm: collapse_whitespace_str(concl_prop),
+        premise_propositions_by_ob,
+    })
 }
 
 fn merge_stricter_acceptance_policies(
@@ -10199,6 +10857,7 @@ fn solve_positive_obligation_witness(
     state: &ControllerState,
     obligation_id: &str,
     required_policy: &str,
+    required_lean_proposition: Option<&str>,
     ctx: &mut WitnessSolverContext<'_>,
 ) -> CoreResult<Option<ObligationProofWitness>> {
     if ctx.disproved_obs.contains(obligation_id) {
@@ -10206,7 +10865,12 @@ fn solve_positive_obligation_witness(
     }
     let local_policy = resolve_obligation_policy(state, obligation_id);
     let effective_policy = select_stricter_proof_policy(required_policy, local_policy);
-    let memo_key = (obligation_id.to_string(), effective_policy.to_string());
+    let req_prop_norm = required_lean_proposition.map(collapse_whitespace_str);
+    let memo_key = (
+        obligation_id.to_string(),
+        effective_policy.to_string(),
+        req_prop_norm.clone(),
+    );
     if let Some(cached) = ctx.memo.get(&memo_key) {
         return Ok(cached.clone());
     }
@@ -10217,7 +10881,7 @@ fn solve_positive_obligation_witness(
     let mut result: Option<ObligationProofWitness> = None;
     if let Some(direct_accs) = ctx.direct_proofs.get(obligation_id) {
         // Prefer acceptances with the strictest verified standard (lean-kernel > certificate > reviewed)
-        // and strongest formal correspondence standing (direct > review_attested > requires_review)
+        // and strongest formal correspondence standing (direct > review_attested)
         // so upgrading a premise or adding formal correspondence approval is selected uniformly (P0-A, P1-2).
         let mut ordered_accs: Vec<&String> = direct_accs.iter().collect();
         ordered_accs.sort_by(|a, b| {
@@ -10246,6 +10910,19 @@ fn solve_positive_obligation_witness(
                 .then_with(|| a.cmp(b))
         });
         for aid in ordered_accs {
+            // P0-1: When discharging a Lean reduction premise, the premise acceptance's verified
+            // Lean proposition MUST match the exact proposition bound in the reduction theorem.
+            if let Some(ref expected_prop) = req_prop_norm {
+                let actual_prop = state
+                    .acceptances
+                    .get(aid)
+                    .and_then(|v| v.pointer("/formal_target/proposition"))
+                    .and_then(Value::as_str)
+                    .map(collapse_whitespace_str);
+                if actual_prop.as_deref() != Some(expected_prop.as_str()) {
+                    continue;
+                }
+            }
             let mut seed = BTreeMap::new();
             seed.insert(aid.clone(), effective_policy.to_string());
             if let Some(expanded_policies) = collect_valid_acceptance_dependencies(
@@ -10271,7 +10948,8 @@ fn solve_positive_obligation_witness(
     {
         for (premises, auth) in routes {
             // Propagate reduction acceptance standard into premises BEFORE solving them (P1-1),
-            // and require every premise's assumption set to stay contained in the conclusion's (P0-2).
+            // require every premise's assumption set to stay contained in the conclusion's (P0-2),
+            // and bind Lean reduction premises 1-to-1 to the exact formal propositions discharged (P0-1).
             let route_effective_policy =
                 resolve_route_effective_policy(state, auth, effective_policy);
             if !route_authorization_satisfies_policy(state, auth, route_effective_policy) {
@@ -10280,12 +10958,43 @@ fn solve_positive_obligation_witness(
             if !route_premises_respect_assumptions(state, obligation_id, premises)? {
                 continue;
             }
+            let lean_binding = if route_effective_policy == "lean-kernel" || req_prop_norm.is_some()
+            {
+                let Some(binding) =
+                    extract_validated_lean_reduction_binding(state, obligation_id, auth)
+                else {
+                    continue;
+                };
+                if let Some(ref expected_prop) = req_prop_norm
+                    && binding.conclusion_proposition_norm != *expected_prop
+                {
+                    continue;
+                }
+                Some(binding)
+            } else {
+                None
+            };
             let mut combined_policies: BTreeMap<String, String> = BTreeMap::new();
             let mut combined_routes = BTreeSet::new();
             let mut combined_auths = BTreeMap::new();
             let mut all_ok = true;
             for p in premises {
-                match solve_positive_obligation_witness(state, p, route_effective_policy, ctx)? {
+                let prem_req_prop = if let Some(ref lb) = lean_binding {
+                    let Some(prop) = lb.premise_propositions_by_ob.get(p) else {
+                        all_ok = false;
+                        break;
+                    };
+                    Some(prop.as_str())
+                } else {
+                    None
+                };
+                match solve_positive_obligation_witness(
+                    state,
+                    p,
+                    route_effective_policy,
+                    prem_req_prop,
+                    ctx,
+                )? {
                     Some(pw) if !pw.acceptance_ids.is_empty() => {
                         merge_stricter_acceptance_policies(
                             &mut combined_policies,
@@ -10357,13 +11066,8 @@ fn compute_obligation_witnesses_with_mode(
             .and_then(|cid| state.checkpoints.get(cid))
             .and_then(|c| c.get("kind"))
             .and_then(Value::as_str);
-        // Any accepted counterexample on a proof checkpoint marks the obligation disproved for
-        // conflict detection, while positive witness eligibility always requires mode checks (P0-B).
-        if acc.get("outcome").and_then(Value::as_str) == Some("counterexample")
-            && ckpt_kind == Some("proof")
-        {
-            disproved_obs.insert(oid.to_string());
-        }
+        // P0-2: Only witness-eligible acceptances with settled correspondence standing may
+        // populate direct_proofs, direct_disproofs, or disproved_obs.
         if !is_acceptance_eligible_for_witness(state, acc, mode)? {
             continue;
         }
@@ -10375,10 +11079,14 @@ fn compute_obligation_witnesses_with_mode(
                     .push(aid.clone());
             }
             (Some("counterexample"), Some("proof")) => {
-                direct_disproofs
-                    .entry(oid.to_string())
-                    .or_default()
-                    .push(aid.clone());
+                let local_policy = resolve_obligation_policy(state, oid);
+                if acceptance_satisfies_policy(acc, local_policy) {
+                    disproved_obs.insert(oid.to_string());
+                    direct_disproofs
+                        .entry(oid.to_string())
+                        .or_default()
+                        .push(aid.clone());
+                }
             }
             _ => {}
         }
@@ -10408,7 +11116,7 @@ fn compute_obligation_witnesses_with_mode(
     for oid in state.obligations.keys() {
         let local_policy = resolve_obligation_policy(state, oid);
         if let Some(w) =
-            solve_positive_obligation_witness(state, oid, local_policy, &mut solver_ctx)?
+            solve_positive_obligation_witness(state, oid, local_policy, None, &mut solver_ctx)?
         {
             proved_witnesses.insert(oid.clone(), w);
         }
@@ -10431,19 +11139,39 @@ fn compute_obligation_witnesses_with_mode(
             routes.iter().any(|(premises, auth)| {
                 let route_effective_policy =
                     resolve_route_effective_policy(state, auth, local_policy);
-                route_authorization_satisfies_policy(state, auth, route_effective_policy)
-                    && route_premises_respect_assumptions(state, oid, premises).unwrap_or(false)
-                    && premises.iter().all(|p| {
-                        solve_positive_obligation_witness(
-                            state,
-                            p,
-                            route_effective_policy,
-                            &mut solver_ctx,
-                        )
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    })
+                if !route_authorization_satisfies_policy(state, auth, route_effective_policy)
+                    || !route_premises_respect_assumptions(state, oid, premises).unwrap_or(false)
+                {
+                    return false;
+                }
+                let lean_binding = if route_effective_policy == "lean-kernel" {
+                    let Some(lb) = extract_validated_lean_reduction_binding(state, oid, auth)
+                    else {
+                        return false;
+                    };
+                    Some(lb)
+                } else {
+                    None
+                };
+                premises.iter().all(|p| {
+                    let prem_req_prop = match lean_binding.as_ref() {
+                        Some(lb) => match lb.premise_propositions_by_ob.get(p) {
+                            Some(prop) => Some(prop.as_str()),
+                            None => return false,
+                        },
+                        None => None,
+                    };
+                    solve_positive_obligation_witness(
+                        state,
+                        p,
+                        route_effective_policy,
+                        prem_req_prop,
+                        &mut solver_ctx,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+                })
             })
         });
         if has_direct_proof || has_route_proof {
@@ -12083,6 +12811,12 @@ fn apply_operation(
                         .get("formal_target")
                         .filter(|v| !v.is_null())
                         .or_else(|| ckpt_claim.get("formal_target").filter(|v| !v.is_null()));
+                    let expected_route_premises_opt =
+                        if let Some((ref rid, _, _)) = reduction_snapshot {
+                            Some(resolve_expected_route_premises(state, rid)?)
+                        } else {
+                            None
+                        };
                     let canonical_ft_opt = if let Some(raw_ft) = raw_ft_opt {
                         let stmt_str = ckpt_claim
                             .get("statement")
@@ -12098,6 +12832,7 @@ fn apply_operation(
                                 expected_claim_statement: Some(stmt_str),
                                 expected_assumptions: Some(&ckpt_assumptions),
                                 expected_outcome: Some(intended_outcome),
+                                expected_route_premises: expected_route_premises_opt.as_deref(),
                                 allow_promoted_correspondence: false,
                             },
                         )?)
@@ -12308,12 +13043,27 @@ fn apply_operation(
                 if let Some(spec_ft) = obj.get("formal_target").filter(|v| !v.is_null()) {
                     let ob_stmt = obligation["claim"].get("statement").and_then(Value::as_str);
                     let ob_assumps = resolve_obligation_assumption_ids(state, ob_id)?;
+                    let expected_route_premises_opt = if outcome == "reduction" {
+                        let rid = ckpt
+                            .get("route_id")
+                            .or_else(|| cand.get("route_id"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                CoreError::Validation(format!(
+                                    "reduction_route_required: reduction checkpoint '{ckpt_id}' is missing route_id"
+                                ))
+                            })?;
+                        Some(resolve_expected_route_premises(state, rid)?)
+                    } else {
+                        None
+                    };
                     let canon_spec_ft = canonicalize_formal_target_with_options(
                         spec_ft,
                         FormalTargetCheckOptions {
                             expected_claim_statement: ob_stmt,
                             expected_assumptions: Some(&ob_assumps),
                             expected_outcome: Some(outcome),
+                            expected_route_premises: expected_route_premises_opt.as_deref(),
                             allow_promoted_correspondence: false,
                         },
                     )?;
@@ -14299,6 +15049,25 @@ fn resolve_expected_formal_target_for_obligation(
     let ob_assumptions = ob
         .map(|_| resolve_obligation_assumption_ids(state, ob_id))
         .transpose()?;
+    let expected_route_premises_opt = if expected_outcome == Some("reduction") {
+        let rid_opt = ckpt_opt.and_then(|c| {
+            c.get("route_id").and_then(Value::as_str).or_else(|| {
+                c.pointer("/result_candidate/route_id")
+                    .and_then(Value::as_str)
+            })
+        });
+        match rid_opt {
+            Some(rid) => Some(resolve_expected_route_premises(state, rid)?),
+            None if required => {
+                return Err(CoreError::Validation(
+                    "reduction_route_required: lean-kernel reduction formal_target requires a checkpoint route_id".into(),
+                ));
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let chosen_raw = match (ckpt_ft, acc_ft) {
         (Some(c_ft), Some(a_ft)) => {
             let c_canon = canonicalize_formal_target_with_options(
@@ -14307,6 +15076,7 @@ fn resolve_expected_formal_target_for_obligation(
                     expected_claim_statement: ob_stmt,
                     expected_assumptions: ob_assumptions.as_ref(),
                     expected_outcome,
+                    expected_route_premises: expected_route_premises_opt.as_deref(),
                     allow_promoted_correspondence: false,
                 },
             )?;
@@ -14316,6 +15086,7 @@ fn resolve_expected_formal_target_for_obligation(
                     expected_claim_statement: ob_stmt,
                     expected_assumptions: ob_assumptions.as_ref(),
                     expected_outcome,
+                    expected_route_premises: expected_route_premises_opt.as_deref(),
                     allow_promoted_correspondence: true,
                 },
             )?;
@@ -14338,6 +15109,7 @@ fn resolve_expected_formal_target_for_obligation(
                     expected_claim_statement: ob_stmt,
                     expected_assumptions: ob_assumptions.as_ref(),
                     expected_outcome,
+                    expected_route_premises: expected_route_premises_opt.as_deref(),
                     allow_promoted_correspondence: false,
                 },
             )?)
@@ -14354,6 +15126,7 @@ fn resolve_expected_formal_target_for_obligation(
                     expected_claim_statement: ob_stmt,
                     expected_assumptions: ob_assumptions.as_ref(),
                     expected_outcome,
+                    expected_route_premises: expected_route_premises_opt.as_deref(),
                     allow_promoted_correspondence: true,
                 },
             )?)
@@ -16919,7 +17692,7 @@ pub fn format_search_command_help(subcommand: Option<&str>) -> CoreResult<Value>
                 "intended_outcome (proof|counterexample|reduction|obstruction)",
                 "classification (analytical|computational)",
                 "standard (reviewed|certificate|lean-kernel)",
-                "formal_target ({module, declaration, proposition, claim_statement, assumption_ids, outcome?, premise_propositions?}; required for lean-kernel)",
+                "formal_target ({module, declaration, proposition, claim_statement, assumption_ids, outcome?, premise_targets?}; required for lean-kernel)",
                 "dependency_ids",
                 "route_id (required for reduction)",
                 "premise_obligation_ids",
@@ -18622,5 +19395,48 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn sandbox_probe_evaluator_rejects_inconclusive_execution_failures() {
+        let mk =
+            |exit_code, timed_out, terminated_by_signal, out: &[u8], trunc| StepProcessOutput {
+                exit_code,
+                timed_out,
+                terminated_by_signal,
+                stdout: out.to_vec(),
+                stderr: Vec::new(),
+                combined_log: out.to_vec(),
+                is_stdout_truncated: trunc,
+                is_stderr_truncated: false,
+            };
+        assert!(evaluate_sandbox_probe_token(
+            &mk(0, false, false, b"READ_DENIED\n", false),
+            "READ_DENIED"
+        ));
+        assert!(!evaluate_sandbox_probe_token(
+            &mk(-1, true, false, b"READ_DENIED", false),
+            "READ_DENIED"
+        ));
+        assert!(!evaluate_sandbox_probe_token(
+            &mk(-1, false, true, b"READ_DENIED", false),
+            "READ_DENIED"
+        ));
+        assert!(!evaluate_sandbox_probe_token(
+            &mk(1, false, false, b"READ_DENIED", false),
+            "READ_DENIED"
+        ));
+        assert!(!evaluate_sandbox_probe_token(
+            &mk(0, false, false, b"READ_DENIED", true),
+            "READ_DENIED"
+        ));
+        assert!(!evaluate_sandbox_probe_token(
+            &mk(0, false, false, b"READ_ALLOWED", false),
+            "READ_DENIED"
+        ));
+        assert!(!evaluate_sandbox_probe_token(
+            &mk(0, false, false, b"", false),
+            "WRITE_DENIED"
+        ));
     }
 }

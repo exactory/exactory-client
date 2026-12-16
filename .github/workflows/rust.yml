@@ -45,7 +45,11 @@ jobs:
           "$HOME/.elan/bin/lake" --version
           lean_ver="$("$HOME/.elan/bin/lean" --version)"
           echo "$lean_ver"
-          echo "$lean_ver" | grep -Fq "4.37.0"
+          exact_lean_ver="$(printf '%s\n' "$lean_ver" | head -n 1 | sed -nE 's/^Lean \(version ([^, )]+).*/\1/p')"
+          if [ "$exact_lean_ver" != "4.37.0" ]; then
+            echo "Expected exact Lean version 4.37.0, parsed '$exact_lean_ver' from '$lean_ver'" >&2
+            exit 1
+          fi
           pdfinfo -v 2>&1 | head -n 1 || true
       - name: Check formatting
         run: cargo fmt --all -- --check

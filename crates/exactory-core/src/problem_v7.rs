@@ -1089,59 +1089,29 @@ fn validate_live_native_acceptance_review_standing(
         .map(|obj| (obj, output_ref.sha256)))
 }
 
-fn validate_formal_acceptance_standing(
-    field: &str,
-    entry: &Value,
-    parent: &Value,
+pub(crate) struct AuthenticatedLeanAcceptanceCheck<'a> {
+    pub(crate) field: &'a str,
+    pub(crate) entry: &'a Value,
+    pub(crate) parent: &'a Value,
+    pub(crate) expected_claim_statement: Option<&'a str>,
+    pub(crate) expected_assumptions: Option<&'a BTreeSet<String>>,
+    pub(crate) expected_outcome: &'a str,
+    pub(crate) require_settled_correspondence: bool,
+    pub(crate) require_live_review: bool,
+    pub(crate) require_production: bool,
+    pub(crate) verifier_dir_opt: Option<&'a Path>,
+}
+
+/// Shared authenticated Lean acceptance validator used across auxiliary-claim formal checks
+/// (`problem_v7.rs`) and parent solver attempt / readiness validation (`problem.rs`, P1-1, P0-2).
+pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
     snap: &StoreSnapshot,
-    artifacts: &ArtifactStore,
-    verifier_dir_opt: Option<&Path>,
+    artifacts: Option<&ArtifactStore>,
+    check: &AuthenticatedLeanAcceptanceCheck<'_>,
 ) -> CoreResult<Value> {
-    if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
-        return Err(CoreError::Validation(format!(
-            "{field}: formally_checked solver proof entry must have status '{ACCEPTED_STATUS_VALUE}'"
-        )));
-    }
-    if has_disallowed_standing(parent) || has_disallowed_standing(entry) {
-        return Err(CoreError::Validation(format!(
-            "{field}: solver proof entry has disallowed standing for formally_checked claim"
-        )));
-    }
-    if entry.get("standard").and_then(Value::as_str).map(str::trim)
-        != Some(LEAN_KERNEL_STANDARD_VALUE)
-    {
-        return Err(CoreError::Validation(format!(
-            "{field}: formally_checked solver proof entry requires standard '{LEAN_KERNEL_STANDARD_VALUE}'"
-        )));
-    }
-    if entry.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof") {
-        return Err(CoreError::Validation(format!(
-            "{field}: formally_checked solver proof entry requires outcome 'proof'"
-        )));
-    }
-    if !is_native_acceptance_eligible_for_credit(parent, entry) {
-        return Err(CoreError::Validation(format!(
-            "formal_proof_ineligible: {field} solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
-        )));
-    }
-    let raw_tier = entry
-        .get("isolation_assurance_tier")
-        .filter(|value| !value.is_null())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "{field}: formally_checked solver proof entry is missing isolation_assurance_tier"
-            ))
-        })?;
-    let _ = parse_isolation_assurance_tier_value(field, raw_tier)?;
-    let raw_standing = entry
-        .get("independence_standing")
-        .filter(|value| !value.is_null())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "{field}: formally_checked solver proof entry is missing independence_standing"
-            ))
-        })?;
-    let _ = parse_independence_standing_value(field, raw_standing)?;
+    let field = check.field;
+    let entry = check.entry;
+    let parent = check.parent;
     let acc_standard = entry.get("standard").and_then(Value::as_str).unwrap_or("");
     if acc_standard != "lean-kernel" {
         return Err(CoreError::Validation(format!(
@@ -1153,29 +1123,25 @@ fn validate_formal_acceptance_standing(
         .filter(|value| !value.is_null())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "{field}: formally_checked solver proof entry is missing axiom_check_status"
+                "{field}: formally_checked solver entry is missing axiom_check_status"
             ))
         })?;
     let parsed_axiom = parse_axiom_check_status_value(field, raw_axiom)?;
-    let proved_claim = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
-        CoreError::Validation(format!(
-            "formal_claim_mismatch: {field} formally_checked solver proof entry lacks a canonical proved claim statement"
-        ))
-    })?;
     let raw_acc_ft = entry
         .get("formal_target")
         .filter(|value| !value.is_null())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "evidence_formal_target_missing: {field} formally_checked solver proof entry is missing formal_target binding declaration and proposition"
+                "evidence_formal_target_missing: {field} lean-kernel entry is missing formal_target binding declaration and proposition"
             ))
         })?;
     let acc_formal_target = canonicalize_formal_target_with_options(
         raw_acc_ft,
         FormalTargetCheckOptions {
-            expected_claim_statement: Some(&proved_claim.statement),
-            expected_assumptions: proved_claim.assumption_ids.as_ref(),
-            expected_outcome: Some("proof"),
+            expected_claim_statement: check.expected_claim_statement,
+            expected_assumptions: check.expected_assumptions,
+            expected_outcome: Some(check.expected_outcome),
+            expected_route_premises: None,
             allow_promoted_correspondence: true,
         },
     )?;
@@ -1201,18 +1167,20 @@ fn validate_formal_acceptance_standing(
         .get("correspondence_standing")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if acc_corr == FORMAL_CORRESPONDENCE_REQUIRES_REVIEW {
-        return Err(CoreError::Validation(format!(
-            "evidence_formal_correspondence_unattested: {field} formally_checked entry still has correspondence_standing '{FORMAL_CORRESPONDENCE_REQUIRES_REVIEW}' and requires explicit referee formal_correspondence approval"
-        )));
-    }
-    if !matches!(
-        acc_corr,
-        FORMAL_CORRESPONDENCE_DIRECT | FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
-    ) {
-        return Err(CoreError::Validation(format!(
-            "evidence_formal_target_invalid: {field} formally_checked entry has invalid correspondence_standing '{acc_corr}'"
-        )));
+    if check.require_settled_correspondence {
+        if acc_corr == FORMAL_CORRESPONDENCE_REQUIRES_REVIEW {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: {field} formally_checked entry still has correspondence_standing '{FORMAL_CORRESPONDENCE_REQUIRES_REVIEW}' and requires explicit referee formal_correspondence approval"
+            )));
+        }
+        if !matches!(
+            acc_corr,
+            FORMAL_CORRESPONDENCE_DIRECT | FORMAL_CORRESPONDENCE_REVIEW_ATTESTED
+        ) {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_target_invalid: {field} formally_checked entry has invalid correspondence_standing '{acc_corr}'"
+            )));
+        }
     }
     if let Some(declared_corr) = entry
         .get("formal_correspondence_standing")
@@ -1228,7 +1196,7 @@ fn validate_formal_acceptance_standing(
         .filter(|value| !value.is_null())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "evidence_receipt_missing: {field} formally_checked solver proof entry is missing verified_step_evidence"
+                "evidence_receipt_missing: {field} lean-kernel solver entry is missing verified_step_evidence"
             ))
         })?;
     let entries = vse
@@ -1237,7 +1205,7 @@ fn validate_formal_acceptance_standing(
         .filter(|arr| !arr.is_empty())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "evidence_receipt_missing: {field} formally_checked solver proof entry has missing or empty verified_step_evidence.entries"
+                "evidence_receipt_missing: {field} lean-kernel solver entry has missing or empty verified_step_evidence.entries"
             ))
         })?;
     let attack_root = parent
@@ -1260,7 +1228,7 @@ fn validate_formal_acceptance_standing(
                 "evidence_verifier_record_missing: {field} parent native_attempt missing objective_id"
             ))
         })?;
-    let mut has_verified_production_lean = false;
+    let mut has_verified_lean = false;
     let mut saw_non_production = false;
     let mut saw_missing_record = false;
     let mut saw_formal_target_mismatch = false;
@@ -1292,17 +1260,17 @@ fn validate_formal_acceptance_standing(
             .get("verifier_standing")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if standing != STEP_VERIFIER_STANDING_PRODUCTION {
+        if check.require_production && standing != STEP_VERIFIER_STANDING_PRODUCTION {
             saw_non_production = true;
             continue;
         }
-        // P0-2: Authenticate issuance MAC, OS sandbox isolation, production Lean toolchain metadata,
-        // and authoritative host verifier ledger membership.
+        // P0-2, P1-1: Authenticate issuance MAC, OS sandbox isolation, production Lean toolchain,
+        // immutable generated target check digest, and authoritative host verifier ledger.
         if let Err(err) = verify_authenticated_step_verification_record_in_verifier_dir(
             step_rec,
             Some(attack_root),
-            true,
-            verifier_dir_opt,
+            check.require_production,
+            check.verifier_dir_opt,
         ) {
             let msg = err.to_string();
             if msg.contains("evidence_verifier_non_production") {
@@ -1332,17 +1300,18 @@ fn validate_formal_acceptance_standing(
         if !matches_lean_base {
             continue;
         }
-        // P0-1 / P0-3 / P1-2: Require exact outcome-bound formal_target_digest agreement between
-        // acceptance and authenticated Lean record (which stays unpromoted pre-review).
+        // P0-1 / P0-3 / P1-1 / P1-2: Require exact outcome-bound formal_target_digest agreement
+        // between acceptance and authenticated Lean record (which stays unpromoted pre-review).
         let step_ft_matches = step_rec
             .get("formal_target")
             .and_then(|ft| {
                 canonicalize_formal_target_with_options(
                     ft,
                     FormalTargetCheckOptions {
-                        expected_claim_statement: Some(&proved_claim.statement),
-                        expected_assumptions: proved_claim.assumption_ids.as_ref(),
-                        expected_outcome: Some("proof"),
+                        expected_claim_statement: check.expected_claim_statement,
+                        expected_assumptions: check.expected_assumptions,
+                        expected_outcome: Some(check.expected_outcome),
+                        expected_route_premises: None,
                         allow_promoted_correspondence: false,
                     },
                 )
@@ -1363,10 +1332,10 @@ fn validate_formal_acceptance_standing(
             saw_formal_target_mismatch = true;
             continue;
         }
-        has_verified_production_lean = true;
+        has_verified_lean = true;
         break;
     }
-    if !has_verified_production_lean {
+    if !has_verified_lean {
         if saw_formal_target_mismatch {
             return Err(CoreError::Validation(format!(
                 "evidence_formal_target_mismatch: {field} authenticated Lean step verification record disagrees with acceptance formal_target"
@@ -1374,59 +1343,154 @@ fn validate_formal_acceptance_standing(
         }
         if saw_non_production {
             return Err(CoreError::Validation(format!(
-                "evidence_verifier_non_production: {field} formally_checked standing refuses non-production/simulated verifier step records"
+                "evidence_verifier_non_production: {field} lean-kernel standing refuses non-production/simulated verifier step records"
             )));
         }
         if let Some(auth_err) = saw_unauthenticated {
             return Err(CoreError::Validation(format!(
-                "evidence_verifier_unauthenticated: {field} formally_checked standing requires an authenticated production verifier record ({auth_err})"
+                "evidence_verifier_unauthenticated: {field} lean-kernel standing requires an authenticated production verifier record ({auth_err})"
             )));
         }
         if saw_missing_record {
             return Err(CoreError::Validation(format!(
-                "evidence_verifier_record_missing: {field} formally_checked standing requires a store-pinned native_step_verification record for verified_step_evidence"
+                "evidence_verifier_record_missing: {field} lean-kernel standing requires a store-pinned native_step_verification record for verified_step_evidence"
             )));
         }
         return Err(CoreError::Validation(format!(
-            "evidence_formal_lean_required: {field} formally_checked standing requires at least one production-verified Lean step verification record"
+            "evidence_formal_lean_required: {field} lean-kernel standing requires at least one production-verified Lean step verification record"
         )));
     }
-    let live_review_output = validate_live_native_acceptance_review_standing(
-        field, snap, artifacts, parent, entry, false,
-    )?;
-    if acc_corr == FORMAL_CORRESPONDENCE_REVIEW_ATTESTED {
-        let (out_obj, out_sha) = live_review_output.ok_or_else(|| {
-            CoreError::Validation(format!(
-                "evidence_formal_correspondence_unattested: {field} correspondence_standing '{FORMAL_CORRESPONDENCE_REVIEW_ATTESTED}' requires a live verified structured review output"
-            ))
-        })?;
-        let fc = parse_optional_formal_correspondence(
-            &out_obj,
-            "evidence_formal_correspondence",
-            field,
-        )?
+    let need_review_output =
+        check.require_live_review || acc_corr == FORMAL_CORRESPONDENCE_REVIEW_ATTESTED;
+    if need_review_output {
+        let Some(art_store) = artifacts else {
+            return Err(CoreError::Validation(format!(
+                "evidence_formal_correspondence_unattested: {field} requires artifact store to verify live review correspondence standing"
+            )));
+        };
+        let live_review_output = validate_live_native_acceptance_review_standing(
+            field, snap, art_store, parent, entry, false,
+        )?;
+        if acc_corr == FORMAL_CORRESPONDENCE_REVIEW_ATTESTED {
+            let (out_obj, out_sha) = live_review_output.ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_correspondence_unattested: {field} correspondence_standing '{FORMAL_CORRESPONDENCE_REVIEW_ATTESTED}' requires a live verified structured review output"
+                ))
+            })?;
+            let fc = parse_optional_formal_correspondence(
+                &out_obj,
+                "evidence_formal_correspondence",
+                field,
+            )?
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_correspondence_unattested: {field} verified review output is missing explicit formal_correspondence approval"
+                ))
+            })?;
+            if !fc.approved
+                || fc.formal_target_digest != acc_ft_digest
+                || fc.assumption_ids != acc_ft_assumptions
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_correspondence_unattested: {field} verified review formal_correspondence does not approve formal_target_digest '{acc_ft_digest}' with matching assumptions"
+                )));
+            }
+            if let Some(att_dig) = entry
+                .get("formal_correspondence_attestation_digest")
+                .and_then(Value::as_str)
+                && att_dig != out_sha
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_correspondence_unattested: {field} formal_correspondence_attestation_digest '{att_dig}' disagrees with live verified review output '{out_sha}'"
+                )));
+            }
+        }
+    }
+    Ok(acc_formal_target)
+}
+
+fn validate_formal_acceptance_standing(
+    field: &str,
+    entry: &Value,
+    parent: &Value,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<Value> {
+    if entry.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE) {
+        return Err(CoreError::Validation(format!(
+            "{field}: formally_checked solver proof entry must have status '{ACCEPTED_STATUS_VALUE}'"
+        )));
+    }
+    if has_disallowed_standing(parent) || has_disallowed_standing(entry) {
+        return Err(CoreError::Validation(format!(
+            "{field}: solver proof entry has disallowed standing for formally_checked claim"
+        )));
+    }
+    if entry.get("standard").and_then(Value::as_str).map(str::trim)
+        != Some(LEAN_KERNEL_STANDARD_VALUE)
+    {
+        return Err(CoreError::Validation(format!(
+            "{field}: formally_checked solver proof entry requires standard '{LEAN_KERNEL_STANDARD_VALUE}'"
+        )));
+    }
+    if entry.get("outcome").and_then(Value::as_str).map(str::trim) != Some("proof") {
+        return Err(CoreError::Validation(format!(
+            "{field}: formally_checked solver proof entry requires outcome 'proof'"
+        )));
+    }
+    let raw_tier = entry
+        .get("isolation_assurance_tier")
+        .filter(|value| !value.is_null())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "evidence_formal_correspondence_unattested: {field} verified review output is missing explicit formal_correspondence approval"
+                "{field}: formally_checked solver proof entry is missing isolation_assurance_tier"
             ))
         })?;
-        if !fc.approved
-            || fc.formal_target_digest != acc_ft_digest
-            || fc.assumption_ids != acc_ft_assumptions
-        {
-            return Err(CoreError::Validation(format!(
-                "evidence_formal_correspondence_unattested: {field} verified review formal_correspondence does not approve formal_target_digest '{acc_ft_digest}' with matching assumptions"
-            )));
-        }
-        if let Some(att_dig) = entry
-            .get("formal_correspondence_attestation_digest")
-            .and_then(Value::as_str)
-            && att_dig != out_sha
-        {
-            return Err(CoreError::Validation(format!(
-                "evidence_formal_correspondence_unattested: {field} formal_correspondence_attestation_digest '{att_dig}' disagrees with live verified review output '{out_sha}'"
-            )));
-        }
+    let _ = parse_isolation_assurance_tier_value(field, raw_tier)?;
+    let raw_standing = entry
+        .get("independence_standing")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field}: formally_checked solver proof entry is missing independence_standing"
+            ))
+        })?;
+    let _ = parse_independence_standing_value(field, raw_standing)?;
+    let raw_axiom = entry
+        .get("axiom_check_status")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{field}: formally_checked solver proof entry is missing axiom_check_status"
+            ))
+        })?;
+    let _ = parse_axiom_check_status_value(field, raw_axiom)?;
+    let proved_claim = resolve_native_acceptance_proved_claim(parent, entry)?.ok_or_else(|| {
+        CoreError::Validation(format!(
+            "formal_claim_mismatch: {field} formally_checked solver proof entry lacks a canonical proved claim statement"
+        ))
+    })?;
+    let acc_formal_target = validate_authenticated_lean_acceptance_in_snapshot(
+        snap,
+        Some(artifacts),
+        &AuthenticatedLeanAcceptanceCheck {
+            field,
+            entry,
+            parent,
+            expected_claim_statement: Some(&proved_claim.statement),
+            expected_assumptions: proved_claim.assumption_ids.as_ref(),
+            expected_outcome: "proof",
+            require_settled_correspondence: true,
+            require_live_review: true,
+            require_production: true,
+            verifier_dir_opt,
+        },
+    )?;
+    if !is_native_acceptance_eligible_for_credit(parent, entry) {
+        return Err(CoreError::Validation(format!(
+            "formal_proof_ineligible: {field} solver proof entry is conflicted or depends on an ineligible or disproved acceptance"
+        )));
     }
     Ok(acc_formal_target)
 }
@@ -1615,6 +1679,7 @@ fn validate_formal_acceptance(
                 expected_claim_statement: Some(&claim.statement),
                 expected_assumptions: expected_assumps,
                 expected_outcome: Some("proof"),
+                expected_route_premises: None,
                 allow_promoted_correspondence: true,
             },
         )?;

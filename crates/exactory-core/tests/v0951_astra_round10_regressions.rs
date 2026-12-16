@@ -221,18 +221,26 @@ fn write_receipt_step_evidence_for_outcome(
     step_name: &str,
     (kind, status, outcome): (&str, &str, &str),
     (claim_statement, assumption_ids): (&str, &[&str]),
+    reduction_premise: Option<(&str, &str)>,
     verifier_dir: &Path,
 ) -> Result<(String, Value), Box<dyn Error>> {
     let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
     fs::create_dir_all(&step_dir)?;
     let (formal_target, main_lean) = if outcome == "reduction" {
+        let (prem_ob_id, prem_stmt) =
+            reduction_premise.unwrap_or(("obligation-000002", "∀ n : Nat, n ≥ 1 → n + 0 = n"));
         (
             json!({
                 "outcome": "reduction",
                 "module": "Main",
                 "declaration": "verified_prop",
                 "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-                "premise_propositions": ["∀ n : Nat, n ≥ 1 → n + 0 = n"],
+                "premise_targets": [{
+                    "obligation_id": prem_ob_id,
+                    "claim_statement": prem_stmt,
+                    "assumption_ids": [],
+                    "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n"
+                }],
                 "claim_statement": claim_statement,
                 "assumption_ids": assumption_ids
             }),
@@ -330,6 +338,7 @@ fn write_receipt_step_evidence(
         step_name,
         (kind, status, "proof"),
         claim_ctx,
+        None,
         verifier_dir,
     )
 }
@@ -1438,12 +1447,14 @@ fn round10_p1_1_reduction_acceptance_upgrade_propagates_to_premises() -> TestRes
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
+        let prem_stmt_for_red = claim_prem["statement"].as_str().unwrap_or("");
         let (ev_red, ft_red) = write_receipt_step_evidence_for_outcome(
             &attack_root,
             "n-root",
             "step-red",
             (strong_prem_kind, "pass", "reduction"),
             (&stmt, &[]),
+            Some((ob_p.as_str(), prem_stmt_for_red)),
             &verifier_dir,
         )?;
         let mut ck_r_spec = json!({

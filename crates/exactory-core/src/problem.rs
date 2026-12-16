@@ -19,9 +19,8 @@ use crate::fs_atomic::{
     write_atomic_bytes,
 };
 use crate::math_search::{
-    FormalTargetCheckOptions, STANDING_LOCAL_UNATTESTED_REVIEW,
-    canonicalize_formal_target_with_options, compute_native_step_verification_key,
-    is_native_acceptance_eligible_for_credit, resolve_native_attempt_resolution_outcome,
+    STANDING_LOCAL_UNATTESTED_REVIEW, is_native_acceptance_eligible_for_credit,
+    resolve_native_attempt_resolution_outcome,
 };
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
@@ -2497,98 +2496,86 @@ fn check_native_resolution_assumptions_for_statement(
 
 fn validate_native_lean_acceptance_formal_targets(
     snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
     native: &Value,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<()> {
     let acceptances = native
         .get("acceptances")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let attack_root = native
-        .get("attack_root")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let objective_id = native
-        .get("objective_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    for acc in acceptances {
+    let obligations = native
+        .get("obligations")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for (idx, acc) in acceptances.iter().enumerate() {
         if acc.get("status").and_then(Value::as_str) != Some("accepted") {
             continue;
         }
         if acc.get("standard").and_then(Value::as_str) != Some("lean-kernel") {
             continue;
         }
-        let acc_outcome = acc.get("outcome").and_then(Value::as_str).map(str::trim);
-        let raw_ft = acc.get("formal_target").filter(|v| !v.is_null());
-        let Some(ft_val) = raw_ft else {
-            if acc_outcome == Some("counterexample") {
-                return Err(CoreError::Validation(
-                    "evidence_formal_target_missing: lean-kernel counterexample acceptance requires an explicit counterexample formal_target".into(),
-                ));
-            }
-            continue;
-        };
-        let canon_ft = canonicalize_formal_target_with_options(
-            ft_val,
-            FormalTargetCheckOptions {
-                expected_claim_statement: None,
-                expected_assumptions: None,
-                expected_outcome: acc_outcome,
-                allow_promoted_correspondence: true,
-            },
-        )?;
-        if acc_outcome == Some("counterexample")
-            && !attack_root.is_empty()
-            && !objective_id.is_empty()
-            && let Some(entries) = acc
-                .pointer("/verified_step_evidence/entries")
-                .and_then(Value::as_array)
-                .filter(|arr| !arr.is_empty())
-        {
-            let expected_dig = canon_ft
-                .get("formal_target_digest")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mut matched_step = false;
-            for item in entries {
-                let Some(rsha) = item
-                    .get("receipt_sha256")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| validate_sha256_hex(s).is_ok())
-                else {
-                    continue;
-                };
-                let step_key =
-                    compute_native_step_verification_key(attack_root, objective_id, rsha)?;
-                if let Some(step_rec) = snap.get_record("native_step_verification", &step_key)
-                    && let Some(step_ft) = step_rec.get("formal_target")
-                    && let Ok(step_canon) = canonicalize_formal_target_with_options(
-                        step_ft,
-                        FormalTargetCheckOptions {
-                            expected_claim_statement: None,
-                            expected_assumptions: None,
-                            expected_outcome: Some("counterexample"),
-                            allow_promoted_correspondence: false,
-                        },
-                    )
-                    && step_canon
-                        .get("formal_target_digest")
-                        .and_then(Value::as_str)
-                        == Some(expected_dig)
-                {
-                    matched_step = true;
-                    break;
-                }
-            }
-            if !matched_step {
-                return Err(CoreError::Validation(
-                    "evidence_formal_target_mismatch: lean-kernel counterexample acceptance disagrees with store-pinned counterexample native_step_verification".into(),
-                ));
-            }
+        let acc_id = acc
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("acceptance");
+        let field = format!("native_attempt.acceptances[{idx}] ({acc_id})");
+        let acc_outcome = acc
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_invalid: {field} is missing outcome"
+                ))
+            })?;
+        let ob_id = acc.get("obligation_id").and_then(Value::as_str);
+        let ob_claim = ob_id.and_then(|oid| {
+            obligations
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some(oid))
+                .and_then(|o| o.get("claim"))
+        });
+        let ob_stmt = ob_claim
+            .and_then(|c| c.get("statement"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ob_assumptions: Option<BTreeSet<String>> = ob_claim
+            .and_then(|c| c.get("assumption_ids"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        let is_eligible_for_credit =
+            acc.get("witness_eligible").and_then(Value::as_bool) != Some(false);
+        // P1-1, P0-2: Unconditionally validate every accepted lean-kernel counterexample, proof,
+        // or reduction against the shared authenticated Lean evidence validator in `problem_v7.rs`
+        // (never skipping when attack_root, objective_id, or verified_step_evidence is absent).
+        if matches!(acc_outcome, "counterexample" | "proof" | "reduction") {
+            let _ = crate::problem_v7::validate_authenticated_lean_acceptance_in_snapshot(
+                snap,
+                artifacts,
+                &crate::problem_v7::AuthenticatedLeanAcceptanceCheck {
+                    field: &field,
+                    entry: acc,
+                    parent: native,
+                    expected_claim_statement: ob_stmt,
+                    expected_assumptions: ob_assumptions.as_ref(),
+                    expected_outcome: acc_outcome,
+                    require_settled_correspondence: is_eligible_for_credit,
+                    require_live_review: false,
+                    require_production: true,
+                    verifier_dir_opt,
+                },
+            )?;
         }
     }
     Ok(())
@@ -2603,6 +2590,16 @@ pub fn record_problem_attempt(
     payload: Value,
     expected_revision: u64,
     request_id: &str,
+) -> CoreResult<Value> {
+    record_problem_attempt_in_verifier_dir(workspace, payload, expected_revision, request_id, None)
+}
+
+pub fn record_problem_attempt_in_verifier_dir(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
     let obj = require_obj(&payload, "problem attempt payload")?;
     let id = require_str(obj, "id")?.to_string();
@@ -2740,7 +2737,13 @@ pub fn record_problem_attempt(
                 "problem_attempt_statement_mismatch: native attempt statement differs from current statement".into(),
             ));
         }
-        validate_native_lean_acceptance_formal_targets(&snap, native)?;
+        let artifacts = store.build_artifact_store();
+        validate_native_lean_acceptance_formal_targets(
+            &snap,
+            Some(&artifacts),
+            native,
+            verifier_dir_opt,
+        )?;
         let (effective_resolved, assumption_mismatch_reason) =
             check_native_resolution_assumptions_for_statement(native, &current)?;
         if resolved && let Some(reason) = assumption_mismatch_reason {
@@ -4352,7 +4355,11 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     obligations
 }
 
-fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool, bool, bool) {
+fn evaluate_minimum_obligations(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
+) -> (Vec<Value>, bool, bool, bool, bool) {
     let mut obligations = Vec::new();
     let current_cands = find_current_candidates(snap);
     let mut expected_keys: Vec<String> = current_cands.keys().cloned().collect();
@@ -4484,7 +4491,13 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
                     .pointer("/contract/original_claim/statement")
                     .and_then(Value::as_str);
                 if latest_stmt != current_stmt_text
-                    || validate_native_lean_acceptance_formal_targets(snap, latest_native).is_err()
+                    || validate_native_lean_acceptance_formal_targets(
+                        snap,
+                        artifacts,
+                        latest_native,
+                        verifier_dir_opt,
+                    )
+                    .is_err()
                 {
                     let mut entry = build_statement_obligation(
                         "problem_attempt_current_binding_invalid",
@@ -4582,7 +4595,7 @@ pub fn record_problem_decision(
     if action == "post" {
         let is_v7 = is_meta_problem_review_v7(meta);
         let artifacts = store.build_artifact_store();
-        let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap);
+        let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap, Some(&artifacts), None);
         obs.extend(evaluate_problem_reviews(&snap));
         if is_v7 {
             let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
@@ -5606,6 +5619,8 @@ fn is_v7_cross_family_review_missing(
 
 fn build_problem_post_readiness(
     snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
     aux_status: &V7AuxiliaryStatus,
     beta_deferral: Option<Vec<Value>>,
 ) -> Value {
@@ -5613,7 +5628,7 @@ fn build_problem_post_readiness(
         .get_record("problem_meta", "workspace")
         .is_some_and(is_meta_problem_review_v7);
     let (mut min_obs, has_slate, has_stmt, attempt_ok, mut open_ok) =
-        evaluate_minimum_obligations(snap);
+        evaluate_minimum_obligations(snap, artifacts, verifier_dir_opt);
     let is_beta_deferred = beta_deferral.is_some();
     if let Some(beta_items) = beta_deferral {
         append_beta_venue_recheck_obligation(&mut min_obs, beta_items);
@@ -5717,6 +5732,8 @@ fn compute_problem_post_readiness_with_artifacts(
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(snap, artifacts)?;
     Ok(build_problem_post_readiness(
         snap,
+        Some(artifacts),
+        verifier_dir_opt,
         &aux_status,
         is_beta_deferred.then_some(beta_items),
     ))
@@ -5727,7 +5744,7 @@ pub(crate) fn compute_problem_post_readiness_from_snapshot(
     artifacts: Option<&ArtifactStore>,
 ) -> Value {
     let aux_status = inspect_workspace_v7_auxiliary_status(snap, artifacts, None);
-    build_problem_post_readiness(snap, &aux_status, None)
+    build_problem_post_readiness(snap, artifacts, None, &aux_status, None)
 }
 
 pub fn assess_problem_post_readiness(workspace: &Path) -> CoreResult<Value> {
@@ -7252,8 +7269,13 @@ pub fn export_problem_bundle_with_kind(
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
     let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
-    let mut readiness =
-        build_problem_post_readiness(&snap, &aux_status, is_beta_deferred.then_some(beta_items));
+    let mut readiness = build_problem_post_readiness(
+        &snap,
+        Some(&artifacts),
+        None,
+        &aux_status,
+        is_beta_deferred.then_some(beta_items),
+    );
     if export_kind == "problem" && readiness.get("ready").and_then(Value::as_bool) != Some(true) {
         return Err(CoreError::Validation(format!(
             "problem_not_ready_to_export: cannot export with --kind problem while readiness is false (unresolved obligations: {}); pass --kind problem-override only with explicit override authorization",

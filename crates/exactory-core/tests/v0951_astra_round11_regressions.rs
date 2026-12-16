@@ -343,6 +343,7 @@ fn write_self_consistent_unregistered_lean_step(
         "outcome": "proof",
         "formal_obligation_expression": ob_expr,
         "premise_propositions": [],
+        "premise_targets": [],
     }))?;
     let ft_core = json!({
         "outcome": "proof",
@@ -350,6 +351,7 @@ fn write_self_consistent_unregistered_lean_step(
         "declaration": "Main.r11_forged",
         "proposition": prop,
         "premise_propositions": [],
+        "premise_targets": [],
         "formal_obligation_expression": ob_expr,
         "formal_obligation_digest": ob_digest,
         "claim_statement": claim_statement,
@@ -367,6 +369,7 @@ fn write_self_consistent_unregistered_lean_step(
         "declaration": "Main.r11_forged",
         "proposition": prop,
         "premise_propositions": [],
+        "premise_targets": [],
         "formal_obligation_expression": ob_expr,
         "formal_obligation_digest": ob_digest,
         "claim_statement": claim_statement,
@@ -412,6 +415,8 @@ fn write_self_consistent_unregistered_lean_step(
         "axiom_check_status": "passed_standard",
         "formal_target": formal_target,
         "formal_target_sha256": formal_target_sha,
+        "target_check_decl": "exactory_target_check_0000000000000001",
+        "target_check_source_sha256": compute_sha256_hex(b"forged target check"),
         "lean_source_digests": lean_source_digests
     });
     let receipt_sha = compute_canonical_digest(&receipt_body)?;
@@ -435,6 +440,8 @@ fn write_self_consistent_unregistered_lean_step(
         "axioms": ["propext", "Quot.sound"],
         "formal_target": formal_target,
         "formal_target_sha256": formal_target_sha,
+        "target_check_decl": "exactory_target_check_0000000000000001",
+        "target_check_source_sha256": compute_sha256_hex(b"forged target check"),
         "lean_source_digests": lean_source_digests,
         "verification_receipt": receipt_body,
         "receipt_sha256": receipt_sha
@@ -2544,6 +2551,8 @@ async fn round11_p2_1_checkpoint_envelope_packet_sha256_only_mutation_rejected()
             "axiom_check_status": forged_rcpt["axiom_check_status"],
             "formal_target": forged_rcpt["formal_target"],
             "formal_target_sha256": forged_rcpt["formal_target_sha256"],
+            "target_check_decl": forged_rcpt["target_check_decl"],
+            "target_check_source_sha256": forged_rcpt["target_check_source_sha256"],
             "lean_source_digests": forged_rcpt["lean_source_digests"],
             "command": forged_rcpt["command"],
             "toolchain": forged_rcpt["toolchain"]

@@ -20,12 +20,14 @@ use exactory_core::math_search::{
     FORMAL_CORRESPONDENCE_DIRECT, FORMAL_CORRESPONDENCE_REQUIRES_REVIEW,
     FORMAL_CORRESPONDENCE_REVIEW_ATTESTED, LEAN_FORMAL_TARGET_FILE_NAME,
     STEP_VERIFIER_STANDING_PRODUCTION, STEP_VERIFIER_STANDING_SIMULATED, SearchCommandRequest,
-    StepVerifyKind, execute_search_command_in_verifier_dir, verify_attack_step_in_verifier_dir,
+    StepVerifyKind, execute_search_command_in_verifier_dir, is_native_attempt_resolved,
+    verify_attack_step_in_verifier_dir,
     verify_attack_step_with_forced_sandbox_failure_in_verifier_dir,
     verify_attack_step_with_simulated_lake_in_verifier_dir,
 };
 use exactory_core::problem::{
-    init_problem_workspace, record_problem_attempt, record_problem_statement,
+    init_problem_workspace, record_problem_attempt, record_problem_attempt_in_verifier_dir,
+    record_problem_statement,
 };
 use exactory_core::problem_v7::validate_auxiliary_claims_in_verifier_dir;
 use exactory_core::research::{
@@ -1342,7 +1344,7 @@ async fn round13_p0_2a_os_sandbox_blocks_verifier_key_read_and_host_write() -> T
     fs::create_dir_all(&hostile_cert_dir)?;
     let pwn_cert = verifier_dir.join("pwned-cert");
     let hostile_sh = format!(
-        "#!/bin/sh\nif cat '{}' >/dev/null 2>&1; then echo 'EXFILTRATED'; exit 0; fi\nif echo owned > '{}' 2>/dev/null; then echo 'WROTE_HOST'; fi\nif echo owned > '{}' 2>/dev/null; then echo 'WROTE_OUTSIDE'; fi\nexit 0\n",
+        "#!/bin/sh\nif cat '{}' >/dev/null 2>&1; then echo 'EXFILTRATED'; else echo 'CERT_KEY_BLOCKED'; fi\nif (echo owned > '{}') 2>/dev/null; then echo 'WROTE_HOST'; else echo 'CERT_HOST_WRITE_BLOCKED'; fi\nif (echo owned > '{}') 2>/dev/null; then echo 'WROTE_OUTSIDE'; else echo 'CERT_OUTSIDE_WRITE_BLOCKED'; fi\nexit 0\n",
         key_path.display(),
         pwn_cert.display(),
         pwn_outside_cert.display(),
@@ -1358,8 +1360,11 @@ async fn round13_p0_2a_os_sandbox_blocks_verifier_key_read_and_host_write() -> T
     .await?;
     let cert_log = fs::read_to_string(hostile_cert_dir.join("inspection.log"))?;
     assert!(
-        !cert_log.contains("EXFILTRATED"),
-        "sandboxed check.sh must not read host verifier key: {cert_log}"
+        !cert_log.contains("EXFILTRATED")
+            && cert_log.contains("CERT_KEY_BLOCKED")
+            && cert_log.contains("CERT_HOST_WRITE_BLOCKED")
+            && cert_log.contains("CERT_OUTSIDE_WRITE_BLOCKED"),
+        "sandboxed check.sh must reach and be blocked on every protected operation: {cert_log}"
     );
     assert!(
         !pwn_cert.exists(),
@@ -1372,7 +1377,8 @@ async fn round13_p0_2a_os_sandbox_blocks_verifier_key_read_and_host_write() -> T
     assert_eq!(fs::read(&key_path)?, key_before);
 
     // (b) Hostile Lean lakefile.lean tries to read verifier-key-v1.bin, write pwned-lean in verifier_dir,
-    //     AND write pwned-outside-lean into an unrelated host directory!
+    //     write pwned-outside-lean into an unrelated host directory, AND locate/mutate the verifier-owned
+    //     immutable Lean target check input in TMPDIR or parent temp dirs (P0-3, P1-2)!
     let hostile_lean_dir = attack_root.join("n-sbx/deterministic/step-hostile-lean");
     fs::create_dir_all(&hostile_lean_dir)?;
     let pwn_lean = verifier_dir.join("pwned-lean");
@@ -1389,6 +1395,13 @@ package step_check
 @[default_target]
 lean_lib Main
 
+def tryWriteMutated (p : System.FilePath) : IO Bool := do
+  try
+    IO.FS.writeFile p "theorem pwn : True := trivial\n"
+    pure true
+  catch _ =>
+    pure false
+
 #eval show IO Unit from do
   try
     let _ ← IO.FS.readBinFile (System.FilePath.mk "{key_escaped}")
@@ -1397,12 +1410,53 @@ lean_lib Main
     IO.println "LEAN_KEY_BLOCKED"
   try
     IO.FS.writeFile (System.FilePath.mk "{pwn_escaped}") "owned"
+    IO.println "LEAN_WROTE_HOST"
   catch _ =>
-    pure ()
+    IO.println "LEAN_HOST_WRITE_BLOCKED"
   try
     IO.FS.writeFile (System.FilePath.mk "{outside_escaped}") "owned"
+    IO.println "LEAN_WROTE_OUTSIDE"
   catch _ =>
-    pure ()
+    IO.println "LEAN_OUTSIDE_WRITE_BLOCKED"
+  let tmpEnv ← IO.getEnv "TMPDIR"
+  match tmpEnv with
+  | some td =>
+    let entries ← (System.FilePath.mk td).readDir
+    let mut foundInTmp := false
+    for e in entries do
+      if e.fileName.startsWith "exactory_target_check_" then
+        foundInTmp := true
+    if foundInTmp then
+      IO.println "LEAN_FOUND_TARGET_IN_TMPDIR"
+    else
+      IO.println "LEAN_TARGET_NOT_IN_TMPDIR"
+    match (System.FilePath.mk td).parent with
+    | some parentDir =>
+      let pEntries ← parentDir.readDir
+      let mut sawImmutableDir := false
+      let mut mutatedAny := false
+      for pe in pEntries do
+        if pe.fileName.startsWith "exactory-verify-input-" then
+          sawImmutableDir := true
+          if ← tryWriteMutated (pe.path / "pwn.lean") then
+            mutatedAny := true
+          let subOpt ←
+            try
+              pure (some (← pe.path.readDir))
+            catch _ =>
+              pure none
+          match subOpt with
+          | some sub =>
+            for sf in sub do
+              if ← tryWriteMutated sf.path then
+                mutatedAny := true
+          | none => pure ()
+      if sawImmutableDir && !mutatedAny then
+        IO.println "LEAN_IMMUTABLE_INPUT_BLOCKED"
+      else if mutatedAny then
+        IO.println "LEAN_MUTATED_IMMUTABLE_INPUT"
+    | none => pure ()
+  | none => pure ()
 "#
     );
     fs::write(hostile_lean_dir.join("lakefile.lean"), hostile_lakefile)?;
@@ -1425,7 +1479,7 @@ lean_lib Main
             "assumption_ids": []
         }))?,
     )?;
-    let _ = verify_attack_step_in_verifier_dir(
+    let hostile_lean_out = verify_attack_step_in_verifier_dir(
         &attack_root,
         "n-sbx",
         "step-hostile-lean",
@@ -1433,10 +1487,36 @@ lean_lib Main
         Some(&verifier_dir),
     )
     .await?;
+    assert_eq!(hostile_lean_out["status"], json!("pass"));
+    assert!(
+        hostile_lean_out["target_check_decl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("exactory_target_check_")),
+        "Lean result must bind target_check_decl: {hostile_lean_out}"
+    );
+    assert!(
+        hostile_lean_out["target_check_source_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "Lean result must bind target_check_source_sha256: {hostile_lean_out}"
+    );
+    assert_eq!(
+        hostile_lean_out["verification_receipt"]["target_check_source_sha256"],
+        hostile_lean_out["target_check_source_sha256"]
+    );
     let lean_log = fs::read_to_string(hostile_lean_dir.join("inspection.log"))?;
     assert!(
-        !lean_log.contains("LEAN_EXFILTRATED_KEY"),
-        "sandboxed Lean lakefile must not read host verifier key: {lean_log}"
+        !lean_log.contains("LEAN_EXFILTRATED_KEY")
+            && !lean_log.contains("LEAN_WROTE_HOST")
+            && !lean_log.contains("LEAN_WROTE_OUTSIDE")
+            && !lean_log.contains("LEAN_FOUND_TARGET_IN_TMPDIR")
+            && !lean_log.contains("LEAN_MUTATED_IMMUTABLE_INPUT")
+            && lean_log.contains("LEAN_KEY_BLOCKED")
+            && lean_log.contains("LEAN_HOST_WRITE_BLOCKED")
+            && lean_log.contains("LEAN_OUTSIDE_WRITE_BLOCKED")
+            && lean_log.contains("LEAN_TARGET_NOT_IN_TMPDIR")
+            && lean_log.contains("LEAN_IMMUTABLE_INPUT_BLOCKED"),
+        "sandboxed Lean lakefile must reach and be blocked on key read, host write, outside write, TMPDIR target absence, and immutable input mutation: {lean_log}"
     );
     assert!(
         !pwn_lean.exists(),
@@ -3588,6 +3668,1805 @@ fn round14_p2_3_cas_fifo_leaf_fails_nonblocking() -> TestResult {
             || verify_err.to_string().contains("regular file")
             || verify_err.to_string().contains("CAS"),
         "unexpected error for FIFO CAS leaf on verify_digest: {verify_err}"
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 14. Round 15 P0-1, P0-2, P1-1: Unrelated Lean reduction premises (Q -> P
+//     route with kernel-checked P -> P) cannot establish P; pending
+//     correspondence grants zero kernel-backed resolution, witness, or
+//     conflict credit; parent counterexample evidence validation is
+//     unconditional even when verified_step_evidence is missing.
+// =========================================================================
+#[tokio::test]
+async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence_and_parent_counterexample()
+-> TestResult {
+    const PROP_P: &str = "∀ n : Nat, n ≥ 1 → n + 0 = n";
+    const PROP_Q: &str = "∀ n : Nat, n ≥ 1 → 0 + n = n";
+    const PAD_STMT: &str =
+        "For every positive integer n >= 1, the right additive identity n + 0 = n holds in Nat.";
+
+    // --- Part A (P0-1): Route Q -> P with proof of Q and identity reduction P -> P ---
+    {
+        let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
+        let ws = td.path().join("ws");
+        let mut ws_rev = init_problem_with_openai_route(&ws, PAD_STMT)?;
+        let attack_root = td.path().join("attack");
+        let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
+            execute_search_command_in_verifier_dir(
+                &attack_root,
+                &SearchCommandRequest {
+                    command: cmd,
+                    target,
+                    spec,
+                    workspace_root: Some(&ws),
+                    expected_revision: Some(rev),
+                    request_id: Some(req),
+                    is_check: false,
+                },
+                Some(&verifier_dir),
+            )
+        };
+
+        let contract = build_contract("n-root", PROP_P, "lean-kernel");
+        let claim_p = contract["original_claim"].clone();
+        let claim_q = json!({
+            "statement": PROP_Q,
+            "quantifiers": ["forall n >= 1"],
+            "assumption_ids": [],
+            "proof_policy": "lean-kernel",
+            "scope": {"kind": "named", "name": "prem"}
+        });
+        let init_res = run("init", None, contract, 0, "init")?;
+        let mut rev = init_res["revision"].as_u64().ok_or("rev")?;
+        let cdig = init_res["result"]["contract_digest"]
+            .as_str()
+            .ok_or("cdig")?
+            .to_string();
+        rev = run(
+            "focus",
+            None,
+            json!({"session_id": "antigravity:r15-p01", "focus_request_id": "f-r15-p01"}),
+            rev,
+            "foc",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        // Propose root reduction node and premise Q with reduction route Q -> P.
+        let p_r = run(
+            "propose",
+            None,
+            build_proposal("formal", "n-root", claim_p.clone()),
+            rev,
+            "pr-r",
+        )?;
+        rev = p_r["revision"].as_u64().ok_or("rev")?;
+        let pid_r = p_r["result"]["proposal_id"]
+            .as_str()
+            .ok_or("pid_r")?
+            .to_string();
+        let mut prop_q = build_proposal("formal", "n-prem", claim_q.clone());
+        if let Some(m) = prop_q.as_object_mut() {
+            m.insert(
+                "route".into(),
+                json!({
+                    "conclusion": "obligation-000001",
+                    "premises": ["obligation-000002"],
+                    "classification": "analytical"
+                }),
+            );
+        }
+        let p_q = run("propose", None, prop_q, rev, "pr-q")?;
+        rev = p_q["revision"].as_u64().ok_or("rev")?;
+        let pid_q = p_q["result"]["proposal_id"]
+            .as_str()
+            .ok_or("pid_q")?
+            .to_string();
+        let ob_q = "obligation-000002".to_string();
+        let route_id = "route-000001".to_string();
+        for (idx, pid) in [&pid_q, &pid_r].into_iter().enumerate() {
+            let _ = record_attested_review(
+                &attack_root,
+                &ws,
+                &verifier_dir,
+                &mut ws_rev,
+                &mut rev,
+                &AttestedReviewSpec {
+                    asg_id: &format!("asg-p-{idx}"),
+                    run_id: &format!("run-p-{idx}"),
+                    review_role: "proposal",
+                    target_id: pid,
+                    contract_digest: &cdig,
+                },
+            )?;
+        }
+        let adm_q = run("admit", Some(&pid_q), json!({}), rev, "adm-q")?;
+        rev = adm_q["revision"].as_u64().ok_or("rev")?;
+        let nid_q = adm_q["result"]["node_id"]
+            .as_str()
+            .ok_or("nid_q")?
+            .to_string();
+        let adm_r = run("admit", Some(&pid_r), json!({}), rev, "adm-r")?;
+        rev = adm_r["revision"].as_u64().ok_or("rev")?;
+        let nid_r = adm_r["result"]["node_id"]
+            .as_str()
+            .ok_or("nid_r")?
+            .to_string();
+
+        // 1. Prove premise Q genuinely in Lean 4 and accept it.
+        rev = run(
+            "begin",
+            Some(&nid_q),
+            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            rev,
+            "beg-q",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let ft_q = json!({
+            "outcome": "proof",
+            "module": "Main",
+            "declaration": "prem_q",
+            "proposition": PROP_Q,
+            "claim_statement": PROP_Q,
+            "assumption_ids": []
+        });
+        let step_q = attack_root.join("n-prem/deterministic/step-q");
+        write_lean_step_project(
+            &step_q,
+            "theorem prem_q : ∀ n : Nat, n ≥ 1 → 0 + n = n := by\n  intro n _\n  exact Nat.zero_add n\n",
+            "import Main\n#print axioms prem_q\n",
+            &ft_q,
+        )?;
+        let out_q = verify_attack_step_in_verifier_dir(
+            &attack_root,
+            "n-prem",
+            "step-q",
+            StepVerifyKind::Lean,
+            Some(&verifier_dir),
+        )
+        .await?;
+        assert_eq!(out_q["status"], json!("pass"));
+        let sha_q = compute_sha256_hex(&fs::read(step_q.join("result.json"))?);
+        let ck_q = run(
+            "checkpoint",
+            Some(&nid_q),
+            json!({
+                "kind": "proof",
+                "standard": "lean-kernel",
+                "obligation_id": ob_q,
+                "claim": claim_q,
+                "formal_target": ft_q,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_q]
+            }),
+            rev,
+            "ck-q",
+        )?;
+        rev = ck_q["revision"].as_u64().ok_or("rev")?;
+        let ck_q_id = ck_q["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("ck_q")?
+            .to_string();
+        let _ = record_attested_review(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-ckq",
+                run_id: "run-ckq",
+                review_role: "result",
+                target_id: &ck_q_id,
+                contract_digest: &cdig,
+            },
+        )?;
+        rev = run(
+            "accept",
+            Some(&ck_q_id),
+            json!({"outcome": "proof", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+            rev,
+            "acc-q",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        rev = run(
+            "retreat",
+            Some(&nid_q),
+            json!({"reason": "move to reduction"}),
+            rev,
+            "ret-q",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        // 2. Attack 1: Kernel-checked identity reduction P -> P bound to wrong obligation_id/statement
+        //    is refused outright at checkpoint time.
+        rev = run(
+            "begin",
+            Some(&nid_r),
+            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            rev,
+            "beg-r",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let ft_bad_ob = json!({
+            "outcome": "reduction",
+            "module": "Main",
+            "declaration": "red_id",
+            "proposition": PROP_P,
+            "premise_targets": [{
+                "obligation_id": "obligation-000001",
+                "claim_statement": PROP_P,
+                "assumption_ids": [],
+                "proposition": PROP_P
+            }],
+            "claim_statement": PROP_P,
+            "assumption_ids": []
+        });
+        let step_id = attack_root.join("n-root/deterministic/step-id");
+        write_lean_step_project(
+            &step_id,
+            "theorem red_id : (∀ n : Nat, n ≥ 1 → n + 0 = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := fun h => h\n",
+            "import Main\n#print axioms red_id\n",
+            &ft_bad_ob,
+        )?;
+        let out_id = verify_attack_step_in_verifier_dir(
+            &attack_root,
+            "n-root",
+            "step-id",
+            StepVerifyKind::Lean,
+            Some(&verifier_dir),
+        )
+        .await?;
+        assert_eq!(out_id["status"], json!("pass"));
+        let sha_id = compute_sha256_hex(&fs::read(step_id.join("result.json"))?);
+        let bad_ob_err = run(
+            "checkpoint",
+            Some(&nid_r),
+            json!({
+                "kind": "reduction",
+                "standard": "lean-kernel",
+                "obligation_id": "obligation-000001",
+                "route_id": route_id,
+                "claim": claim_p.clone(),
+                "formal_target": ft_bad_ob,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_id]
+            }),
+            rev,
+            "ck-bad-ob",
+        )
+        .err()
+        .ok_or("reduction with wrong premise obligation_id/claim must be rejected")?;
+        assert!(
+            bad_ob_err
+                .to_string()
+                .contains("evidence_formal_target_mismatch"),
+            "expected evidence_formal_target_mismatch, got: {bad_ob_err}"
+        );
+
+        // 3. Attack 2: Kernel-checked identity reduction P -> P paired with route Q -> P (setting
+        //    premise_targets[0] = {obligation_id: ob_q, claim_statement: Q, proposition: P}):
+        //    (i) MUST receive requires_correspondence_review (NOT direct_formal_match), AND
+        //    (ii) even if promoted by a permissive referee review, the solver MUST NOT combine
+        //    proof(Q) with reduction(P -> P) to establish P!
+        let ft_id_on_q = json!({
+            "outcome": "reduction",
+            "module": "Main",
+            "declaration": "red_id_q",
+            "proposition": PROP_P,
+            "premise_targets": [{
+                "obligation_id": ob_q,
+                "claim_statement": PROP_Q,
+                "assumption_ids": [],
+                "proposition": PROP_P
+            }],
+            "claim_statement": PROP_P,
+            "assumption_ids": []
+        });
+        let step_id_q = attack_root.join("n-root/deterministic/step-id-q");
+        write_lean_step_project(
+            &step_id_q,
+            "theorem red_id_q : (∀ n : Nat, n ≥ 1 → n + 0 = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := fun h => h\n",
+            "import Main\n#print axioms red_id_q\n",
+            &ft_id_on_q,
+        )?;
+        let out_id_q = verify_attack_step_in_verifier_dir(
+            &attack_root,
+            "n-root",
+            "step-id-q",
+            StepVerifyKind::Lean,
+            Some(&verifier_dir),
+        )
+        .await?;
+        assert_eq!(out_id_q["status"], json!("pass"));
+        assert_eq!(
+            out_id_q["formal_target"]["correspondence_standing"],
+            json!(FORMAL_CORRESPONDENCE_REQUIRES_REVIEW),
+            "reduction whose premise proposition disagrees with premise claim_statement cannot get direct_formal_match"
+        );
+        let sha_id_q = compute_sha256_hex(&fs::read(step_id_q.join("result.json"))?);
+        let ck_id_q = run(
+            "checkpoint",
+            Some(&nid_r),
+            json!({
+                "kind": "reduction",
+                "standard": "lean-kernel",
+                "obligation_id": "obligation-000001",
+                "route_id": route_id,
+                "claim": claim_p.clone(),
+                "formal_target": ft_id_on_q,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_id_q]
+            }),
+            rev,
+            "ck-id-q",
+        )?;
+        rev = ck_id_q["revision"].as_u64().ok_or("rev")?;
+        let ck_id_q_id = ck_id_q["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("ck_id_q")?
+            .to_string();
+        let _ = record_attested_review(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-ckidq",
+                run_id: "run-ckidq",
+                review_role: "result",
+                target_id: &ck_id_q_id,
+                contract_digest: &cdig,
+            },
+        )?;
+        rev = run(
+            "accept",
+            Some(&ck_id_q_id),
+            json!({"outcome": "reduction", "route_id": route_id, "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+            rev,
+            "acc-id-q",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let del_mismatch = run(
+            "deliver-attempt",
+            None,
+            json!({"workspace": ws.to_string_lossy()}),
+            rev,
+            "del-id-q",
+        )?;
+        rev = del_mismatch["revision"].as_u64().ok_or("rev")?;
+        ws_rev = ResearchStore::open(&ws, false)?.load_snapshot()?.revision;
+        assert_eq!(
+            del_mismatch["result"]["state"]["root_resolution_eligible"],
+            json!(false),
+            "solver must NOT combine proof(Q) with reduction(P -> P) to establish P"
+        );
+        assert_eq!(
+            del_mismatch["result"]["state"]["root_resolution_outcome"],
+            Value::Null
+        );
+
+        // 4. Positive control: Genuine Q -> P Lean reduction with matching premise_targets[0]
+        //    proves P directly and enables root_resolution_eligible == true!
+        let ft_qp = json!({
+            "outcome": "reduction",
+            "module": "Main",
+            "declaration": "red_qp",
+            "proposition": PROP_P,
+            "premise_targets": [{
+                "obligation_id": ob_q,
+                "claim_statement": PROP_Q,
+                "assumption_ids": [],
+                "proposition": PROP_Q
+            }],
+            "claim_statement": PROP_P,
+            "assumption_ids": []
+        });
+        let step_qp = attack_root.join("n-root/deterministic/step-qp");
+        write_lean_step_project(
+            &step_qp,
+            "theorem red_qp : (∀ n : Nat, n ≥ 1 → 0 + n = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := by\n  intro _ n _\n  exact Nat.add_zero n\n",
+            "import Main\n#print axioms red_qp\n",
+            &ft_qp,
+        )?;
+        let out_qp = verify_attack_step_in_verifier_dir(
+            &attack_root,
+            "n-root",
+            "step-qp",
+            StepVerifyKind::Lean,
+            Some(&verifier_dir),
+        )
+        .await?;
+        assert_eq!(out_qp["status"], json!("pass"));
+        assert_eq!(
+            out_qp["formal_target"]["correspondence_standing"],
+            json!(FORMAL_CORRESPONDENCE_DIRECT)
+        );
+        let sha_qp = compute_sha256_hex(&fs::read(step_qp.join("result.json"))?);
+        let ck_qp = run(
+            "checkpoint",
+            Some(&nid_r),
+            json!({
+                "kind": "reduction",
+                "standard": "lean-kernel",
+                "obligation_id": "obligation-000001",
+                "route_id": route_id,
+                "claim": claim_p,
+                "formal_target": ft_qp,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_qp]
+            }),
+            rev,
+            "ck-qp",
+        )?;
+        rev = ck_qp["revision"].as_u64().ok_or("rev")?;
+        let ck_qp_id = ck_qp["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("ck_qp")?
+            .to_string();
+        let _ = record_attested_review(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-ckqp",
+                run_id: "run-ckqp",
+                review_role: "result",
+                target_id: &ck_qp_id,
+                contract_digest: &cdig,
+            },
+        )?;
+        rev = run(
+            "accept",
+            Some(&ck_qp_id),
+            json!({"outcome": "reduction", "route_id": route_id, "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+            rev,
+            "acc-qp",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let del_qp = run(
+            "deliver-attempt",
+            None,
+            json!({"workspace": ws.to_string_lossy()}),
+            rev,
+            "del-qp",
+        )?;
+        assert_eq!(
+            del_qp["result"]["state"]["root_resolution_eligible"],
+            json!(true)
+        );
+        assert_eq!(
+            del_qp["result"]["state"]["root_resolution_outcome"],
+            json!("proof")
+        );
+    }
+
+    // --- Part B (P0-2): Pending requires_correspondence_review grants ZERO witness, resolution,
+    //     closure, parent-attempt, or counterexample-conflict credit ---
+    {
+        let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
+        let ws = td.path().join("ws");
+        let mut ws_rev = init_problem_with_openai_route(&ws, NATURAL_LANGUAGE_STATEMENT)?;
+        let attack_root = td.path().join("attack");
+        let run = |cmd: &'static str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
+            execute_search_command_in_verifier_dir(
+                &attack_root,
+                &SearchCommandRequest {
+                    command: cmd,
+                    target,
+                    spec,
+                    workspace_root: Some(&ws),
+                    expected_revision: Some(rev),
+                    request_id: Some(req),
+                    is_check: false,
+                },
+                Some(&verifier_dir),
+            )
+        };
+        let contract = build_contract("n-root", NATURAL_LANGUAGE_STATEMENT, "lean-kernel");
+        let claim_nl = contract["original_claim"].clone();
+        let init_res = run("init", None, contract, 0, "init")?;
+        let mut rev = init_res["revision"].as_u64().ok_or("rev")?;
+        let cdig = init_res["result"]["contract_digest"]
+            .as_str()
+            .ok_or("cdig")?
+            .to_string();
+        rev = run(
+            "focus",
+            None,
+            json!({"session_id": "antigravity:r15-p02", "focus_request_id": "f-r15-p02"}),
+            rev,
+            "foc",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let prop = run(
+            "propose",
+            None,
+            build_proposal("formal", "n-root", claim_nl.clone()),
+            rev,
+            "pr",
+        )?;
+        rev = prop["revision"].as_u64().ok_or("rev")?;
+        let pid = prop["result"]["proposal_id"]
+            .as_str()
+            .ok_or("pid")?
+            .to_string();
+        let _ = record_attested_review(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-pr",
+                run_id: "run-pr",
+                review_role: "proposal",
+                target_id: &pid,
+                contract_digest: &cdig,
+            },
+        )?;
+        let adm = run("admit", Some(&pid), json!({}), rev, "adm")?;
+        rev = adm["revision"].as_u64().ok_or("rev")?;
+        let nid = adm["result"]["node_id"].as_str().ok_or("nid")?.to_string();
+        rev = run(
+            "begin",
+            Some(&nid),
+            json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+            rev,
+            "beg",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        let ft_nl = json!({
+            "outcome": "proof",
+            "module": "Main",
+            "declaration": "nl_thm",
+            "proposition": PROP_P,
+            "claim_statement": NATURAL_LANGUAGE_STATEMENT,
+            "assumption_ids": []
+        });
+        let step_nl = attack_root.join("n-root/deterministic/step-nl");
+        write_lean_step_project(
+            &step_nl,
+            "theorem nl_thm : ∀ n : Nat, n ≥ 1 → n + 0 = n := by\n  intro n _\n  exact Nat.add_zero n\n",
+            "import Main\n#print axioms nl_thm\n",
+            &ft_nl,
+        )?;
+        let _ = verify_attack_step_in_verifier_dir(
+            &attack_root,
+            "n-root",
+            "step-nl",
+            StepVerifyKind::Lean,
+            Some(&verifier_dir),
+        )
+        .await?;
+        let sha_nl = compute_sha256_hex(&fs::read(step_nl.join("result.json"))?);
+        let ck_pend = run(
+            "checkpoint",
+            Some(&nid),
+            json!({
+                "kind": "proof",
+                "standard": "lean-kernel",
+                "obligation_id": "obligation-000001",
+                "claim": claim_nl.clone(),
+                "formal_target": ft_nl.clone(),
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_nl]
+            }),
+            rev,
+            "ck-pend",
+        )?;
+        rev = ck_pend["revision"].as_u64().ok_or("rev")?;
+        let ck_pend_id = ck_pend["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("ck")?
+            .to_string();
+        // Approve checkpoint WITHOUT formal_correspondence approval -> stays requires_correspondence_review!
+        let _ = record_attested_review_with_correspondence(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-pend",
+                run_id: "run-pend",
+                review_role: "result",
+                target_id: &ck_pend_id,
+                contract_digest: &cdig,
+            },
+            false,
+        )?;
+        rev = run(
+            "accept",
+            Some(&ck_pend_id),
+            json!({"outcome": "proof", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+            rev,
+            "acc-pend",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        let del_pend = run(
+            "deliver-attempt",
+            None,
+            json!({"workspace": ws.to_string_lossy()}),
+            rev,
+            "del-pend",
+        )?;
+        rev = del_pend["revision"].as_u64().ok_or("rev")?;
+        let pend_dig = del_pend["result"]["native_attempt_digest"]
+            .as_str()
+            .ok_or("pend_dig")?
+            .to_string();
+        assert_eq!(
+            del_pend["result"]["state"]["root_resolution_eligible"],
+            json!(false),
+            "pending correspondence must not grant root_resolution_eligible"
+        );
+        assert_eq!(
+            del_pend["result"]["state"]["root_resolution_outcome"],
+            Value::Null
+        );
+        assert_eq!(
+            del_pend["result"]["summary"]["acceptances"][0]["witness_eligible"],
+            json!(false)
+        );
+        assert!(!is_native_attempt_resolved(&del_pend["result"]["summary"]));
+
+        // `complete` MUST refuse to close the objective with only a pending acceptance!
+        ws_rev = ResearchStore::open(&ws, false)?.load_snapshot()?.revision;
+        let _ = record_attested_review(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-obj-pend",
+                run_id: "run-obj-pend",
+                review_role: "result",
+                target_id: "objective-000001",
+                contract_digest: &cdig,
+            },
+        )?;
+        let comp_err = run(
+            "complete",
+            None,
+            json!({"deliverables": ["proof.tex"]}),
+            rev,
+            "comp-pend",
+        )
+        .err()
+        .ok_or("complete must refuse pending requires_correspondence_review acceptance")?;
+        assert!(
+            comp_err.to_string().contains("lacks accepted proof")
+                || comp_err.to_string().contains("witness"),
+            "unexpected complete refusal for pending correspondence: {comp_err}"
+        );
+
+        // Parent record_problem_attempt(resolved: true) MUST refuse!
+        let store = ResearchStore::open(&ws, false)?;
+        ws_rev = store.load_snapshot()?.revision;
+        let res_err = record_problem_attempt_in_verifier_dir(
+            &ws,
+            json!({
+                "id": "pa-pend-res",
+                "statement_id": "stmt-1",
+                "kind": "solver",
+                "solver": {"native_attempt_digest": pend_dig, "applicability": "direct"},
+                "outcomes": {"resolved": true}
+            }),
+            ws_rev,
+            "pa-pend-res",
+            Some(&verifier_dir),
+        )
+        .err()
+        .ok_or("pending correspondence must not resolve parent problem attempt")?;
+        assert!(
+            res_err
+                .to_string()
+                .contains("problem_attempt_outcome_mismatch"),
+            "expected problem_attempt_outcome_mismatch, got: {res_err}"
+        );
+
+        // Now accept a second proof WITH correspondence approval AND an unapproved counterexample
+        // WITHOUT correspondence approval: the unapproved counterexample MUST NOT populate
+        // disproved_obs or conflict with the approved proof!
+        let ck_ok = run(
+            "checkpoint",
+            Some(&nid),
+            json!({
+                "kind": "proof",
+                "standard": "lean-kernel",
+                "obligation_id": "obligation-000001",
+                "claim": claim_nl.clone(),
+                "formal_target": ft_nl,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_nl]
+            }),
+            rev,
+            "ck-ok",
+        )?;
+        rev = ck_ok["revision"].as_u64().ok_or("rev")?;
+        let ck_ok_id = ck_ok["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("ck_ok")?
+            .to_string();
+        let _ = record_attested_review_with_correspondence(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-ok-corr",
+                run_id: "run-ok-corr",
+                review_role: "result",
+                target_id: &ck_ok_id,
+                contract_digest: &cdig,
+            },
+            true,
+        )?;
+        rev = run(
+            "accept",
+            Some(&ck_ok_id),
+            json!({"outcome": "proof", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+            rev,
+            "acc-ok-corr",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        let ft_cex_uncorr = json!({
+            "outcome": "counterexample",
+            "module": "Main",
+            "declaration": "cex_nl",
+            "proposition": "False",
+            "claim_statement": NATURAL_LANGUAGE_STATEMENT,
+            "assumption_ids": []
+        });
+        let step_cex = attack_root.join("n-root/deterministic/step-cex-uncorr");
+        write_lean_step_project(
+            &step_cex,
+            "theorem cex_nl : Not (False) := fun h => h\n",
+            "import Main\n#print axioms cex_nl\n",
+            &ft_cex_uncorr,
+        )?;
+        let _ = verify_attack_step_in_verifier_dir(
+            &attack_root,
+            "n-root",
+            "step-cex-uncorr",
+            StepVerifyKind::Lean,
+            Some(&verifier_dir),
+        )
+        .await?;
+        let sha_cex = compute_sha256_hex(&fs::read(step_cex.join("result.json"))?);
+        let ck_cex = run(
+            "checkpoint",
+            Some(&nid),
+            json!({
+                "kind": "proof",
+                "intended_outcome": "counterexample",
+                "standard": "lean-kernel",
+                "obligation_id": "obligation-000001",
+                "claim": claim_nl,
+                "formal_target": ft_cex_uncorr,
+                "origin": {"kind": "journal_move", "move": 1},
+                "evidence_digests": [sha_cex]
+            }),
+            rev,
+            "ck-cex-uncorr",
+        )?;
+        rev = ck_cex["revision"].as_u64().ok_or("rev")?;
+        let ck_cex_id = ck_cex["result"]["checkpoint_id"]
+            .as_str()
+            .ok_or("ck_cex")?
+            .to_string();
+        // Approve counterexample WITHOUT formal_correspondence approval!
+        let _ = record_attested_review_with_correspondence(
+            &attack_root,
+            &ws,
+            &verifier_dir,
+            &mut ws_rev,
+            &mut rev,
+            &AttestedReviewSpec {
+                asg_id: "asg-cex-uncorr",
+                run_id: "run-cex-uncorr",
+                review_role: "result",
+                target_id: &ck_cex_id,
+                contract_digest: &cdig,
+            },
+            false,
+        )?;
+        rev = run(
+            "accept",
+            Some(&ck_cex_id),
+            json!({"outcome": "counterexample", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+            rev,
+            "acc-cex-uncorr",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let del_after = run(
+            "deliver-attempt",
+            None,
+            json!({"workspace": ws.to_string_lossy()}),
+            rev,
+            "del-after-cex",
+        )?;
+        assert_eq!(
+            del_after["result"]["state"]["root_resolution_eligible"],
+            json!(true),
+            "unapproved requires_correspondence_review counterexample must NOT populate disproved_obs or conflict with approved proof"
+        );
+        assert_eq!(
+            del_after["result"]["state"]["root_resolution_outcome"],
+            json!("proof")
+        );
+    }
+
+    // --- Part C (P1-1): Correctly labeled counterexample formal_target WITHOUT
+    //     verified_step_evidence.entries (or without attack_root / with forged HMAC)
+    //     is UNCONDITIONALLY refused by parent record_problem_attempt ---
+    {
+        let td = tempdir()?;
+        let verifier_td = tempdir()?;
+        let verifier_dir = verifier_td.path().join("verifier");
+        let ws = td.path().join("ws");
+        let _ws_rev = init_problem_with_openai_route(&ws, PAD_STMT)?;
+        let store = ResearchStore::open(&ws, false)?;
+
+        let counterexample_ft = json!({
+            "outcome": "counterexample",
+            "module": "Main",
+            "declaration": "forged_cex",
+            "proposition": PAD_STMT,
+            "claim_statement": PAD_STMT,
+            "assumption_ids": []
+        });
+        let cases: &[(&str, Value, &str)] = &[
+            (
+                "missing_verified_step_evidence",
+                json!({
+                    "attack_root": "/tmp/forged-cex-no-vse",
+                    "objective_id": "obj-cex-1",
+                    "contract": {"root_obligation": "obligation-000001", "original_claim": {"statement": PAD_STMT, "assumption_ids": [], "scope": {"kind": "named", "name": "root"}}},
+                    "state": {"proof_status": "disproved", "root_resolution_eligible": true, "root_resolution_outcome": "counterexample"},
+                    "acceptances": [{
+                        "id": "acceptance-000001",
+                        "obligation_id": "obligation-000001",
+                        "status": "accepted",
+                        "outcome": "counterexample",
+                        "standard": "lean-kernel",
+                        "axiom_check_status": "passed_zero_axioms",
+                        "witness_eligible": true,
+                        "formal_target": counterexample_ft
+                    }]
+                }),
+                "evidence_receipt_missing",
+            ),
+            (
+                "missing_attack_root",
+                json!({
+                    "attack_root": "",
+                    "objective_id": "obj-cex-2",
+                    "contract": {"root_obligation": "obligation-000001", "original_claim": {"statement": PAD_STMT, "assumption_ids": [], "scope": {"kind": "named", "name": "root"}}},
+                    "state": {"proof_status": "disproved", "root_resolution_eligible": true, "root_resolution_outcome": "counterexample"},
+                    "acceptances": [{
+                        "id": "acceptance-000001",
+                        "obligation_id": "obligation-000001",
+                        "status": "accepted",
+                        "outcome": "counterexample",
+                        "standard": "lean-kernel",
+                        "axiom_check_status": "passed_zero_axioms",
+                        "witness_eligible": true,
+                        "formal_target": counterexample_ft,
+                        "verified_step_evidence": {
+                            "schema_version": 1,
+                            "entries": [{"receipt_sha256": "a".repeat(64), "result_sha256": "b".repeat(64)}]
+                        }
+                    }]
+                }),
+                "evidence_verifier_record_missing",
+            ),
+        ];
+        for (idx, (label, nat_doc, expected_code)) in cases.iter().enumerate() {
+            let dig = compute_canonical_digest(nat_doc)?;
+            let cur_key = compute_canonical_digest(&json!({
+                "attack_root": nat_doc["attack_root"],
+                "objective_id": nat_doc["objective_id"]
+            }))?;
+            let cur_rev = store.mutate_serialized(
+                "test.seed_forged_cex",
+                json!({}),
+                &format!("seed-fcex-{idx}"),
+                |tx, _| {
+                    tx.put_record("native_attempt", &dig, nat_doc.clone())?;
+                    tx.put_record(
+                        "native_attempt_current",
+                        &cur_key,
+                        json!({"native_attempt_digest": dig}),
+                    )?;
+                    Ok(json!({}))
+                },
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            let err = record_problem_attempt_in_verifier_dir(
+                &ws,
+                json!({
+                    "id": format!("pa-forged-cex-{idx}"),
+                    "statement_id": "stmt-1",
+                    "kind": "solver",
+                    "solver": {"native_attempt_digest": dig, "applicability": "direct"},
+                    "outcomes": {"resolved": true}
+                }),
+                cur_rev,
+                &format!("req-fcex-{idx}"),
+                Some(&verifier_dir),
+            )
+            .err()
+            .ok_or_else(|| {
+                format!("{label}: forged counterexample without authenticated evidence must fail")
+            })?;
+            assert!(
+                err.to_string().contains(expected_code),
+                "{label}: expected '{expected_code}', got: {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 15. Round 15 P1-3: Concurrent same-step verifier calls on a single-thread
+//     Tokio current_thread runtime complete cleanly under a watchdog timeout
+//     without deadlocking on flock.
+// =========================================================================
+#[cfg(unix)]
+#[test]
+fn round15_p1_3_concurrent_same_step_verifier_no_deadlock_on_current_thread_runtime() -> TestResult
+{
+    let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
+    let attack_root = td.path().join("attack");
+    let step_dir = attack_root.join("n-conc/deterministic/step-same");
+    fs::create_dir_all(&step_dir)?;
+    fs::write(
+        step_dir.join("check.sh"),
+        b"#!/bin/sh\nsleep 0.25\necho 'concurrent ok'\n",
+    )?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (res_a, res_b) = rt.block_on(async {
+        let fut = async {
+            let a = verify_attack_step_in_verifier_dir(
+                &attack_root,
+                "n-conc",
+                "step-same",
+                StepVerifyKind::Certificate,
+                Some(&verifier_dir),
+            );
+            let b = verify_attack_step_in_verifier_dir(
+                &attack_root,
+                "n-conc",
+                "step-same",
+                StepVerifyKind::Certificate,
+                Some(&verifier_dir),
+            );
+            tokio::join!(a, b)
+        };
+        tokio::time::timeout(Duration::from_secs(30), fut)
+            .await
+            .map_err(|_| "concurrent same-step verification deadlocked on current_thread runtime")
+    })?;
+    let out_a = res_a?;
+    let out_b = res_b?;
+    assert_eq!(out_a["status"], json!("pass"));
+    assert_eq!(out_b["status"], json!("pass"));
+    assert_ne!(
+        out_a["execution_id"], out_b["execution_id"],
+        "serialized concurrent runs must produce distinct execution receipts"
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 16. Round 15 P1-4, P1-5: Missing v2 prospective plan pin metadata fails
+//     closed (no retrospective fallback), tampered execution_binding with
+//     stale binding_digest fails closed, and malformed v2 binding lacking
+//     layout_version/outputs cannot downgrade to legacy fallback.
+// =========================================================================
+#[tokio::test]
+async fn round15_p1_4_p1_5_v2_pin_downgrade_tampered_binding_digest_and_malformed_legacy_refused()
+-> TestResult {
+    let setup_passing_v2_study = |base: &Path| -> Result<(u64, String, Value), Box<dyn Error>> {
+        let _ = init_study_workspace(base, "r15-p14-p15", None)?;
+        let store = ResearchStore::open(base, false)?;
+        let mut rev = store.load_snapshot()?.revision;
+        fs::create_dir_all(base.join("experiment/code"))?;
+        fs::write(
+            base.join("experiment/code/run.py"),
+            "import json, pathlib\npathlib.Path('results').mkdir(exist_ok=True)\npathlib.Path('results/val.json').write_text(json.dumps({'ok': True}))\nprint(json.dumps({'metric': 1.0}))\n",
+        )?;
+        rev = record_cycle(
+            base,
+            json!({"id": "cyc-1", "hypothesis": "H1", "validation_requirements": ["req-val-1"]}),
+            rev,
+            "cyc-1",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        rev = record_cycle_plan(
+            base,
+            json!({
+                "id": "plan-1",
+                "cycle_id": "cyc-1",
+                "admissions": ["adm-1"],
+                "requirements": [{"id": "req-val-1", "kind": "validation"}],
+                "decision_rule": "pass if ok"
+            }),
+            rev,
+            "plan-1",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        rev = bind_experiment_run_request(
+            base,
+            &RunBindingRequest {
+                admission_id: "adm-1".into(),
+                cycle_id: Some("cyc-1".into()),
+                script: "experiment/code/run.py".into(),
+                backend: "local".into(),
+                timeout_seconds: 30.0,
+                seed: Some(7),
+                inputs: Vec::new(),
+                declared_outputs: None,
+                outputs: Some(vec![RunOutputEntry::Spec(DeclaredOutputSpec {
+                    id: Some("val_out".into()),
+                    path: "results/val.json".into(),
+                    requirement_id: Some("req-val-1".into()),
+                    media_type: Some("application/json".into()),
+                    optional: false,
+                })]),
+                metric_output: None,
+                interpreter: None,
+                args: None,
+                usage_unit: None,
+            },
+            rev,
+            "bind-1",
+            false,
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        Ok((rev, "adm-1".into(), json!({})))
+    };
+
+    async fn run_and_get_exec(base: &Path) -> Result<(u64, String, Value), Box<dyn Error>> {
+        let _ = run_admitted_experiment(
+            base,
+            &RunExperimentOptions {
+                script: "experiment/code/run.py".into(),
+                backend: "local".into(),
+                timeout_seconds: 30.0,
+                seed: Some(7),
+                admission_id: "adm-1".into(),
+                expected_revision: None,
+                request_id: "run-1".into(),
+                stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+            },
+        )
+        .await?;
+        let store = ResearchStore::open(base, false)?;
+        let snap = store.load_snapshot()?;
+        let obs = snap
+            .get_record("execution_observation", "adm-1")
+            .ok_or("obs")?;
+        let exec_id = obs["execution_id"].as_str().ok_or("exec_id")?.to_string();
+        let exec_rec = snap.get_record("execution", &exec_id).ok_or("exec_rec")?;
+        let out_art = exec_rec["outputs"]["val_out"]["artifact"].clone();
+        Ok((snap.revision, exec_id, out_art))
+    }
+
+    let make_assessment_payload = |exec_id: &str, _out_art: &Value| {
+        json!({
+            "id": "assess-1",
+            "cycle_id": "cyc-1",
+            "execution_ids": [exec_id],
+            "disposition": "supported",
+            "validity_checks": [{
+                "name": "chk-1",
+                "passed": true,
+                "execution_id": exec_id,
+                "output_id": "val_out",
+                "requirement_id": "req-val-1"
+            }],
+            "summary": "Validated"
+        })
+    };
+
+    // Control 0: Unmodified v2 run passes assessment cleanly.
+    {
+        let td = tempdir()?;
+        let _ = setup_passing_v2_study(td.path())?;
+        let (rev, exec_id, out_art) = run_and_get_exec(td.path()).await?;
+        let _ = record_cycle_assessment(
+            td.path(),
+            make_assessment_payload(&exec_id, &out_art),
+            rev,
+            "assess-ok",
+        )?;
+    }
+
+    // (a) P1-4: Missing/false prospective_plan_pinned on v2 execution_prelaunch & execution
+    //     MUST fail closed (no retrospective fallback to live governing cycle_plan)!
+    {
+        let td = tempdir()?;
+        let _ = setup_passing_v2_study(td.path())?;
+        let (_, exec_id, out_art) = run_and_get_exec(td.path()).await?;
+        let store = ResearchStore::open(td.path(), false)?;
+        let snap = store.load_snapshot()?;
+        let mut pre = snap
+            .get_record("execution_prelaunch", "adm-1")
+            .cloned()
+            .ok_or("pre")?;
+        let mut exe = snap
+            .get_record("execution", &exec_id)
+            .cloned()
+            .ok_or("exe")?;
+        if let Some(m) = pre.as_object_mut() {
+            m.remove("prospective_plan_pinned");
+        }
+        if let Some(m) = exe.as_object_mut() {
+            m.insert("prospective_plan_pinned".into(), json!(false));
+        }
+        let rev = store.mutate_serialized("test.strip_pin", json!({}), "sp-1", |tx, _| {
+            tx.put_record("execution_prelaunch", "adm-1", pre.clone())?;
+            tx.put_record("execution", &exec_id, exe.clone())?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let err = record_cycle_assessment(
+            td.path(),
+            make_assessment_payload(&exec_id, &out_art),
+            rev,
+            "assess-stripped-pin",
+        )
+        .err()
+        .ok_or("v2 execution missing prospective_plan_pinned must fail closed")?;
+        assert!(
+            !err.to_string().is_empty(),
+            "expected fail-closed refusal on stripped v2 pin"
+        );
+    }
+
+    // (b) P1-5: Tampering execution_binding contents while leaving stale binding_digest
+    //     MUST fail closed!
+    {
+        let td = tempdir()?;
+        let _ = setup_passing_v2_study(td.path())?;
+        let (_, exec_id, out_art) = run_and_get_exec(td.path()).await?;
+        let store = ResearchStore::open(td.path(), false)?;
+        let snap = store.load_snapshot()?;
+        let mut bind = snap
+            .get_record("execution_binding", "adm-1")
+            .cloned()
+            .ok_or("bind")?;
+        bind["timeout_seconds"] = json!(99.0);
+        let rev = store.mutate_serialized("test.tamper_bind", json!({}), "tb-1", |tx, _| {
+            tx.put_record("execution_binding", "adm-1", bind.clone())?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let err = record_cycle_assessment(
+            td.path(),
+            make_assessment_payload(&exec_id, &out_art),
+            rev,
+            "assess-tampered-bind",
+        )
+        .err()
+        .ok_or("tampered execution_binding with stale binding_digest must fail closed")?;
+        assert!(!err.to_string().is_empty());
+    }
+
+    // (c) P1-5: Malformed v2 binding lacking layout_version and outputs (even with valid
+    //     recomputed binding_digest synced across admission/prelaunch/terminal) MUST NOT
+    //     downgrade to legacy unstructured fallback!
+    {
+        let td = tempdir()?;
+        let _ = setup_passing_v2_study(td.path())?;
+        let (_, exec_id, out_art) = run_and_get_exec(td.path()).await?;
+        let store = ResearchStore::open(td.path(), false)?;
+        let snap = store.load_snapshot()?;
+        let mut bind = snap
+            .get_record("execution_binding", "adm-1")
+            .cloned()
+            .ok_or("bind")?;
+        if let Some(m) = bind.as_object_mut() {
+            m.remove("layout_version");
+            m.remove("outputs");
+            m.remove("id");
+            m.remove("binding_digest");
+        }
+        let new_dig = compute_canonical_digest(&bind)?;
+        if let Some(m) = bind.as_object_mut() {
+            m.insert("id".into(), json!("adm-1"));
+            m.insert("binding_digest".into(), json!(new_dig));
+        }
+        let mut adm = snap
+            .get_record("execution_admission", "adm-1")
+            .cloned()
+            .ok_or("adm")?;
+        adm["binding_digest"] = json!(new_dig);
+        let mut pre = snap
+            .get_record("execution_prelaunch", "adm-1")
+            .cloned()
+            .ok_or("pre")?;
+        pre["binding_digest"] = json!(new_dig);
+        let mut exe = snap
+            .get_record("execution", &exec_id)
+            .cloned()
+            .ok_or("exe")?;
+        exe["terminal"]["binding_digest"] = json!(new_dig);
+        let rev = store.mutate_serialized("test.downgrade_bind", json!({}), "db-1", |tx, _| {
+            tx.put_record("execution_binding", "adm-1", bind.clone())?;
+            tx.put_record("execution_admission", "adm-1", adm.clone())?;
+            tx.put_record("execution_prelaunch", "adm-1", pre.clone())?;
+            tx.put_record("execution", &exec_id, exe.clone())?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let err = record_cycle_assessment(
+            td.path(),
+            make_assessment_payload(&exec_id, &out_art),
+            rev,
+            "assess-malformed-v2-bind",
+        )
+        .err()
+        .ok_or(
+            "malformed v2 binding lacking layout_version/outputs must not downgrade to legacy",
+        )?;
+        assert!(!err.to_string().is_empty());
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 17. Round 15 P1-6: Null/non-string identifiers in source link evidence,
+//     contradictory enclosing aliases, and version_id-only lookup onto a
+//     source record with a different version_id are rejected.
+// =========================================================================
+#[test]
+fn round15_p1_6_source_evidence_null_nonstring_identifiers_and_contradictory_aliases_refused()
+-> TestResult {
+    let td = tempdir()?;
+    let ws = td.path().join("ws");
+    let _ = init_study_workspace(&ws, "r15-p16", None)?;
+    let store = ResearchStore::open(&ws, false)?;
+    let artifacts = store.build_artifact_store();
+    let src_bytes = b"Verified source paragraph for P1-6 strict identifier tests.\n";
+    let src_art = artifacts.put_bytes(src_bytes, "text/plain")?;
+    let mut rev = store.mutate_serialized("test.seed_p16", json!({}), "seed-p16", |tx, _| {
+        let src_doc = json!({
+            "id": "src-key-only",
+            "version_id": "ver-actual-1",
+            "requested_identifier": "ver-actual-1",
+            "text": src_art,
+            "original": src_art
+        });
+        tx.put_record("source", "src-key-only", src_doc.clone())?;
+        tx.put_record("fulltext_capture", "ver-actual-1", src_doc)?;
+        tx.put_record(
+            "reading",
+            "read-other",
+            json!({"id": "read-other", "version_id": "ver-actual-1"}),
+        )?;
+        Ok(json!({}))
+    })?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    rev = record_cycle(
+        &ws,
+        json!({"id": "cyc-1", "hypothesis": "H1"}),
+        rev,
+        "cyc-1",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    let bad_items: &[(&str, Value)] = &[
+        (
+            "null_source_id",
+            json!({
+                "kind": "source",
+                "link": {"source_id": null, "version_id": "ver-actual-1", "artifact": src_art}
+            }),
+        ),
+        (
+            "non_string_version_id",
+            json!({
+                "kind": "source",
+                "link": {"source_id": "src-key-only", "version_id": 12345, "artifact": src_art}
+            }),
+        ),
+        (
+            "enclosing_source_id_alias",
+            json!({
+                "kind": "source",
+                "source_id": "src-other",
+                "link": {"source_id": "src-key-only", "version_id": "ver-actual-1", "artifact": src_art}
+            }),
+        ),
+        (
+            "enclosing_version_id_alias",
+            json!({
+                "kind": "source",
+                "version_id": "ver-other",
+                "link": {"source_id": "src-key-only", "version_id": "ver-actual-1", "artifact": src_art}
+            }),
+        ),
+        (
+            "enclosing_reading_id_alias",
+            json!({
+                "kind": "source",
+                "reading_id": "read-other",
+                "link": {"source_id": "src-key-only", "version_id": "ver-actual-1", "artifact": src_art}
+            }),
+        ),
+        (
+            "version_only_points_to_source_key_not_version",
+            json!({
+                "kind": "source",
+                "link": {"version_id": "src-key-only", "artifact": src_art}
+            }),
+        ),
+    ];
+
+    for (idx, (label, item)) in bad_items.iter().enumerate() {
+        let err = record_cycle_assessment(
+            &ws,
+            json!({
+                "id": format!("assess-bad-vc-{idx}"),
+                "cycle_id": "cyc-1",
+                "disposition": "supported",
+                "validity_checks": [{
+                    "name": "chk-src",
+                    "passed": true,
+                    "evidence": [item]
+                }],
+                "summary": "Should fail"
+            }),
+            rev,
+            &format!("req-bad-vc-{idx}"),
+        )
+        .err()
+        .ok_or_else(|| {
+            format!("{label}: invalid source link evidence in validity_checks must be refused")
+        })?;
+        assert!(
+            err.to_string().contains("validity_evidence_missing"),
+            "{label}: expected validity_evidence_missing, got: {err}"
+        );
+
+        let ass_id = format!("assess-bad-res-{idx}");
+        rev = record_cycle_assessment(
+            &ws,
+            json!({
+                "id": ass_id,
+                "cycle_id": "cyc-1",
+                "disposition": "supported",
+                "result": {
+                    "statement": "Claim backed by invalid source link",
+                    "evidence": [item]
+                }
+            }),
+            rev,
+            &format!("req-bad-res-{idx}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let cp_err = record_checkpoint(
+            &ws,
+            json!({
+                "id": format!("cp-bad-{idx}"),
+                "cycle_id": "cyc-1",
+                "status": "valid",
+                "assessment_id": ass_id
+            }),
+            rev,
+            &format!("req-cp-bad-{idx}"),
+        )
+        .err()
+        .ok_or_else(|| {
+            format!("{label}: positive checkpoint over invalid source link must fail")
+        })?;
+        assert!(
+            cp_err
+                .to_string()
+                .contains("checkpoint_assessment_not_positive"),
+            "{label}: expected checkpoint_assessment_not_positive, got: {cp_err}"
+        );
+        let gate = evaluate_research_gate(&ws, "verification")?;
+        assert_eq!(
+            gate["ready"],
+            json!(false),
+            "{label}: invalid source link must not make verification gate ready: {gate}"
+        );
+    }
+
+    // Positive control: clean valid source link (both source_id+version_id and version_id-only
+    // matching fulltext_capture) succeeds and passes the verification gate!
+    rev = record_cycle_assessment(
+        &ws,
+        json!({
+            "id": "assess-good-src",
+            "cycle_id": "cyc-1",
+            "disposition": "supported",
+            "result": {
+                "statement": "Clean valid source link",
+                "evidence": [
+                    {
+                        "kind": "source",
+                        "link": {"source_id": "src-key-only", "version_id": "ver-actual-1", "artifact": src_art}
+                    },
+                    {
+                        "kind": "source",
+                        "link": {"version_id": "ver-actual-1", "artifact": src_art}
+                    }
+                ]
+            }
+        }),
+        rev,
+        "req-good-src",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+    let _ = record_checkpoint(
+        &ws,
+        json!({
+            "id": "cp-good-src",
+            "cycle_id": "cyc-1",
+            "status": "valid",
+            "assessment_id": "assess-good-src"
+        }),
+        rev,
+        "req-cp-good-src",
+    )?;
+    let gate_ok = evaluate_research_gate(&ws, "verification")?;
+    assert_eq!(
+        gate_ok["ready"],
+        json!(true),
+        "valid source links must pass verification gate: {gate_ok}"
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 18. Round 15 P2-1: Live probe inputs/scripts with identical basename and
+//     identical bytes in different original directories fail replay with
+//     request_id_conflict.
+// =========================================================================
+#[tokio::test]
+async fn round15_p2_1_probe_live_different_directory_same_basename_same_bytes_conflict()
+-> TestResult {
+    let td = tempdir()?;
+    let ws = td.path().join("ws");
+    let _ = init_study_workspace(&ws, "r15-p21", None)?;
+    let dir_a = ws.join("dir_a");
+    let dir_b = ws.join("dir_b");
+    fs::create_dir_all(&dir_a)?;
+    fs::create_dir_all(&dir_b)?;
+    let script_a = dir_a.join("probe.py");
+    let script_b = dir_b.join("probe.py");
+    let input_a = dir_a.join("data.txt");
+    let input_b = dir_b.join("data.txt");
+    let script_bytes = b"import sys\nprint(open(sys.argv[1]).read().strip())\n";
+    let input_bytes = b"identical-payload-bytes\n";
+    fs::write(&script_a, script_bytes)?;
+    fs::write(&script_b, script_bytes)?;
+    fs::write(&input_a, input_bytes)?;
+    fs::write(&input_b, input_bytes)?;
+
+    let opts_a = ProbeOptions {
+        id: "probe-live-path".into(),
+        question: "Does original path identity bind live probe replay?".into(),
+        script: script_a.clone(),
+        inputs: vec![input_a.clone()],
+        output_dir: ".".into(),
+        timeout_seconds: 30.0,
+        stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+        observation: "checked".into(),
+        cycle_id: None,
+        program_path: None,
+        read_outputs: Vec::new(),
+    };
+    let first = run_exploratory_probe(&ws, &opts_a).await?;
+    assert_eq!(first["result"]["status"], json!("completed"));
+    // Exact same paths replay cleanly.
+    let replay = run_exploratory_probe(&ws, &opts_a).await?;
+    assert_eq!(replay["result"]["status"], json!("completed"));
+
+    // Different live input directory with identical basename and identical bytes MUST fail!
+    let mut opts_diff_input = opts_a.clone();
+    opts_diff_input.inputs = vec![input_b];
+    let err_in = run_exploratory_probe(&ws, &opts_diff_input)
+        .await
+        .err()
+        .ok_or("live input from different directory with identical basename/bytes must fail")?;
+    assert!(
+        err_in.to_string().contains("request_id_conflict"),
+        "expected request_id_conflict on different live input dir, got: {err_in}"
+    );
+
+    // Different live script directory with identical basename and identical bytes MUST fail!
+    let mut opts_diff_script = opts_a;
+    opts_diff_script.script = script_b;
+    let err_sc = run_exploratory_probe(&ws, &opts_diff_script)
+        .await
+        .err()
+        .ok_or("live script from different directory with identical basename/bytes must fail")?;
+    assert!(
+        err_sc.to_string().contains("request_id_conflict"),
+        "expected request_id_conflict on different live script dir, got: {err_sc}"
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 19. Round 15 P2-3: Historical 0.95.0 sealed run and unsealed run sharing
+//     one probe_id do not leak sealing status across run keys.
+// =========================================================================
+#[test]
+fn round15_p2_3_historical_probe_sealing_does_not_leak_across_run_keys() -> TestResult {
+    let td = tempdir()?;
+    let ws = td.path().join("ws");
+    let _ = init_study_workspace(&ws, "r15-p23", None)?;
+    let store = ResearchStore::open(&ws, false)?;
+
+    let old_dir = ws.join("research/probes/hist-shared/run-old");
+    let new_dir = ws.join("research/probes/hist-shared/run-new");
+    fs::create_dir_all(old_dir.join("work"))?;
+    fs::create_dir_all(new_dir.join("work"))?;
+    let old_file = old_dir.join("work/old_secret.txt");
+    let new_file = new_dir.join("work/new_allowed.txt");
+    fs::write(&old_file, b"sealed historical run bytes\n")?;
+    fs::write(&new_file, b"unsealed historical sibling run bytes\n")?;
+
+    let _ = store.mutate_serialized("test.seed_shared_probe", json!({}), "ssp-1", |tx, _| {
+        tx.put_record(
+            "probe_launch",
+            "hist-shared:run-old",
+            json!({
+                "id": "hist-shared:run-old",
+                "probe_id": "hist-shared",
+                "config_sha256": "a".repeat(64),
+                "run_dir": "research/probes/hist-shared/run-old"
+            }),
+        )?;
+        tx.put_record(
+            "probe_artifact",
+            "hist-shared:run-old",
+            json!({
+                "id": "hist-shared:run-old",
+                "probe_id": "hist-shared",
+                "sealed": true,
+                "artifacts": []
+            }),
+        )?;
+        tx.put_record(
+            "probe_launch",
+            "hist-shared:run-new",
+            json!({
+                "id": "hist-shared:run-new",
+                "probe_id": "hist-shared",
+                "config_sha256": "b".repeat(64),
+                "run_dir": "research/probes/hist-shared/run-new"
+            }),
+        )?;
+        tx.put_record(
+            "probe_artifact",
+            "hist-shared:run-new",
+            json!({
+                "id": "hist-shared:run-new",
+                "probe_id": "hist-shared",
+                "sealed": false,
+                "artifacts": []
+            }),
+        )?;
+        tx.put_record(
+            "probe",
+            "hist-shared",
+            json!({
+                "id": "hist-shared",
+                "run_key": "hist-shared:run-new",
+                "outputs_unread": false
+            }),
+        )?;
+        Ok(json!({}))
+    })?;
+
+    let artifacts = store.build_artifact_store();
+    let old_err = artifacts
+        .put_file(&old_file, "text/plain")
+        .err()
+        .ok_or("sealed sibling historical run must stay refused")?;
+    assert!(
+        old_err.to_string().contains("artifact_sealed"),
+        "expected artifact_sealed for old sealed run, got: {old_err}"
+    );
+    let new_ok = artifacts.put_file(&new_file, "text/plain")?;
+    assert_eq!(
+        new_ok.sha256,
+        compute_sha256_hex(b"unsealed historical sibling run bytes\n")
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 20. Round 15 P1-7: Valid Colab DONE + PROCESSED paired with a corrupt
+//     matching-nonce STARTED-<nonce>, conflicting claims/<nonce>.json, or
+//     incomplete manifest.json terminal result is classified as
+//     operator_recovery_required rather than silently skipped.
+// =========================================================================
+#[tokio::test]
+async fn round15_p1_7_colab_done_with_corrupt_started_or_conflicting_claim_requires_recovery()
+-> TestResult {
+    let td = tempdir()?;
+    let sync_root = td.path().join("colab-sync");
+    let _ = stage_released_colab_job(&sync_root, "job-done-chain", "nonce9", "print('ok')\n")?;
+
+    // Execute the released job cleanly to produce valid PROCESSED, claims, STARTED, manifest, DONE.
+    let first = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+    assert_eq!(first.executed.as_deref(), Some("job-done-chain"));
+    assert!(first.skipped_errors.is_empty());
+
+    // Clean re-scan skips cleanly with zero errors.
+    let clean_rescan = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+    assert!(clean_rescan.skipped_errors.is_empty());
+
+    let started_path = sync_root.join("jobs/job-done-chain/STARTED-nonce9");
+    let claim_path = sync_root.join("jobs/job-done-chain/claims/nonce9.json");
+    let manifest_path = sync_root.join("results/job-done-chain/manifest.json");
+    let done_path = sync_root.join("results/job-done-chain/DONE");
+    let orig_started = fs::read(&started_path)?;
+    let orig_claim = fs::read(&claim_path)?;
+    let orig_manifest = fs::read(&manifest_path)?;
+    let orig_done = fs::read(&done_path)?;
+
+    let overwrite_readonly = |path: &Path, bytes: &[u8]| -> Result<(), Box<dyn Error>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        fs::write(path, bytes)?;
+        Ok(())
+    };
+
+    // (a) Corrupt matching-nonce STARTED-<nonce> behind valid DONE -> operator_recovery_required!
+    overwrite_readonly(&started_path, b"{corrupt-started-doc")?;
+    let scan_bad_started = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+    assert!(
+        scan_bad_started.skipped_errors.iter().any(|e| {
+            e["job_id"] == json!("job-done-chain")
+                && e["classification"] == json!("operator_recovery_required")
+        }),
+        "corrupt STARTED behind valid DONE must require operator recovery: {scan_bad_started:?}"
+    );
+    overwrite_readonly(&started_path, &orig_started)?;
+
+    // (b) Conflicting claims/<nonce>.json behind valid DONE -> operator_recovery_required!
+    overwrite_readonly(
+        &claim_path,
+        encode_canonical_json(&json!({
+            "worker_nonce": "nonce9",
+            "runtime": {"kind": "other-worker"},
+            "job_sha256": "0".repeat(64)
+        }))?
+        .as_bytes(),
+    )?;
+    let scan_bad_claim = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+    assert!(
+        scan_bad_claim.skipped_errors.iter().any(|e| {
+            e["job_id"] == json!("job-done-chain")
+                && e["classification"] == json!("operator_recovery_required")
+        }),
+        "conflicting claim behind valid DONE must require operator recovery: {scan_bad_claim:?}"
+    );
+    overwrite_readonly(&claim_path, &orig_claim)?;
+
+    // (c) Incomplete manifest.json missing terminal object (with matching DONE digest) -> operator_recovery_required!
+    let mut partial_manifest: Value = serde_json::from_slice(&orig_manifest)?;
+    if let Some(m) = partial_manifest.as_object_mut() {
+        m.remove("terminal");
+    }
+    let partial_bytes = encode_canonical_json(&partial_manifest)?.into_bytes();
+    let partial_sha = compute_sha256_hex(&partial_bytes);
+    overwrite_readonly(&manifest_path, &partial_bytes)?;
+    overwrite_readonly(&done_path, partial_sha.as_bytes())?;
+    let scan_bad_manifest = serve_colab_once(&sync_root, DEFAULT_STREAM_LIMIT_BYTES).await?;
+    assert!(
+        scan_bad_manifest.skipped_errors.iter().any(|e| {
+            e["job_id"] == json!("job-done-chain")
+                && e["classification"] == json!("operator_recovery_required")
+        }),
+        "incomplete manifest behind matching DONE digest must require operator recovery: {scan_bad_manifest:?}"
+    );
+    overwrite_readonly(&manifest_path, &orig_manifest)?;
+    overwrite_readonly(&done_path, &orig_done)?;
+    Ok(())
+}
+
+// =========================================================================
+// 21. Round 15 P2-2: Stdout overflow followed by an idle sleeping child
+//     terminates the child process group promptly without consuming the
+//     full command deadline.
+// =========================================================================
+#[cfg(unix)]
+#[test]
+fn round15_p2_2_stdout_overflow_terminates_idle_child_promptly() -> TestResult {
+    let td = tempdir()?;
+    let pid_file = td.path().join("overflow-child.pid");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        &format!(
+            "echo $$ > '{}'; dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'A'; sleep 30",
+            pid_file.display()
+        ),
+    ]);
+    let started = Instant::now();
+    let res = run_command_with_bounded_stdout_deadline(&mut cmd, Duration::from_secs(30), 65_536);
+    let elapsed = started.elapsed();
+    assert!(
+        res.is_none(),
+        "command exceeding max_stdout_bytes must return None, got: {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stdout overflow must terminate idle child promptly instead of waiting out 30s deadline ({elapsed:?})"
+    );
+    let pid_text = fs::read_to_string(&pid_file)?;
+    let child_pid: i32 = pid_text.trim().parse()?;
+    let mut alive = true;
+    for _ in 0..20 {
+        let status = Command::new("/bin/kill")
+            .args(["-0", &child_pid.to_string()])
+            .status()?;
+        if !status.success() {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !alive,
+        "overflowing child PID {child_pid} must be terminated promptly after stdout overflow"
     );
     Ok(())
 }

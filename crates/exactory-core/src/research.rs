@@ -3529,9 +3529,128 @@ fn parse_pinned_requirement_id_list(obj: &Value, field: &str) -> Option<BTreeSet
     Some(set)
 }
 
+fn is_historical_v1_runtime_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(patch) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    (major, minor, patch) < (0, 95, 1)
+}
+
+struct AuthenticatedManagedExecution<'a> {
+    binding: &'a Value,
+    prelaunch: Option<&'a Value>,
+    is_v2: bool,
+}
+
+/// Recomputes and authenticates the immutable `execution_binding` digest against committed
+/// admission, prelaunch, and terminal records, and classifies whether a managed execution
+/// uses protocol v2 (`0.95.1+`) versus a positively identified historical `0.95.0` record (P1-4, P1-5).
+fn authenticate_managed_execution_binding_and_protocol<'a>(
+    exec_rec: &Value,
+    lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
+) -> Option<AuthenticatedManagedExecution<'a>> {
+    let adm_id = exec_rec
+        .get("admission_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let binding = lookup_record("execution_binding", adm_id)?;
+    let binding_digest = crate::execution::verify_execution_binding_digest(binding).ok()?;
+    let admission = lookup_record("execution_admission", adm_id);
+    if let Some(adm_rec) = admission
+        && adm_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str())
+    {
+        return None;
+    }
+    let prelaunch = lookup_record("execution_prelaunch", adm_id);
+    if let Some(pre_rec) = prelaunch
+        && pre_rec.get("binding_digest").and_then(Value::as_str) != Some(binding_digest.as_str())
+    {
+        return None;
+    }
+    if let Some(term_dig) = exec_rec
+        .pointer("/terminal/binding_digest")
+        .filter(|v| !v.is_null())
+        && term_dig.as_str() != Some(binding_digest.as_str())
+    {
+        return None;
+    }
+    if let Some(exec_dig) = exec_rec.get("binding_digest").filter(|v| !v.is_null())
+        && exec_dig.as_str() != Some(binding_digest.as_str())
+    {
+        return None;
+    }
+
+    let has_v2_prelaunch_marker = prelaunch.is_some_and(|p| {
+        p.get("protocol_version").is_some()
+            || p.get("launch_supervision").is_some()
+            || p.get("prospective_plan_pinned").is_some()
+            || p.get("prospective_plan_id").is_some()
+            || p.get("prospective_plan_digest").is_some()
+            || p.get("prospective_validation_requirement_ids").is_some()
+            || p.get("prospective_non_validation_requirement_ids")
+                .is_some()
+    });
+    let has_v2_exec_marker = exec_rec.get("protocol_version").is_some()
+        || exec_rec.get("evidence_standing").is_some()
+        || exec_rec.get("authenticated_completion").is_some()
+        || exec_rec.get("prospective_plan_pinned").is_some()
+        || exec_rec.get("prospective_plan_id").is_some()
+        || exec_rec.get("prospective_plan_digest").is_some()
+        || exec_rec
+            .get("prospective_validation_requirement_ids")
+            .is_some()
+        || exec_rec
+            .get("prospective_non_validation_requirement_ids")
+            .is_some();
+    let has_v2_binding_marker = binding.get("layout_version").is_some();
+    let has_historical_runtime = exec_rec
+        .pointer("/terminal/runtime/version")
+        .and_then(Value::as_str)
+        .is_some_and(is_historical_v1_runtime_version);
+    let is_positive_historical_v1 = prelaunch.is_some()
+        && has_historical_runtime
+        && !has_v2_prelaunch_marker
+        && !has_v2_exec_marker
+        && !has_v2_binding_marker;
+    Some(AuthenticatedManagedExecution {
+        binding,
+        prelaunch,
+        is_v2: !is_positive_historical_v1,
+    })
+}
+
+fn parse_optional_strict_non_empty_str<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+) -> Result<Option<&'a str>, ()> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
 /// Resolves the prospective validation requirements strictly for the governing `cycle_plan`
-/// of a specific cited execution (P1-2, P1-3). For protocol v2 managed executions with
-/// prelaunch-pinned prospective plans, rejects retrospective plans inserted after execution.
+/// of a specific cited execution (P1-2, P1-3, P1-4). For protocol v2 managed executions,
+/// requires complete, mutually consistent prelaunch and execution prospective plan pins and
+/// never falls back to retrospective live governing-plan lookup.
 fn resolve_planned_requirements_for_execution<'a>(
     cycle_id: &str,
     cycle: Option<&Value>,
@@ -3542,34 +3661,37 @@ fn resolve_planned_requirements_for_execution<'a>(
 ) -> Option<PlannedRequirementsIndex> {
     let is_imported = exec_rec.pointer("/origin/kind").and_then(Value::as_str) == Some("imported")
         || exec_rec.get("provenance").and_then(Value::as_str) == Some("imported_result");
-    if !is_imported
-        && let Some(adm_id) = exec_rec
-            .get("admission_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let prelaunch = lookup_record("execution_prelaunch", adm_id);
-        let pinned_on_prelaunch = prelaunch
-            .and_then(|p| p.get("prospective_plan_pinned"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let pinned_on_exec = exec_rec
-            .get("prospective_plan_pinned")
-            .and_then(Value::as_bool)
-            == Some(true);
-        if pinned_on_prelaunch || pinned_on_exec {
-            let prelaunch_rec = prelaunch?;
-            let p_plan_id = prelaunch_rec
-                .get("prospective_plan_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let p_plan_dig = prelaunch_rec
-                .get("prospective_plan_digest")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+    if !is_imported {
+        let auth = authenticate_managed_execution_binding_and_protocol(exec_rec, lookup_record)?;
+        if auth.is_v2 {
+            let prelaunch_rec = auth.prelaunch?;
+            if prelaunch_rec
+                .get("prospective_plan_pinned")
+                .and_then(Value::as_bool)
+                != Some(true)
+                || exec_rec
+                    .get("prospective_plan_pinned")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                return None;
+            }
+            fn parse_opt_pinned_str<'r>(rec: &'r Value, field: &str) -> Option<Option<&'r str>> {
+                match rec.get(field)? {
+                    Value::Null => Some(None),
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(Some(trimmed))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            let p_plan_id = parse_opt_pinned_str(prelaunch_rec, "prospective_plan_id")?;
+            let p_plan_dig = parse_opt_pinned_str(prelaunch_rec, "prospective_plan_digest")?;
             let p_val_ids = parse_pinned_requirement_id_list(
                 prelaunch_rec,
                 "prospective_validation_requirement_ids",
@@ -3578,32 +3700,22 @@ fn resolve_planned_requirements_for_execution<'a>(
                 prelaunch_rec,
                 "prospective_non_validation_requirement_ids",
             )?;
-            if pinned_on_exec {
-                let e_plan_id = exec_rec
-                    .get("prospective_plan_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let e_plan_dig = exec_rec
-                    .get("prospective_plan_digest")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let e_val_ids = parse_pinned_requirement_id_list(
-                    exec_rec,
-                    "prospective_validation_requirement_ids",
-                )?;
-                let e_non_val_ids = parse_pinned_requirement_id_list(
-                    exec_rec,
-                    "prospective_non_validation_requirement_ids",
-                )?;
-                if e_plan_id != p_plan_id
-                    || e_plan_dig != p_plan_dig
-                    || e_val_ids != p_val_ids
-                    || e_non_val_ids != p_non_val_ids
-                {
-                    return None;
-                }
+            let e_plan_id = parse_opt_pinned_str(exec_rec, "prospective_plan_id")?;
+            let e_plan_dig = parse_opt_pinned_str(exec_rec, "prospective_plan_digest")?;
+            let e_val_ids = parse_pinned_requirement_id_list(
+                exec_rec,
+                "prospective_validation_requirement_ids",
+            )?;
+            let e_non_val_ids = parse_pinned_requirement_id_list(
+                exec_rec,
+                "prospective_non_validation_requirement_ids",
+            )?;
+            if e_plan_id != p_plan_id
+                || e_plan_dig != p_plan_dig
+                || e_val_ids != p_val_ids
+                || e_non_val_ids != p_non_val_ids
+            {
+                return None;
             }
             match (p_plan_id, p_plan_dig) {
                 (Some(pid), Some(expected_digest)) => {
@@ -3751,28 +3863,46 @@ fn lookup_binding_output_requirement_id<'a>(
     if is_imported {
         return BindingOutputRequirementLookup::ImportedOrLegacyUnstructured;
     }
-    let Some(adm_id) = exec_rec
-        .get("admission_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let Some(auth) = authenticate_managed_execution_binding_and_protocol(exec_rec, lookup_record)
     else {
         return BindingOutputRequirementLookup::MissingOrInvalidBinding;
     };
-    let Some(binding) = lookup_record("execution_binding", adm_id) else {
+    let binding = auth.binding;
+    if auth.is_v2
+        && !binding
+            .get("layout_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v >= 2)
+    {
         return BindingOutputRequirementLookup::MissingOrInvalidBinding;
-    };
+    }
     let outputs = match binding.get("outputs") {
         Some(Value::Array(arr)) => arr,
         None | Some(Value::Null) => {
-            // Only genuine historical 0.95.0 bindings (lacking layout_version and structured outputs)
-            // may fall back to legacy declared_outputs matching (P1-4).
-            let is_legacy_v1 = binding.get("layout_version").is_none()
-                && binding.get("declared_outputs").is_some_and(Value::is_array);
-            if is_legacy_v1 {
-                return BindingOutputRequirementLookup::ImportedOrLegacyUnstructured;
+            if !auth.is_v2 {
+                // Positively identified historical 0.95.0 binding without structured outputs.
+                let is_legacy_v1 = binding.get("layout_version").is_none()
+                    && binding.get("declared_outputs").is_some_and(Value::is_array);
+                if is_legacy_v1 {
+                    return BindingOutputRequirementLookup::ImportedOrLegacyUnstructured;
+                }
+                return BindingOutputRequirementLookup::MissingOrInvalidBinding;
             }
-            return BindingOutputRequirementLookup::MissingOrInvalidBinding;
+            // Genuine v2 binding with layout_version >= 2 and no structured outputs specs:
+            // outputs declared via declared_outputs carry no requirement_id.
+            let Some(decl_arr) = binding.get("declared_outputs").and_then(Value::as_array) else {
+                return BindingOutputRequirementLookup::MissingOrInvalidBinding;
+            };
+            let matches_declared = decl_arr.iter().any(|item| {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                s == output_key && declared_path.is_none_or(|dp| dp == s)
+            });
+            if matches_declared {
+                return BindingOutputRequirementLookup::MatchedOutput(None);
+            }
+            return BindingOutputRequirementLookup::UnmatchedOutput;
         }
         Some(_) => return BindingOutputRequirementLookup::MissingOrInvalidBinding,
     };
@@ -4001,24 +4131,55 @@ pub fn run_command_with_bounded_stdout_deadline(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut reader_result: Option<Vec<u8>> = None;
     let status = loop {
+        // P2-2: Monitor reader completion and overflow concurrently with child status so stdout
+        // overflow kills the child process group immediately instead of waiting out the deadline.
+        if reader_result.is_none() {
+            match rx.try_recv() {
+                Ok(Some(bytes)) => {
+                    reader_result = Some(bytes);
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    kill_child_process_group_and_reap(&mut child);
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         match child.try_wait().ok()? {
             Some(st) => break st,
             None => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     kill_child_process_group_and_reap(&mut child);
-                    let _ = rx.recv_timeout(Duration::from_millis(500));
-                    if reader_handle.is_finished() {
-                        let _ = reader_handle.join();
-                    }
+                    let _ = reader_handle.join();
                     return None;
                 }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                if reader_result.is_none() {
+                    match rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
+                        Ok(Some(bytes)) => {
+                            reader_result = Some(bytes);
+                        }
+                        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            kill_child_process_group_and_reap(&mut child);
+                            let _ = reader_handle.join();
+                            return None;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                } else {
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
             }
         }
     };
 
+    if let Some(stdout_bytes) = reader_result {
+        let _ = reader_handle.join();
+        return Some((status, stdout_bytes));
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(remaining) {
         Ok(Some(stdout_bytes)) => {
@@ -4027,10 +4188,7 @@ pub fn run_command_with_bounded_stdout_deadline(
         }
         Ok(None) | Err(_) => {
             kill_child_process_group_and_reap(&mut child);
-            let _ = rx.recv_timeout(Duration::from_millis(500));
-            if reader_handle.is_finished() {
-                let _ = reader_handle.join();
-            }
+            let _ = reader_handle.join();
             None
         }
     }
@@ -4304,29 +4462,28 @@ fn validate_source_link_evidence<'a>(
     artifacts: &ArtifactStore,
     lookup_record: &mut impl FnMut(&str, &str) -> Option<&'a Value>,
 ) -> Option<()> {
-    // Reject contradictory top-level artifact/sha256/artifact_id aliases alongside link (P1-5).
-    for forbidden in ["artifact", "artifact_id", "sha256"] {
+    // Reject contradictory top-level artifact and identifier aliases alongside link (P1-5, P1-6).
+    for forbidden in [
+        "artifact",
+        "artifact_id",
+        "sha256",
+        "source_id",
+        "version_id",
+        "reading_id",
+    ] {
         if item_obj.contains_key(forbidden) {
             return None;
         }
     }
-    let source_id = link_obj
-        .get("source_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let version_id = link_obj
-        .get("version_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let source_id = parse_optional_strict_non_empty_str(link_obj, "source_id").ok()?;
+    let version_id = parse_optional_strict_non_empty_str(link_obj, "version_id").ok()?;
     if source_id.is_none() && version_id.is_none() {
         return None;
     }
 
-    // P1-5: Resolve one authoritative source/version record, enforce source_id/version_id
-    // agreement when both are supplied, and verify link.artifact matches an authoritative
-    // artifact recorded on that exact source/capture record.
+    // P1-5, P1-6: Resolve one authoritative source/version record, enforce source_id/version_id
+    // agreement (including version identity when only version_id is supplied), and verify
+    // link.artifact matches an authoritative artifact recorded on that exact source/capture record.
     let authoritative_record: &'a Value = match (source_id, version_id) {
         (Some(sid), Some(vid)) => {
             let src_rec = lookup_record("source", sid)?;
@@ -4347,7 +4504,18 @@ fn validate_source_link_evidence<'a>(
         }
         (Some(sid), None) => lookup_record("source", sid)?,
         (None, Some(vid)) => {
-            lookup_record("fulltext_capture", vid).or_else(|| lookup_record("source", vid))?
+            if let Some(cap_rec) = lookup_record("fulltext_capture", vid) {
+                if !matches_capture_version_id(cap_rec, vid) {
+                    return None;
+                }
+                cap_rec
+            } else {
+                let src_rec = lookup_record("source", vid)?;
+                if !matches_capture_version_id(src_rec, vid) {
+                    return None;
+                }
+                src_rec
+            }
         }
         (None, None) => return None,
     };
@@ -4506,15 +4674,19 @@ fn validate_structured_evidence_item<'a>(
     if let Some(read_val) = item_obj.get("reading_id") {
         let rid = read_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
         let reading = lookup_record("reading", rid)?;
-        if let Some(ver_val) = item_obj.get("version_id").filter(|v| !v.is_null()) {
-            let vid = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-            if let Some(rec_vid) = reading
+        if let Some(vid) = parse_optional_strict_non_empty_str(item_obj, "version_id").ok()?
+            && !matches_capture_version_id(reading, vid)
+        {
+            return None;
+        }
+        if let Some(sid) = parse_optional_strict_non_empty_str(item_obj, "source_id").ok()? {
+            let src_rec = lookup_record("source", sid)?;
+            let read_vid = reading
                 .get("version_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && rec_vid != vid
-            {
+                .filter(|s| !s.is_empty())?;
+            if !matches_capture_version_id(src_rec, read_vid) {
                 return None;
             }
         }

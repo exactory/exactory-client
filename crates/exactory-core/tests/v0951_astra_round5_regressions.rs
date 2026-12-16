@@ -214,17 +214,35 @@ fn write_step_evidence_for_outcome(
         .and_then(|c| c.get("assumption_ids").cloned())
         .unwrap_or_else(|| json!([]));
     let (formal_target, main_lean) = if outcome == "reduction" {
+        let prem_stmt = "∀ n : Nat, n ≥ 1 → 0 + n = n";
         (
             json!({
                 "outcome": "reduction",
                 "module": "Main",
                 "declaration": "verified_prop",
                 "proposition": "∀ n : Nat, n ≥ 1 → n + 0 = n",
-                "premise_propositions": ["∀ n : Nat, n ≥ 1 → n + 0 = n"],
+                "premise_targets": [{
+                    "obligation_id": "obligation-000002",
+                    "claim_statement": prem_stmt,
+                    "assumption_ids": assumption_ids.clone(),
+                    "proposition": prem_stmt
+                }],
                 "claim_statement": claim_statement,
                 "assumption_ids": assumption_ids
             }),
-            "theorem verified_prop : (∀ n : Nat, n ≥ 1 → n + 0 = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := fun h => h\n",
+            "theorem verified_prop : (∀ n : Nat, n ≥ 1 → 0 + n = n) → (∀ n : Nat, n ≥ 1 → n + 0 = n) := by\n  intro _ n _\n  exact Nat.add_zero n\n",
+        )
+    } else if claim_statement == "∀ n : Nat, n ≥ 1 → 0 + n = n" {
+        (
+            json!({
+                "outcome": outcome,
+                "module": "Main",
+                "declaration": "verified_prop",
+                "proposition": "∀ n : Nat, n ≥ 1 → 0 + n = n",
+                "claim_statement": claim_statement,
+                "assumption_ids": assumption_ids
+            }),
+            "theorem verified_prop : ∀ n : Nat, n ≥ 1 → 0 + n = n := by\n  intro n _\n  exact Nat.zero_add n\n",
         )
     } else {
         (
@@ -1959,9 +1977,10 @@ fn round5_p1_1_p1_2_computational_route_classification_and_post_closure_route_re
     let verifier2_td = tempdir()?;
     let verifier2_dir = verifier2_td.path().join("verifier");
     let attack_root2 = ws2.path().join("attack");
-    let contract2 = build_contract("n-root", "reviewed");
+    let mut contract2 = build_contract("n-root", "reviewed");
+    contract2["original_claim"]["statement"] = json!("∀ n : Nat, n ≥ 1 → n + 0 = n");
     let claim_root2 = contract2["original_claim"].clone();
-    let claim_sub2 = build_claim("Sublemma R(n) holds.", "sub_r", "reviewed");
+    let claim_sub2 = build_claim("∀ n : Nat, n ≥ 1 → 0 + n = n", "sub_r", "reviewed");
     let run2 = |cmd: &str, target: Option<&str>, spec: Value, rev: u64, req: &str| {
         execute_search_command_in_verifier_dir(
             &attack_root2,

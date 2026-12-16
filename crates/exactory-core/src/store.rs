@@ -97,11 +97,36 @@ fn is_probe_run_sealed_in_store(workspace: &Path, probe_id: &str, run_tag: &str)
             let rec_probe_id = rec.get("probe_id").and_then(Value::as_str).unwrap_or("");
             let rec_run_dir = rec.get("run_dir").and_then(Value::as_str).unwrap_or("");
             let rec_run_key = rec.get("run_key").and_then(Value::as_str).unwrap_or("");
-            let matches_run = rec_run_dir == expected_run_dir
-                || rec_key == run_key
-                || rec_id == run_key
-                || rec_run_key == run_key
-                || (rec_run_dir.is_empty() && (rec_id == probe_id || rec_probe_id == probe_id));
+            // P2-3: Prefer exact run identity (run_dir / run_key) whenever present or keyed by
+            // run_key (probe_launch, probe_artifact) so historical sealed runs cannot leak onto
+            // sibling unsealed runs sharing the same probe_id.
+            let matches_run = match kind {
+                "probe_launch" | "probe_artifact" => {
+                    rec_run_dir == expected_run_dir
+                        || rec_key == run_key
+                        || rec_id == run_key
+                        || rec_run_key == run_key
+                }
+                "probe" => {
+                    if !rec_run_dir.is_empty() {
+                        rec_run_dir == expected_run_dir
+                    } else if !rec_run_key.is_empty() {
+                        rec_run_key == run_key
+                    } else {
+                        rec_id == probe_id || rec_probe_id == probe_id
+                    }
+                }
+                "probe_intent" => {
+                    if !rec_run_dir.is_empty() {
+                        rec_run_dir == expected_run_dir
+                    } else if !rec_run_key.is_empty() {
+                        rec_run_key == run_key
+                    } else {
+                        rec_id == probe_id || rec_probe_id == probe_id
+                    }
+                }
+                _ => false,
+            };
             if !matches_run {
                 continue;
             }

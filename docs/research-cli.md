@@ -3990,9 +3990,9 @@ intent payload is:
 
 Question and interpreter are nonempty text; program is a pinned artifact
 descriptor and inputs is an array of them. `timeout_seconds` is finite and
-positive. A different payload under an existing ID is refused. Record one with
-`exactory-research probe-intent --file intent.json --expected-revision REV
---request-id probe-intent:ID`.
+positive. A different payload under an existing ID is refused. `exactory-lab probe`
+manages the `probe_intent`, `probe_launch`, `probe_artifact`, and `probe` records
+directly.
 
 A probe can also disclose a run of a program that a later plan admits. Give
 `exactory-lab probe` the options `--cycle-id ID` and `--program-path PATH`
@@ -4059,9 +4059,9 @@ and nonnegative. Exit status is an integer code, `timed_out`, `failed`,
 `output_bound` or `interrupted`. Nonzero exits, timeout cleanup, launch failures
 and output-bound outcomes retain actual usage. Recording the outcome charges it
 even if the actual cost exhausts the budget, and releases the intent's hold.
-`--observation TEXT` overrides the factual default. Manual recording uses
-`exactory-research probe --file outcome.json --expected-revision REV
---request-id probe:ID`; a locally claimed launch must retain its terminal evidence.
+`--observation TEXT` overrides the factual default. A locally claimed
+`exactory-lab probe` launch retains its terminal evidence and commits the `probe`
+record automatically.
 
 A disclosed run adds `program_run` to the outcome:
 

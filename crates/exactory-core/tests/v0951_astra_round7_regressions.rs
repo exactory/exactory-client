@@ -23,7 +23,7 @@ use exactory_core::math_search::{
     is_native_acceptance_eligible_for_credit, is_native_attempt_resolved,
 };
 use exactory_core::problem::{
-    init_problem_workspace, record_problem_attempt, record_problem_statement,
+    init_problem_workspace, record_problem_attempt_in_verifier_dir, record_problem_statement,
 };
 use exactory_core::problem_v7::validate_auxiliary_claims_in_verifier_dir;
 use exactory_core::research::{
@@ -690,7 +690,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         assert_eq!(native_ok["acceptances"][0]["witness_eligible"], json!(true));
         assert!(is_native_attempt_resolved(native_ok));
 
-        prob_rev = record_problem_attempt(
+        prob_rev = record_problem_attempt_in_verifier_dir(
             &ws,
             json!({
                 "id": "pa-ok",
@@ -707,6 +707,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             }),
             prob_rev,
             "pa-ok",
+            Some(&verifier_dir),
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
@@ -827,7 +828,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         }
         assert!(!is_native_attempt_resolved(native_conf));
 
-        let err_res = record_problem_attempt(
+        let err_res = record_problem_attempt_in_verifier_dir(
             &ws,
             json!({
                 "id": "pa-conf-res",
@@ -838,6 +839,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             }),
             prob_rev,
             "pa-conf-res",
+            Some(&verifier_dir),
         )
         .err()
         .ok_or("conflicted attempt must not record resolved: true")?;
@@ -848,7 +850,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             "unexpected error: {err_res}"
         );
 
-        let err_fh = record_problem_attempt(
+        let err_fh = record_problem_attempt_in_verifier_dir(
             &ws,
             json!({
                 "id": "pa-conf-fh",
@@ -862,6 +864,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             }),
             prob_rev,
             "pa-conf-fh",
+            Some(&verifier_dir),
         )
         .err()
         .ok_or("conflicted acceptance must not earn foothold credit")?;
@@ -871,7 +874,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         );
 
         // Recording resolved: false with no ineligible footholds succeeds cleanly.
-        record_problem_attempt(
+        record_problem_attempt_in_verifier_dir(
             &ws,
             json!({
                 "id": "pa-conf-open",
@@ -882,6 +885,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             }),
             prob_rev,
             "pa-conf-open",
+            Some(&verifier_dir),
         )?;
 
         // Auxiliary formally_checked claim citing conflicted native attempt or acceptance MUST fail!
@@ -1426,7 +1430,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
         assert!(!is_native_acceptance_eligible_for_credit(nat2, acc_rt_rec));
 
         // Parent resolved: true MUST fail, AND conflicted non-root counterexample MUST NOT earn obstruction credit!
-        let err_dep = record_problem_attempt(
+        let err_dep = record_problem_attempt_in_verifier_dir(
             &ws,
             json!({
                 "id": "pa-dep-bad",
@@ -1437,6 +1441,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             }),
             prob_rev,
             "pa-dep-bad",
+            Some(&verifier_dir),
         )
         .err()
         .ok_or("root proof depending on disproved lemma must fail resolved: true")?;
@@ -1446,7 +1451,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
                 .contains("problem_attempt_outcome_mismatch")
         );
 
-        let err_obs = record_problem_attempt(
+        let err_obs = record_problem_attempt_in_verifier_dir(
             &ws,
             json!({
                 "id": "pa-obs-conf",
@@ -1460,6 +1465,7 @@ fn round7_p0_1_open_attempt_conflicts_and_disproved_deps_block_parent_credit() -
             }),
             prob_rev,
             "pa-obs-conf",
+            Some(&verifier_dir),
         )
         .err()
         .ok_or("conflicted non-root counterexample must not earn obstruction credit")?;
@@ -2650,7 +2656,7 @@ fn round7_p1_9_p1_10_isolated_checkpoint_contract_binding_and_stale_local_closur
         let verifier_td = tempdir()?;
         let verifier_dir = verifier_td.path().join("verifier");
         let att = td.path().join("att");
-        let stmt = "For every positive integer n >= 1, property P10(n) holds strictly.";
+        let stmt = "∀ n : Nat, n ≥ 1 → n + 0 = n";
         let (mut rev, nid, root_claim) =
             init_attack_with_root_node(&att, None, None, "slug-p10", stmt, "lean-kernel")?;
 
