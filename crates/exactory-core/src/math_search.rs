@@ -399,6 +399,15 @@ pub trait AttestationResolver: Send + Sync {
         &self,
         lookup: &AttestationLookup<'_>,
     ) -> CoreResult<VerifiedReviewAttestation>;
+
+    /// Resolves a historical review attestation strictly for authenticating adverse lifecycle
+    /// transitions without rejecting assignments whose slot was later replaced (Round 26 P1-3).
+    fn resolve_historical_review_attestation(
+        &self,
+        lookup: &AttestationLookup<'_>,
+    ) -> CoreResult<VerifiedReviewAttestation> {
+        self.resolve_review_attestation(lookup)
+    }
 }
 
 #[derive(Debug)]
@@ -1090,11 +1099,12 @@ fn read_verified_assignment_packet(
     Ok(Some(parsed))
 }
 
-pub(crate) fn resolve_review_attestation_in_snapshot_indexed(
+pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     lookup: &AttestationLookup<'_>,
     review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
+    require_active_unsuperceded: bool,
 ) -> CoreResult<(VerifiedReviewAttestation, usize)> {
     let raw_att_id = lookup.attestation_id.trim();
     if raw_att_id.is_empty() {
@@ -1731,6 +1741,20 @@ pub(crate) fn resolve_review_attestation_in_snapshot_indexed(
         }
     }
 
+    if require_active_unsuperceded {
+        let (is_superseded, sup_scans) = crate::review::is_review_assignment_superseded_in_snapshot(
+            snap,
+            review_index_opt,
+            assignment_id,
+        );
+        review_records_inspected += sup_scans;
+        if is_superseded {
+            return Err(CoreError::Validation(format!(
+                "attestation_superseded: review_assignment '{assignment_id}' has been superseded"
+            )));
+        }
+    }
+
     let assignment_state = if let Some(idx) = review_index_opt {
         let (st, scanned) = crate::review::assess_assignment_state_indexed(idx, assignment_id)?;
         review_records_inspected += scanned;
@@ -1906,11 +1930,34 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
             &owned_snap
         };
         let artifacts = self.store.build_artifact_store();
-        resolve_review_attestation_in_snapshot_indexed(
+        resolve_review_attestation_in_snapshot_with_policy(
             snap,
             &artifacts,
             lookup,
             self.pinned_review_index.as_ref(),
+            true,
+        )
+        .map(|(verified, _)| verified)
+    }
+
+    fn resolve_historical_review_attestation(
+        &self,
+        lookup: &AttestationLookup<'_>,
+    ) -> CoreResult<VerifiedReviewAttestation> {
+        let owned_snap;
+        let snap: &StoreSnapshot = if let Some(pinned) = self.pinned_snapshot {
+            pinned
+        } else {
+            owned_snap = self.store.load_snapshot()?;
+            &owned_snap
+        };
+        let artifacts = self.store.build_artifact_store();
+        resolve_review_attestation_in_snapshot_with_policy(
+            snap,
+            &artifacts,
+            lookup,
+            self.pinned_review_index.as_ref(),
+            false,
         )
         .map(|(verified, _)| verified)
     }
@@ -18597,9 +18644,15 @@ fn invalidate_acceptances_and_closure(
             .get_mut(aid)
             .and_then(Value::as_object_mut)
         {
-            // Round 26 P1-1: Never overwrite the status or causal review metadata of an
-            // acceptance that already underwent an immutable terminal transition.
-            if am.get("status").and_then(Value::as_str).map(str::trim) == Some("accepted") {
+            if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+                // Round 26 P1-1: Preserve historical v1 (`0.95.0`) replay semantics verbatim:
+                // mark and return the complete transitive invalidation closure even when entries
+                // were already invalidated by an earlier overlapping or repeated command.
+                am.insert("status".into(), Value::String(invalidated_status.into()));
+            } else if am.get("status").and_then(Value::as_str).map(str::trim) == Some("accepted") {
+                // Round 26 P1-1: Under v2 policy, never overwrite the status or causal review
+                // metadata of an acceptance that already underwent an immutable terminal
+                // transition.
                 am.insert("status".into(), Value::String(invalidated_status.into()));
                 newly_invalidated.push(aid.clone());
             }
@@ -18666,7 +18719,11 @@ fn invalidate_acceptances_and_closure(
             }
         }
     }
-    Ok(newly_invalidated)
+    if policy_version < SEARCH_EVENT_POLICY_VERSION_V2 {
+        Ok(to_invalidate.into_iter().collect())
+    } else {
+        Ok(newly_invalidated)
+    }
 }
 
 fn check_route_dag_acyclic(
@@ -23041,7 +23098,7 @@ fn verify_accepted_attestations(
                 contract_digest: state.contract_digest.as_str(),
                 require_strict_envelope: is_v2_rv,
             };
-            let verified_adv = resolver.resolve_review_attestation(&lookup)?;
+            let verified_adv = resolver.resolve_historical_review_attestation(&lookup)?;
             verify_review_against_attestation_output(
                 adverse_rv,
                 &verified_adv,
@@ -23514,11 +23571,14 @@ fn deliver_attempt_records(
                     }
                 }
                 for (lc_key, lc_val) in &proposed_lifecycles {
-                    if let Some(existing) = tx.get_record("native_acceptance_lifecycle", lc_key) {
-                        crate::problem_v7::verify_existing_lifecycle_matches(
-                            lc_key, existing, lc_val,
-                        )?;
-                    } else {
+                    crate::problem_v7::verify_existing_lifecycle_matches_logical_identity(
+                        tx.records_of_kind("native_acceptance_lifecycle"),
+                        &canon_root,
+                        &state.objective_id,
+                        lc_key,
+                        lc_val,
+                    )?;
+                    if tx.get_record("native_acceptance_lifecycle", lc_key).is_none() {
                         put_immutable_record(
                             tx,
                             "native_acceptance_lifecycle",
@@ -23681,6 +23741,58 @@ fn deliver_closure_record(
             &state.objective_id,
             &verified_cls_steps,
         )?;
+        // Round 26 P1-2: Enforce destination `native_acceptance_lifecycle` history strictly on the
+        // closure's exact witness and transitive acceptance dependencies against this pinned
+        // snapshot so stale closures cannot publish contradictory evidence after supersession,
+        // while unrelated historical acceptances remain out of scope.
+        let mut scoped_cls_acc_ids = collect_scoped_acceptance_ids(
+            state,
+            &DeliveryVerificationScope::ActiveClosure(closure),
+            closure_witness_mode,
+        )?;
+        let mut dep_queue: VecDeque<String> = scoped_cls_acc_ids.iter().cloned().collect();
+        while let Some(cur_id) = dep_queue.pop_front() {
+            if let Some(acc_obj) = state.acceptances.get(&cur_id).and_then(Value::as_object) {
+                for dep_id in
+                    parse_strict_dependency_ids(acc_obj, &format!("closure acceptance '{cur_id}'"))?
+                {
+                    if scoped_cls_acc_ids.insert(dep_id.clone()) {
+                        dep_queue.push_back(dep_id);
+                    }
+                }
+            }
+        }
+        let mut acc_ckpt_by_id: BTreeMap<String, String> = BTreeMap::new();
+        for acc_id in &scoped_cls_acc_ids {
+            if let Some(cid) = state
+                .acceptances
+                .get(acc_id)
+                .and_then(|a| a.get("checkpoint_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                acc_ckpt_by_id.insert(acc_id.clone(), cid.to_string());
+            }
+        }
+        let verified_acc_inv_by_id: BTreeMap<String, String> = verified_cls_lineage
+            .assignments
+            .iter()
+            .map(|(aid, v)| (aid.clone(), v.invocation_id.clone()))
+            .collect();
+        let artifacts = store.build_artifact_store();
+        crate::problem_v7::validate_closure_acceptances_against_destination_lifecycles(
+            &crate::problem_v7::ClosureLifecycleCheckRequest {
+                dest_snap: &snap,
+                artifacts: &artifacts,
+                att_root: &canon_root,
+                obj_id: &state.objective_id,
+                contract_digest: &state.contract_digest,
+                scoped_acceptance_ids: &scoped_cls_acc_ids,
+                acc_ckpt_by_id: &acc_ckpt_by_id,
+                verified_acc_inv_by_id: &verified_acc_inv_by_id,
+            },
+        )?;
         if let Some(hook) = on_delivery_verified {
             hook(snap.revision, attempt_idx)?;
         }
@@ -23700,6 +23812,35 @@ fn deliver_closure_record(
             Some(snap.revision),
             &cls_req_id,
             |tx, _| {
+                if let Some(existing_lcs) = tx.records_of_kind("native_acceptance_lifecycle") {
+                    for stored in existing_lcs.values() {
+                        let ex_lc = &stored.value;
+                        if ex_lc.get("attack_root").and_then(Value::as_str)
+                            != Some(canon_root.as_str())
+                            || ex_lc.get("objective_id").and_then(Value::as_str)
+                                != Some(state.objective_id.as_str())
+                        {
+                            continue;
+                        }
+                        let ex_status = ex_lc
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let ex_acc_id = ex_lc
+                            .get("acceptance_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if matches!(ex_status, "superseded" | "invalidated")
+                            && scoped_cls_acc_ids.contains(ex_acc_id)
+                        {
+                            return Err(CoreError::Validation(format!(
+                                "native_closure_superseded_acceptance: closure depends on acceptance '{ex_acc_id}' which has terminal lifecycle status '{ex_status}' in destination store"
+                            )));
+                        }
+                    }
+                }
                 if tx.get_record("native_closure", &cls_digest).is_none() {
                     put_immutable_record(tx, "native_closure", &cls_digest, rec.clone())?;
                 }
@@ -28360,85 +28501,176 @@ mod tests {
         use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
         use std::os::unix::fs::PermissionsExt;
 
-        // 1. Permission restoration touches ONLY explicitly recorded verifier-frozen directories:
-        //    an unrecorded `0o500` child directory containing a file is NOT chmod'd, fails cleanup
-        //    observably on non-root, leaves `cleaned_up == false`, and succeeds on retry once
-        //    its permissions are restored.
-        let mut guard = create_exclusive_private_temp_dir("exactory-r26-perm-scope")?;
-        let root_path = guard.path().to_path_buf();
-        let recorded_frozen = root_path.join("recorded-frozen");
-        fs::create_dir_all(&recorded_frozen)?;
-        fs::write(recorded_frozen.join("a.lean"), b"def a := 1\n")?;
-        let root_id = guard.root_identity_opt();
-        freeze_dir_confined_and_record(
-            &root_path,
-            root_id,
-            &recorded_frozen,
-            &mut guard.frozen_dirs,
+        // 1. Unconditional (root-safe) ownership, permission-scope, and deterministic error
+        //    propagation controls:
+        //    - An explicitly recorded verifier-frozen directory is restored and cleaned up.
+        //    - Deterministic `ENOTDIR` failure on `parent_fd` (a regular file descriptor) causes
+        //      BOTH `OwnedTempDirGuard::cleanup_confined` and `remove_owned_temp_dir_confined` to
+        //      propagate `Err` (never silently returning `Ok(())`), keeps `guard.cleaned_up ==
+        //      false`, and leaves an unrecorded `0o500` child directory untouched; restoring the
+        //      valid `parent_fd` lets retry clean up cleanly.
+        let td_det = tempdir()?;
+        let not_a_dir = td_det.path().join("regular-file");
+        fs::write(&not_a_dir, b"not-a-dir")?;
+        let file_fd = openat(
+            CWD,
+            &not_a_dir,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
         )?;
-        let unrecorded_ro = root_path.join("unrecorded-ro");
-        fs::create_dir_all(&unrecorded_ro)?;
-        fs::write(unrecorded_ro.join("locked.txt"), b"keep")?;
-        fs::set_permissions(&unrecorded_ro, fs::Permissions::from_mode(0o500))?;
 
-        let first_res = guard.cleanup_confined();
+        let mut guard_det = create_exclusive_private_temp_dir("exactory-r26-det-err")?;
+        let root_det = guard_det.path().to_path_buf();
+        let rec_frozen_det = root_det.join("recorded-frozen");
+        fs::create_dir_all(&rec_frozen_det)?;
+        fs::write(rec_frozen_det.join("a.lean"), b"def a := 1\n")?;
+        let root_det_id = guard_det.root_identity_opt();
+        freeze_dir_confined_and_record(
+            &root_det,
+            root_det_id,
+            &rec_frozen_det,
+            &mut guard_det.frozen_dirs,
+        )?;
+        let unrec_ro_det = root_det.join("unrecorded-ro");
+        fs::create_dir_all(&unrec_ro_det)?;
+        fs::write(unrec_ro_det.join("locked.txt"), b"keep")?;
+        fs::set_permissions(&unrec_ro_det, fs::Permissions::from_mode(0o500))?;
+
+        // Swap `parent_fd` with a regular-file fd to force a deterministic `ENOTDIR` lookup error
+        // regardless of effective UID (root or non-root).
+        let saved_parent_fd = guard_det.parent_fd.replace(file_fd);
+        let det_err = guard_det.cleanup_confined();
         assert!(
-            first_res.is_err(),
-            "unrecorded 0o500 child directory must not be silently chmod'd during cleanup"
+            det_err.is_err(),
+            "deterministic ENOTDIR lookup failure must propagate Err, got: {det_err:?}"
         );
         assert!(
-            !guard.cleaned_up,
-            "cleaned_up must remain false after an incomplete cleanup"
+            !guard_det.cleaned_up,
+            "cleaned_up must remain false after a failed cleanup"
         );
         assert_eq!(
-            fs::metadata(&unrecorded_ro)?.permissions().mode() & 0o777,
+            fs::metadata(&unrec_ro_det)?.permissions().mode() & 0o777,
             0o500,
-            "unrecorded directory permissions must remain untouched"
+            "failed cleanup must leave unrecorded directory permissions untouched"
         );
-        assert!(
-            !recorded_frozen.exists()
-                || (fs::metadata(&recorded_frozen)?.permissions().mode() & 0o777) == 0o700,
-            "explicitly recorded verifier-frozen directory must be restored"
-        );
+        guard_det.parent_fd = saved_parent_fd;
+        fs::set_permissions(&unrec_ro_det, fs::Permissions::from_mode(0o700))?;
+        guard_det.cleanup_confined()?;
+        assert!(guard_det.cleaned_up);
+        assert!(!root_det.exists());
 
-        fs::set_permissions(&unrecorded_ro, fs::Permissions::from_mode(0o700))?;
-        guard.cleanup_confined()?;
-        assert!(guard.cleaned_up);
-        assert!(!root_path.exists());
-
-        // 2. Unexpected `statat` lookup failure on `parent_fd` (e.g., `EACCES` on unreadable
-        //    parent directory) propagates `Err` instead of returning `Ok(())`.
-        let td = tempdir()?;
-        let parent_dir = td.path().join("restricted-parent");
-        let child_dir = parent_dir.join("owned-child");
-        fs::create_dir_all(&child_dir)?;
-        fs::write(child_dir.join("file.txt"), b"hello")?;
+        // Direct `remove_owned_temp_dir_confined` ENOTDIR propagation control (root-independent).
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let pfd = openat(CWD, &parent_dir, dir_flags, Mode::empty())?;
-        let rfd = openat(&pfd, "owned-child", dir_flags, Mode::empty())?;
-        let st = fstat(&rfd)?;
-        let exp_id = (i128::from(st.st_dev), i128::from(st.st_ino));
-        fs::set_permissions(&parent_dir, fs::Permissions::from_mode(0o000))?;
-        let lookup_err = remove_owned_temp_dir_confined(
-            Some(&pfd),
+        let det_parent = td_det.path().join("det-parent");
+        let det_child = det_parent.join("owned-child");
+        fs::create_dir_all(&det_child)?;
+        fs::write(det_child.join("file.txt"), b"hello")?;
+        let det_pfd = openat(CWD, &det_parent, dir_flags, Mode::empty())?;
+        let det_rfd = openat(&det_pfd, "owned-child", dir_flags, Mode::empty())?;
+        let det_st = fstat(&det_rfd)?;
+        let det_id = (i128::from(det_st.st_dev), i128::from(det_st.st_ino));
+        let file_fd2 = openat(
+            CWD,
+            &not_a_dir,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let det_lookup_err = remove_owned_temp_dir_confined(
+            Some(&file_fd2),
             std::ffi::OsStr::new("owned-child"),
-            Some(&rfd),
-            Some(exp_id),
+            Some(&det_rfd),
+            Some(det_id),
             &[],
         );
-        fs::set_permissions(&parent_dir, fs::Permissions::from_mode(0o700))?;
         assert!(
-            lookup_err.is_err(),
-            "unexpected EACCES during root identity lookup must propagate Err, got: {lookup_err:?}"
+            det_lookup_err.is_err(),
+            "unexpected ENOTDIR during root identity lookup must propagate Err, got: {det_lookup_err:?}"
         );
         remove_owned_temp_dir_confined(
-            Some(&pfd),
+            Some(&det_pfd),
             std::ffi::OsStr::new("owned-child"),
-            Some(&rfd),
-            Some(exp_id),
+            Some(&det_rfd),
+            Some(det_id),
             &[],
         )?;
-        assert!(!child_dir.exists());
+        assert!(!det_child.exists());
+
+        // 2. Unprivileged Unix permission-enforcement controls (skipped only when running as root,
+        //    where DAC_OVERRIDE lets the kernel bypass 0o500/0o000 mode bits).
+        if !rustix::process::geteuid().is_root() {
+            let mut guard = create_exclusive_private_temp_dir("exactory-r26-perm-scope")?;
+            let root_path = guard.path().to_path_buf();
+            let recorded_frozen = root_path.join("recorded-frozen");
+            fs::create_dir_all(&recorded_frozen)?;
+            fs::write(recorded_frozen.join("a.lean"), b"def a := 1\n")?;
+            let root_id = guard.root_identity_opt();
+            freeze_dir_confined_and_record(
+                &root_path,
+                root_id,
+                &recorded_frozen,
+                &mut guard.frozen_dirs,
+            )?;
+            let unrecorded_ro = root_path.join("unrecorded-ro");
+            fs::create_dir_all(&unrecorded_ro)?;
+            fs::write(unrecorded_ro.join("locked.txt"), b"keep")?;
+            fs::set_permissions(&unrecorded_ro, fs::Permissions::from_mode(0o500))?;
+
+            let first_res = guard.cleanup_confined();
+            assert!(
+                first_res.is_err(),
+                "unrecorded 0o500 child directory must not be silently chmod'd during cleanup"
+            );
+            assert!(
+                !guard.cleaned_up,
+                "cleaned_up must remain false after an incomplete cleanup"
+            );
+            assert_eq!(
+                fs::metadata(&unrecorded_ro)?.permissions().mode() & 0o777,
+                0o500,
+                "unrecorded directory permissions must remain untouched"
+            );
+            assert!(
+                !recorded_frozen.exists()
+                    || (fs::metadata(&recorded_frozen)?.permissions().mode() & 0o777) == 0o700,
+                "explicitly recorded verifier-frozen directory must be restored"
+            );
+
+            fs::set_permissions(&unrecorded_ro, fs::Permissions::from_mode(0o700))?;
+            guard.cleanup_confined()?;
+            assert!(guard.cleaned_up);
+            assert!(!root_path.exists());
+
+            let td = tempdir()?;
+            let parent_dir = td.path().join("restricted-parent");
+            let child_dir = parent_dir.join("owned-child");
+            fs::create_dir_all(&child_dir)?;
+            fs::write(child_dir.join("file.txt"), b"hello")?;
+            let pfd = openat(CWD, &parent_dir, dir_flags, Mode::empty())?;
+            let rfd = openat(&pfd, "owned-child", dir_flags, Mode::empty())?;
+            let st = fstat(&rfd)?;
+            let exp_id = (i128::from(st.st_dev), i128::from(st.st_ino));
+            fs::set_permissions(&parent_dir, fs::Permissions::from_mode(0o000))?;
+            let lookup_err = remove_owned_temp_dir_confined(
+                Some(&pfd),
+                std::ffi::OsStr::new("owned-child"),
+                Some(&rfd),
+                Some(exp_id),
+                &[],
+            );
+            fs::set_permissions(&parent_dir, fs::Permissions::from_mode(0o700))?;
+            assert!(
+                lookup_err.is_err(),
+                "unexpected EACCES during root identity lookup must propagate Err, got: {lookup_err:?}"
+            );
+            remove_owned_temp_dir_confined(
+                Some(&pfd),
+                std::ffi::OsStr::new("owned-child"),
+                Some(&rfd),
+                Some(exp_id),
+                &[],
+            )?;
+            assert!(!child_dir.exists());
+        }
         Ok(())
     }
 }

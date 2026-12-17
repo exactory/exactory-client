@@ -2819,6 +2819,7 @@ fn validate_native_lean_acceptance_formal_targets(
                     require_live_review: false,
                     require_production: true,
                     verifier_dir_opt,
+                    indexes_opt: None,
                 },
             )?;
         }
@@ -2842,6 +2843,7 @@ pub struct ParentNativeAttemptValidationStats {
     pub parent_link_scans: usize,
     pub parent_review_record_scans: usize,
     pub parent_assignment_supersession_scans: usize,
+    pub parent_subject_record_scans: usize,
 }
 
 pub fn validate_delivered_native_attempt_review_lineage_with_stats(
@@ -2875,6 +2877,7 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
         parent_link_scans: 0,
         parent_review_record_scans: 0,
         parent_assignment_supersession_scans: 0,
+        parent_subject_record_scans: 0,
     };
     if root_witness.resolved || root_witness.is_v2 {
         let Some(art_store) = artifacts else {
@@ -2885,12 +2888,15 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
         };
         let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
         let link_index = crate::problem_v7::NativeLinkIndex::build_from_snapshot(snap);
+        let subject_index = crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
         let parent_indexes = crate::problem_v7::ParentReviewIndexes {
             review: &review_index,
             links: &link_index,
+            subjects: &subject_index,
         };
         stats.parent_review_record_scans += review_index.indexed_record_count;
         stats.parent_link_scans += link_index.indexed_link_count;
+        stats.parent_subject_record_scans += subject_index.indexed_subject_count;
         let acc_by_id: BTreeMap<&str, &Value> = acceptances
             .iter()
             .filter_map(|a| {
@@ -2899,28 +2905,6 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|id| (id, a))
-            })
-            .collect();
-        let route_by_id: BTreeMap<&str, &Value> = routes
-            .iter()
-            .filter_map(|r| {
-                r.get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|id| (id, r))
-            })
-            .collect();
-        let ob_policy_by_id: BTreeMap<&str, &str> = native
-            .get("obligations")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|o| {
-                Some((
-                    o.get("id").and_then(Value::as_str)?.trim(),
-                    o.get("proof_policy").and_then(Value::as_str)?.trim(),
-                ))
             })
             .collect();
         let mut authed_acc_ids: BTreeSet<String> = BTreeSet::new();
@@ -2944,6 +2928,7 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
             stats.parent_review_record_scans += res.scan_delta.review_record_scans;
             stats.parent_assignment_supersession_scans +=
                 res.scan_delta.assignment_supersession_scans;
+            stats.parent_subject_record_scans += res.scan_delta.subject_record_scans;
             authed_acc_ids.insert(acc_id.clone());
         }
         // P0-2: Authenticate ALL accepted records (including competing proofs and counterexamples)
@@ -2981,15 +2966,20 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
                 stats.parent_review_record_scans += res.scan_delta.review_record_scans;
                 stats.parent_assignment_supersession_scans +=
                     res.scan_delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += res.scan_delta.subject_record_scans;
             }
         }
         let mut authed_route_ids: BTreeSet<String> = BTreeSet::new();
         for route_id in &root_witness.witness_route_ids {
-            let route = route_by_id.get(route_id.as_str()).copied().ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "native_attempt_witness_mismatch: witness route '{route_id}' missing from native_attempt.routes"
-                ))
-            })?;
+            let route = subject_index
+                .route_by_id
+                .get(route_id.as_str())
+                .copied()
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_mismatch: witness route '{route_id}' missing from native_attempt.routes"
+                    ))
+                })?;
             if route.pointer("/establishment/kind").and_then(Value::as_str) == Some("route_review")
             {
                 let req_pol = root_witness
@@ -3010,6 +3000,7 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
                 stats.parent_link_scans += delta.link_scans;
                 stats.parent_review_record_scans += delta.review_record_scans;
                 stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += delta.subject_record_scans;
                 authed_route_ids.insert(route_id.clone());
             }
         }
@@ -3040,7 +3031,10 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
                     .get("conclusion")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .and_then(|cid| ob_policy_by_id.get(cid).copied())
+                    .and_then(|cid| subject_index.ob_by_id.get(cid).copied())
+                    .and_then(|o| o.get("proof_policy"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
                     .unwrap_or("reviewed");
                 let field = format!("native_attempt.route ({route_id})");
                 let delta = crate::problem_v7::validate_live_native_route_review_standing_indexed(
@@ -3055,6 +3049,7 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
                 stats.parent_link_scans += delta.link_scans;
                 stats.parent_review_record_scans += delta.review_record_scans;
                 stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += delta.subject_record_scans;
             }
         }
     }

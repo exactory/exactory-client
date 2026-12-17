@@ -5107,6 +5107,60 @@ impl<'a> ReviewSnapshotIndex<'a> {
     }
 }
 
+/// Shared active-assignment supersession predicate used by both delivery attestation resolution
+/// and parent review standing validation (Round 26 P1-3). Returns `(is_superseded, scan_count)`.
+pub(crate) fn is_review_assignment_superseded_in_snapshot(
+    snap: &StoreSnapshot,
+    review_index_opt: Option<&ReviewSnapshotIndex<'_>>,
+    asg_id: &str,
+) -> (bool, usize) {
+    if let Some(idx) = review_index_opt {
+        return (idx.is_assignment_superseded(asg_id), 1);
+    }
+    let Some(assignments) = snap.records.get("review_assignment") else {
+        return (false, 0);
+    };
+    let Some(assignment) = assignments.get(asg_id).map(|s| &s.value) else {
+        return (false, 0);
+    };
+    let slot_id = assignment
+        .get("slot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(asg_id);
+    let asg_rev = assignment
+        .get("recorded_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let superseded = assignments.iter().any(|(other_id, stored)| {
+        if other_id == asg_id {
+            return false;
+        }
+        let other = &stored.value;
+        if other
+            .pointer("/context/parent_assignment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(asg_id)
+        {
+            return true;
+        }
+        let other_slot = other
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(other_id.as_str());
+        let other_rev = other
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        other_slot == slot_id && other_rev > asg_rev
+    });
+    (superseded, assignments.len())
+}
+
 pub(crate) fn assess_assignment_state_indexed(
     index: &ReviewSnapshotIndex<'_>,
     assignment_id: &str,
