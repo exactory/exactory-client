@@ -1096,38 +1096,50 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         "claim_statement": forged_direct_stmt,
         "assumption_ids": []
     });
+    let forged_na_doc = json!({
+        "id": "na-forged-r12",
+        "attack_root": "/tmp/forged-r12",
+        "objective_id": "obj-forged",
+        "acceptances": [{
+            "id": "acc-forged-r12",
+            "status": "accepted",
+            "standard": "lean-kernel",
+            "outcome": "proof",
+            "claim": forged_direct_stmt,
+            "formal_target": forged_direct_ft,
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "independence_standing": "cross_family_attested",
+            "axiom_check_status": "passed_zero_axioms",
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": "step-lean",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": forged_rcpt,
+                    "receipt_sha256": forged_rcpt,
+                    "axiom_check_status": "passed_zero_axioms"
+                }]
+            }
+        }]
+    });
+    let forged_na_dig = compute_canonical_digest(&forged_na_doc)?;
+    let forged_cur_key = compute_canonical_digest(&json!({
+        "attack_root": "/tmp/forged-r12",
+        "objective_id": "obj-forged"
+    }))?;
     let _ = store.mutate_serialized("test.seed_forged_sv", json!({}), "fsv", |tx, _| {
         tx.put_record("native_step_verification", &forged_sv_key, forged_rec)?;
+        tx.put_record("native_attempt", &forged_na_dig, forged_na_doc.clone())?;
         tx.put_record(
-            "native_attempt",
-            "na-forged-r12",
+            "native_attempt_current",
+            &forged_cur_key,
             json!({
-                "id": "na-forged-r12",
                 "attack_root": "/tmp/forged-r12",
                 "objective_id": "obj-forged",
-                "acceptances": [{
-                    "id": "acc-forged-r12",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "proof",
-                    "claim": forged_direct_stmt,
-                    "formal_target": forged_direct_ft,
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_zero_axioms",
-                    "verified_step_evidence": {
-                        "schema_version": 1,
-                        "entries": [{
-                            "step": "step-lean",
-                            "kind": "lean",
-                            "status": "pass",
-                            "exit_code": 0,
-                            "result_sha256": forged_rcpt,
-                            "receipt_sha256": forged_rcpt,
-                            "axiom_check_status": "passed_zero_axioms"
-                        }]
-                    }
-                }]
+                "native_attempt_digest": forged_na_dig,
+                "summary_policy_version": 2
             }),
         )?;
         Ok(json!({}))
@@ -1138,7 +1150,7 @@ async fn round12_p0_2_real_lean4_authenticated_issuance_and_forged_record_refusa
         "statement": forged_direct_stmt,
         "strength_class": "strong_local",
         "weakest_sufficient": {"statement": forged_direct_stmt, "surplus_justification": null},
-        "support_ref": {"kind": "result", "id": "na-forged-r12"},
+        "support_ref": {"kind": "result", "id": forged_na_dig},
         "verification_standing": "formally_checked",
         "falsification_audit": null
     }]);

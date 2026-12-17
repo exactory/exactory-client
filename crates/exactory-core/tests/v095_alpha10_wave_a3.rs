@@ -1222,37 +1222,65 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
         rev,
         "req-seed-native",
         |tx| {
+            let na_unatt_doc = json!({
+                "id": "na-unattested",
+                "attack_root": "/tmp/alpha10-unattested",
+                "objective_id": "obj-unattested",
+                "standing": STANDING_LOCAL_UNATTESTED_REVIEW,
+                "acceptances": [{
+                    "id": "acc-unattested",
+                    "status": "accepted",
+                    "standard": "lean-kernel",
+                    "outcome": "proof",
+                    "isolation_assurance_tier": "harness_constructed_http_wire",
+                    "independence_standing": "cross_family_attested",
+                    "axiom_check_status": "passed_zero_axioms"
+                }]
+            });
+            let na_unatt_dig = exactory_core::store::compute_canonical_digest(&na_unatt_doc)?;
+            let na_unatt_cur_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": "/tmp/alpha10-unattested",
+                "objective_id": "obj-unattested"
+            }))?;
+            tx.put_record("native_attempt", &na_unatt_dig, na_unatt_doc)?;
             tx.put_record(
-                "native_attempt",
-                "na-unattested",
+                "native_attempt_current",
+                &na_unatt_cur_key,
                 json!({
-                    "id": "na-unattested",
-                    "standing": STANDING_LOCAL_UNATTESTED_REVIEW,
-                    "acceptances": [{
-                        "id": "acc-unattested",
-                        "status": "accepted",
-                        "standard": "lean-kernel",
-                        "outcome": "proof",
-                        "isolation_assurance_tier": "harness_constructed_http_wire",
-                        "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "passed_zero_axioms"
-                    }]
+                    "attack_root": "/tmp/alpha10-unattested",
+                    "objective_id": "obj-unattested",
+                    "native_attempt_digest": na_unatt_dig,
+                    "summary_policy_version": 2
                 }),
             )?;
+            let na_dis_doc = json!({
+                "id": "na-disallowed-axiom",
+                "attack_root": "/tmp/alpha10-disallowed",
+                "objective_id": "obj-disallowed",
+                "acceptances": [{
+                    "id": "acc-disallowed",
+                    "status": "accepted",
+                    "standard": "lean-kernel",
+                    "outcome": "proof",
+                    "isolation_assurance_tier": "harness_constructed_http_wire",
+                    "independence_standing": "cross_family_attested",
+                    "axiom_check_status": "disallowed_axiom"
+                }]
+            });
+            let na_dis_dig = exactory_core::store::compute_canonical_digest(&na_dis_doc)?;
+            let na_dis_cur_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": "/tmp/alpha10-disallowed",
+                "objective_id": "obj-disallowed"
+            }))?;
+            tx.put_record("native_attempt", &na_dis_dig, na_dis_doc)?;
             tx.put_record(
-                "native_attempt",
-                "na-disallowed-axiom",
+                "native_attempt_current",
+                &na_dis_cur_key,
                 json!({
-                    "id": "na-disallowed-axiom",
-                    "acceptances": [{
-                        "id": "acc-disallowed",
-                        "status": "accepted",
-                        "standard": "lean-kernel",
-                        "outcome": "proof",
-                        "isolation_assurance_tier": "harness_constructed_http_wire",
-                        "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "disallowed_axiom"
-                    }]
+                    "attack_root": "/tmp/alpha10-disallowed",
+                    "objective_id": "obj-disallowed",
+                    "native_attempt_digest": na_dis_dig,
+                    "summary_policy_version": 2
                 }),
             )?;
             let sv_key = exactory_core::store::compute_canonical_digest(&json!({
@@ -1395,20 +1423,39 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                 "acceptances": [att_acc]
             });
             let na_attested_dig = exactory_core::store::compute_canonical_digest(&na_attested_doc)?;
+            let na_attested_cur_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10"
+            }))?;
             tx.put_record("native_attempt", &na_attested_dig, na_attested_doc)?;
+            tx.put_record(
+                "native_attempt_current",
+                &na_attested_cur_key,
+                json!({
+                    "attack_root": att_canon_root,
+                    "objective_id": "obj-alpha10",
+                    "native_attempt_digest": na_attested_dig,
+                    "summary_policy_version": 2
+                }),
+            )?;
             Ok(json!({"na_attested_dig": na_attested_dig}))
         },
     )?)?;
-    let na_attested_dig = store
-        .load_snapshot()?
-        .list_kind("native_attempt")
-        .into_iter()
-        .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some("na-attested"))
-        .map(|(k, _)| k)
-        .ok_or("na-attested digest")?;
+    let snap_a3_na = store.load_snapshot()?;
+    let find_na_key = |id_val: &str| -> Result<String, Box<dyn std::error::Error>> {
+        snap_a3_na
+            .list_kind("native_attempt")
+            .into_iter()
+            .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some(id_val))
+            .map(|(k, _)| k)
+            .ok_or_else(|| format!("missing native_attempt '{id_val}'").into())
+    };
+    let na_unatt_dig = find_na_key("na-unattested")?;
+    let na_dis_dig = find_na_key("na-disallowed-axiom")?;
+    let na_attested_dig = find_na_key("na-attested")?;
     for (native_id, expected_err) in [
-        ("na-unattested", Some("disallowed standing")),
-        ("na-disallowed-axiom", Some("disallowed axiom_check_status")),
+        (na_unatt_dig.as_str(), Some("disallowed standing")),
+        (na_dis_dig.as_str(), Some("disallowed axiom_check_status")),
         (na_attested_dig.as_str(), None),
     ] {
         let formal_claim = json!({

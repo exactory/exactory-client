@@ -793,36 +793,80 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
         "objective_id": "obj-sim",
         "receipt_sha256": sim_rcpt_sha
     }))?;
+    let forged_na_doc = json!({
+        "attack_root": "/tmp/forged-att",
+        "objective_id": "obj-forged",
+        "acceptances": [{
+            "id": "acc-forged-no-sv",
+            "status": "accepted",
+            "standard": "lean-kernel",
+            "outcome": "proof",
+            "claim": stmt,
+            "formal_target": forged_ft,
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "independence_standing": "cross_family_attested",
+            "axiom_check_status": "passed_standard",
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": "step-forged",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": forged_sha,
+                    "receipt_sha256": forged_rcpt_sha,
+                    "axiom_check_status": "passed_standard"
+                }]
+            }
+        }]
+    });
+    let forged_na_dig = compute_canonical_digest(&forged_na_doc)?;
+    let forged_cur_key = compute_canonical_digest(&json!({
+        "attack_root": "/tmp/forged-att",
+        "objective_id": "obj-forged"
+    }))?;
+    let sim_na_doc = json!({
+        "attack_root": "/tmp/sim-att",
+        "objective_id": "obj-sim",
+        "acceptances": [{
+            "id": "acc-sim-sv",
+            "status": "accepted",
+            "standard": "lean-kernel",
+            "outcome": "proof",
+            "claim": stmt,
+            "formal_target": sim_ft,
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "independence_standing": "cross_family_attested",
+            "axiom_check_status": "passed_standard",
+            "verified_step_evidence": {
+                "schema_version": 1,
+                "entries": [{
+                    "step": "step-sim-lake",
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "result_sha256": sim_res_sha,
+                    "receipt_sha256": sim_rcpt_sha,
+                    "axiom_check_status": "passed_standard"
+                }]
+            }
+        }]
+    });
+    let sim_na_dig = compute_canonical_digest(&sim_na_doc)?;
+    let sim_cur_key = compute_canonical_digest(&json!({
+        "attack_root": "/tmp/sim-att",
+        "objective_id": "obj-sim"
+    }))?;
     let _ = store.mutate_serialized("test.seed_p01", json!({}), "seed-p01", |tx, _| {
+        tx.put_record("native_attempt", &forged_na_dig, forged_na_doc.clone())?;
         tx.put_record(
-            "native_attempt",
-            "na-forged-no-sv",
+            "native_attempt_current",
+            &forged_cur_key,
             json!({
                 "attack_root": "/tmp/forged-att",
                 "objective_id": "obj-forged",
-                "acceptances": [{
-                    "id": "acc-forged-no-sv",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "proof",
-                    "claim": stmt,
-                    "formal_target": forged_ft,
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": {
-                        "schema_version": 1,
-                        "entries": [{
-                            "step": "step-forged",
-                            "kind": "lean",
-                            "status": "pass",
-                            "exit_code": 0,
-                            "result_sha256": forged_sha,
-                            "receipt_sha256": forged_rcpt_sha,
-                            "axiom_check_status": "passed_standard"
-                        }]
-                    }
-                }]
+                "native_attempt_digest": forged_na_dig,
+                "summary_policy_version": 2
             }),
         )?;
         tx.put_record(
@@ -844,35 +888,15 @@ async fn round11_p0_1_synthetic_and_simulated_verifiers_refused_for_production_f
                 "axiom_check_status": "passed_standard"
             }),
         )?;
+        tx.put_record("native_attempt", &sim_na_dig, sim_na_doc.clone())?;
         tx.put_record(
-            "native_attempt",
-            "na-sim-sv",
+            "native_attempt_current",
+            &sim_cur_key,
             json!({
                 "attack_root": "/tmp/sim-att",
                 "objective_id": "obj-sim",
-                "acceptances": [{
-                    "id": "acc-sim-sv",
-                    "status": "accepted",
-                    "standard": "lean-kernel",
-                    "outcome": "proof",
-                    "claim": stmt,
-                    "formal_target": sim_ft,
-                    "isolation_assurance_tier": "harness_constructed_http_wire",
-                    "independence_standing": "cross_family_attested",
-                    "axiom_check_status": "passed_standard",
-                    "verified_step_evidence": {
-                        "schema_version": 1,
-                        "entries": [{
-                            "step": "step-sim-lake",
-                            "kind": "lean",
-                            "status": "pass",
-                            "exit_code": 0,
-                            "result_sha256": sim_res_sha,
-                            "receipt_sha256": sim_rcpt_sha,
-                            "axiom_check_status": "passed_standard"
-                        }]
-                    }
-                }]
+                "native_attempt_digest": sim_na_dig,
+                "summary_policy_version": 2
             }),
         )?;
         Ok(json!({}))

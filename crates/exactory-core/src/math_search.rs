@@ -6105,7 +6105,12 @@ fn compute_closure_candidate_packet(state: &ControllerState) -> CoreResult<Value
         .as_object()
         .and_then(|obj| normalize_string_set(obj, "required_deliverables").ok())
         .unwrap_or_default();
-    let support_graph = match compute_root_proof_witness_v2(state).ok().flatten() {
+    let root_witness = match compute_root_proof_witness_v2(state) {
+        Ok(w) => w,
+        Err(err) if is_evidence_conflict_error(&err) => None,
+        Err(err) => return Err(err),
+    };
+    let support_graph = match root_witness {
         Some(witness) => {
             let mut evidence_digests = BTreeSet::new();
             for acc_id in &witness.acceptance_ids {
@@ -8258,10 +8263,373 @@ struct DeliveredWellFoundedSets {
     excluded_positive_obs: BTreeSet<String>,
 }
 
+/// Computes the exact set of delivered acceptances that can reach any dependency cycle
+/// (or contain a malformed dependency entry) in O(V + E) using reverse-Kahn sink peeling (P1-2).
+fn compute_delivered_acceptances_reaching_cycle(
+    graph: &DeliveredGraph<'_>,
+    budget: &mut WitnessWorkBudget,
+) -> CoreResult<BTreeSet<String>> {
+    let mut out_deg: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rev_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut malformed: BTreeSet<String> = BTreeSet::new();
+    for (aid, acc) in &graph.acceptances {
+        budget.charge(1, "native_attempt_witness_resource_limit")?;
+        let mut unique_in_graph: BTreeSet<String> = BTreeSet::new();
+        if let Some(raw_deps) = acc.get("dependency_ids").filter(|v| !v.is_null()) {
+            let Some(dep_arr) = raw_deps.as_array() else {
+                malformed.insert(aid.clone());
+                out_deg.insert(aid.clone(), 1);
+                continue;
+            };
+            let mut has_bad = false;
+            for dv in dep_arr {
+                budget.charge(1, "native_attempt_witness_resource_limit")?;
+                let Some(dep_id) = dv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    has_bad = true;
+                    break;
+                };
+                if dep_id == aid.as_str() {
+                    has_bad = true;
+                    break;
+                }
+                if graph.acceptances.contains_key(dep_id) {
+                    unique_in_graph.insert(dep_id.to_string());
+                }
+            }
+            if has_bad {
+                malformed.insert(aid.clone());
+                out_deg.insert(aid.clone(), 1);
+                continue;
+            }
+        }
+        out_deg.insert(aid.clone(), unique_in_graph.len());
+        for dep in unique_in_graph {
+            rev_adj.entry(dep).or_default().push(aid.clone());
+        }
+    }
+    let mut queue: VecDeque<String> = out_deg
+        .iter()
+        .filter(|&(aid, &deg)| deg == 0 && !malformed.contains(aid))
+        .map(|(aid, _)| aid.clone())
+        .collect();
+    while let Some(sink) = queue.pop_front() {
+        budget.charge(1, "native_attempt_witness_resource_limit")?;
+        if let Some(parents) = rev_adj.get(&sink) {
+            for parent in parents {
+                budget.charge(1, "native_attempt_witness_resource_limit")?;
+                if malformed.contains(parent) {
+                    continue;
+                }
+                if let Some(deg) = out_deg.get_mut(parent)
+                    && *deg > 0
+                {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(parent.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out_deg
+        .into_iter()
+        .filter(|(aid, deg)| *deg > 0 || malformed.contains(aid))
+        .map(|(aid, _)| aid)
+        .collect())
+}
+
+/// Validates a single delivered acceptance seed and its entire transitive dependency closure
+/// in amortized O(V + E) using precomputed cycle reachability and shared per-`(acceptance_id,
+/// incoming_policy)` DAG memoization, preserving counterexample self-obligation exclusion (P1-2).
+fn is_delivered_acceptance_dep_closure_valid_with_memo(
+    ctx: &DeliveredSearchCtx<'_>,
+    seed_aid: &str,
+    incoming_policy: &'static str,
+    reaches_cycle: &BTreeSet<String>,
+    extra_non_seed_excluded_ob: Option<&str>,
+    proof_dep_memo: &mut BTreeMap<(String, &'static str), bool>,
+    budget: &mut WitnessWorkBudget,
+) -> CoreResult<bool> {
+    enum DeliveredDepFrame {
+        Enter {
+            acc_id: String,
+            pol: &'static str,
+            is_seed: bool,
+        },
+        Exit {
+            acc_id: String,
+            pol: &'static str,
+            is_seed: bool,
+            cacheable_proof: bool,
+            children: Vec<(String, &'static str)>,
+        },
+    }
+
+    if reaches_cycle.contains(seed_aid) {
+        return Ok(false);
+    }
+    let Some(seed_acc) = ctx.graph.acceptances.get(seed_aid).copied() else {
+        return Ok(false);
+    };
+    let seed_is_proof = seed_acc.get("outcome").and_then(Value::as_str) == Some("proof");
+    if seed_is_proof
+        && let Some(&cached) = proof_dep_memo.get(&(seed_aid.to_string(), incoming_policy))
+    {
+        return Ok(cached);
+    }
+
+    let mut root_result: Option<bool> = None;
+    let mut stack: Vec<DeliveredDepFrame> = vec![DeliveredDepFrame::Enter {
+        acc_id: seed_aid.to_string(),
+        pol: incoming_policy,
+        is_seed: true,
+    }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            DeliveredDepFrame::Exit {
+                acc_id,
+                pol,
+                is_seed,
+                cacheable_proof,
+                children,
+            } => {
+                let ok = children.iter().all(|(cid, cpol)| {
+                    proof_dep_memo
+                        .get(&(cid.clone(), *cpol))
+                        .copied()
+                        .unwrap_or(false)
+                });
+                if cacheable_proof {
+                    proof_dep_memo.insert((acc_id, pol), ok);
+                }
+                if is_seed && root_result.is_none() {
+                    root_result = Some(ok);
+                }
+            }
+            DeliveredDepFrame::Enter {
+                acc_id,
+                pol,
+                is_seed,
+            } => {
+                let key = (acc_id.clone(), pol);
+                if !is_seed && proof_dep_memo.contains_key(&key) {
+                    continue;
+                }
+                budget.charge(1, "native_attempt_witness_resource_limit")?;
+                let record_outcome =
+                    |val: bool,
+                     is_seed_node: bool,
+                     cacheable: bool,
+                     memo: &mut BTreeMap<(String, &'static str), bool>,
+                     root_out: &mut Option<bool>| {
+                        if cacheable {
+                            memo.insert((acc_id.clone(), pol), val);
+                        }
+                        if is_seed_node {
+                            *root_out = Some(val);
+                        }
+                    };
+                if reaches_cycle.contains(&acc_id) {
+                    record_outcome(false, is_seed, !is_seed, proof_dep_memo, &mut root_result);
+                    continue;
+                }
+                if let Some(allowed) = ctx.allowed_acc_ids
+                    && !allowed.contains(&acc_id)
+                {
+                    record_outcome(false, is_seed, !is_seed, proof_dep_memo, &mut root_result);
+                    continue;
+                }
+                let Some(acc) = ctx.graph.acceptances.get(&acc_id).copied() else {
+                    record_outcome(false, is_seed, !is_seed, proof_dep_memo, &mut root_result);
+                    continue;
+                };
+                let outcome = acc.get("outcome").and_then(Value::as_str).unwrap_or("");
+                let cacheable_proof = !is_seed || outcome == "proof";
+                if !is_delivered_acceptance_individually_valid(ctx.graph, acc) {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                if !is_seed && outcome != "proof" {
+                    record_outcome(false, is_seed, true, proof_dep_memo, &mut root_result);
+                    continue;
+                }
+                let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                };
+                let Some(ob_entry) = ctx.graph.obligations.get(ob_id) else {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                };
+                if (!is_seed || outcome != "counterexample") && ctx.is_ob_excluded(ob_id) {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                if !is_seed && extra_non_seed_excluded_ob == Some(ob_id) {
+                    record_outcome(false, is_seed, true, proof_dep_memo, &mut root_result);
+                    continue;
+                }
+                let Some(acc_std) = acc
+                    .get("standard")
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_strict_proof_policy(s, "acceptance.standard").ok())
+                else {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                };
+                let eff_policy = select_stricter_proof_policy(
+                    select_stricter_proof_policy(pol, ob_entry.policy),
+                    acc_std,
+                );
+                if !acceptance_satisfies_policy(acc, eff_policy) {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                let mut children: Vec<(String, &'static str)> = Vec::new();
+                let mut edge_invalid = false;
+                if let Some(raw_deps) = acc.get("dependency_ids").filter(|v| !v.is_null()) {
+                    let Some(dep_arr) = raw_deps.as_array() else {
+                        record_outcome(
+                            false,
+                            is_seed,
+                            cacheable_proof,
+                            proof_dep_memo,
+                            &mut root_result,
+                        );
+                        continue;
+                    };
+                    for dep_val in dep_arr {
+                        budget.charge(1, "native_attempt_witness_resource_limit")?;
+                        let Some(dep_id) =
+                            dep_val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        else {
+                            edge_invalid = true;
+                            break;
+                        };
+                        if dep_id == acc_id || reaches_cycle.contains(dep_id) {
+                            edge_invalid = true;
+                            break;
+                        }
+                        let Some(dep_acc) = ctx.graph.acceptances.get(dep_id).copied() else {
+                            edge_invalid = true;
+                            break;
+                        };
+                        let Some(dep_ob_id) = dep_acc.get("obligation_id").and_then(Value::as_str)
+                        else {
+                            edge_invalid = true;
+                            break;
+                        };
+                        let Some(dep_ob) = ctx.graph.obligations.get(dep_ob_id) else {
+                            edge_invalid = true;
+                            break;
+                        };
+                        if !dep_ob.assumptions.is_subset(&ob_entry.assumptions) {
+                            edge_invalid = true;
+                            break;
+                        }
+                        children.push((dep_id.to_string(), eff_policy));
+                    }
+                }
+                if edge_invalid {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                if children.is_empty() {
+                    record_outcome(
+                        true,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                let to_visit: Vec<(String, &'static str)> = children
+                    .iter()
+                    .filter(|(cid, cpol)| !proof_dep_memo.contains_key(&(cid.clone(), *cpol)))
+                    .cloned()
+                    .collect();
+                stack.push(DeliveredDepFrame::Exit {
+                    acc_id,
+                    pol,
+                    is_seed,
+                    cacheable_proof,
+                    children,
+                });
+                for (cid, cpol) in to_visit.into_iter().rev() {
+                    stack.push(DeliveredDepFrame::Enter {
+                        acc_id: cid,
+                        pol: cpol,
+                        is_seed: false,
+                    });
+                }
+            }
+        }
+    }
+    Ok(root_result.unwrap_or(false))
+}
+
 fn solve_delivered_well_founded_sets(
     graph: &DeliveredGraph<'_>,
     budget: &mut WitnessWorkBudget,
 ) -> CoreResult<DeliveredWellFoundedSets> {
+    let reaches_cycle = compute_delivered_acceptances_reaching_cycle(graph, budget)?;
+    let mut depended_on_proof_obs: BTreeSet<&str> = BTreeSet::new();
+    for acc in graph.acceptances.values() {
+        if let Some(dep_arr) = acc.get("dependency_ids").and_then(Value::as_array) {
+            for dv in dep_arr {
+                if let Some(dep_id) = dv.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && let Some(dep_acc) = graph.acceptances.get(dep_id).copied()
+                    && dep_acc.get("outcome").and_then(Value::as_str) == Some("proof")
+                    && let Some(dep_ob) = dep_acc.get("obligation_id").and_then(Value::as_str)
+                {
+                    depended_on_proof_obs.insert(dep_ob);
+                }
+            }
+        }
+    }
     let all_obs: BTreeSet<String> = graph.obligations.keys().cloned().collect();
     let bounds = compute_well_founded_disproof_bounds(&all_obs, |excluded| {
         budget.charge(1, "native_attempt_witness_resource_limit")?;
@@ -8272,16 +8640,41 @@ fn solve_delivered_well_founded_sets(
             allowed_acc_ids: None,
             allowed_route_ids: None,
         };
+        let mut shared_proof_dep_memo: BTreeMap<(String, &'static str), bool> = BTreeMap::new();
+        let mut per_ob_memos: BTreeMap<&str, BTreeMap<(String, &'static str), bool>> =
+            BTreeMap::new();
         let mut next_disproved = BTreeSet::new();
         for (oid, ce_ids) in &graph.counterexample_acceptances_by_ob {
             let Some(ob_entry) = graph.obligations.get(oid) else {
                 continue;
             };
+            let needs_self_ob_exclusion =
+                depended_on_proof_obs.contains(oid.as_str()) && !excluded.contains(oid);
             for aid in ce_ids {
                 budget.charge(1, "native_attempt_witness_resource_limit")?;
-                let mut seed = BTreeMap::new();
-                seed.insert(aid.clone(), ob_entry.policy);
-                if collect_delivered_acceptance_dep_closure(&dis_ctx, &seed, budget)?.is_some() {
+                let is_valid = if needs_self_ob_exclusion {
+                    let ob_memo = per_ob_memos.entry(oid.as_str()).or_default();
+                    is_delivered_acceptance_dep_closure_valid_with_memo(
+                        &dis_ctx,
+                        aid,
+                        ob_entry.policy,
+                        &reaches_cycle,
+                        Some(oid.as_str()),
+                        ob_memo,
+                        budget,
+                    )?
+                } else {
+                    is_delivered_acceptance_dep_closure_valid_with_memo(
+                        &dis_ctx,
+                        aid,
+                        ob_entry.policy,
+                        &reaches_cycle,
+                        None,
+                        &mut shared_proof_dep_memo,
+                        budget,
+                    )?
+                };
+                if is_valid {
                     next_disproved.insert(oid.clone());
                     break;
                 }
@@ -11423,6 +11816,157 @@ fn is_precompiled_lean_artifact_file(file_name: &str) -> bool {
         || file_name.ends_with(".o")
 }
 
+#[derive(Clone, Debug)]
+struct FrozenVerifierDir {
+    rel_components: Vec<std::ffi::OsString>,
+    #[cfg(unix)]
+    dev: i128,
+    #[cfg(unix)]
+    ino: i128,
+}
+
+fn compute_confined_rel_dir_components(
+    guard_root: &Path,
+    target_dir: &Path,
+) -> CoreResult<Vec<std::ffi::OsString>> {
+    let rel = target_dir.strip_prefix(guard_root).map_err(|_| {
+        CoreError::Validation(format!(
+            "evidence_path_escape: frozen directory '{}' is outside verifier root '{}'",
+            target_dir.display(),
+            guard_root.display()
+        ))
+    })?;
+    let mut components = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => components.push(part.to_os_string()),
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "evidence_path_escape: frozen directory '{}' has unsafe path component",
+                    target_dir.display()
+                )));
+            }
+        }
+    }
+    Ok(components)
+}
+
+#[cfg(unix)]
+fn open_confined_dir_fd_nofollow(
+    guard_root: &Path,
+    expected_root_id: Option<(i128, i128)>,
+    rel_components: &[std::ffi::OsString],
+) -> io::Result<(rustix::fd::OwnedFd, (i128, i128))> {
+    use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_fd = openat(CWD, guard_root, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let root_st = fstat(&cur_fd).map_err(io::Error::from)?;
+    let mut cur_id = (i128::from(root_st.st_dev), i128::from(root_st.st_ino));
+    if let Some(exp_id) = expected_root_id
+        && cur_id != exp_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "verifier temp directory root identity changed",
+        ));
+    }
+    for comp in rel_components {
+        cur_fd = openat(&cur_fd, comp, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+        let st = fstat(&cur_fd).map_err(io::Error::from)?;
+        cur_id = (i128::from(st.st_dev), i128::from(st.st_ino));
+    }
+    Ok((cur_fd, cur_id))
+}
+
+/// Freezes a single verifier-owned directory to `0o500` through a verified, non-following
+/// directory descriptor anchored at `guard_root` and records its `(rel_components, dev, ino)`
+/// so `Drop` restores ONLY directories this verifier explicitly froze (P0-1).
+fn freeze_dir_confined_and_record(
+    guard_root: &Path,
+    expected_root_id: Option<(i128, i128)>,
+    target_dir: &Path,
+    frozen_out: &mut Vec<FrozenVerifierDir>,
+) -> CoreResult<()> {
+    let rel_components = compute_confined_rel_dir_components(guard_root, target_dir)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, fchmod};
+        let (dir_fd, (dev, ino)) =
+            open_confined_dir_fd_nofollow(guard_root, expected_root_id, &rel_components)
+                .map_err(|e| CoreError::format_io(target_dir, e))?;
+        frozen_out.push(FrozenVerifierDir {
+            rel_components,
+            dev,
+            ino,
+        });
+        fchmod(&dir_fd, Mode::from_raw_mode(0o500))
+            .map_err(|e| CoreError::format_io(target_dir, io::Error::from(e)))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_root_id, rel_components, frozen_out);
+    }
+    Ok(())
+}
+
+/// Restores `0o700` write permission STRICTLY on directories previously frozen by this verifier,
+/// opening each via non-following `O_DIRECTORY | O_NOFOLLOW` descriptors anchored at `guard_root`
+/// and verifying exact `(dev, ino)` identity before `fchmod`. Never touches leaf files, symlinks,
+/// or workload-created directories (P0-1).
+fn restore_frozen_verifier_dirs_writable(
+    guard_root: &Path,
+    expected_root_id: Option<(i128, i128)>,
+    frozen_dirs: &[FrozenVerifierDir],
+) {
+    if frozen_dirs.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, fchmod};
+        let mut order: Vec<usize> = (0..frozen_dirs.len()).collect();
+        order.sort_by_key(|&idx| frozen_dirs[idx].rel_components.len());
+        for idx in order {
+            let entry = &frozen_dirs[idx];
+            if let Ok((dir_fd, (dev, ino))) =
+                open_confined_dir_fd_nofollow(guard_root, expected_root_id, &entry.rel_components)
+                && (dev, ino) == (entry.dev, entry.ino)
+            {
+                let _ = fchmod(&dir_fd, Mode::from_raw_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (guard_root, expected_root_id);
+    }
+}
+
+fn freeze_regular_file_nofollow(path: &Path) -> CoreResult<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = openat(CWD, path, flags, Mode::empty())
+            .map_err(|e| CoreError::format_io(path, io::Error::from(e)))?;
+        let st = fstat(&fd).map_err(|e| CoreError::format_io(path, io::Error::from(e)))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(CoreError::Validation(format!(
+                "evidence_path_escape: unexpected non-regular entry '{}' inside verifier immutable snapshot",
+                path.display()
+            )));
+        }
+        fchmod(&fd, Mode::from_raw_mode(0o400))
+            .map_err(|e| CoreError::format_io(path, io::Error::from(e)))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Copies the exact confined Lean source/config/ancillary inventory from
 struct StagedLeanBuild {
     staged_digests: BTreeMap<String, String>,
@@ -11518,6 +12062,9 @@ fn extract_lean_package_name(bytes: &[u8], cfg_file: &str, fallback: &str) -> St
 fn stage_clean_lean_build_dir(
     step_dir: &Path,
     clean_build_dir: &Path,
+    freeze_anchor_root: &Path,
+    expected_anchor_id: Option<(i128, i128)>,
+    frozen_dirs_out: &mut Vec<FrozenVerifierDir>,
 ) -> CoreResult<StagedLeanBuild> {
     fs::create_dir_all(clean_build_dir).map_err(|e| CoreError::format_io(clean_build_dir, e))?;
     let entries = collect_confined_lean_source_entries(step_dir)?;
@@ -11630,9 +12177,17 @@ fn stage_clean_lean_build_dir(
     #[cfg(unix)]
     {
         for ro_dir in collect_staged_source_dirs_bottom_up(clean_build_dir, &raw_writable_dirs)? {
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500))
-                .map_err(|e| CoreError::format_io(&ro_dir, e))?;
+            freeze_dir_confined_and_record(
+                freeze_anchor_root,
+                expected_anchor_id,
+                &ro_dir,
+                frozen_dirs_out,
+            )?;
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (freeze_anchor_root, expected_anchor_id, frozen_dirs_out);
     }
 
     Ok(StagedLeanBuild {
@@ -11665,27 +12220,12 @@ fn verify_staged_lean_build_sources_unchanged(
     Ok(())
 }
 
-fn make_tree_writable_recursive(dir: &Path) {
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.file_type().is_dir() {
-                    make_tree_writable_recursive(&p);
-                } else {
-                    #[cfg(unix)]
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
-    }
-}
-
-fn freeze_tree_readonly_recursive(dir: &Path) -> CoreResult<()> {
+fn freeze_tree_readonly_confined(
+    guard_root: &Path,
+    expected_root_id: Option<(i128, i128)>,
+    dir: &Path,
+    frozen_out: &mut Vec<FrozenVerifierDir>,
+) -> CoreResult<()> {
     let entries = fs::read_dir(dir).map_err(|e| CoreError::format_io(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| CoreError::format_io(dir, e))?;
@@ -11698,16 +12238,12 @@ fn freeze_tree_readonly_recursive(dir: &Path) -> CoreResult<()> {
             )));
         }
         if meta.file_type().is_dir() {
-            freeze_tree_readonly_recursive(&p)?;
+            freeze_tree_readonly_confined(guard_root, expected_root_id, &p, frozen_out)?;
         } else {
-            #[cfg(unix)]
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o400))
-                .map_err(|e| CoreError::format_io(&p, e))?;
+            freeze_regular_file_nofollow(&p)?;
         }
     }
-    #[cfg(unix)]
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o500))
-        .map_err(|e| CoreError::format_io(dir, e))?;
+    freeze_dir_confined_and_record(guard_root, expected_root_id, dir, frozen_out)?;
     Ok(())
 }
 
@@ -11902,7 +12438,7 @@ fn snapshot_confined_lean_dependency_env(
     sysroot_lib: &Path,
 ) -> CoreResult<LeanDependencySnapshot> {
     let lib_dirs = collect_confined_lean_lib_dirs(step_dir)?;
-    let guard = create_exclusive_immutable_temp_dir("exactory-verify-env-")?;
+    let mut guard = create_exclusive_immutable_temp_dir("exactory-verify-env-")?;
     let mut modules: BTreeMap<String, LeanSnapshotModuleEntry> = BTreeMap::new();
     let mut pending_companions: Vec<(String, String, LeanCompanionEntry)> = Vec::new();
     let mut seen_rel_files: BTreeSet<PathBuf> = BTreeSet::new();
@@ -12034,7 +12570,7 @@ fn snapshot_confined_lean_dependency_env(
         copy_lib_tree(
             lib_dir,
             &mut rel_segments,
-            &guard.0,
+            guard.path(),
             sysroot_lib,
             &mut seen_rel_files,
             &mut modules,
@@ -12058,13 +12594,13 @@ fn snapshot_confined_lean_dependency_env(
             )));
         }
     }
-    freeze_tree_readonly_recursive(&guard.0)?;
+    guard.freeze_tree_readonly()?;
     Ok(LeanDependencySnapshot { guard, modules })
 }
 
 fn verify_lean_dependency_snapshot_intact(snapshot: &LeanDependencySnapshot) -> CoreResult<()> {
     for (mod_name, entry) in &snapshot.modules {
-        let full = snapshot.guard.0.join(&entry.rel_olean_path);
+        let full = snapshot.guard.path().join(&entry.rel_olean_path);
         let meta = fs::symlink_metadata(&full).map_err(|e| CoreError::format_io(&full, e))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(CoreError::Validation(format!(
@@ -12084,7 +12620,7 @@ fn verify_lean_dependency_snapshot_intact(snapshot: &LeanDependencySnapshot) -> 
             )));
         }
         for (sfx, comp) in &entry.companions {
-            let cfull = snapshot.guard.0.join(&comp.rel_path);
+            let cfull = snapshot.guard.path().join(&comp.rel_path);
             let cmeta =
                 fs::symlink_metadata(&cfull).map_err(|e| CoreError::format_io(&cfull, e))?;
             if cmeta.file_type().is_symlink() || !cmeta.file_type().is_file() {
@@ -12280,7 +12816,7 @@ fn parse_lean_kernel_semantics_output(
                         "evidence_lean_dependency_drift: imported project module '{mod_name}' absent from immutable dependency snapshot"
                     ))
                 })?;
-                let full_path = ctx.dep_snapshot.guard.0.join(&entry.rel_olean_path);
+                let full_path = ctx.dep_snapshot.guard.path().join(&entry.rel_olean_path);
                 let live_bytes = read_regular_file(&full_path)?;
                 let live_sha = compute_sha256_hex(&live_bytes);
                 if live_sha != entry.olean_sha256 {
@@ -12290,7 +12826,7 @@ fn parse_lean_kernel_semantics_output(
                 }
                 let mut comp_json: Vec<Value> = Vec::with_capacity(entry.companions.len());
                 for (sfx, comp) in &entry.companions {
-                    let cfull = ctx.dep_snapshot.guard.0.join(&comp.rel_path);
+                    let cfull = ctx.dep_snapshot.guard.path().join(&comp.rel_path);
                     let cbytes = read_regular_file(&cfull)?;
                     let csha = compute_sha256_hex(&cbytes);
                     if csha != comp.sha256 {
@@ -12491,20 +13027,26 @@ fn parse_lean_kernel_semantics_output(
     Ok((sem_val, axioms))
 }
 
-struct OwnedImmutableTempDirGuard(PathBuf);
+struct OwnedImmutableTempDirGuard(OwnedTempDirGuard);
 
-impl Drop for OwnedImmutableTempDirGuard {
-    fn drop(&mut self) {
-        make_tree_writable_recursive(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
+impl OwnedImmutableTempDirGuard {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn freeze_root_readonly(&mut self) -> CoreResult<()> {
+        self.0.freeze_root_readonly()
+    }
+
+    fn freeze_tree_readonly(&mut self) -> CoreResult<()> {
+        self.0.freeze_tree_readonly()
     }
 }
 
 fn create_exclusive_immutable_temp_dir(prefix: &str) -> CoreResult<OwnedImmutableTempDirGuard> {
-    let guard = create_exclusive_private_temp_dir(prefix)?;
-    let path = guard.0.clone();
-    std::mem::forget(guard);
-    Ok(OwnedImmutableTempDirGuard(path))
+    Ok(OwnedImmutableTempDirGuard(
+        create_exclusive_private_temp_dir(prefix)?,
+    ))
 }
 
 async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
@@ -12522,12 +13064,50 @@ async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
     (buf, is_truncated)
 }
 
-struct OwnedTempDirGuard(PathBuf);
+struct OwnedTempDirGuard {
+    path: PathBuf,
+    #[cfg(unix)]
+    root_identity: Option<(i128, i128)>,
+    frozen_dirs: Vec<FrozenVerifierDir>,
+}
+
+impl OwnedTempDirGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn root_identity_opt(&self) -> Option<(i128, i128)> {
+        #[cfg(unix)]
+        {
+            self.root_identity
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn freeze_root_readonly(&mut self) -> CoreResult<()> {
+        let root_path = self.path.clone();
+        let root_id = self.root_identity_opt();
+        freeze_dir_confined_and_record(&root_path, root_id, &root_path, &mut self.frozen_dirs)
+    }
+
+    fn freeze_tree_readonly(&mut self) -> CoreResult<()> {
+        let root_path = self.path.clone();
+        let root_id = self.root_identity_opt();
+        freeze_tree_readonly_confined(&root_path, root_id, &root_path, &mut self.frozen_dirs)
+    }
+}
 
 impl Drop for OwnedTempDirGuard {
     fn drop(&mut self) {
-        make_tree_writable_recursive(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
+        restore_frozen_verifier_dirs_writable(
+            &self.path,
+            self.root_identity_opt(),
+            &self.frozen_dirs,
+        );
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -12550,7 +13130,16 @@ fn create_exclusive_private_temp_dir(prefix: &str) -> CoreResult<OwnedTempDirGua
             Ok(()) => {
                 let canon = fs::canonicalize(&candidate)
                     .map_err(|e| CoreError::format_io(&candidate, e))?;
-                return Ok(OwnedTempDirGuard(canon));
+                #[cfg(unix)]
+                let root_identity = open_confined_dir_fd_nofollow(&canon, None, &[])
+                    .map(|(_, id)| Some(id))
+                    .map_err(|e| CoreError::format_io(&canon, e))?;
+                return Ok(OwnedTempDirGuard {
+                    path: canon,
+                    #[cfg(unix)]
+                    root_identity,
+                    frozen_dirs: Vec::new(),
+                });
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(CoreError::format_io(&candidate, err)),
@@ -12568,10 +13157,32 @@ struct VerifierSandbox {
     writable_paths: Vec<PathBuf>,
     readonly_subpaths: Vec<PathBuf>,
     writable_override_subpaths: Vec<PathBuf>,
-    readonly_file_paths: Vec<PathBuf>,
     private_tmp_dir: PathBuf,
     deny_paths: Vec<PathBuf>,
     empty_mask_dir: PathBuf,
+}
+
+/// Builds a bounded O(1 + #packages) OS sandbox configuration for staged Lean builds:
+/// mounts/denies writes across the entire staged source tree (`readonly_subpaths`) and re-allows
+/// writes strictly inside pre-created `.lake/build` and `.lake/config` output directories
+/// (`writable_override_subpaths`), independent of staged file count (P2-1).
+fn configure_lean_build_sandbox(
+    base: &VerifierSandbox,
+    canon_clean_build: &Path,
+    build_output_writable_dirs: &[PathBuf],
+) -> VerifierSandbox {
+    let mut build_sandbox = base.clone();
+    push_unique_path(
+        &mut build_sandbox.readonly_subpaths,
+        canon_clean_build.to_path_buf(),
+    );
+    for out_dir in build_output_writable_dirs {
+        push_unique_path(
+            &mut build_sandbox.writable_override_subpaths,
+            out_dir.clone(),
+        );
+    }
+    build_sandbox
 }
 
 #[cfg(target_os = "macos")]
@@ -12614,10 +13225,6 @@ fn build_macos_sandbox_profile(sb: &VerifierSandbox) -> CoreResult<String> {
     for path in &sb.writable_override_subpaths {
         let raw = validate_macos_sandbox_literal_path(path, "writable build output subpath")?;
         profile.push_str(&format!("(allow file-write* (subpath \"{raw}\"))\n"));
-    }
-    for path in &sb.readonly_file_paths {
-        let raw = validate_macos_sandbox_literal_path(path, "read-only staged source path")?;
-        profile.push_str(&format!("(deny file-write* (literal \"{raw}\"))\n"));
     }
     for path in &sb.deny_paths {
         let raw = validate_macos_sandbox_literal_path(path, "denied sandbox path")?;
@@ -12681,11 +13288,6 @@ async fn run_sanitized_step_with_env_and_sandbox(
             for path in &sb.writable_override_subpaths {
                 if path.exists() {
                     wrapped.arg("--bind").arg(path).arg(path);
-                }
-            }
-            for path in &sb.readonly_file_paths {
-                if path.exists() {
-                    wrapped.arg("--ro-bind").arg(path).arg(path);
                 }
             }
             for path in &sb.deny_paths {
@@ -12851,11 +13453,11 @@ async fn probe_and_build_verifier_sandbox(
     // general host write confinement, and OS-enforced read-only immutability of
     // immutable_input_dir before granting production standing (P0-1, P0-2, P0-3, P1-2).
     let probe_guard = create_exclusive_private_temp_dir("exactory-sbx-probe")?;
-    let sentinel_dir = probe_guard.0.join("authority-sentinel");
+    let sentinel_dir = probe_guard.path().join("authority-sentinel");
     ensure_private_dir(&sentinel_dir)?;
     let sentinel_secret = sentinel_dir.join("secret.bin");
     write_atomic_bytes(&sentinel_secret, b"sandbox-authority-sentinel", false)?;
-    let outside_host_dir = probe_guard.0.join("outside-host");
+    let outside_host_dir = probe_guard.path().join("outside-host");
     ensure_private_dir(&outside_host_dir)?;
     let outside_write_target = outside_host_dir.join("escaped-write.txt");
 
@@ -12867,7 +13469,7 @@ async fn probe_and_build_verifier_sandbox(
         step_dir,
     ));
     let read_nonce = format!("read-control-{probe_salt:016x}");
-    let read_control_path = probe_guard.0.join("readable-control.txt");
+    let read_control_path = probe_guard.path().join("readable-control.txt");
     write_atomic_bytes(&read_control_path, read_nonce.as_bytes(), false)?;
 
     let immutable_nonce = format!("immutable-control-{probe_salt:016x}");
@@ -12917,7 +13519,6 @@ async fn probe_and_build_verifier_sandbox(
                 writable_paths: writable_paths.clone(),
                 readonly_subpaths: Vec::new(),
                 writable_override_subpaths: Vec::new(),
-                readonly_file_paths: Vec::new(),
                 private_tmp_dir: private_tmp_dir.to_path_buf(),
                 deny_paths: deny_paths.clone(),
                 empty_mask_dir: empty_mask_dir.to_path_buf(),
@@ -12940,7 +13541,6 @@ async fn probe_and_build_verifier_sandbox(
                 writable_paths: writable_paths.clone(),
                 readonly_subpaths: Vec::new(),
                 writable_override_subpaths: Vec::new(),
-                readonly_file_paths: Vec::new(),
                 private_tmp_dir: private_tmp_dir.to_path_buf(),
                 deny_paths: deny_paths.clone(),
                 empty_mask_dir: empty_mask_dir.to_path_buf(),
@@ -13216,7 +13816,6 @@ async fn probe_and_build_verifier_sandbox(
         writable_paths: candidate.writable_paths,
         readonly_subpaths: Vec::new(),
         writable_override_subpaths: Vec::new(),
-        readonly_file_paths: Vec::new(),
         private_tmp_dir: candidate.private_tmp_dir,
         deny_paths: final_deny,
         empty_mask_dir: candidate.empty_mask_dir,
@@ -13388,7 +13987,7 @@ async fn resolve_production_lake_executable(
     // read-only verifier-owned probe directory containing at most a confined copy
     // of `lean-toolchain` so untrusted `lakefile.lean` / `lakefile.toml` in
     // `work_dir` is never evaluated during toolchain probing.
-    let probe_dir_guard = create_exclusive_immutable_temp_dir("exactory-lake-probe-")?;
+    let mut probe_dir_guard = create_exclusive_immutable_temp_dir("exactory-lake-probe-")?;
     let mut toolchain_bytes_opt: Option<Vec<u8>> = None;
     let step_toolchain = work_dir.join("lean-toolchain");
     if fs::symlink_metadata(&step_toolchain).is_ok() {
@@ -13408,20 +14007,16 @@ async fn resolve_production_lake_executable(
         }
     }
     if let Some(tc_bytes) = toolchain_bytes_opt {
-        let probe_tc = probe_dir_guard.0.join("lean-toolchain");
+        let probe_tc = probe_dir_guard.path().join("lean-toolchain");
         fs::write(&probe_tc, &tc_bytes).map_err(|e| CoreError::format_io(&probe_tc, e))?;
-        #[cfg(unix)]
-        fs::set_permissions(&probe_tc, fs::Permissions::from_mode(0o400))
-            .map_err(|e| CoreError::format_io(&probe_tc, e))?;
+        freeze_regular_file_nofollow(&probe_tc)?;
     }
-    #[cfg(unix)]
-    fs::set_permissions(&probe_dir_guard.0, fs::Permissions::from_mode(0o500))
-        .map_err(|e| CoreError::format_io(&probe_dir_guard.0, e))?;
+    probe_dir_guard.freeze_root_readonly()?;
 
     let lake_ver_out = run_sanitized_step_with_path_and_sandbox(
         &lake_str,
         &["--version"],
-        &probe_dir_guard.0,
+        probe_dir_guard.path(),
         Some(&safe_path),
         sandbox,
     )
@@ -13445,7 +14040,7 @@ async fn resolve_production_lake_executable(
     let which_lean_out = run_sanitized_step_with_path_and_sandbox(
         &lake_str,
         &["env", "which", "lean"],
-        &probe_dir_guard.0,
+        probe_dir_guard.path(),
         Some(&safe_path),
         sandbox,
     )
@@ -13482,7 +14077,7 @@ async fn resolve_production_lake_executable(
     let lean_ver_out = run_sanitized_step_with_path_and_sandbox(
         &lake_str,
         &["env", &lean_str, "--version"],
-        &probe_dir_guard.0,
+        probe_dir_guard.path(),
         Some(&safe_path),
         sandbox,
     )
@@ -13766,8 +14361,8 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
         .clone()
         .unwrap_or_else(|| canonicalize_best_effort(&raw_verifier_path));
 
-    let private_tmp_guard = create_exclusive_private_temp_dir("exactory-verify-tmp")?;
-    let immutable_input_guard = create_exclusive_immutable_temp_dir("exactory-verify-input")?;
+    let mut private_tmp_guard = create_exclusive_private_temp_dir("exactory-verify-tmp")?;
+    let mut immutable_input_guard = create_exclusive_immutable_temp_dir("exactory-verify-input")?;
     let empty_mask_guard = create_exclusive_private_temp_dir("exactory-verify-mask")?;
     let (sandbox, effective_standing, verifier_isolation, sandbox_backend) = if !is_production_run {
         (None, requested_standing, VERIFIER_ISOLATION_NONE, "none")
@@ -13781,9 +14376,9 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             &raw_verifier_path,
             attack_root,
             &dir,
-            &private_tmp_guard.0,
-            &immutable_input_guard.0,
-            &empty_mask_guard.0,
+            private_tmp_guard.path(),
+            immutable_input_guard.path(),
+            empty_mask_guard.path(),
         )
         .await?
         {
@@ -14023,7 +14618,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             ));
             let target_check_decl = format!("exactory_target_check_{check_salt:016x}");
             let target_check_file_name = format!("{target_check_decl}.lean");
-            let target_check_path = immutable_input_guard.0.join(&target_check_file_name);
+            let target_check_path = immutable_input_guard.path().join(&target_check_file_name);
             let target_check_path_str = target_check_path.display().to_string();
             let target_check_src = format!(
                 "import {target_module}\nset_option autoImplicit false\nset_option relaxedAutoImplicit false\ntheorem {target_check_decl} : (\n  {target_obligation_expr}\n) := (@{target_decl})\n#print axioms {target_check_decl}\n"
@@ -14031,7 +14626,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             let target_check_source_sha256 = compute_sha256_hex(target_check_src.as_bytes());
             let kernel_inspect_file_name =
                 format!("exactory_kernel_inspect_{check_salt:016x}.lean");
-            let kernel_inspect_path = immutable_input_guard.0.join(&kernel_inspect_file_name);
+            let kernel_inspect_path = immutable_input_guard.path().join(&kernel_inspect_file_name);
             let kernel_inspect_path_str = kernel_inspect_path.display().to_string();
             let kernel_inspect_source_sha256 =
                 compute_sha256_hex(LEAN_KERNEL_SEMANTICS_INSPECTOR_SRC.as_bytes());
@@ -14054,13 +14649,9 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 let mut f = opts.open(path).map_err(|e| CoreError::format_io(path, e))?;
                 io::Write::write_all(&mut f, bytes).map_err(|e| CoreError::format_io(path, e))?;
                 f.sync_all().map_err(|e| CoreError::format_io(path, e))?;
-                #[cfg(unix)]
-                fs::set_permissions(path, fs::Permissions::from_mode(0o400))
-                    .map_err(|e| CoreError::format_io(path, e))?;
+                freeze_regular_file_nofollow(path)?;
             }
-            #[cfg(unix)]
-            fs::set_permissions(&immutable_input_guard.0, fs::Permissions::from_mode(0o500))
-                .map_err(|e| CoreError::format_io(&immutable_input_guard.0, e))?;
+            immutable_input_guard.freeze_root_readonly()?;
             let read_file_identity = |p: &Path| -> CoreResult<(u64, u64)> {
                 let meta = fs::symlink_metadata(p).map_err(|e| CoreError::format_io(p, e))?;
                 #[cfg(unix)]
@@ -14136,7 +14727,15 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     let clean_build_dir = sb
                         .private_tmp_dir
                         .join(format!("lean-build-{check_salt:016x}"));
-                    let staged_build = stage_clean_lean_build_dir(&dir, &clean_build_dir)?;
+                    let freeze_root = private_tmp_guard.path().to_path_buf();
+                    let freeze_root_id = private_tmp_guard.root_identity_opt();
+                    let staged_build = stage_clean_lean_build_dir(
+                        &dir,
+                        &clean_build_dir,
+                        &freeze_root,
+                        freeze_root_id,
+                        &mut private_tmp_guard.frozen_dirs,
+                    )?;
                     if staged_build.staged_digests != pre_source_digests {
                         return Err(CoreError::Validation(
                             "evidence_toctou_mismatch: Lean staged source bytes disagreed with initial source snapshot".into(),
@@ -14144,32 +14743,14 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     }
                     let canon_clean_build = fs::canonicalize(&clean_build_dir)
                         .map_err(|e| CoreError::format_io(&clean_build_dir, e))?;
-                    // P1-4 / P1-7: Freeze the entire staged source tree read-only inside the OS
-                    // sandbox, re-allowing writes ONLY inside pre-created `.lake/build` and
-                    // `.lake/config` build-output directories.
-                    let mut build_sandbox = sb.clone();
-                    push_unique_path(
-                        &mut build_sandbox.readonly_subpaths,
-                        canon_clean_build.clone(),
+                    // P1-4 / P1-7 / P2-1: Freeze the entire staged source tree read-only inside
+                    // the OS sandbox with O(1 + #packages) rules, re-allowing writes ONLY inside
+                    // pre-created `.lake/build` and `.lake/config` build-output directories.
+                    let build_sandbox = configure_lean_build_sandbox(
+                        sb,
+                        &canon_clean_build,
+                        &staged_build.build_output_writable_dirs,
                     );
-                    for out_dir in &staged_build.build_output_writable_dirs {
-                        push_unique_path(
-                            &mut build_sandbox.writable_override_subpaths,
-                            out_dir.clone(),
-                        );
-                    }
-                    for rel in staged_build.staged_digests.keys() {
-                        let staged_file = canon_clean_build.join(rel);
-                        let canon_file = fs::canonicalize(&staged_file)
-                            .map_err(|e| CoreError::format_io(&staged_file, e))?;
-                        push_unique_path(&mut build_sandbox.readonly_file_paths, canon_file);
-                    }
-                    if staged_build.synthesized_manifest_digest.is_some() {
-                        let manifest_file = canon_clean_build.join("lake-manifest.json");
-                        let canon_manifest = fs::canonicalize(&manifest_file)
-                            .map_err(|e| CoreError::format_io(&manifest_file, e))?;
-                        push_unique_path(&mut build_sandbox.readonly_file_paths, canon_manifest);
-                    }
                     let out = run_sanitized_step_with_path_and_sandbox(
                         &exec_prog,
                         &["build", target_module],
@@ -14212,7 +14793,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 )
             } else {
                 verify_immutable_target_and_toolchain()?;
-                let immutable_root_str = immutable_input_guard.0.display().to_string();
+                let immutable_root_str = immutable_input_guard.path().display().to_string();
                 let mut prod_dep_snapshot_opt: Option<(
                     LeanDependencySnapshot,
                     PathBuf,
@@ -14236,7 +14817,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         let prefix_out = run_sanitized_step_with_path_and_sandbox(
                             lean_prog,
                             &["--print-prefix"],
-                            &immutable_input_guard.0,
+                            immutable_input_guard.path(),
                             safe_path_opt.as_deref(),
                             sandbox.as_ref(),
                         )
@@ -14269,12 +14850,15 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     if !dep_snapshot.modules.contains_key(target_module) {
                         target_module_missing_after_build = true;
                     }
-                    let lean_path_os = std::env::join_paths([&dep_snapshot.guard.0, &sysroot_lib])
-                        .map_err(|e| {
-                            CoreError::Validation(format!(
-                                "verifier_toolchain_untrusted: failed to assemble LEAN_PATH: {e}"
-                            ))
-                        })?;
+                    let lean_path_os = std::env::join_paths([
+                        dep_snapshot.guard.path(),
+                        &sysroot_lib,
+                    ])
+                    .map_err(|e| {
+                        CoreError::Validation(format!(
+                            "verifier_toolchain_untrusted: failed to assemble LEAN_PATH: {e}"
+                        ))
+                    })?;
                     let lean_path_str = lean_path_os.into_string().map_err(|_| {
                         CoreError::Validation(
                             "verifier_toolchain_untrusted: non-UTF-8 LEAN_PATH".into(),
@@ -14308,7 +14892,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                             &olean_out_str,
                             &target_check_path_str,
                         ],
-                        &immutable_input_guard.0,
+                        immutable_input_guard.path(),
                         safe_path_opt.as_deref(),
                         Some(&[("LEAN_PATH", lean_path_str.as_str())]),
                         sandbox.as_ref(),
@@ -14361,10 +14945,10 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                 {
                     verify_lean_dependency_snapshot_intact(dep_snapshot)?;
                     let olean_bytes = read_regular_file(olean_out_path)?;
-                    let olean_immutable_guard =
+                    let mut olean_immutable_guard =
                         create_exclusive_immutable_temp_dir("exactory-verify-olean-")?;
                     let olean_imm_file = olean_immutable_guard
-                        .0
+                        .path()
                         .join(format!("{target_check_decl}.olean"));
                     fs::write(&olean_imm_file, &olean_bytes)
                         .map_err(|e| CoreError::format_io(&olean_imm_file, e))?;
@@ -14373,16 +14957,16 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                         if comp_src.is_file() {
                             let comp_bytes = read_regular_file(&comp_src)?;
                             let comp_dst = olean_immutable_guard
-                                .0
+                                .path()
                                 .join(format!("{target_check_decl}.{ext}"));
                             fs::write(&comp_dst, &comp_bytes)
                                 .map_err(|e| CoreError::format_io(&comp_dst, e))?;
                         }
                     }
-                    freeze_tree_readonly_recursive(&olean_immutable_guard.0)?;
+                    olean_immutable_guard.freeze_tree_readonly()?;
                     let sysroot_str = sysroot_path.display().to_string();
-                    let olean_imm_dir_str = olean_immutable_guard.0.display().to_string();
-                    let dep_env_dir_str = dep_snapshot.guard.0.display().to_string();
+                    let olean_imm_dir_str = olean_immutable_guard.path().display().to_string();
+                    let dep_env_dir_str = dep_snapshot.guard.path().display().to_string();
                     let prem_count_str = expected_premise_count.to_string();
                     let inspect_nonce_val = RandomState::new().hash_one((
                         std::process::id(),
@@ -14408,7 +14992,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     let inspect_out = run_sanitized_step_with_env_and_sandbox(
                         lean_prog,
                         &inspect_args,
-                        &olean_immutable_guard.0,
+                        olean_immutable_guard.path(),
                         safe_path_opt.as_deref(),
                         Some(&[("LEAN_PATH", lean_path_str.as_str())]),
                         sandbox.as_ref(),
@@ -14975,11 +15559,25 @@ struct ObligationWitnessTable {
     disproved_obs: BTreeSet<String>,
     conflicted_obs: BTreeSet<String>,
     excluded_positive_obs: BTreeSet<String>,
+    reaches_cycle: BTreeSet<String>,
+    depended_on_proof_obs: BTreeSet<String>,
     remaining_budget: WitnessWorkBudget,
 }
 
 fn is_evidence_conflict_error(err: &CoreError) -> bool {
     matches!(err, CoreError::Validation(msg) if msg.starts_with("evidence_conflict:"))
+}
+
+fn is_active_closure_validation_error(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Validation(msg)
+            if msg.starts_with("closure_reclosure_required:")
+                || msg.starts_with("closure_support_invalid:")
+                || msg.starts_with("closure_witness_mismatch:")
+                || msg.starts_with("closure_witness_invalid:")
+                || msg.starts_with("evidence_conflict:")
+    )
 }
 
 fn is_witness_resource_limit_error(err: &CoreError) -> bool {
@@ -15869,20 +16467,29 @@ fn compute_controller_acceptances_reaching_cycle(
         .collect())
 }
 
+struct ControllerDepClosureMemoParams<'a> {
+    reaches_cycle: &'a BTreeSet<String>,
+    disproved_obs: ExcludedObsView<'a>,
+    extra_non_seed_excluded_ob: Option<&'a str>,
+    mode: WitnessEligibilityMode,
+}
+
 /// Validates a single controller acceptance seed and its entire transitive explicit dependency
-/// closure in amortized O(V + E) time using shared per-`(acceptance_id, incoming_policy)` DAG
-/// memoization over acyclic acceptances (P1-2).
-fn is_controller_acceptance_dep_closure_valid_memoized(
+/// closure in amortized O(V + E) time using precomputed cycle reachability and shared
+/// per-`(acceptance_id, incoming_policy)` DAG memoization, preserving counterexample
+/// self-obligation exclusion (P1-2).
+fn is_controller_acceptance_dep_closure_valid_with_memo(
     state: &ControllerState,
     seed_aid: &str,
     incoming_policy: &'static str,
-    ctx: &mut WitnessSolverContext<'_>,
+    params: &ControllerDepClosureMemoParams<'_>,
+    proof_dep_memo: &mut BTreeMap<(String, &'static str), bool>,
+    budget: &mut WitnessWorkBudget,
 ) -> CoreResult<bool> {
-    let reaches_cycle = ctx.reaches_cycle;
-    let disproved_obs = ctx.disproved_obs;
-    let mode = ctx.mode;
-    let proof_dep_memo = &mut ctx.dep_valid_memo;
-    let budget = &mut *ctx.budget;
+    let reaches_cycle = params.reaches_cycle;
+    let disproved_obs = params.disproved_obs;
+    let extra_non_seed_excluded_ob = params.extra_non_seed_excluded_ob;
+    let mode = params.mode;
     enum DepFrame {
         Enter {
             acc_id: String,
@@ -15892,6 +16499,7 @@ fn is_controller_acceptance_dep_closure_valid_memoized(
         Exit {
             acc_id: String,
             pol: &'static str,
+            is_seed: bool,
             cacheable_proof: bool,
             children: Vec<(String, &'static str)>,
         },
@@ -15921,6 +16529,7 @@ fn is_controller_acceptance_dep_closure_valid_memoized(
             DepFrame::Exit {
                 acc_id,
                 pol,
+                is_seed,
                 cacheable_proof,
                 children,
             } => {
@@ -15931,9 +16540,9 @@ fn is_controller_acceptance_dep_closure_valid_memoized(
                         .unwrap_or(false)
                 });
                 if cacheable_proof {
-                    proof_dep_memo.insert((acc_id.clone(), pol), ok);
+                    proof_dep_memo.insert((acc_id, pol), ok);
                 }
-                if acc_id == seed_aid && pol == incoming_policy && root_result.is_none() {
+                if is_seed && root_result.is_none() {
                     root_result = Some(ok);
                 }
             }
@@ -16002,6 +16611,10 @@ fn is_controller_acceptance_dep_closure_valid_memoized(
                         proof_dep_memo,
                         &mut root_result,
                     );
+                    continue;
+                }
+                if !is_seed && extra_non_seed_excluded_ob == Some(ob_id) {
+                    record_outcome(false, is_seed, true, proof_dep_memo, &mut root_result);
                     continue;
                 }
                 let effective_policy =
@@ -16075,6 +16688,7 @@ fn is_controller_acceptance_dep_closure_valid_memoized(
                 stack.push(DepFrame::Exit {
                     acc_id,
                     pol,
+                    is_seed,
                     cacheable_proof,
                     children,
                 });
@@ -16089,6 +16703,28 @@ fn is_controller_acceptance_dep_closure_valid_memoized(
         }
     }
     Ok(root_result.unwrap_or(false))
+}
+
+fn is_controller_acceptance_dep_closure_valid_memoized(
+    state: &ControllerState,
+    seed_aid: &str,
+    incoming_policy: &'static str,
+    ctx: &mut WitnessSolverContext<'_>,
+) -> CoreResult<bool> {
+    let params = ControllerDepClosureMemoParams {
+        reaches_cycle: ctx.reaches_cycle,
+        disproved_obs: ctx.disproved_obs,
+        extra_non_seed_excluded_ob: None,
+        mode: ctx.mode,
+    };
+    is_controller_acceptance_dep_closure_valid_with_memo(
+        state,
+        seed_aid,
+        incoming_policy,
+        &params,
+        &mut ctx.dep_valid_memo,
+        ctx.budget,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -16464,38 +17100,85 @@ fn compute_obligation_witnesses_with_mode(
     }
 
     // P0-1, P1-2, P1-7: Compute global cycle reachability once in O(V + E), then compute
-    // canonical well-founded 3-valued disproof bounds `(L*, U*)` and compact shared DAG witnesses
-    // under a single shared work budget across the entire table.
+    // canonical well-founded 3-valued disproof bounds `(L*, U*)` using shared per-iteration
+    // dependency memoization and compact shared DAG witnesses under a single shared work budget.
     let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
     let reaches_cycle = compute_controller_acceptances_reaching_cycle(state, &mut budget)?;
+    let mut depended_on_proof_obs: BTreeSet<&str> = BTreeSet::new();
+    for (aid, acc) in &state.acceptances {
+        if let Some(acc_obj) = acc.as_object() {
+            let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{aid}'"))?;
+            for dep in deps {
+                if let Some(dep_acc) = state.acceptances.get(&dep)
+                    && dep_acc.get("outcome").and_then(Value::as_str) == Some("proof")
+                    && let Some(dep_ob) = dep_acc.get("obligation_id").and_then(Value::as_str)
+                {
+                    depended_on_proof_obs.insert(dep_ob);
+                }
+            }
+        }
+    }
     let all_obs: BTreeSet<String> = state.obligations.keys().cloned().collect();
     let bounds = compute_well_founded_disproof_bounds(&all_obs, |excluded| {
         budget.charge(1, "witness_solver_resource_limit")?;
+        let mut shared_proof_dep_memo: BTreeMap<(String, &'static str), bool> = BTreeMap::new();
+        let mut per_ob_memos: BTreeMap<&str, BTreeMap<(String, &'static str), bool>> =
+            BTreeMap::new();
         let mut next_disproved: BTreeSet<String> = BTreeSet::new();
         for (oid, acc_ids) in &direct_disproofs {
             let local_policy = resolve_obligation_policy(state, oid);
+            let needs_self_ob_exclusion =
+                depended_on_proof_obs.contains(oid.as_str()) && !excluded.contains(oid);
             let mut has_valid_ce = false;
             for aid in acc_ids {
                 budget.charge(1, "witness_solver_resource_limit")?;
                 let Some(acc) = state.acceptances.get(aid) else {
                     continue;
                 };
-                let eff_pol = resolve_effective_acceptance_policy(state, acc, local_policy);
-                let mut seed = BTreeMap::new();
-                seed.insert(aid.clone(), eff_pol.to_string());
-                if collect_valid_acceptance_dependencies(
+                let eff_pol = canonicalize_proof_policy(resolve_effective_acceptance_policy(
                     state,
-                    &seed,
-                    None,
-                    ExcludedObsView {
-                        set: excluded,
-                        exempt_ob: None,
-                    },
-                    mode,
-                    &mut budget,
-                )?
-                .is_some()
-                {
+                    acc,
+                    local_policy,
+                ));
+                let is_valid = if needs_self_ob_exclusion {
+                    let ob_memo = per_ob_memos.entry(oid.as_str()).or_default();
+                    let params = ControllerDepClosureMemoParams {
+                        reaches_cycle: &reaches_cycle,
+                        disproved_obs: ExcludedObsView {
+                            set: excluded,
+                            exempt_ob: None,
+                        },
+                        extra_non_seed_excluded_ob: Some(oid.as_str()),
+                        mode,
+                    };
+                    is_controller_acceptance_dep_closure_valid_with_memo(
+                        state,
+                        aid,
+                        eff_pol,
+                        &params,
+                        ob_memo,
+                        &mut budget,
+                    )?
+                } else {
+                    let params = ControllerDepClosureMemoParams {
+                        reaches_cycle: &reaches_cycle,
+                        disproved_obs: ExcludedObsView {
+                            set: excluded,
+                            exempt_ob: None,
+                        },
+                        extra_non_seed_excluded_ob: None,
+                        mode,
+                    };
+                    is_controller_acceptance_dep_closure_valid_with_memo(
+                        state,
+                        aid,
+                        eff_pol,
+                        &params,
+                        &mut shared_proof_dep_memo,
+                        &mut budget,
+                    )?
+                };
+                if is_valid {
                     has_valid_ce = true;
                     break;
                 }
@@ -16571,12 +17254,18 @@ fn compute_obligation_witnesses_with_mode(
     let mut raw_proved_obs: BTreeSet<String> = proved_witnesses.keys().cloned().collect();
     raw_proved_obs.extend(conflicted_obs.iter().cloned());
 
+    let depended_on_proof_obs_owned: BTreeSet<String> = depended_on_proof_obs
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     Ok(ObligationWitnessTable {
         proved_witnesses,
         raw_proved_obs,
         disproved_obs,
         conflicted_obs,
         excluded_positive_obs,
+        reaches_cycle,
+        depended_on_proof_obs: depended_on_proof_obs_owned,
         remaining_budget: budget,
     })
 }
@@ -16747,26 +17436,19 @@ fn compute_root_proof_witness_v2(state: &ControllerState) -> CoreResult<Option<R
 /// Memoized O(V + E) witness-eligibility evaluation across all acceptances during summary export
 /// (P1-6), keyed by `(acceptance_id, min_required_policy)` so deep chains do not exhaust the
 /// aggregate work budget with quadratic suffix traversals.
+/// Computes per-acceptance `witness_eligible` for summary export in amortized O(V + E) time
+/// by delegating directly to the single-source-of-truth dependency closure validator
+/// (`is_controller_acceptance_dep_closure_valid_with_memo`), sharing positive-proof DAG memoization
+/// while preserving counterexample self-obligation exclusion (P1-2, P1-6).
 fn compute_acceptance_witness_eligibility_memoized(
     state: &ControllerState,
     seed_acc_id: &str,
     table: &ObligationWitnessTable,
     mode: WitnessEligibilityMode,
-    memo: &mut BTreeMap<(String, &'static str), bool>,
+    shared_memo: &mut BTreeMap<(String, &'static str), bool>,
+    per_ob_memos: &mut BTreeMap<String, BTreeMap<(String, &'static str), bool>>,
     budget: &mut WitnessWorkBudget,
 ) -> CoreResult<bool> {
-    enum EligFrame {
-        Enter {
-            acc_id: String,
-            min_policy: &'static str,
-        },
-        Exit {
-            acc_id: String,
-            min_policy: &'static str,
-            deps: Vec<(String, &'static str)>,
-        },
-    }
-
     let Some(seed_acc) = state.acceptances.get(seed_acc_id) else {
         return Ok(false);
     };
@@ -16801,145 +17483,47 @@ fn compute_acceptance_witness_eligibility_memoized(
         resolve_obligation_policy(state, seed_ob),
         seed_std,
     ));
-    let seed_key = (seed_acc_id.to_string(), seed_pol);
-    if let Some(&cached) = memo.get(&seed_key) {
-        return Ok(cached);
+    let needs_self_ob_exclusion = seed_outcome == "counterexample"
+        && table.depended_on_proof_obs.contains(seed_ob)
+        && !table.excluded_positive_obs.contains(seed_ob);
+    if needs_self_ob_exclusion {
+        let ob_memo = per_ob_memos.entry(seed_ob.to_string()).or_default();
+        let params = ControllerDepClosureMemoParams {
+            reaches_cycle: &table.reaches_cycle,
+            disproved_obs: ExcludedObsView {
+                set: &table.excluded_positive_obs,
+                exempt_ob: None,
+            },
+            extra_non_seed_excluded_ob: Some(seed_ob),
+            mode,
+        };
+        is_controller_acceptance_dep_closure_valid_with_memo(
+            state,
+            seed_acc_id,
+            seed_pol,
+            &params,
+            ob_memo,
+            budget,
+        )
+    } else {
+        let params = ControllerDepClosureMemoParams {
+            reaches_cycle: &table.reaches_cycle,
+            disproved_obs: ExcludedObsView {
+                set: &table.excluded_positive_obs,
+                exempt_ob: None,
+            },
+            extra_non_seed_excluded_ob: None,
+            mode,
+        };
+        is_controller_acceptance_dep_closure_valid_with_memo(
+            state,
+            seed_acc_id,
+            seed_pol,
+            &params,
+            shared_memo,
+            budget,
+        )
     }
-
-    let mut stack: Vec<EligFrame> = vec![EligFrame::Enter {
-        acc_id: seed_acc_id.to_string(),
-        min_policy: seed_pol,
-    }];
-    let mut active_nodes: BTreeSet<String> = BTreeSet::new();
-
-    while let Some(frame) = stack.pop() {
-        match frame {
-            EligFrame::Exit {
-                acc_id,
-                min_policy,
-                deps,
-            } => {
-                active_nodes.remove(&acc_id);
-                let all_ok = deps
-                    .iter()
-                    .all(|(did, dpol)| memo.get(&(did.clone(), *dpol)).copied().unwrap_or(false));
-                memo.insert((acc_id, min_policy), all_ok);
-            }
-            EligFrame::Enter { acc_id, min_policy } => {
-                let key = (acc_id.clone(), min_policy);
-                if memo.contains_key(&key) {
-                    continue;
-                }
-                budget.charge(1, "witness_solver_resource_limit")?;
-                if active_nodes.contains(&acc_id) {
-                    memo.insert(key, false);
-                    continue;
-                }
-                let Some(acc) = state.acceptances.get(&acc_id) else {
-                    memo.insert(key, false);
-                    continue;
-                };
-                if acc.get("status").and_then(Value::as_str) != Some("accepted")
-                    || !is_acceptance_eligible_for_witness(state, acc, mode)?
-                {
-                    memo.insert(key, false);
-                    continue;
-                }
-                let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
-                    memo.insert(key, false);
-                    continue;
-                };
-                let outcome = acc.get("outcome").and_then(Value::as_str).unwrap_or("");
-                let is_root_seed = acc_id == seed_acc_id && min_policy == seed_pol;
-                if !is_root_seed {
-                    if outcome != "proof" {
-                        memo.insert(key, false);
-                        continue;
-                    }
-                    if table.excluded_positive_obs.contains(ob_id) {
-                        memo.insert(key, false);
-                        continue;
-                    }
-                }
-                let effective_pol = canonicalize_proof_policy(resolve_effective_acceptance_policy(
-                    state, acc, min_policy,
-                ));
-                if !acceptance_satisfies_policy(acc, effective_pol) {
-                    memo.insert(key, false);
-                    continue;
-                }
-                let Some(acc_obj) = acc.as_object() else {
-                    memo.insert(key, false);
-                    continue;
-                };
-                let Ok(dep_ids) =
-                    parse_strict_dependency_ids(acc_obj, &format!("acceptance '{acc_id}'"))
-                else {
-                    memo.insert(key, false);
-                    continue;
-                };
-                let Ok(consumer_assumptions) = resolve_obligation_assumption_ids(state, ob_id)
-                else {
-                    memo.insert(key, false);
-                    continue;
-                };
-                let mut child_reqs: Vec<(String, &'static str)> = Vec::with_capacity(dep_ids.len());
-                let mut edge_failed = false;
-                for dep_id in dep_ids {
-                    if dep_id == acc_id || active_nodes.contains(&dep_id) {
-                        edge_failed = true;
-                        break;
-                    }
-                    let Some(dep_acc) = state.acceptances.get(&dep_id) else {
-                        edge_failed = true;
-                        break;
-                    };
-                    let Some(dep_ob) = dep_acc.get("obligation_id").and_then(Value::as_str) else {
-                        edge_failed = true;
-                        break;
-                    };
-                    let Ok(dep_assumptions) = resolve_obligation_assumption_ids(state, dep_ob)
-                    else {
-                        edge_failed = true;
-                        break;
-                    };
-                    if !dep_assumptions.is_subset(&consumer_assumptions) {
-                        edge_failed = true;
-                        break;
-                    }
-                    let dep_eff = canonicalize_proof_policy(resolve_effective_acceptance_policy(
-                        state,
-                        dep_acc,
-                        effective_pol,
-                    ));
-                    child_reqs.push((dep_id, dep_eff));
-                }
-                if edge_failed {
-                    memo.insert(key, false);
-                    continue;
-                }
-                if child_reqs.is_empty() {
-                    memo.insert(key, true);
-                    continue;
-                }
-                active_nodes.insert(acc_id.clone());
-                stack.push(EligFrame::Exit {
-                    acc_id,
-                    min_policy,
-                    deps: child_reqs.clone(),
-                });
-                for (did, dpol) in child_reqs.into_iter().rev() {
-                    if !memo.contains_key(&(did.clone(), dpol)) {
-                        stack.push(EligFrame::Enter {
-                            acc_id: did,
-                            min_policy: dpol,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    Ok(memo.get(&seed_key).copied().unwrap_or(false))
 }
 
 fn validate_active_closure_witness(
@@ -19902,21 +20486,16 @@ fn build_attempt_summary_with_root_str(
     let mut v2_eligibility = if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
         let witness_mode = resolve_delivery_witness_mode(state, effective_policy_version);
         let mut table = compute_obligation_witnesses_with_mode(state, witness_mode)?;
-        let root_witness =
-            match compute_root_proof_witness_from_table(state, &mut table, witness_mode) {
+        // P1-3: When an active closure exists, validate it directly and preserve any validation
+        // or resource-limit failure instead of silently falling back to an independent root proof.
+        let selected_root_witness = match resolve_active_closure(state) {
+            Some(cls) => Some(validate_active_closure_witness(state, cls)?),
+            None => match compute_root_proof_witness_from_table(state, &mut table, witness_mode) {
                 Ok(w) => w,
                 Err(err) if is_evidence_conflict_error(&err) => None,
                 Err(err) => return Err(err),
-            };
-        let active_closure_witness = match resolve_active_closure(state) {
-            Some(cls) => match validate_active_closure_witness(state, cls) {
-                Ok(w) => Some(w),
-                Err(err) if is_witness_resource_limit_error(&err) => return Err(err),
-                Err(_) => None,
             },
-            None => None,
         };
-        let selected_root_witness = active_closure_witness.as_ref().or(root_witness.as_ref());
         let root_resolution_eligible = state.proof_status != "invalidated"
             && !table.conflicted_obs.contains("obligation-000001")
             && selected_root_witness.is_some();
@@ -19925,7 +20504,7 @@ fn build_attempt_summary_with_root_str(
             root_witness_acceptance_ids,
             root_witness_kind,
             root_witness_route_ids,
-        ) = if root_resolution_eligible && let Some(w) = selected_root_witness {
+        ) = if root_resolution_eligible && let Some(w) = selected_root_witness.as_ref() {
             let mut acc_ids = w.acceptance_ids.clone();
             acc_ids.sort();
             acc_ids.dedup();
@@ -19958,6 +20537,8 @@ fn build_attempt_summary_with_root_str(
     let mut acceptances: Vec<Value> = Vec::with_capacity(state.acceptances.len());
     let mut historical_acceptances: Vec<Value> = Vec::new();
     let mut summary_elig_memo: BTreeMap<(String, &'static str), bool> = BTreeMap::new();
+    let mut summary_per_ob_memos: BTreeMap<String, BTreeMap<(String, &'static str), bool>> =
+        BTreeMap::new();
     for (aid, a) in &state.acceptances {
         let mut entry = Map::new();
         for key in [
@@ -20073,6 +20654,7 @@ fn build_attempt_summary_with_root_str(
                 table,
                 witness_mode,
                 &mut summary_elig_memo,
+                &mut summary_per_ob_memos,
                 &mut summary_elig_budget,
             )?;
             table.remaining_budget = summary_elig_budget;
@@ -20794,13 +21376,25 @@ fn collect_attempt_effective_acceptance_policies(
             Ok(witness) => {
                 merge_stricter_acceptance_policies(&mut policies, &witness.acceptance_policies);
             }
-            Err(err) if fail_on_invalid_active_closure => return Err(err),
+            Err(err)
+                if fail_on_invalid_active_closure || !is_active_closure_validation_error(&err) =>
+            {
+                return Err(err);
+            }
             Err(_) => {}
         }
-    } else if let Ok(Some(open_witness)) =
-        compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2)
-    {
-        merge_stricter_acceptance_policies(&mut policies, &open_witness.acceptance_policies);
+    } else {
+        match compute_root_proof_witness_with_mode(state, WitnessEligibilityMode::StrictV2) {
+            Ok(Some(open_witness)) => {
+                merge_stricter_acceptance_policies(
+                    &mut policies,
+                    &open_witness.acceptance_policies,
+                );
+            }
+            Ok(None) => {}
+            Err(err) if is_evidence_conflict_error(&err) => {}
+            Err(err) => return Err(err),
+        }
     }
     for acc_id in acceptance_ids {
         if let Some(acc) = state.acceptances.get(acc_id)
@@ -20895,7 +21489,7 @@ fn resolve_active_closure(state: &ControllerState) -> Option<&Value> {
 fn collect_contributing_route_reviews<'a>(
     state: &'a ControllerState,
     scope: &DeliveryVerificationScope<'_>,
-) -> Vec<(String, String, &'a Value)> {
+) -> CoreResult<Vec<(String, String, &'a Value)>> {
     let mut route_ids = BTreeSet::new();
     match scope {
         DeliveryVerificationScope::ActiveClosure(cls) => {
@@ -20910,10 +21504,15 @@ fn collect_contributing_route_reviews<'a>(
             // Also include routes from the independently reconstructed witness so historical v1
             // closures lacking `support_graph.route_ids` still verify contributing route reviews (P0-C).
             let mode = resolve_closure_witness_mode(state);
-            if let Ok(Some(witness)) = compute_root_proof_witness_with_mode(state, mode) {
-                for rid in witness.route_ids {
-                    route_ids.insert(rid);
+            match compute_root_proof_witness_with_mode(state, mode) {
+                Ok(Some(witness)) => {
+                    for rid in witness.route_ids {
+                        route_ids.insert(rid);
+                    }
                 }
+                Ok(None) => {}
+                Err(err) if is_evidence_conflict_error(&err) => {}
+                Err(err) => return Err(err),
             }
         }
         DeliveryVerificationScope::AllAttempt => {
@@ -20968,7 +21567,7 @@ fn collect_contributing_route_reviews<'a>(
             out.push((rid, rev_id, rv));
         }
     }
-    out
+    Ok(out)
 }
 
 fn resolve_expected_formal_target_for_obligation(
@@ -21259,7 +21858,7 @@ fn verify_delivery_lineage_provenance(
     let include_fallback = matches!(scope, DeliveryVerificationScope::AllAttempt);
     let contributing_proposals =
         collect_contributing_proposal_reviews(state, scoped_acceptance_ids, include_fallback);
-    let contributing_route_reviews = collect_contributing_route_reviews(state, scope);
+    let contributing_route_reviews = collect_contributing_route_reviews(state, scope)?;
     // First pass: check declared/isolated standing across proposals, routes, acceptances, and closure so exact codes fire.
     for (prop_id, rev_id, rv) in &contributing_proposals {
         let standing = rv.get("standing").and_then(Value::as_str);
@@ -22763,9 +23362,25 @@ fn build_audit_report(
     }
 
     let all_acceptance_ids: BTreeSet<String> = state.acceptances.keys().cloned().collect();
+    let mut recorded_witness_resource_limit = false;
     let audit_inherited_policies =
-        collect_attempt_effective_acceptance_policies(state, &all_acceptance_ids, false)
-            .unwrap_or_default();
+        match collect_attempt_effective_acceptance_policies(state, &all_acceptance_ids, false) {
+            Ok(policies) => policies,
+            Err(err) => {
+                let code = if is_witness_resource_limit_error(&err) {
+                    recorded_witness_resource_limit = true;
+                    "witness_solver_resource_limit"
+                } else {
+                    "witness_policy_resolution_failed"
+                };
+                findings.push(json!({
+                    "code": code,
+                    "record_id": state.objective_id,
+                    "detail": err.to_string(),
+                }));
+                BTreeMap::new()
+            }
+        };
 
     for (acc_id, acc) in &state.acceptances {
         let checkpoint_id = acc
@@ -22874,11 +23489,21 @@ fn build_audit_report(
                 }
             }
             Err(err) => {
-                findings.push(json!({
-                    "code": "closure_witness_invalid",
-                    "record_id": state.objective_id,
-                    "detail": err.to_string(),
-                }));
+                if is_witness_resource_limit_error(&err) {
+                    if !recorded_witness_resource_limit {
+                        findings.push(json!({
+                            "code": "witness_solver_resource_limit",
+                            "record_id": state.objective_id,
+                            "detail": err.to_string(),
+                        }));
+                    }
+                } else {
+                    findings.push(json!({
+                        "code": "closure_witness_invalid",
+                        "record_id": state.objective_id,
+                        "detail": err.to_string(),
+                    }));
+                }
             }
         }
     }
@@ -26254,7 +26879,14 @@ mod tests {
         // Coordinated transient mutation right before staging, followed by restoration afterward:
         // live post-digests match pre-digests, yet staged_digests captures the exact staged bytes!
         fs::write(&data_path, b"transient-staged-tag")?;
-        let staged_build = stage_clean_lean_build_dir(&canon_step, &clean_dir)?;
+        let mut frozen_dirs = Vec::new();
+        let staged_build = stage_clean_lean_build_dir(
+            &canon_step,
+            &clean_dir,
+            &clean_dir,
+            None,
+            &mut frozen_dirs,
+        )?;
         let staged_digests = staged_build.staged_digests;
         let synth_manifest = staged_build.synthesized_manifest_digest;
         fs::write(&data_path, b"original-tag")?;
@@ -26315,7 +26947,7 @@ mod tests {
             drift_err.to_string().contains("evidence_lean_source_drift"),
             "expected evidence_lean_source_drift on build-side staged mutation, got: {drift_err}"
         );
-        make_tree_writable_recursive(&clean_dir);
+        restore_frozen_verifier_dirs_writable(&clean_dir, None, &frozen_dirs);
         Ok(())
     }
 
@@ -26367,16 +26999,20 @@ mod tests {
             return Ok(());
         };
         let clean_dir = canon_priv.join("lean-build-sb-test");
-        let staged = stage_clean_lean_build_dir(&canon_step, &clean_dir)?;
+        let mut frozen_dirs = Vec::new();
+        let staged = stage_clean_lean_build_dir(
+            &canon_step,
+            &clean_dir,
+            &canon_priv,
+            None,
+            &mut frozen_dirs,
+        )?;
         let canon_clean = fs::canonicalize(&clean_dir)?;
         // Relax Unix directory bits back to 0o700 so this test specifically proves OS-sandbox
         // enforcement (not merely Unix DAC mode 0o500!) blocks creating transient source files.
-        make_tree_writable_recursive(&canon_clean);
-        let mut build_sb = sb.clone();
-        push_unique_path(&mut build_sb.readonly_subpaths, canon_clean.clone());
-        for out_dir in &staged.build_output_writable_dirs {
-            push_unique_path(&mut build_sb.writable_override_subpaths, out_dir.clone());
-        }
+        restore_frozen_verifier_dirs_writable(&canon_priv, None, &frozen_dirs);
+        let build_sb =
+            configure_lean_build_sandbox(&sb, &canon_clean, &staged.build_output_writable_dirs);
 
         let probe_root_create = format!(
             "echo forged > '{}'",
@@ -26437,6 +27073,271 @@ mod tests {
             "OS sandbox must allow writing build outputs inside .lake/build"
         );
         assert!(canon_clean.join(".lake/build/allowed.olean").is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verifier_temp_guard_cleanup_preserves_external_sentinel_on_success_and_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempdir()?;
+        let sentinel_dir = td.path().join("independent-host-sentinel");
+        fs::create_dir_all(&sentinel_dir)?;
+        let sentinel_file = sentinel_dir.join("sentinel.txt");
+        let sentinel_bytes = b"host-sentinel-untouched-bytes";
+        fs::write(&sentinel_file, sentinel_bytes)?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&sentinel_file, fs::Permissions::from_mode(0o444))?;
+        }
+        let canon_sentinel = fs::canonicalize(&sentinel_file)?;
+
+        let assert_sentinel_intact = |stage: &str| -> Result<(), Box<dyn std::error::Error>> {
+            let meta = fs::symlink_metadata(&canon_sentinel)?;
+            assert!(
+                meta.file_type().is_file() && !meta.file_type().is_symlink(),
+                "{stage}: external host sentinel must remain a regular file"
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o444,
+                "{stage}: verifier cleanup must never alter external host sentinel permissions"
+            );
+            assert_eq!(
+                fs::read(&canon_sentinel)?,
+                sentinel_bytes,
+                "{stage}: verifier cleanup must never alter external host sentinel contents"
+            );
+            Ok(())
+        };
+
+        // 1. Live sandboxed certificate verification (both succeeding and failing workloads) that
+        //    plants a symlink inside `$TMPDIR` pointing to the independent host-side sentinel.
+        let attack_root = td.path().join("attack");
+        let verifier_dir = td.path().join("verifier");
+        fs::create_dir_all(&verifier_dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(&verifier_dir, fs::Permissions::from_mode(0o700))?;
+        for (step_name, exit_code) in [("step-ok", 0), ("step-fail", 1)] {
+            let step_dir = attack_root.join(format!("main/deterministic/{step_name}"));
+            fs::create_dir_all(&step_dir)?;
+            let script = format!(
+                "#!/bin/sh\nln -s '{}' \"$TMPDIR/evil-link-{step_name}\"\nexit {exit_code}\n",
+                canon_sentinel.display()
+            );
+            fs::write(step_dir.join("check.sh"), script)?;
+            let res = verify_attack_step_in_verifier_dir(
+                &attack_root,
+                "main",
+                step_name,
+                StepVerifyKind::Certificate,
+                Some(&verifier_dir),
+            )
+            .await?;
+            if exit_code == 0 {
+                assert_eq!(res["status"], json!("pass"));
+            } else {
+                assert_eq!(res["status"], json!("fail"));
+            }
+            assert_sentinel_intact(step_name)?;
+        }
+
+        // 2. Direct `OwnedTempDirGuard` (holding a frozen staged Lean tree + symlinks in both
+        //    the writable root and `.lake/build`) and `OwnedImmutableTempDirGuard` Drop cleanup.
+        let lean_src = td.path().join("lean-src");
+        fs::create_dir_all(lean_src.join("sub"))?;
+        fs::write(lean_src.join("Main.lean"), b"theorem t : True := trivial\n")?;
+        fs::write(lean_src.join("sub/data.txt"), b"ancillary\n")?;
+        let canon_lean_src = fs::canonicalize(&lean_src)?;
+        let dropped_tmp_path: PathBuf;
+        let dropped_imm_path: PathBuf;
+        {
+            let mut priv_guard = create_exclusive_private_temp_dir("exactory-p01-sentinel-tmp")?;
+            dropped_tmp_path = priv_guard.path().to_path_buf();
+            let clean_build = priv_guard.path().join("lean-build");
+            let freeze_root = priv_guard.path().to_path_buf();
+            let freeze_root_id = priv_guard.root_identity_opt();
+            let _ = stage_clean_lean_build_dir(
+                &canon_lean_src,
+                &clean_build,
+                &freeze_root,
+                freeze_root_id,
+                &mut priv_guard.frozen_dirs,
+            )?;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    &canon_sentinel,
+                    priv_guard.path().join("evil-root-link"),
+                )?;
+                std::os::unix::fs::symlink(
+                    &canon_sentinel,
+                    clean_build.join(".lake/build/evil-build-link"),
+                )?;
+            }
+
+            let mut imm_guard = create_exclusive_immutable_temp_dir("exactory-p01-sentinel-imm")?;
+            dropped_imm_path = imm_guard.path().to_path_buf();
+            fs::create_dir_all(imm_guard.path().join("nested"))?;
+            fs::write(imm_guard.path().join("nested/file.lean"), b"def a := 1\n")?;
+            imm_guard.freeze_tree_readonly()?;
+        }
+        assert!(
+            !dropped_tmp_path.exists(),
+            "OwnedTempDirGuard must cleanly remove its own frozen directory tree on drop"
+        );
+        assert!(
+            !dropped_imm_path.exists(),
+            "OwnedImmutableTempDirGuard must cleanly remove its own frozen tree on drop"
+        );
+        assert_sentinel_intact("after-guard-drops")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lean_staging_large_inventory_keeps_sandbox_config_bounded_and_functional()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempdir()?;
+        let attack_root = td.path().join("attack");
+        let step_dir = attack_root.join("main/deterministic/step-large");
+        let verifier_dir = td.path().join("verifier");
+        let private_tmp = td.path().join("priv-tmp");
+        let imm_dir = td.path().join("imm-in");
+        let empty_mask = td.path().join("empty-mask");
+        fs::create_dir_all(step_dir.join("data"))?;
+        fs::create_dir_all(step_dir.join(".lake/packages/pkgA/assets"))?;
+        fs::create_dir_all(step_dir.join(".lake/packages/pkgB/assets"))?;
+        fs::create_dir_all(&verifier_dir)?;
+        fs::create_dir_all(&private_tmp)?;
+        fs::create_dir_all(&imm_dir)?;
+        fs::create_dir_all(&empty_mask)?;
+        fs::write(
+            step_dir.join("Main.lean"),
+            b"theorem ok_prop : True := trivial\n",
+        )?;
+        fs::write(
+            step_dir.join(".lake/packages/pkgA/lakefile.toml"),
+            b"name = \"pkg_a\"\n",
+        )?;
+        fs::write(
+            step_dir.join(".lake/packages/pkgB/lakefile.toml"),
+            b"name = \"pkg_b\"\n",
+        )?;
+        for idx in 0..200u32 {
+            fs::write(
+                step_dir.join(format!("data/item_{idx:03}.txt")),
+                format!("root-item-{idx}\n"),
+            )?;
+            fs::write(
+                step_dir.join(format!(".lake/packages/pkgA/assets/a_{idx:03}.txt")),
+                format!("pkgA-item-{idx}\n"),
+            )?;
+            fs::write(
+                step_dir.join(format!(".lake/packages/pkgB/assets/b_{idx:03}.txt")),
+                format!("pkgB-item-{idx}\n"),
+            )?;
+        }
+        let canon_attack = fs::canonicalize(&attack_root)?;
+        let canon_step = fs::canonicalize(&step_dir)?;
+        let canon_ver = fs::canonicalize(&verifier_dir)?;
+        let canon_priv = fs::canonicalize(&private_tmp)?;
+        let canon_imm = fs::canonicalize(&imm_dir)?;
+        let canon_mask = fs::canonicalize(&empty_mask)?;
+
+        let Some(sb) = probe_and_build_verifier_sandbox(
+            &canon_ver,
+            &verifier_dir,
+            &canon_attack,
+            &canon_step,
+            &canon_priv,
+            &canon_imm,
+            &canon_mask,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let clean_dir = canon_priv.join("lean-build-large");
+        let mut frozen_dirs = Vec::new();
+        let staged = stage_clean_lean_build_dir(
+            &canon_step,
+            &clean_dir,
+            &canon_priv,
+            None,
+            &mut frozen_dirs,
+        )?;
+        assert!(
+            staged.staged_digests.len() >= 600,
+            "expected >= 600 staged files, got {}",
+            staged.staged_digests.len()
+        );
+        let canon_clean = fs::canonicalize(&clean_dir)?;
+        let build_sb =
+            configure_lean_build_sandbox(&sb, &canon_clean, &staged.build_output_writable_dirs);
+        // Sandbox rules stay O(1 + #packages), independent of the 600+ staged files.
+        assert_eq!(build_sb.readonly_subpaths.len(), 1);
+        assert_eq!(
+            build_sb.writable_override_subpaths.len(),
+            6,
+            "root + 2 nested packages should have exactly 6 writable output overrides (.lake/{{build,config}})"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let profile = build_macos_sandbox_profile(&build_sb)?;
+            assert!(
+                profile.len() < 4096,
+                "macOS sandbox profile must stay O(1 + #packages) bounded, got {} bytes",
+                profile.len()
+            );
+        }
+
+        // Functional live check under the bounded sandbox: read staged file succeeds, write to
+        // staged file fails, and write to `.lake/build` succeeds.
+        let read_cmd = format!(
+            "read -r line < '{}' && printf '%s' \"$line\"",
+            canon_clean.join("data/item_199.txt").display()
+        );
+        let read_out = run_sanitized_step_with_path_and_sandbox(
+            "/bin/sh",
+            &["-c", &read_cmd],
+            &canon_clean,
+            None,
+            Some(&build_sb),
+        )
+        .await?;
+        assert_eq!(read_out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&read_out.stdout), "root-item-199");
+
+        let write_src_cmd = format!(
+            "echo forged > '{}'",
+            canon_clean.join("data/forged.txt").display()
+        );
+        let write_src_out = run_sanitized_step_with_path_and_sandbox(
+            "/bin/sh",
+            &["-c", &write_src_cmd],
+            &canon_clean,
+            None,
+            Some(&build_sb),
+        )
+        .await?;
+        assert_ne!(write_src_out.exit_code, 0);
+
+        let write_out_cmd = format!(
+            "echo ok > '{}'",
+            canon_clean.join(".lake/build/large.olean").display()
+        );
+        let write_out = run_sanitized_step_with_path_and_sandbox(
+            "/bin/sh",
+            &["-c", &write_out_cmd],
+            &canon_clean,
+            None,
+            Some(&build_sb),
+        )
+        .await?;
+        assert_eq!(write_out.exit_code, 0);
+        assert!(canon_clean.join(".lake/build/large.olean").is_file());
+
+        restore_frozen_verifier_dirs_writable(&canon_priv, None, &frozen_dirs);
         Ok(())
     }
 }

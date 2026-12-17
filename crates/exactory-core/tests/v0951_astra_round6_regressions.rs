@@ -1046,11 +1046,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                 }],
                 "acceptances": [acc_obj]
             });
-            let store_key = if na_id == "na-exact" {
-                compute_canonical_digest(&native_body)?
-            } else {
-                na_id.to_string()
-            };
+            let store_key = compute_canonical_digest(&native_body)?;
             r6_native_recs.push((store_key, native_body));
             Ok(())
         };
@@ -1134,6 +1130,20 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         }
         for (k, v) in &r6_native_recs {
             tx.put_record("native_attempt", k, v.clone())?;
+            let cur_key = compute_canonical_digest(&json!({
+                "attack_root": v["attack_root"],
+                "objective_id": v["objective_id"]
+            }))?;
+            tx.put_record(
+                "native_attempt_current",
+                &cur_key,
+                json!({
+                    "attack_root": v["attack_root"],
+                    "objective_id": v["objective_id"],
+                    "native_attempt_digest": k,
+                    "summary_policy_version": 2
+                }),
+            )?;
         }
         // Seed current subject authoring provenance (anthropic family) + reading/computation for P0-6 / P1-6
         // so the already-verified route-openai acts as a genuine cross-family review route.
@@ -1204,8 +1214,21 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         }])
     };
 
+    let find_r6_na_key = |id_val: &str| -> Result<&str, Box<dyn std::error::Error>> {
+        r6_native_recs
+            .iter()
+            .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some(id_val))
+            .map(|(k, _)| k.as_str())
+            .ok_or_else(|| format!("missing key for {id_val}").into())
+    };
+    let na_unrelated_key = find_r6_na_key("na-unrelated")?;
+    let na_cex_key = find_r6_na_key("na-cex")?;
+    let na_red_key = find_r6_na_key("na-red")?;
+    let na_conflict_key = find_r6_na_key("na-conflict")?;
+    let na_exact_key = find_r6_na_key("na-exact")?;
+
     // Unrelated Lean proof (both whole-attempt and direct acceptance) rejected.
-    for id in ["na-unrelated", "acc-unrelated"] {
+    for id in [na_unrelated_key, "acc-unrelated"] {
         let err = validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim(id),
             &snap,
@@ -1220,7 +1243,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         );
     }
     // Lean counterexample and Lean reduction rejected (both whole-attempt and direct acceptance).
-    for id in ["na-cex", "acc-cex", "na-red", "acc-red"] {
+    for id in [na_cex_key, "acc-cex", na_red_key, "acc-red"] {
         let err = validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim(id),
             &snap,
@@ -1236,7 +1259,7 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         );
     }
     // Contradictory claim between acceptance and obligation rejected.
-    for id in ["na-conflict", "acc-conflict"] {
+    for id in [na_conflict_key, "acc-conflict"] {
         let err = validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim(id),
             &snap,
@@ -1251,11 +1274,6 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         );
     }
     // Exact matching Lean proof passes for both whole-attempt and direct acceptance!
-    let na_exact_key = r6_native_recs
-        .iter()
-        .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some("na-exact"))
-        .map(|(k, _)| k.as_str())
-        .ok_or("na-exact key")?;
     for id in [na_exact_key, "acc-exact"] {
         validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim(id),
