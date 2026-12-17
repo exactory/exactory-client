@@ -464,6 +464,25 @@ impl<'a> WorkspaceAttestationResolver<'a> {
             )),
         }
     }
+
+    pub(crate) fn pinned_review_index(&self) -> Option<&crate::review::ReviewSnapshotIndex<'a>> {
+        self.pinned_review_index.as_ref()
+    }
+
+    pub(crate) fn with_pinned_chronology_memo<T>(
+        &self,
+        f: impl FnOnce(&mut crate::problem_v7::PinnedChronologyMemo) -> CoreResult<T>,
+    ) -> CoreResult<Option<T>> {
+        let Some(lock) = self.pinned_chronology_memo.as_ref() else {
+            return Ok(None);
+        };
+        let mut memo = lock.lock().map_err(|_| {
+            CoreError::Validation(
+                "chronology_cache_poisoned: pinned chronology memo lock poisoned".into(),
+            )
+        })?;
+        f(&mut memo).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2262,11 +2281,22 @@ fn parse_referee_envelope_object(
     })
 }
 
-fn read_and_parse_attempt_output(
+pub(crate) enum VerifiedAttemptOutputArtifact {
+    NonJson {
+        output_digest: String,
+    },
+    JsonObject {
+        output_digest: String,
+        value: Value,
+        is_json_media: bool,
+    },
+}
+
+pub(crate) fn read_verified_attempt_output_artifact(
     artifacts: &ArtifactStore,
     completed_attempt: &Value,
     invocation_id: &str,
-) -> CoreResult<ParsedAttemptOutput> {
+) -> CoreResult<VerifiedAttemptOutputArtifact> {
     let Some(output_val) = completed_attempt.get("output").filter(|v| !v.is_null()) else {
         return Err(CoreError::Validation(format!(
             "attestation_output_missing: review_attempt '{invocation_id}' is missing verified output artifact"
@@ -2290,19 +2320,8 @@ fn read_and_parse_attempt_output(
     let trimmed_text = std::str::from_utf8(&bytes).ok().map(str::trim);
     let looks_json = trimmed_text.is_some_and(|t| t.starts_with('{') && t.ends_with('}'));
     if !is_json_media && !looks_json {
-        return Ok(ParsedAttemptOutput {
-            output_digest: Some(output_ref.sha256),
-            output_decision: None,
-            output_blocking_objections: None,
-            output_openness_outcome: None,
-            output_target_id: None,
-            output_packet_sha256: None,
-            output_objective_id: None,
-            output_contract_digest: None,
-            output_reviewer_id: None,
-            output_classification: None,
-            output_formal_correspondence: None,
-            output_is_structured_json: false,
+        return Ok(VerifiedAttemptOutputArtifact::NonJson {
+            output_digest: output_ref.sha256,
         });
     }
     let text = trimmed_text.ok_or_else(|| {
@@ -2315,36 +2334,75 @@ fn read_and_parse_attempt_output(
             "attestation_output_invalid: review_attempt '{invocation_id}' JSON output failed strict parsing: {err}"
         ))
     })?;
-    let parsed_obj = parsed.as_object().ok_or_else(|| {
-        CoreError::Validation(format!(
-            "attestation_output_invalid: review_attempt '{invocation_id}' JSON output must be a JSON object"
-        ))
-    })?;
-    let env = parse_referee_envelope_object(
-        &parsed,
-        parsed_obj,
-        "attestation_output",
-        &format!("review_attempt '{invocation_id}'"),
-    )?;
-    if is_json_media && env.decision.is_none() {
+    if !parsed.is_object() {
         return Err(CoreError::Validation(format!(
-            "attestation_output_invalid: review_attempt '{invocation_id}' JSON referee output is missing string field 'decision'"
+            "attestation_output_invalid: review_attempt '{invocation_id}' JSON output must be a JSON object"
         )));
     }
-    Ok(ParsedAttemptOutput {
-        output_digest: Some(output_ref.sha256),
-        output_decision: env.decision,
-        output_blocking_objections: Some(env.blocking_objections),
-        output_openness_outcome: env.openness_outcome,
-        output_target_id: env.target_id,
-        output_packet_sha256: env.packet_sha256,
-        output_objective_id: env.objective_id,
-        output_contract_digest: env.contract_digest,
-        output_reviewer_id: env.reviewer_id,
-        output_classification: env.classification,
-        output_formal_correspondence: env.formal_correspondence,
-        output_is_structured_json: true,
+    Ok(VerifiedAttemptOutputArtifact::JsonObject {
+        output_digest: output_ref.sha256,
+        value: parsed,
+        is_json_media,
     })
+}
+
+fn read_and_parse_attempt_output(
+    artifacts: &ArtifactStore,
+    completed_attempt: &Value,
+    invocation_id: &str,
+) -> CoreResult<ParsedAttemptOutput> {
+    match read_verified_attempt_output_artifact(artifacts, completed_attempt, invocation_id)? {
+        VerifiedAttemptOutputArtifact::NonJson { output_digest } => Ok(ParsedAttemptOutput {
+            output_digest: Some(output_digest),
+            output_decision: None,
+            output_blocking_objections: None,
+            output_openness_outcome: None,
+            output_target_id: None,
+            output_packet_sha256: None,
+            output_objective_id: None,
+            output_contract_digest: None,
+            output_reviewer_id: None,
+            output_classification: None,
+            output_formal_correspondence: None,
+            output_is_structured_json: false,
+        }),
+        VerifiedAttemptOutputArtifact::JsonObject {
+            output_digest,
+            value: parsed,
+            is_json_media,
+        } => {
+            let parsed_obj = parsed.as_object().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_output_invalid: review_attempt '{invocation_id}' JSON output must be a JSON object"
+                ))
+            })?;
+            let env = parse_referee_envelope_object(
+                &parsed,
+                parsed_obj,
+                "attestation_output",
+                &format!("review_attempt '{invocation_id}'"),
+            )?;
+            if is_json_media && env.decision.is_none() {
+                return Err(CoreError::Validation(format!(
+                    "attestation_output_invalid: review_attempt '{invocation_id}' JSON referee output is missing string field 'decision'"
+                )));
+            }
+            Ok(ParsedAttemptOutput {
+                output_digest: Some(output_digest),
+                output_decision: env.decision,
+                output_blocking_objections: Some(env.blocking_objections),
+                output_openness_outcome: env.openness_outcome,
+                output_target_id: env.target_id,
+                output_packet_sha256: env.packet_sha256,
+                output_objective_id: env.objective_id,
+                output_contract_digest: env.contract_digest,
+                output_reviewer_id: env.reviewer_id,
+                output_classification: env.classification,
+                output_formal_correspondence: env.formal_correspondence,
+                output_is_structured_json: true,
+            })
+        }
+    }
 }
 
 pub(crate) fn extract_review_classification_strict(
@@ -2399,6 +2457,7 @@ fn verify_review_semantic_claims(
     review: &Value,
     output: &ReviewSemanticOutput<'_>,
     require_strict: bool,
+    allow_adverse_approve_with_objections: bool,
     err_prefix: &str,
     label: &str,
 ) -> CoreResult<()> {
@@ -2433,7 +2492,10 @@ fn verify_review_semantic_claims(
             .map(|o| extract_normalized_blocking_objections(o, label))
             .transpose()?
             .unwrap_or_default();
-        if submitted_decision == Some("approve") && !expected_objs.is_empty() {
+        if !allow_adverse_approve_with_objections
+            && submitted_decision == Some("approve")
+            && !expected_objs.is_empty()
+        {
             return Err(CoreError::Validation(format!(
                 "{err_prefix}_objections_mismatch: {label} approves despite verified referee output recording blocking_objections"
             )));
@@ -2491,8 +2553,13 @@ fn verify_review_semantic_claims(
     Ok(())
 }
 
-pub(crate) fn verify_review_against_attestation_output(
-    review: &Value,
+/// Authenticates a verified referee output envelope's mathematical subject and actor bindings
+/// (strict JSON envelope when required, `target_id`, `packet_sha256`, `objective_id`,
+/// `contract_digest`, `reviewer_id`, valid `decision`, and valid `classification`), separated from
+/// approval admissibility so adverse-review chronology and supersession checks accept an output
+/// carrying `"approve"` with nonempty `blocking_objections` as an authenticated adverse review
+/// (Round 29 P1-1).
+pub(crate) fn verify_attestation_output_subject_binding(
     verified: &VerifiedReviewAttestation,
     lookup: &AttestationLookup<'_>,
     label: &str,
@@ -2573,6 +2640,30 @@ pub(crate) fn verify_review_against_attestation_output(
             lookup.reviewer_id
         )));
     }
+    if let Some(ref expected_dec) = verified.output_decision
+        && MathReviewDecision::parse_strict(expected_dec).is_none()
+    {
+        return Err(CoreError::Validation(format!(
+            "attestation_decision_invalid: {label} verified referee output decision '{expected_dec}' must be one of {REVIEW_DECISIONS:?}"
+        )));
+    }
+    if let Some(ref actual_class) = verified.output_classification
+        && !ACCEPTANCE_CLASSIFICATIONS.contains(&actual_class.as_str())
+    {
+        return Err(CoreError::Validation(format!(
+            "attestation_classification_invalid: {label} verified referee output classification '{actual_class}' must be one of {ACCEPTANCE_CLASSIFICATIONS:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_review_against_attestation_output(
+    review: &Value,
+    verified: &VerifiedReviewAttestation,
+    lookup: &AttestationLookup<'_>,
+    label: &str,
+) -> CoreResult<()> {
+    verify_attestation_output_subject_binding(verified, lookup, label)?;
     verify_review_semantic_claims(
         review,
         &ReviewSemanticOutput {
@@ -2582,6 +2673,29 @@ pub(crate) fn verify_review_against_attestation_output(
             classification: verified.output_classification.as_deref(),
         },
         lookup.require_strict_envelope,
+        false,
+        "attestation",
+        label,
+    )
+}
+
+pub(crate) fn verify_adverse_review_against_attestation_output(
+    review: &Value,
+    verified: &VerifiedReviewAttestation,
+    lookup: &AttestationLookup<'_>,
+    label: &str,
+) -> CoreResult<()> {
+    verify_attestation_output_subject_binding(verified, lookup, label)?;
+    verify_review_semantic_claims(
+        review,
+        &ReviewSemanticOutput {
+            decision: verified.output_decision.as_deref(),
+            blocking_objections: verified.output_blocking_objections.as_deref(),
+            openness_outcome: verified.output_openness_outcome.as_deref(),
+            classification: verified.output_classification.as_deref(),
+        },
+        lookup.require_strict_envelope,
+        true,
         "attestation",
         label,
     )
@@ -6806,6 +6920,7 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             classification: env.classification.as_deref(),
         },
         true,
+        false,
         "isolated_review",
         &format!("isolated review '{norm_path}'"),
     )?;
@@ -23189,7 +23304,7 @@ fn verify_accepted_attestations(
                 require_strict_envelope: is_v2_rv,
             };
             let verified_adv = resolver.resolve_historical_review_attestation(&lookup)?;
-            verify_review_against_attestation_output(
+            verify_adverse_review_against_attestation_output(
                 adverse_rv,
                 &verified_adv,
                 &lookup,
@@ -23890,19 +24005,32 @@ fn deliver_closure_record(
             }
         }
         let artifacts = store.build_artifact_store();
-        crate::problem_v7::validate_closure_acceptances_against_destination_lifecycles(
-            &crate::problem_v7::ClosureLifecycleCheckRequest {
-                dest_snap: &snap,
-                artifacts: &artifacts,
-                att_root: &canon_root,
-                obj_id: &state.objective_id,
-                contract_digest: &state.contract_digest,
-                scoped_acceptance_ids: &scoped_cls_acc_ids,
-                acc_ckpt_by_id: &acc_ckpt_by_id,
-                acc_ckpt_sha_by_id: &acc_ckpt_sha_by_id,
-                verified_acc_inv_by_id: &verified_acc_inv_by_id,
-            },
-        )?;
+        let closure_lc_req = crate::problem_v7::ClosureLifecycleCheckRequest {
+            dest_snap: &snap,
+            artifacts: &artifacts,
+            shared_review_index: resolver.pinned_review_index(),
+            att_root: &canon_root,
+            obj_id: &state.objective_id,
+            contract_digest: &state.contract_digest,
+            scoped_acceptance_ids: &scoped_cls_acc_ids,
+            acc_ckpt_by_id: &acc_ckpt_by_id,
+            acc_ckpt_sha_by_id: &acc_ckpt_sha_by_id,
+            verified_acc_inv_by_id: &verified_acc_inv_by_id,
+        };
+        if resolver
+            .with_pinned_chronology_memo(|memo| {
+                crate::problem_v7::validate_closure_acceptances_against_destination_lifecycles(
+                    &closure_lc_req,
+                    Some(memo),
+                )
+            })?
+            .is_none()
+        {
+            crate::problem_v7::validate_closure_acceptances_against_destination_lifecycles(
+                &closure_lc_req,
+                None,
+            )?;
+        }
         if let Some(hook) = on_delivery_verified {
             hook(snap.revision, attempt_idx)?;
         }

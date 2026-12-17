@@ -4976,6 +4976,8 @@ pub(crate) struct ReviewSnapshotIndex<'a> {
     pub(crate) superseded_assignments: BTreeSet<&'a str>,
     pub(crate) checkpoint_result_assignments_by_target:
         BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
+    pub(crate) checkpoint_result_assignments_by_digest:
+        BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
     pub(crate) packet_derived_result_assignments_by_scope:
         BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
     pub(crate) attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
@@ -5016,6 +5018,10 @@ impl<'a> ReviewSnapshotIndex<'a> {
         }
         let mut superseded_assignments: BTreeSet<&'a str> = BTreeSet::new();
         let mut checkpoint_result_assignments_by_target: BTreeMap<
+            (&'a str, &'a str, &'a str),
+            Vec<&'a str>,
+        > = BTreeMap::new();
+        let mut checkpoint_result_assignments_by_digest: BTreeMap<
             (&'a str, &'a str, &'a str),
             Vec<&'a str>,
         > = BTreeMap::new();
@@ -5080,12 +5086,26 @@ impl<'a> ReviewSnapshotIndex<'a> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .or(inline_pkt_target);
+                    let explicit_ckpt_sha = val
+                        .pointer("/review_subject/checkpoint_sha256")
+                        .or_else(|| val.pointer("/context/checkpoint_sha256"))
+                        .or_else(|| val.get("checkpoint_sha256"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     if let Some(target_id) = explicit_target_id {
                         checkpoint_result_assignments_by_target
                             .entry((obj_id, cdig, target_id))
                             .or_default()
                             .push(aid.as_str());
-                    } else {
+                    }
+                    if let Some(ckpt_sha) = explicit_ckpt_sha {
+                        checkpoint_result_assignments_by_digest
+                            .entry((obj_id, cdig, ckpt_sha))
+                            .or_default()
+                            .push(aid.as_str());
+                    }
+                    if explicit_target_id.is_none() {
                         if let Some(dossier_id) = val
                             .get("dossier_id")
                             .and_then(Value::as_str)
@@ -5097,26 +5117,29 @@ impl<'a> ReviewSnapshotIndex<'a> {
                                 .or_default()
                                 .push(aid.as_str());
                         }
-                        // When `target_id` is omitted and `native_packet` is not inline (for
-                        // example supplied via CAS `ArtifactRef` or stored only in the verified
-                        // blind packet), also index by `(obj_id, cdig)` scope so packet-derived
-                        // checkpoint targets can never escape chronology discovery (Round 28 P0-1).
-                        let has_native_trigger = role == "native_math"
-                            || val.get("packet").is_some_and(Value::is_object)
-                            || val.get("review_subject").is_some_and(Value::is_object)
-                            || val
-                                .get("context")
-                                .and_then(Value::as_object)
-                                .is_some_and(|c| {
-                                    NATIVE_MATH_SUBJECT_TRIGGER_KEYS
-                                        .iter()
-                                        .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
-                                });
-                        if has_native_trigger {
-                            packet_derived_result_assignments_by_scope
-                                .entry((obj_id, cdig))
-                                .or_default()
-                                .push(aid.as_str());
+                        // When BOTH `target_id` AND `checkpoint_sha256` are omitted on the
+                        // assignment (for example CAS `ArtifactRef` `native_packet` or historical
+                        // digest stored solely inside the blind packet), index by `(obj_id, cdig)`
+                        // scope so packet-derived targets/digests are resolved once per scope and
+                        // can never escape chronology discovery (Round 28 P0-1, Round 29 P0-1/P1-3).
+                        if explicit_ckpt_sha.is_none() {
+                            let has_native_trigger = role == "native_math"
+                                || val.get("packet").is_some_and(Value::is_object)
+                                || val.get("review_subject").is_some_and(Value::is_object)
+                                || val
+                                    .get("context")
+                                    .and_then(Value::as_object)
+                                    .is_some_and(|c| {
+                                        NATIVE_MATH_SUBJECT_TRIGGER_KEYS
+                                            .iter()
+                                            .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
+                                    });
+                            if has_native_trigger {
+                                packet_derived_result_assignments_by_scope
+                                    .entry((obj_id, cdig))
+                                    .or_default()
+                                    .push(aid.as_str());
+                            }
                         }
                     }
                 }
@@ -5201,6 +5224,7 @@ impl<'a> ReviewSnapshotIndex<'a> {
             contaminated_assignments,
             superseded_assignments,
             checkpoint_result_assignments_by_target,
+            checkpoint_result_assignments_by_digest,
             packet_derived_result_assignments_by_scope,
             attempts_by_assignment,
             corrections_by_assignment,
