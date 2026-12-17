@@ -694,27 +694,88 @@ pub(crate) fn validate_v2_native_attempt_current_pointer<'a>(
     Ok((attack_root, objective_id))
 }
 
-fn collect_native_acceptance_review_links<'a>(
+/// Pre-indexed borrowed view over `native_acceptance_review` and `native_route_review` records
+/// so parent validation looks up delivery links in O(1) instead of rescanning full tables per
+/// acceptance or route (Round 26 P2-1).
+#[derive(Debug)]
+pub(crate) struct NativeLinkIndex<'a> {
+    pub(crate) acceptance_links_by_id: BTreeMap<&'a str, Vec<&'a Value>>,
+    pub(crate) route_links_by_key: BTreeMap<(&'a str, &'a str), Vec<&'a Value>>,
+    pub(crate) indexed_link_count: usize,
+}
+
+impl<'a> NativeLinkIndex<'a> {
+    pub(crate) fn build_from_snapshot(snap: &'a StoreSnapshot) -> Self {
+        let mut acceptance_links_by_id: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+        let mut route_links_by_key: BTreeMap<(&'a str, &'a str), Vec<&'a Value>> = BTreeMap::new();
+        let mut indexed_link_count = 0usize;
+        if let Some(links) = snap.records.get("native_acceptance_review") {
+            for stored in links.values() {
+                indexed_link_count += 1;
+                if let Some(acc_id) = stored
+                    .value
+                    .get("acceptance_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    acceptance_links_by_id
+                        .entry(acc_id)
+                        .or_default()
+                        .push(&stored.value);
+                }
+            }
+        }
+        if let Some(links) = snap.records.get("native_route_review") {
+            for stored in links.values() {
+                indexed_link_count += 1;
+                if let Some(route_id) = stored
+                    .value
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(review_id) = stored
+                        .value
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    route_links_by_key
+                        .entry((route_id, review_id))
+                        .or_default()
+                        .push(&stored.value);
+                }
+            }
+        }
+        Self {
+            acceptance_links_by_id,
+            route_links_by_key,
+            indexed_link_count,
+        }
+    }
+}
+
+fn collect_native_acceptance_review_links_indexed<'a>(
     snap: &'a StoreSnapshot,
     native: &Value,
     acc: &Value,
-) -> Vec<&'a Value> {
-    let Some(links) = snap.records.get("native_acceptance_review") else {
-        return Vec::new();
-    };
+    link_index_opt: Option<&NativeLinkIndex<'a>>,
+) -> (Vec<&'a Value>, usize) {
     let Some(acc_id) = acc
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let is_v2 = crate::math_search::is_v2_delivered_native_summary(native);
     let (attack_root, objective_id) = if is_v2 {
         match extract_required_v2_native_identity(native) {
             Ok((r, o)) => (Some(r), Some(o)),
-            Err(_) => return Vec::new(),
+            Err(_) => return (Vec::new(), 0),
         }
     } else {
         (
@@ -736,62 +797,78 @@ fn collect_native_acceptance_review_links<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let acc_evidence_digests = acc.get("evidence_digests").filter(|v| v.is_array());
-    links
-        .values()
-        .map(|stored| &stored.value)
-        .filter(|link| {
-            if link
-                .get("acceptance_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(acc_id)
+    let matches_link = |link: &&Value| -> bool {
+        if link
+            .get("acceptance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(acc_id)
+        {
+            return false;
+        }
+        if is_v2 {
+            if link.get("attack_root").and_then(Value::as_str) != attack_root
+                || link.get("objective_id").and_then(Value::as_str) != objective_id
             {
                 return false;
             }
-            if is_v2 {
-                if link.get("attack_root").and_then(Value::as_str) != attack_root
-                    || link.get("objective_id").and_then(Value::as_str) != objective_id
-                {
-                    return false;
-                }
-            } else {
-                if let Some(root) = attack_root
-                    && link
-                        .get("attack_root")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(root)
-                {
-                    return false;
-                }
-                if let Some(obj_id) = objective_id
-                    && link
-                        .get("objective_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(obj_id)
-                {
-                    return false;
-                }
-            }
-            if let Some(ckpt_id) = checkpoint_id
+        } else {
+            if let Some(root) = attack_root
                 && link
-                    .get("checkpoint_id")
+                    .get("attack_root")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    != Some(ckpt_id)
+                    != Some(root)
             {
                 return false;
             }
-            if let Some(exp_digs) = acc_evidence_digests
-                && let Some(link_digs) = link.get("evidence_digests").filter(|v| v.is_array())
-                && link_digs != exp_digs
+            if let Some(obj_id) = objective_id
+                && link
+                    .get("objective_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(obj_id)
             {
                 return false;
             }
-            true
-        })
-        .collect()
+        }
+        if let Some(ckpt_id) = checkpoint_id
+            && link
+                .get("checkpoint_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(ckpt_id)
+        {
+            return false;
+        }
+        if let Some(exp_digs) = acc_evidence_digests
+            && let Some(link_digs) = link.get("evidence_digests").filter(|v| v.is_array())
+            && link_digs != exp_digs
+        {
+            return false;
+        }
+        true
+    };
+    if let Some(idx) = link_index_opt {
+        let bucket = idx
+            .acceptance_links_by_id
+            .get(acc_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let scanned = bucket.len();
+        let matched = bucket.iter().copied().filter(matches_link).collect();
+        return (matched, scanned);
+    }
+    let Some(links) = snap.records.get("native_acceptance_review") else {
+        return (Vec::new(), 0);
+    };
+    let scanned = links.len();
+    let matched = links
+        .values()
+        .map(|stored| &stored.value)
+        .filter(matches_link)
+        .collect();
+    (matched, scanned)
 }
 
 fn collect_unique_link_str<'a>(
@@ -1355,10 +1432,16 @@ impl LifecycleValidationCache {
     }
 }
 
+/// Separate upper bound for one-time reusable snapshot index construction (events and review
+/// tables) so unrelated workspace activity cannot prematurely exhaust the per-objective
+/// `MAX_WITNESS_WORK_UNITS` mathematical lifecycle graph budget (Round 26 P1-4).
+pub const MAX_SNAPSHOT_INDEX_SCAN_UNITS: usize = 1_000_000;
+
 struct ProposedLifecycleOverlay<'a> {
     new_links_by_key: &'a BTreeMap<String, Value>,
     new_lifecycles_by_key: &'a BTreeMap<String, Value>,
     allow_uncommitted_controller_invalidation: bool,
+    projected_tx_changes: usize,
 }
 
 fn project_acceptance_link_semantic_fields(link: &Value) -> Value {
@@ -1378,6 +1461,55 @@ fn project_acceptance_link_semantic_fields(link: &Value) -> Value {
         {
             obj.insert(key.to_string(), val.clone());
         }
+    }
+    Value::Object(obj)
+}
+
+/// Detects genuine `0.95.0` historical `native_acceptance_review` links, which stored only the
+/// base metadata plus `review: { "assignment_id": ... }` without v2 expanded fields (Round 26 P1-2).
+fn is_historical_v1_acceptance_link(link: &Value) -> bool {
+    if link
+        .get("delivered_acceptance_digest")
+        .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let Some(review_obj) = link.get("review").and_then(Value::as_object) else {
+        return false;
+    };
+    review_obj.len() == 1
+        && review_obj
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn project_historical_v1_acceptance_link_fields(link: &Value) -> Value {
+    let mut obj = serde_json::Map::new();
+    for key in [
+        "attack_root",
+        "objective_id",
+        "acceptance_digest",
+        "acceptance_id",
+        "checkpoint_id",
+        "evidence_digests",
+    ] {
+        if let Some(val) = link.get(key)
+            && !val.is_null()
+        {
+            obj.insert(key.to_string(), val.clone());
+        }
+    }
+    if let Some(asg_id) = link
+        .pointer("/review/assignment_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut rv = serde_json::Map::new();
+        rv.insert("assignment_id".into(), Value::String(asg_id.to_string()));
+        obj.insert("review".into(), Value::Object(rv));
     }
     Value::Object(obj)
 }
@@ -1403,11 +1535,51 @@ fn project_lifecycle_semantic_fields(lc: &Value) -> Value {
     Value::Object(obj)
 }
 
+fn project_route_link_semantic_fields(link: &Value) -> Value {
+    let mut obj = serde_json::Map::new();
+    for key in [
+        "attack_root",
+        "objective_id",
+        "route_id",
+        "review_id",
+        "route_digest",
+        "delivered_route_digest",
+        "review",
+    ] {
+        if let Some(val) = link.get(key)
+            && !val.is_null()
+        {
+            obj.insert(key.to_string(), val.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
 pub(crate) fn verify_existing_acceptance_link_matches(
     link_key: &str,
     existing: &Value,
     proposed: &Value,
 ) -> CoreResult<()> {
+    let proposed_is_historical_v1 = proposed
+        .pointer("/review/strict_envelope")
+        .and_then(Value::as_bool)
+        == Some(false)
+        && proposed
+            .pointer("/review/acceptance_policy_version")
+            .and_then(Value::as_u64)
+            == Some(1);
+    if proposed_is_historical_v1 && is_historical_v1_acceptance_link(existing) {
+        let existing_dig =
+            compute_canonical_digest(&project_historical_v1_acceptance_link_fields(existing))?;
+        let proposed_dig =
+            compute_canonical_digest(&project_historical_v1_acceptance_link_fields(proposed))?;
+        if existing_dig != proposed_dig {
+            return Err(CoreError::Validation(format!(
+                "native_review_link_conflict: destination store already contains a conflicting historical native_acceptance_review record at key '{link_key}'"
+            )));
+        }
+        return Ok(());
+    }
     let existing_dig =
         compute_canonical_digest(&project_acceptance_link_semantic_fields(existing))?;
     let proposed_dig =
@@ -1435,48 +1607,50 @@ pub(crate) fn verify_existing_lifecycle_matches(
     Ok(())
 }
 
-/// Indexes the first committed `StoreEvent.revision` for every `review_attempt` and
-/// `review_output_correction` record in O(|events|), charged against `budget` (Round 25 P1-4).
-fn index_review_attempt_event_revisions<'a>(
-    snap: &'a StoreSnapshot,
-    budget: &mut crate::math_search::WitnessWorkBudget,
-    stats: &mut LifecycleValidationStats,
-) -> CoreResult<BTreeMap<(&'a str, &'a str), u64>> {
-    let mut map = BTreeMap::new();
-    for ev in &snap.events {
-        budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
-        stats.lifecycle_event_scans += 1;
-        for ch in &ev.changes {
-            budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
-            stats.lifecycle_event_scans += 1;
-            if ch.kind == "review_attempt" || ch.kind == "review_output_correction" {
-                map.entry((ch.kind.as_str(), ch.key.as_str()))
-                    .or_insert(ev.revision);
-            }
-        }
+pub(crate) fn verify_existing_route_link_matches(
+    route_link_key: &str,
+    existing: &Value,
+    proposed: &Value,
+) -> CoreResult<()> {
+    let existing_dig = compute_canonical_digest(&project_route_link_semantic_fields(existing))?;
+    let proposed_dig = compute_canonical_digest(&project_route_link_semantic_fields(proposed))?;
+    if existing_dig != proposed_dig {
+        return Err(CoreError::Validation(format!(
+            "native_route_review_conflict: destination store already contains a conflicting native_route_review record at key '{route_link_key}'"
+        )));
     }
-    Ok(map)
+    Ok(())
 }
 
-/// Pre-indexes committed `native_math.deliver_attempt` `native_acceptance_lifecycle` changes
-/// carrying `reason == "controller_invalidated"` in a single O(|events|) budgeted scan so bulk
-/// controller invalidations never rescan `snap.events` per acceptance (Round 25 P1-4).
-fn index_committed_controller_invalidation_events<'a>(
+struct LifecycleStoreEventIndexes<'a> {
+    attempt_event_rev_by_id: BTreeMap<(&'a str, &'a str), u64>,
+    committed_controller_invs_by_key: BTreeMap<&'a str, Vec<&'a Value>>,
+}
+
+/// Indexes BOTH first committed `StoreEvent.revision` for `review_attempt` /
+/// `review_output_correction` records AND committed `native_math.deliver_attempt`
+/// `controller_invalidated` lifecycle records in ONE single O(|events| + |changes|) pass charged
+/// against the dedicated snapshot-index budget (Round 25 P1-4, Round 26 P1-4).
+fn index_lifecycle_store_events<'a>(
     snap: &'a StoreSnapshot,
-    budget: &mut crate::math_search::WitnessWorkBudget,
+    index_budget: &mut crate::math_search::WitnessWorkBudget,
     stats: &mut LifecycleValidationStats,
-) -> CoreResult<BTreeMap<&'a str, Vec<&'a Value>>> {
-    let mut map: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+) -> CoreResult<LifecycleStoreEventIndexes<'a>> {
+    let mut attempt_event_rev_by_id = BTreeMap::new();
+    let mut committed_controller_invs_by_key: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
     for ev in &snap.events {
-        budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+        index_budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
         stats.lifecycle_event_scans += 1;
-        if ev.operation != "native_math.deliver_attempt" {
-            continue;
-        }
+        let is_deliver_attempt = ev.operation == "native_math.deliver_attempt";
         for ch in &ev.changes {
-            budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+            index_budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
             stats.lifecycle_event_scans += 1;
-            if ch.kind == "native_acceptance_lifecycle"
+            if ch.kind == "review_attempt" || ch.kind == "review_output_correction" {
+                attempt_event_rev_by_id
+                    .entry((ch.kind.as_str(), ch.key.as_str()))
+                    .or_insert(ev.revision);
+            } else if is_deliver_attempt
+                && ch.kind == "native_acceptance_lifecycle"
                 && ch
                     .value
                     .get("reason")
@@ -1484,11 +1658,17 @@ fn index_committed_controller_invalidation_events<'a>(
                     .map(str::trim)
                     == Some("controller_invalidated")
             {
-                map.entry(ch.key.as_str()).or_default().push(&ch.value);
+                committed_controller_invs_by_key
+                    .entry(ch.key.as_str())
+                    .or_default()
+                    .push(&ch.value);
             }
         }
     }
-    Ok(map)
+    Ok(LifecycleStoreEventIndexes {
+        attempt_event_rev_by_id,
+        committed_controller_invs_by_key,
+    })
 }
 
 /// Resolves an authenticated monotonic ordering revision for a `review_attempt` or
@@ -2386,6 +2566,9 @@ fn validate_native_acceptance_lifecycle_transition(
             Ok(())
         }
         "controller_invalidated" => {
+            cache
+                .budget
+                .charge(1, "native_attempt_lifecycle_resource_limit")?;
             // Round 25 P1-1: Only records genuinely inserted by the upcoming transaction (absent
             // from `dest_snap`) receive the uncommitted controller-invalidation exemption.
             if existing_lc.is_none()
@@ -2427,17 +2610,20 @@ fn validate_native_acceptance_lifecycle_transition(
     }
 }
 
-/// Validates proposed v2 acceptance links and non-accepted lifecycle transitions against a pinned
-/// destination snapshot BEFORE `deliver-attempt` commits `native_attempt` or advances
-/// `native_attempt_current` (Round 24 P1-1, Round 25 P1-1). Enforces exact semantic agreement
-/// with every pre-existing immutable record so proposed overlays can never shadow conflicting
-/// stored records or bypass committed-event provenance checks on already-stored entries.
+/// Validates proposed v2 acceptance links, route links, and non-accepted lifecycle transitions
+/// against a pinned destination snapshot BEFORE `deliver-attempt` commits `native_attempt` or
+/// advances `native_attempt_current` (Round 24 P1-1, Round 25 P1-1, Round 26 P0-1/P1-2/P1-4/P1-5).
+/// Enforces exact semantic agreement with every pre-existing immutable record, projects the exact
+/// post-transaction event cost against the snapshot index budget, and refuses restoring any
+/// previously superseded or invalidated acceptance.
 pub(crate) fn validate_proposed_native_attempt_lifecycle_before_publish(
     dest_snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     proposed_summary: &Value,
     proposed_links: &[(String, Value)],
     proposed_lifecycles: &[(String, Value)],
+    proposed_route_links: &[(String, Value)],
+    projected_extra_tx_changes: usize,
 ) -> CoreResult<()> {
     let (att_root, obj_id) = extract_required_v2_native_identity(proposed_summary)?;
     let mut new_links_map: BTreeMap<String, Value> = BTreeMap::new();
@@ -2456,10 +2642,23 @@ pub(crate) fn validate_proposed_native_attempt_lifecycle_before_publish(
             new_lc_map.insert(lc_key.clone(), proposed_lc.clone());
         }
     }
+    let mut new_route_links_count = 0usize;
+    for (route_link_key, proposed_route_link) in proposed_route_links {
+        if let Some(existing) = dest_snap.get_record("native_route_review", route_link_key) {
+            verify_existing_route_link_matches(route_link_key, existing, proposed_route_link)?;
+        } else {
+            new_route_links_count += 1;
+        }
+    }
+    let projected_tx_changes = projected_extra_tx_changes
+        .saturating_add(new_links_map.len())
+        .saturating_add(new_lc_map.len())
+        .saturating_add(new_route_links_count);
     let overlay = ProposedLifecycleOverlay {
         new_links_by_key: &new_links_map,
         new_lifecycles_by_key: &new_lc_map,
         allow_uncommitted_controller_invalidation: true,
+        projected_tx_changes,
     };
     let _ = validate_v2_native_attempt_links_and_lifecycles(
         dest_snap,
@@ -2726,17 +2925,26 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 }
             }
         }
-        let attempt_event_rev_by_id =
-            index_review_attempt_event_revisions(snap, &mut cache.budget, &mut cache.stats)?;
-        let committed_controller_invs_by_key = index_committed_controller_invalidation_events(
-            snap,
-            &mut cache.budget,
-            &mut cache.stats,
-        )?;
+        // Round 26 P1-4: Use a dedicated snapshot-index budget for reusable one-time index
+        // construction and account for the exact projected post-transaction delivery event cost
+        // during pre-publication validation so unrelated workspace events do not starve the
+        // per-objective graph budget and a passing publication remains valid after commit.
+        let mut index_budget =
+            crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS);
+        let event_indexes =
+            index_lifecycle_store_events(snap, &mut index_budget, &mut cache.stats)?;
+        if let Some(ov) = overlay_opt {
+            let projected_event_units = 1usize.saturating_add(ov.projected_tx_changes);
+            index_budget.charge(
+                projected_event_units,
+                "native_attempt_lifecycle_resource_limit",
+            )?;
+            cache.stats.lifecycle_event_scans += projected_event_units;
+        }
         let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
         cache.stats.review_record_scans += review_index.indexed_record_count;
         if review_index.indexed_record_count > 0 {
-            cache.budget.charge(
+            index_budget.charge(
                 review_index.indexed_record_count,
                 "native_attempt_lifecycle_resource_limit",
             )?;
@@ -2752,8 +2960,8 @@ fn validate_v2_native_attempt_links_and_lifecycles(
             ob_by_id: &ob_by_id,
             acc_by_id: &present_acc_by_id,
             authenticated_links_by_id: &authenticated_links_by_id,
-            attempt_event_rev_by_id: &attempt_event_rev_by_id,
-            committed_controller_invs_by_key: &committed_controller_invs_by_key,
+            attempt_event_rev_by_id: &event_indexes.attempt_event_rev_by_id,
+            committed_controller_invs_by_key: &event_indexes.committed_controller_invs_by_key,
             review_index: &review_index,
             overlay_opt,
         };
@@ -2911,7 +3119,70 @@ fn validate_v2_native_attempt_links_and_lifecycles(
             }
         }
     }
+    // Round 26 P0-1: Unconditionally enforce terminal destination lifecycle transitions even when
+    // the incoming summary contains exclusively `status == "accepted"` entries, preventing a
+    // stale-journal redelivery from resurrecting or omitting a previously superseded/invalidated
+    // acceptance.
+    if let Some(existing_lcs) = snap.records.get("native_acceptance_lifecycle") {
+        for stored in existing_lcs.values() {
+            let ex_lc = &stored.value;
+            if ex_lc.get("attack_root").and_then(Value::as_str) != Some(att_root)
+                || ex_lc.get("objective_id").and_then(Value::as_str) != Some(obj_id)
+            {
+                continue;
+            }
+            let ex_status = ex_lc
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !matches!(ex_status, "superseded" | "invalidated") {
+                continue;
+            }
+            let Some(ex_acc_id) = ex_lc
+                .get("acceptance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(CoreError::Validation(
+                    "native_attempt_lifecycle_invalid: destination native_acceptance_lifecycle record is missing acceptance_id"
+                        .into(),
+                ));
+            };
+            let Some(cur_acc) = present_acc_by_id.get(ex_acc_id).copied() else {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_omitted: previously {ex_status} acceptance '{ex_acc_id}' in native_acceptance_lifecycle is missing from native_attempt.acceptances"
+                )));
+            };
+            if cur_acc.get("status").and_then(Value::as_str).map(str::trim)
+                == Some(ACCEPTED_STATUS_VALUE)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_superseded_acceptance_resurrected: acceptance '{ex_acc_id}' already has terminal lifecycle status '{ex_status}' in destination store and cannot be restored as accepted"
+                )));
+            }
+        }
+    }
     Ok(cache.stats)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParentReviewIndexes<'a> {
+    pub(crate) review: &'a crate::review::ReviewSnapshotIndex<'a>,
+    pub(crate) links: &'a NativeLinkIndex<'a>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ParentLinkAndReviewScanDelta {
+    pub link_scans: usize,
+    pub review_record_scans: usize,
+    pub assignment_supersession_scans: usize,
+}
+
+pub(crate) struct LiveAcceptanceReviewResult {
+    pub(crate) parsed_output: Option<(serde_json::Map<String, Value>, String)>,
+    pub(crate) scan_delta: ParentLinkAndReviewScanDelta,
 }
 
 pub(crate) fn validate_live_native_acceptance_review_standing(
@@ -2931,6 +3202,7 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
         require_cross_family,
         None,
     )
+    .map(|res| res.parsed_output)
 }
 
 pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
@@ -2940,9 +3212,14 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
     native: &Value,
     acc: &Value,
     require_cross_family: bool,
-    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
-) -> CoreResult<Option<(serde_json::Map<String, Value>, String)>> {
-    let matching_links = collect_native_acceptance_review_links(snap, native, acc);
+    indexes_opt: Option<ParentReviewIndexes<'_>>,
+) -> CoreResult<LiveAcceptanceReviewResult> {
+    let review_index_opt = indexes_opt.map(|i| i.review);
+    let link_index_opt = indexes_opt.map(|i| i.links);
+    let mut scan_delta = ParentLinkAndReviewScanDelta::default();
+    let (matching_links, link_scans) =
+        collect_native_acceptance_review_links_indexed(snap, native, acc, link_index_opt);
+    scan_delta.link_scans += link_scans;
     let expected_invocation_id = acc
         .get("attestation_invocation_id")
         .and_then(Value::as_str)
@@ -2996,7 +3273,17 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
                 "native_review_assignment_missing: {field_prefix} native acceptance '{acc_id}' links to missing review_assignment '{assignment_id}'"
             ))
         })?;
-    if is_assignment_superseded(snap, assignment_id, assignment) {
+    let is_superseded = if let Some(idx) = review_index_opt {
+        scan_delta.assignment_supersession_scans += 1;
+        idx.is_assignment_superseded(assignment_id)
+    } else {
+        scan_delta.assignment_supersession_scans += snap
+            .records
+            .get("review_assignment")
+            .map_or(0, BTreeMap::len);
+        is_assignment_superseded(snap, assignment_id, assignment)
+    };
+    if is_superseded {
         return Err(CoreError::Validation(format!(
             "native_review_assignment_superseded: {field_prefix} review_assignment '{assignment_id}' for native acceptance '{acc_id}' has been superseded"
         )));
@@ -3184,7 +3471,9 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
         .map(str::trim)
         .unwrap_or("");
     let asg_state = if let Some(idx) = review_index_opt {
-        crate::review::assess_assignment_state_indexed(idx, assignment_id)?.0
+        let (st, scanned) = crate::review::assess_assignment_state_indexed(idx, assignment_id)?;
+        scan_delta.review_record_scans += scanned;
+        st
     } else {
         assess_assignment_state(snap, assignment_id)?
     };
@@ -3213,7 +3502,7 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
         contract_digest: effective_contract_digest,
         require_strict_envelope,
     };
-    let (verified, _) = crate::math_search::resolve_review_attestation_in_snapshot_indexed(
+    let (verified, att_scanned) = crate::math_search::resolve_review_attestation_in_snapshot_indexed(
         snap,
         artifacts,
         &lookup,
@@ -3224,6 +3513,7 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
             "native_review_attestation_invalid: {field_prefix} live attestation revalidation failed for native acceptance '{acc_id}': {e}"
         ))
     })?;
+    scan_delta.review_record_scans += att_scanned;
     // P0-1 / P1-3: Never allow a review assignment carrying a v2 canonical `native_packet` to
     // downgrade to historical v1 semantics, and authenticate the complete delivered mathematical
     // subject against that canonical `native_packet`.
@@ -3446,25 +3736,26 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
             "native_review_acceptance_digest_missing: {field_prefix} v2 delivery link for acceptance '{acc_id}' is missing delivered_acceptance_digest"
         )));
     }
-    Ok(parsed_output_opt
-        .and_then(|v| v.as_object().cloned())
-        .map(|obj| (obj, output_ref.sha256)))
+    Ok(LiveAcceptanceReviewResult {
+        parsed_output: parsed_output_opt
+            .and_then(|v| v.as_object().cloned())
+            .map(|obj| (obj, output_ref.sha256)),
+        scan_delta,
+    })
 }
 
-fn collect_native_route_review_links<'a>(
+fn collect_native_route_review_links_indexed<'a>(
     snap: &'a StoreSnapshot,
     native: &Value,
     route_id: &str,
     review_id: &str,
-) -> Vec<&'a Value> {
-    let Some(links) = snap.records.get("native_route_review") else {
-        return Vec::new();
-    };
+    link_index_opt: Option<&NativeLinkIndex<'a>>,
+) -> (Vec<&'a Value>, usize) {
     let is_v2 = crate::math_search::is_v2_delivered_native_summary(native);
     let (attack_root, objective_id) = if is_v2 {
         match extract_required_v2_native_identity(native) {
             Ok((r, o)) => (Some(r), Some(o)),
-            Err(_) => return Vec::new(),
+            Err(_) => return (Vec::new(), 0),
         }
     } else {
         (
@@ -3480,45 +3771,61 @@ fn collect_native_route_review_links<'a>(
                 .filter(|s| !s.is_empty()),
         )
     };
-    links
+    let matches_link = |link: &&Value| -> bool {
+        if link.get("route_id").and_then(Value::as_str).map(str::trim) != Some(route_id) {
+            return false;
+        }
+        if link.get("review_id").and_then(Value::as_str).map(str::trim) != Some(review_id) {
+            return false;
+        }
+        if is_v2 {
+            if link.get("attack_root").and_then(Value::as_str) != attack_root
+                || link.get("objective_id").and_then(Value::as_str) != objective_id
+            {
+                return false;
+            }
+        } else {
+            if let Some(root) = attack_root
+                && link
+                    .get("attack_root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(root)
+            {
+                return false;
+            }
+            if let Some(obj_id) = objective_id
+                && link
+                    .get("objective_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(obj_id)
+            {
+                return false;
+            }
+        }
+        true
+    };
+    if let Some(idx) = link_index_opt {
+        let bucket = idx
+            .route_links_by_key
+            .get(&(route_id, review_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let scanned = bucket.len();
+        let matched = bucket.iter().copied().filter(matches_link).collect();
+        return (matched, scanned);
+    }
+    let Some(links) = snap.records.get("native_route_review") else {
+        return (Vec::new(), 0);
+    };
+    let scanned = links.len();
+    let matched = links
         .values()
         .map(|stored| &stored.value)
-        .filter(|link| {
-            if link.get("route_id").and_then(Value::as_str).map(str::trim) != Some(route_id) {
-                return false;
-            }
-            if link.get("review_id").and_then(Value::as_str).map(str::trim) != Some(review_id) {
-                return false;
-            }
-            if is_v2 {
-                if link.get("attack_root").and_then(Value::as_str) != attack_root
-                    || link.get("objective_id").and_then(Value::as_str) != objective_id
-                {
-                    return false;
-                }
-            } else {
-                if let Some(root) = attack_root
-                    && link
-                        .get("attack_root")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(root)
-                {
-                    return false;
-                }
-                if let Some(obj_id) = objective_id
-                    && link
-                        .get("objective_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(obj_id)
-                {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect()
+        .filter(matches_link)
+        .collect();
+    (matched, scanned)
 }
 
 pub(crate) fn validate_live_native_route_review_standing_indexed(
@@ -3528,8 +3835,11 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
     native: &Value,
     route: &Value,
     required_policy: &str,
-    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
-) -> CoreResult<()> {
+    indexes_opt: Option<ParentReviewIndexes<'_>>,
+) -> CoreResult<ParentLinkAndReviewScanDelta> {
+    let review_index_opt = indexes_opt.map(|i| i.review);
+    let link_index_opt = indexes_opt.map(|i| i.links);
+    let mut scan_delta = ParentLinkAndReviewScanDelta::default();
     let route_id = route
         .get("id")
         .and_then(Value::as_str)
@@ -3549,7 +3859,7 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
             ))
         })?;
     if est.get("kind").and_then(Value::as_str) != Some("route_review") {
-        return Ok(());
+        return Ok(scan_delta);
     }
     let review_id = est
         .get("review_id")
@@ -3561,7 +3871,14 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
                 "native_route_review_invalid: {field_prefix} route_review '{route_id}' missing establishment.review_id"
             ))
         })?;
-    let matching_links = collect_native_route_review_links(snap, native, route_id, review_id);
+    let (matching_links, link_scans) = collect_native_route_review_links_indexed(
+        snap,
+        native,
+        route_id,
+        review_id,
+        link_index_opt,
+    );
+    scan_delta.link_scans += link_scans;
     if matching_links.is_empty() {
         return Err(CoreError::Validation(format!(
             "native_route_review_link_missing: {field_prefix} delivered route '{route_id}' review '{review_id}' has no native_route_review assignment link in workspace store"
@@ -3597,7 +3914,17 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
                 "native_route_review_assignment_missing: {field_prefix} route '{route_id}' links to missing review_assignment '{assignment_id}'"
             ))
         })?;
-    if is_assignment_superseded(snap, assignment_id, assignment) {
+    let is_superseded = if let Some(idx) = review_index_opt {
+        scan_delta.assignment_supersession_scans += 1;
+        idx.is_assignment_superseded(assignment_id)
+    } else {
+        scan_delta.assignment_supersession_scans += snap
+            .records
+            .get("review_assignment")
+            .map_or(0, BTreeMap::len);
+        is_assignment_superseded(snap, assignment_id, assignment)
+    };
+    if is_superseded {
         return Err(CoreError::Validation(format!(
             "native_route_review_assignment_superseded: {field_prefix} review_assignment '{assignment_id}' for route '{route_id}' has been superseded"
         )));
@@ -3796,7 +4123,9 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
         )));
     }
     let asg_state = if let Some(idx) = review_index_opt {
-        crate::review::assess_assignment_state_indexed(idx, assignment_id)?.0
+        let (st, scanned) = crate::review::assess_assignment_state_indexed(idx, assignment_id)?;
+        scan_delta.review_record_scans += scanned;
+        st
     } else {
         assess_assignment_state(snap, assignment_id)?
     };
@@ -3822,7 +4151,7 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
         contract_digest: effective_contract_digest,
         require_strict_envelope: is_strict_link,
     };
-    let (verified, _) = crate::math_search::resolve_review_attestation_in_snapshot_indexed(
+    let (verified, att_scanned) = crate::math_search::resolve_review_attestation_in_snapshot_indexed(
         snap,
         artifacts,
         &lookup,
@@ -3833,6 +4162,7 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
             "native_route_review_attestation_invalid: {field_prefix} live attestation revalidation failed for route '{route_id}': {e}"
         ))
     })?;
+    scan_delta.review_record_scans += att_scanned;
     if is_strict_link || verified.authenticated_native_packet.is_some() {
         let auth_pkt = verified
             .authenticated_native_packet
@@ -3950,6 +4280,10 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
             "native_route_review_target_mismatch: {field_prefix} verified output target_id '{out_target}' disagrees with route '{route_id}'"
         )));
     }
+    let out_cls = crate::math_search::extract_review_classification_strict(
+        &Value::Object(parsed_output),
+        &format!("{field_prefix} route '{route_id}' verified output"),
+    )?;
     let est_cls = est
         .get("classification")
         .and_then(Value::as_str)
@@ -3962,15 +4296,31 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
             "native_route_review_classification_mismatch: {field_prefix} route '{route_id}' classification '{e_cls}' disagrees with delivery link '{l_cls}'"
         )));
     }
-    if required_policy == "certificate" {
-        let effective_cls = link_classification.or(est_cls);
-        if effective_cls != Some("analytical") {
+    if let Some(o_cls) = out_cls.as_deref() {
+        if let Some(e_cls) = est_cls
+            && o_cls != e_cls
+        {
             return Err(CoreError::Validation(format!(
-                "native_route_review_policy_violation: {field_prefix} route '{route_id}' under certificate policy requires analytical classification, got {effective_cls:?}"
+                "native_route_review_classification_mismatch: {field_prefix} verified output classification '{o_cls}' disagrees with route '{route_id}' classification '{e_cls}'"
+            )));
+        }
+        if let Some(l_cls) = link_classification
+            && o_cls != l_cls
+        {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_classification_mismatch: {field_prefix} verified output classification '{o_cls}' disagrees with delivery link '{l_cls}'"
             )));
         }
     }
-    Ok(())
+    if required_policy == "certificate" {
+        let effective_cls = link_classification.or(est_cls);
+        if effective_cls != Some("analytical") || out_cls.as_deref() != Some("analytical") {
+            return Err(CoreError::Validation(format!(
+                "native_route_review_policy_violation: {field_prefix} route '{route_id}' under certificate policy requires analytical classification in link, establishment, and verified output, got effective={effective_cls:?} output={out_cls:?}"
+            )));
+        }
+    }
+    Ok(scan_delta)
 }
 
 pub(crate) struct AuthenticatedLeanAcceptanceCheck<'a> {
@@ -5882,12 +6232,15 @@ fn has_verified_claim_bound_review(
     let Some(assignments) = snap.records.get("review_assignment") else {
         return false;
     };
+    let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
     assignments.iter().any(|(asg_id, stored_asg)| {
         let assignment = &stored_asg.value;
-        if is_assignment_superseded(snap, asg_id, assignment) {
+        if review_index.is_assignment_superseded(asg_id) {
             return false;
         }
-        let Ok(asg_state) = assess_assignment_state(snap, asg_id) else {
+        let Ok((asg_state, _)) =
+            crate::review::assess_assignment_state_indexed(&review_index, asg_id)
+        else {
             return false;
         };
         if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
@@ -8432,6 +8785,214 @@ mod tests {
         assert_eq!(
             inspect_v7_auxiliary_readiness(&[refuted_formal]),
             (true, false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn round26_p1_4_prepublish_projected_index_budget_matches_post_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempfile::tempdir()?;
+        let store = crate::store::ResearchStore::open(td.path(), true)?;
+        let arts = store.build_artifact_store();
+        let mut snap = store.load_snapshot()?;
+
+        let att_root = "/tmp/r26-p14-boundary";
+        let obj_id = "objective-000001";
+        let claim = json!({
+            "statement": "Boundary parity claim.",
+            "quantifiers": [],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "b"}
+        });
+        let cid = compute_claim_identity(&claim)?;
+        let cand = json!({
+            "outcome": "proof",
+            "claim_identity": cid,
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        });
+        let cand_dig = compute_canonical_digest(&cand)?;
+        let ck_rec = json!({
+            "id": "checkpoint-000001",
+            "obligation_id": "obligation-000001",
+            "kind": "proof",
+            "node_id": "node-000001",
+            "claim": claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "origin_kind": "journal_move",
+            "evidence_digests": ["a".repeat(64)],
+            "result_candidate": cand
+        });
+        let ck_sha = crate::math_search::compute_checkpoint_canonical_digest(&ck_rec)?;
+        let mut ck_entry = ck_rec;
+        ck_entry["checkpoint_sha256"] = json!(ck_sha);
+        ck_entry["result_candidate_digest"] = json!(cand_dig);
+        let acc = json!({
+            "id": "acceptance-000001",
+            "checkpoint_id": "checkpoint-000001",
+            "obligation_id": "obligation-000001",
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "status": "invalidated",
+            "claims_openness": true,
+            "evidence_digests": ["a".repeat(64)],
+            "dependency_ids": [],
+            "claim_identity": cid,
+            "checkpoint_sha256": ck_sha,
+            "result_candidate_digest": cand_dig,
+            "acceptance_policy_version": 2,
+            "review_id": "review-000001"
+        });
+        let deliv_dig = compute_delivered_acceptance_canonical_digest(&acc)?;
+        let lc_key = compute_canonical_digest(&json!({
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "acceptance_id": "acceptance-000001",
+            "delivered_acceptance_digest": deliv_dig
+        }))?;
+        let lc_val = json!({
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "acceptance_id": "acceptance-000001",
+            "status": "invalidated",
+            "delivered_acceptance_digest": deliv_dig,
+            "checkpoint_id": "checkpoint-000001",
+            "reason": "controller_invalidated"
+        });
+        let summary = json!({
+            "summary_policy_version": 2,
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "contract": {
+                "schema_version": 1,
+                "original_claim": claim,
+                "assumption_ids": [],
+                "root_obligation": "obligation-000001",
+                "root_attack_slug": "main-b",
+                "requested_outcome": "proof",
+                "proof_policy": "reviewed",
+                "required_deliverables": ["proof.tex"]
+            },
+            "obligations": [{"id": "obligation-000001", "claim": claim, "proof_policy": "reviewed", "status": "open"}],
+            "checkpoints": [ck_entry],
+            "acceptances": [acc],
+            "routes": [],
+            "state": {
+                "proof_status": "open",
+                "execution_status": "open",
+                "witness_mode": "strict_v2",
+                "root_resolution_eligible": false,
+                "root_resolution_outcome": null,
+                "root_witness_kind": null,
+                "root_witness_acceptance_ids": [],
+                "root_witness_route_ids": []
+            }
+        });
+        let summary_dig = compute_canonical_digest(&summary)?;
+
+        // Each empty event costs 1 index unit. The projected transaction writes 3 records
+        // (`native_attempt`, `native_attempt_current`, `native_acceptance_lifecycle`), so the new
+        // delivery event costs `1 + 3 = 4` index units!
+        // Place the pre-publish snapshot at `MAX_SNAPSHOT_INDEX_SCAN_UNITS - 4` events:
+        //   - Pre-publish MUST PASS (total = MAX_SNAPSHOT_INDEX_SCAN_UNITS), AND
+        //   - Immediate post-commit snapshot (with that exact 3-change delivery event appended)
+        //     MUST ALSO PASS!
+        let make_empty_ev = |rev: u64| crate::store::StoreEvent {
+            revision: rev,
+            request_id: format!("e-{rev}"),
+            operation: "test.nop".into(),
+            payload: json!({}),
+            changes: Vec::new(),
+            result: json!({}),
+            digest: "0".repeat(64),
+        };
+        let exact_fit_count = MAX_SNAPSHOT_INDEX_SCAN_UNITS - 4;
+        snap.events = (1..=exact_fit_count as u64).map(make_empty_ev).collect();
+        validate_proposed_native_attempt_lifecycle_before_publish(
+            &snap,
+            &arts,
+            &summary,
+            &[],
+            &[(lc_key.clone(), lc_val.clone())],
+            &[],
+            2, // native_attempt + native_attempt_current
+        )?;
+        let mut post_snap = snap.clone();
+        post_snap
+            .records
+            .entry("native_acceptance_lifecycle".into())
+            .or_default()
+            .insert(
+                lc_key.clone(),
+                crate::store::StoredRecord {
+                    value: lc_val.clone(),
+                    digest: compute_canonical_digest(&lc_val)?,
+                },
+            );
+        post_snap.events.push(crate::store::StoreEvent {
+            revision: (exact_fit_count + 1) as u64,
+            request_id: "deliver-exact-fit".into(),
+            operation: "native_math.deliver_attempt".into(),
+            payload: json!({"digest": summary_dig}),
+            changes: vec![
+                crate::store::StoreChange {
+                    kind: "native_attempt".into(),
+                    key: summary_dig.clone(),
+                    value: summary.clone(),
+                },
+                crate::store::StoreChange {
+                    kind: "native_attempt_current".into(),
+                    key: "cur".into(),
+                    value: json!({
+                        "attack_root": att_root,
+                        "objective_id": obj_id,
+                        "native_attempt_digest": summary_dig
+                    }),
+                },
+                crate::store::StoreChange {
+                    kind: "native_acceptance_lifecycle".into(),
+                    key: lc_key.clone(),
+                    value: lc_val.clone(),
+                },
+            ],
+            result: json!({}),
+            digest: "1".repeat(64),
+        });
+        let post_stats = validate_native_attempt_delivery_event_and_omissions_with_stats(
+            &post_snap,
+            Some(&arts),
+            Some(&summary_dig),
+            &summary,
+            true,
+        )?;
+        assert_eq!(
+            post_stats.lifecycle_event_scans,
+            MAX_SNAPSHOT_INDEX_SCAN_UNITS
+        );
+
+        // One single extra existing event pushes the projected post-commit cost to
+        // `MAX_SNAPSHOT_INDEX_SCAN_UNITS + 1`: pre-publish MUST REFUSE BEFORE COMMIT!
+        snap.events
+            .push(make_empty_ev((exact_fit_count + 1) as u64));
+        let err = validate_proposed_native_attempt_lifecycle_before_publish(
+            &snap,
+            &arts,
+            &summary,
+            &[],
+            &[(lc_key, lc_val)],
+            &[],
+            2,
+        )
+        .err()
+        .ok_or("pre-publish must refuse when projected post-commit event exceeds budget")?;
+        assert!(
+            err.to_string()
+                .contains("native_attempt_lifecycle_resource_limit"),
+            "expected native_attempt_lifecycle_resource_limit, got: {err}"
         );
         Ok(())
     }

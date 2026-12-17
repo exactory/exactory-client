@@ -4973,6 +4973,7 @@ pub(crate) struct ReviewSnapshotIndex<'a> {
     pub(crate) contaminated_probe_routes: BTreeSet<&'a str>,
     pub(crate) route_states_by_id: BTreeMap<&'a str, Value>,
     pub(crate) contaminated_assignments: BTreeSet<&'a str>,
+    pub(crate) superseded_assignments: BTreeSet<&'a str>,
     pub(crate) attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) corrections_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) indexed_record_count: usize,
@@ -5007,6 +5008,51 @@ impl<'a> ReviewSnapshotIndex<'a> {
                 && let Some(aid) = ev.get("assignment_id").and_then(Value::as_str)
             {
                 contaminated_assignments.insert(aid);
+            }
+        }
+        let mut superseded_assignments: BTreeSet<&'a str> = BTreeSet::new();
+        if let Some(asg_map) = assignments {
+            let mut best_by_slot: BTreeMap<&'a str, (u64, Vec<&'a str>)> = BTreeMap::new();
+            for (aid, stored) in asg_map {
+                indexed_record_count += 1;
+                let val = &stored.value;
+                if let Some(parent_id) = val
+                    .pointer("/context/parent_assignment_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != aid.as_str())
+                {
+                    superseded_assignments.insert(parent_id);
+                }
+                let slot_id = val
+                    .get("slot_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(aid.as_str());
+                let rev = val
+                    .get("recorded_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                match best_by_slot.entry(slot_id) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert((rev, vec![aid.as_str()]));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                        let (best_rev, best_ids) = e.get_mut();
+                        if rev > *best_rev {
+                            for prev_id in best_ids.drain(..) {
+                                superseded_assignments.insert(prev_id);
+                            }
+                            *best_rev = rev;
+                            best_ids.push(aid.as_str());
+                        } else if rev == *best_rev {
+                            best_ids.push(aid.as_str());
+                        } else {
+                            superseded_assignments.insert(aid.as_str());
+                        }
+                    }
+                }
             }
         }
         let mut route_states_by_id: BTreeMap<&'a str, Value> = BTreeMap::new();
@@ -5049,10 +5095,15 @@ impl<'a> ReviewSnapshotIndex<'a> {
             contaminated_probe_routes,
             route_states_by_id,
             contaminated_assignments,
+            superseded_assignments,
             attempts_by_assignment,
             corrections_by_assignment,
             indexed_record_count,
         }
+    }
+
+    pub(crate) fn is_assignment_superseded(&self, asg_id: &str) -> bool {
+        self.superseded_assignments.contains(asg_id)
     }
 }
 
