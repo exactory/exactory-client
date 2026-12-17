@@ -41,7 +41,7 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const STREAM_DRAIN_GRACE_SECS: u64 = 5;
 const METRIC_JSON_MAX_DEPTH: usize = 32;
 const BINDING_LAYOUT_VERSION_V2: u64 = 2;
-const EXECUTION_PROTOCOL_VERSION_V2: u64 = 2;
+pub(crate) const EXECUTION_PROTOCOL_VERSION_V2: u64 = 2;
 const LAUNCH_SUPERVISION_POSIX_STDIN_GATE: &str = "posix_stdin_gate";
 #[cfg(not(unix))]
 const LAUNCH_SUPERVISION_DIRECT_SPAWN: &str = "direct_spawn";
@@ -3475,15 +3475,28 @@ struct VerifiedExecutionFinalization {
     legacy_missing_outputs: Vec<String>,
 }
 
+struct FinalizationStoreContext<'a> {
+    artifacts: &'a ArtifactStore,
+    allow_cas_write: bool,
+    protocol_version: u64,
+    plans: &'a BTreeMap<String, Value>,
+    admissions: &'a BTreeMap<String, Value>,
+    cycle_opt: Option<&'a Value>,
+    events: &'a [crate::store::StoreEvent],
+}
+
 fn verify_and_build_execution_finalization(
     run_dir: &Path,
     prelaunch: &Value,
-    artifacts: &ArtifactStore,
-    allow_cas_write: bool,
-    plans: &BTreeMap<String, Value>,
-    admissions: &BTreeMap<String, Value>,
-    events: &[crate::store::StoreEvent],
+    store_ctx: &FinalizationStoreContext<'_>,
 ) -> CoreResult<VerifiedExecutionFinalization> {
+    let artifacts = store_ctx.artifacts;
+    let allow_cas_write = store_ctx.allow_cas_write;
+    let protocol_version = store_ctx.protocol_version;
+    let plans = store_ctx.plans;
+    let admissions = store_ctx.admissions;
+    let cycle_opt = store_ctx.cycle_opt;
+    let events = store_ctx.events;
     let req_str = |obj: &Value, field: &str, ctx: &str| -> CoreResult<String> {
         obj.get(field)
             .and_then(Value::as_str)
@@ -3512,10 +3525,6 @@ fn verify_and_build_execution_finalization(
         }
     };
 
-    let protocol_version = prelaunch
-        .get("protocol_version")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
     let is_v2 = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2;
 
     let admission_id = req_str(prelaunch, "admission_id", "execution_prelaunch")?;
@@ -4352,6 +4361,7 @@ fn verify_and_build_execution_finalization(
                 prelaunch,
                 plans,
                 admissions,
+                cycle_opt,
                 events,
             )?;
             obj.insert("prospective_plan_pinned".into(), Value::Bool(true));
@@ -4669,12 +4679,16 @@ pub fn preview_reconcile_experiment_run(
     let owner_request_id = existing
         .get("request_id")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    if !owner_request_id.is_empty()
-        && let Some(req_claim) = snap.get_record("execution_request_claim", owner_request_id)
-    {
-        validate_request_claim_ownership(&admission_id, existing, req_claim)?;
-    }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_claim_opt =
+        owner_request_id.and_then(|rid| snap.get_record("execution_request_claim", rid));
+    validate_managed_reconcile_request_claim(
+        &admission_id,
+        existing,
+        req_claim_opt,
+        protocol_version,
+    )?;
     let has_pinned_receipt = existing
         .get("terminal_receipt")
         .is_some_and(|v| !v.is_null());
@@ -4717,14 +4731,27 @@ pub fn preview_reconcile_experiment_run(
         let artifacts = store.build_artifact_store();
         let plans = snap.list_kind("cycle_plan");
         let admissions = snap.list_kind("execution_admission");
+        let cycle_id_opt = existing
+            .get("cycle_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                binding_opt
+                    .and_then(|b| b.get("cycle_id"))
+                    .and_then(Value::as_str)
+            });
+        let cycle_opt = cycle_id_opt.and_then(|cid| snap.get_record("cycle", cid));
         let verified = verify_and_build_execution_finalization(
             rdir,
             existing,
-            &artifacts,
-            false,
-            &plans,
-            &admissions,
-            &snap.events,
+            &FinalizationStoreContext {
+                artifacts: &artifacts,
+                allow_cas_write: false,
+                protocol_version,
+                plans: &plans,
+                admissions: &admissions,
+                cycle_opt,
+                events: &snap.events,
+            },
         )?;
         let mut preview_map = Map::new();
         preview_map.insert("admission_id".into(), Value::String(admission_id));
@@ -4814,32 +4841,54 @@ pub(crate) struct ValidatedAdmissionBindingIdentity {
     pub(crate) binding_digest: String,
 }
 
-/// Resolves one authoritative protocol version for an `execution_prelaunch` record (P1-2),
-/// rejecting malformed/non-integer/unsupported values and preventing v2 records from silently
-/// falling back to v1 classification.
+pub(crate) fn has_v2_prelaunch_markers(prelaunch: &Value, binding_opt: Option<&Value>) -> bool {
+    binding_opt.is_some_and(|b| b.get("layout_version").is_some())
+        || prelaunch.get("launch_supervision").is_some()
+        || prelaunch.get("prospective_plan_pinned").is_some()
+        || prelaunch.get("prospective_plan_id").is_some()
+        || prelaunch.get("prospective_plan_digest").is_some()
+        || prelaunch.get("prospective_requirements_source").is_some()
+        || prelaunch
+            .get("prospective_validation_requirement_ids")
+            .is_some()
+        || prelaunch
+            .get("prospective_non_validation_requirement_ids")
+            .is_some()
+}
+
+pub(crate) fn has_v2_execution_markers(exec_rec: &Value) -> bool {
+    exec_rec.get("evidence_standing").is_some()
+        || exec_rec.get("authenticated_completion").is_some()
+        || exec_rec.get("prospective_plan_pinned").is_some()
+        || exec_rec.get("prospective_plan_id").is_some()
+        || exec_rec.get("prospective_plan_digest").is_some()
+        || exec_rec.get("prospective_requirements_source").is_some()
+        || exec_rec
+            .get("prospective_validation_requirement_ids")
+            .is_some()
+        || exec_rec
+            .get("prospective_non_validation_requirement_ids")
+            .is_some()
+}
+
+/// Resolves one authoritative protocol version for an `execution_prelaunch` record (P1-2, P1-3),
+/// rejecting null, non-integer, unsupported, or downgraded values and preventing v2 records from
+/// silently falling back to v1 classification.
 pub(crate) fn resolve_managed_prelaunch_protocol_version(
     prelaunch: &Value,
     binding_opt: Option<&Value>,
 ) -> CoreResult<u64> {
-    let has_v2_markers = binding_opt.is_some_and(|b| b.get("layout_version").is_some())
-        || prelaunch.get("launch_supervision").is_some()
-        || prelaunch.get("prospective_plan_pinned").is_some();
+    let has_v2_markers = has_v2_prelaunch_markers(prelaunch, binding_opt);
     match prelaunch.get("protocol_version") {
         None => Ok(if has_v2_markers {
             EXECUTION_PROTOCOL_VERSION_V2
         } else {
             1
         }),
-        Some(Value::Null) => {
-            if has_v2_markers {
-                Err(CoreError::Validation(
-                    "prelaunch_protocol_invalid: v2 execution_prelaunch has null protocol_version"
-                        .into(),
-                ))
-            } else {
-                Ok(1)
-            }
-        }
+        Some(Value::Null) => Err(CoreError::Validation(
+            "prelaunch_protocol_invalid: execution_prelaunch protocol_version must be an integer, not null"
+                .into(),
+        )),
         Some(val) => {
             let ver = val.as_u64().ok_or_else(|| {
                 CoreError::Validation(
@@ -4862,13 +4911,132 @@ pub(crate) fn resolve_managed_prelaunch_protocol_version(
     }
 }
 
-/// Verifies that an `execution_request_claim` record belongs to the exact admission, generation,
-/// and invocation of the prelaunch record before any reconciliation status transition (P1-2).
-fn validate_request_claim_ownership(
+/// Resolves one authoritative protocol version across `(execution, execution_prelaunch, execution_binding)`
+/// so live research authentication enforces the exact same protocol decoding rules as recovery and
+/// finalization (P1-3).
+pub(crate) fn resolve_managed_execution_protocol_version(
+    exec_rec: &Value,
+    prelaunch: &Value,
+    binding: &Value,
+) -> CoreResult<u64> {
+    let pre_ver = resolve_managed_prelaunch_protocol_version(prelaunch, Some(binding))?;
+    let has_v2_exec_markers = has_v2_execution_markers(exec_rec);
+    match exec_rec.get("protocol_version") {
+        None => {
+            if pre_ver >= EXECUTION_PROTOCOL_VERSION_V2 {
+                Ok(EXECUTION_PROTOCOL_VERSION_V2)
+            } else if has_v2_exec_markers {
+                Err(CoreError::Validation(
+                    "execution_protocol_mismatch: execution carries v2 markers while execution_prelaunch is protocol_version 1"
+                        .into(),
+                ))
+            } else {
+                Ok(1)
+            }
+        }
+        Some(Value::Null) => Err(CoreError::Validation(
+            "execution_protocol_invalid: execution protocol_version must be an integer, not null"
+                .into(),
+        )),
+        Some(val) => {
+            let ver = val.as_u64().ok_or_else(|| {
+                CoreError::Validation(
+                    "execution_protocol_invalid: execution protocol_version must be an integer"
+                        .into(),
+                )
+            })?;
+            if !(1..=EXECUTION_PROTOCOL_VERSION_V2).contains(&ver) {
+                return Err(CoreError::Validation(format!(
+                    "execution_protocol_invalid: unsupported execution protocol_version {ver}"
+                )));
+            }
+            if ver < EXECUTION_PROTOCOL_VERSION_V2
+                && (has_v2_exec_markers || pre_ver >= EXECUTION_PROTOCOL_VERSION_V2)
+            {
+                return Err(CoreError::Validation(format!(
+                    "execution_protocol_mismatch: execution carries v2 markers or v2 prelaunch but declares protocol_version {ver}"
+                )));
+            }
+            if ver != pre_ver {
+                return Err(CoreError::Validation(format!(
+                    "execution_protocol_mismatch: execution protocol_version {ver} disagrees with prelaunch protocol_version {pre_ver}"
+                )));
+            }
+            Ok(ver)
+        }
+    }
+}
+
+/// Requires complete matching `execution_request_claim` ownership for managed v2 reconciliation
+/// (P1-4), while validating any present claim on historical v1 records.
+fn validate_managed_reconcile_request_claim(
     admission_id: &str,
     prelaunch: &Value,
-    req_claim: &Value,
+    req_claim_opt: Option<&Value>,
+    protocol_version: u64,
 ) -> CoreResult<()> {
+    let owner_request_id = prelaunch
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_v2 = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2;
+    if is_v2 {
+        let req_id = owner_request_id.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "execution_request_claim_missing: v2 execution_prelaunch for '{admission_id}' is missing required request_id"
+            ))
+        })?;
+        let req_claim = req_claim_opt.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "execution_request_claim_missing: v2 reconciliation for '{admission_id}' requires existing execution_request_claim '{req_id}'"
+            ))
+        })?;
+        validate_request_claim_ownership(admission_id, req_id, prelaunch, req_claim, true)
+    } else if let (Some(req_id), Some(req_claim)) = (owner_request_id, req_claim_opt) {
+        validate_request_claim_ownership(admission_id, req_id, prelaunch, req_claim, false)
+    } else {
+        Ok(())
+    }
+}
+
+/// Verifies that an `execution_request_claim` record belongs to the exact request, admission,
+/// generation, invocation, and active/recoverable state of the prelaunch record before any
+/// reconciliation status transition (P1-2, P1-4).
+fn validate_request_claim_ownership(
+    admission_id: &str,
+    owner_request_id: &str,
+    prelaunch: &Value,
+    req_claim: &Value,
+    is_v2: bool,
+) -> CoreResult<()> {
+    let claim_id = req_claim
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !claim_id.is_empty() && claim_id != owner_request_id {
+        return Err(CoreError::Validation(format!(
+            "execution_request_claim_mismatch: execution_request_claim id '{claim_id}' disagrees with key '{owner_request_id}'"
+        )));
+    }
+    if is_v2 && claim_id != owner_request_id {
+        return Err(CoreError::Validation(format!(
+            "execution_request_claim_mismatch: v2 execution_request_claim missing matching id '{owner_request_id}'"
+        )));
+    }
+    if is_v2 {
+        let claim_req_id = req_claim
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if claim_req_id != owner_request_id {
+            return Err(CoreError::Validation(format!(
+                "execution_request_claim_mismatch: v2 execution_request_claim request_id '{claim_req_id}' disagrees with '{owner_request_id}'"
+            )));
+        }
+    }
     let claim_adm = req_claim
         .get("admission_id")
         .and_then(Value::as_str)
@@ -4879,12 +5047,17 @@ fn validate_request_claim_ownership(
             "execution_request_claim_mismatch: execution_request_claim admission_id '{claim_adm}' disagrees with '{admission_id}'"
         )));
     }
-    if let Some(pre_gen) = prelaunch
+    let pre_gen_opt = prelaunch
         .get("generation_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if is_v2 && pre_gen_opt.is_none() {
+        return Err(CoreError::Validation(format!(
+            "execution_request_claim_mismatch: v2 prelaunch for '{admission_id}' missing required generation_id"
+        )));
+    }
+    if let Some(pre_gen) = pre_gen_opt {
         let claim_gen = req_claim
             .get("generation_id")
             .and_then(Value::as_str)
@@ -4896,12 +5069,17 @@ fn validate_request_claim_ownership(
             )));
         }
     }
-    if let Some(pre_inv) = prelaunch
+    let pre_inv_opt = prelaunch
         .get("invocation_digest")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if is_v2 && pre_inv_opt.is_none() {
+        return Err(CoreError::Validation(format!(
+            "execution_request_claim_mismatch: v2 prelaunch for '{admission_id}' missing required invocation_digest"
+        )));
+    }
+    if let Some(pre_inv) = pre_inv_opt {
         let claim_inv = req_claim
             .get("invocation_digest")
             .and_then(Value::as_str)
@@ -4913,16 +5091,28 @@ fn validate_request_claim_ownership(
             )));
         }
     }
+    if is_v2 {
+        let claim_status = req_claim
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !matches!(claim_status, "active" | "recovery_required") {
+            return Err(CoreError::Validation(format!(
+                "execution_request_claim_state_invalid: v2 execution_request_claim '{owner_request_id}' has non-recoverable status '{claim_status}'"
+            )));
+        }
+    }
     Ok(())
 }
 
-/// Finds the original committed `execution_prelaunch` record in the immutable event log for
-/// `(admission_id, generation_id)` (P1-1).
+/// Finds the original committed `execution_prelaunch` record and its event revision in the
+/// immutable event log for `(admission_id, generation_id)` (P1-1, P1-2).
 pub(crate) fn find_committed_prelaunch_event_record<'a>(
     events: &'a [crate::store::StoreEvent],
     admission_id: &str,
     generation_id: Option<&str>,
-) -> (Option<&'a Value>, bool) {
+) -> (Option<(&'a Value, u64)>, bool) {
     let mut saw_any_for_admission = false;
     for ev in events.iter().rev() {
         if ev.operation != "execution.prelaunch" {
@@ -4940,10 +5130,10 @@ pub(crate) fn find_committed_prelaunch_event_record<'a>(
                             .map(str::trim)
                             == Some(gen_id)
                         {
-                            return (Some(&ch.value), true);
+                            return (Some((&ch.value, ev.revision)), true);
                         }
                     }
-                    None => return (Some(&ch.value), true),
+                    None => return (Some((&ch.value, ev.revision)), true),
                 }
             }
         }
@@ -4953,15 +5143,17 @@ pub(crate) fn find_committed_prelaunch_event_record<'a>(
 
 /// Validates a v2 prelaunch record's prospective plan/cycle projection against:
 /// 1. explicit non-null `prospective_requirements_source` (`"plan"` or `"cycle"`),
-/// 2. original committed `execution.prelaunch` event for `(admission_id, generation_id)` when present,
-/// 3. admission-specific plan governance (`validate_plan_matches_admission` + `admission.plan_id`/`plan_digest`),
-/// 4. digest-verified plan or cycle projection and exact derived requirement lists (P1-1).
+/// 2. original committed `execution.prelaunch` event for `(admission_id, generation_id)`,
+/// 3. launch-time governing-plan precedence via `resolve_committed_cycle_plan` and
+///    `compute_prospective_requirements_from_sources` (preventing cycle-over-plan substitution),
+/// 4. digest-verified plan or cycle projection and exact derived requirement lists (P1-1, P1-2).
 pub(crate) fn validate_prospective_prelaunch_consistency(
     admission_id: &str,
     cycle_id: &str,
     prelaunch: &Value,
     plans: &BTreeMap<String, Value>,
     admissions: &BTreeMap<String, Value>,
+    cycle_opt: Option<&Value>,
     events: &[crate::store::StoreEvent],
 ) -> CoreResult<()> {
     if prelaunch
@@ -4990,7 +5182,7 @@ pub(crate) fn validate_prospective_prelaunch_consistency(
         .filter(|s| !s.is_empty());
     let (committed_opt, saw_any_event) =
         find_committed_prelaunch_event_record(events, admission_id, gen_id);
-    if let Some(committed) = committed_opt {
+    if let Some((committed, _)) = committed_opt {
         for field in [
             "prospective_plan_pinned",
             "prospective_plan_id",
@@ -5051,6 +5243,54 @@ pub(crate) fn validate_prospective_prelaunch_consistency(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // P1-2: Enforce launch-time governing-plan precedence via the exact same
+    // `resolve_committed_cycle_plan` + `compute_prospective_requirements_from_sources` contract
+    // used at launch, preventing eventless or mutated recovery from substituting `"cycle"` over a
+    // governing plan that declares requirements.
+    if let Some(adm_val) = admissions.get(admission_id) {
+        let plans_at_launch: BTreeMap<String, Value> = match committed_opt {
+            Some((_, prelaunch_rev)) => plans
+                .iter()
+                .filter(|(_, pval)| {
+                    pval.get("recorded_revision")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|rev| rev <= prelaunch_rev)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            None => plans.clone(),
+        };
+        let expected_gov_plan =
+            resolve_committed_cycle_plan(&plans_at_launch, adm_val, cycle_id, admission_id)?;
+        let expected_snapshot = crate::research::compute_prospective_requirements_from_sources(
+            expected_gov_plan.as_ref().map(|(_, pval)| pval),
+            cycle_opt,
+        )?;
+        if src != expected_snapshot.source {
+            return Err(CoreError::Validation(format!(
+                "prospective_requirements_mismatch: prelaunch prospective_requirements_source '{src}' disagrees with launch-authoritative source '{}' for admission '{admission_id}'",
+                expected_snapshot.source
+            )));
+        }
+        match expected_gov_plan {
+            Some((ref exp_pid, ref exp_pval)) => {
+                let exp_pdig = compute_canonical_digest(exp_pval)?;
+                if p_plan_id != Some(exp_pid.as_str()) || p_plan_dig != Some(exp_pdig.as_str()) {
+                    return Err(CoreError::Validation(format!(
+                        "prospective_requirements_mismatch: prelaunch pinned plan ({p_plan_id:?}, {p_plan_dig:?}) disagrees with governing cycle_plan '{exp_pid}' ('{exp_pdig}')"
+                    )));
+                }
+            }
+            None => {
+                if p_plan_id.is_some() || p_plan_dig.is_some() {
+                    return Err(CoreError::Validation(format!(
+                        "prospective_requirements_mismatch: prelaunch for '{admission_id}' pins a plan when no governing cycle_plan existed at launch"
+                    )));
+                }
+            }
+        }
+    }
+
     if let Some(pid) = p_plan_id {
         let expected_dig = p_plan_dig.ok_or_else(|| {
             CoreError::Validation(format!(
@@ -5101,6 +5341,11 @@ pub(crate) fn validate_prospective_prelaunch_consistency(
                     "prospective_requirements_mismatch: prelaunch requirement lists for '{admission_id}' disagree with authenticated cycle_plan '{pid}'"
                 )));
             }
+            if committed_opt.is_none() {
+                return Err(CoreError::Validation(format!(
+                    "prospective_prelaunch_event_missing: v2 execution_prelaunch for '{admission_id}' requires committed execution.prelaunch event provenance"
+                )));
+            }
             return Ok(());
         }
     } else if p_plan_dig.is_some() || src == "plan" {
@@ -5139,6 +5384,11 @@ pub(crate) fn validate_prospective_prelaunch_consistency(
     if rec_val != exp_val || rec_non_val != exp_non_val {
         return Err(CoreError::Validation(format!(
             "prospective_requirements_mismatch: prelaunch requirement lists for '{admission_id}' disagree with authenticated cycle projection"
+        )));
+    }
+    if committed_opt.is_none() {
+        return Err(CoreError::Validation(format!(
+            "prospective_prelaunch_event_missing: v2 execution_prelaunch for '{admission_id}' requires committed execution.prelaunch event provenance"
         )));
     }
     Ok(())
@@ -5471,13 +5721,20 @@ pub fn reconcile_experiment_run_with_publish_hook(
             let owner_request_id = existing
                 .get("request_id")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .unwrap_or("")
                 .to_string();
-            if !owner_request_id.is_empty()
-                && let Some(req_claim) = tx.get_record("execution_request_claim", &owner_request_id)
-            {
-                validate_request_claim_ownership(&admission_id, &existing, req_claim)?;
-            }
+            let req_claim_opt = if owner_request_id.is_empty() {
+                None
+            } else {
+                tx.get_record("execution_request_claim", &owner_request_id)
+            };
+            validate_managed_reconcile_request_claim(
+                &admission_id,
+                &existing,
+                req_claim_opt,
+                protocol_version,
+            )?;
 
             let run_dir = if run_id.is_empty() {
                 None
@@ -5521,14 +5778,27 @@ pub fn reconcile_experiment_run_with_publish_hook(
                 // On validation failure, refuse recovery and never mark the claim 'reconciled'.
                 let plans = tx.list_kind("cycle_plan");
                 let admissions = tx.list_kind("execution_admission");
+                let cycle_id_opt = existing
+                    .get("cycle_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        binding_opt
+                            .and_then(|b| b.get("cycle_id"))
+                            .and_then(Value::as_str)
+                    });
+                let cycle_opt = cycle_id_opt.and_then(|cid| tx.get_record("cycle", cid));
                 let verified = verify_and_build_execution_finalization(
                     rdir,
                     &existing,
-                    &artifacts,
-                    true,
-                    &plans,
-                    &admissions,
-                    tx.events(),
+                    &FinalizationStoreContext {
+                        artifacts: &artifacts,
+                        allow_cas_write: true,
+                        protocol_version,
+                        plans: &plans,
+                        admissions: &admissions,
+                        cycle_opt,
+                        events: tx.events(),
+                    },
                 )?;
                 if verified.terminal_missing_on_disk {
                     write_confined_new_json_file_with_hook(
@@ -7208,14 +7478,22 @@ pub async fn run_admitted_experiment(
     let pre_obs_snap = store.load_snapshot()?;
     let pre_obs_plans = pre_obs_snap.list_kind("cycle_plan");
     let pre_obs_adms = pre_obs_snap.list_kind("execution_admission");
+    let pre_obs_binding = pre_obs_snap.get_record("execution_binding", &options.admission_id);
+    let final_protocol_version =
+        resolve_managed_prelaunch_protocol_version(&sealed_prelaunch, pre_obs_binding)?;
+    let pre_obs_cycle = pre_obs_snap.get_record("cycle", &binding.cycle_id);
     let verified = verify_and_build_execution_finalization(
         &run_dir,
         &sealed_prelaunch,
-        &artifacts,
-        false,
-        &pre_obs_plans,
-        &pre_obs_adms,
-        &pre_obs_snap.events,
+        &FinalizationStoreContext {
+            artifacts: &artifacts,
+            allow_cas_write: false,
+            protocol_version: final_protocol_version,
+            plans: &pre_obs_plans,
+            admissions: &pre_obs_adms,
+            cycle_opt: pre_obs_cycle,
+            events: &pre_obs_snap.events,
+        },
     )?;
     let _ = write_canonical_json_file(&run_dir.join("summary.json"), &verified.summary_doc, false)?;
 

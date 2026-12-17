@@ -1562,6 +1562,18 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
         write_atomic_bytes(&run_dir.join("stderr"), b"", false)?;
         rev = store.mutate("test.seed_v2_staged", json!({}), rev, "seed-v2", |tx| {
             tx.put_record(
+                "execution_request_claim",
+                "req-v2-1",
+                json!({
+                    "id": "req-v2-1",
+                    "request_id": "req-v2-1",
+                    "admission_id": "adm-1",
+                    "generation_id": "gen-v2-1",
+                    "invocation_digest": "a".repeat(64),
+                    "status": "active"
+                }),
+            )?;
+            tx.put_record(
                 "execution_prelaunch",
                 "adm-1",
                 json!({
@@ -1571,6 +1583,8 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
                     "binding_digest": bind_dig,
                     "run_id": "run-pre",
                     "generation_id": "gen-v2-1",
+                    "request_id": "req-v2-1",
+                    "invocation_digest": "a".repeat(64),
                     "status": "claimed",
                     "protocol_version": 2,
                     "launch_supervision": "posix_stdin_gate"
@@ -1693,6 +1707,18 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
         symlink(&outside, ws.join("research/runs/run-sym"))?;
         rev = store.mutate("test.seed_sym", json!({}), rev, "seed-sym", |tx| {
             tx.put_record(
+                "execution_request_claim",
+                "req-sym-1",
+                json!({
+                    "id": "req-sym-1",
+                    "request_id": "req-sym-1",
+                    "admission_id": "adm-sym",
+                    "generation_id": "gen-sym-1",
+                    "invocation_digest": "b".repeat(64),
+                    "status": "active"
+                }),
+            )?;
+            tx.put_record(
                 "execution_prelaunch",
                 "adm-sym",
                 json!({
@@ -1702,6 +1728,8 @@ async fn round7_p1_1_p1_2_p1_3_prespawn_staged_reconcile_confinement_and_log_tam
                     "binding_digest": sym_bind_dig,
                     "run_id": "run-sym",
                     "generation_id": "gen-sym-1",
+                    "request_id": "req-sym-1",
+                    "invocation_digest": "b".repeat(64),
                     "status": "claimed",
                     "protocol_version": 2
                 }),

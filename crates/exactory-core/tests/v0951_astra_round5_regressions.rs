@@ -726,6 +726,18 @@ fn round5_p0_1_p0_2_unsealed_terminal_refused_and_spawn_marker_identity_enforced
 
     let rev = store.mutate("execution.spawn", json!({}), rev, "req-sp-p01", |tx| {
         tx.put_record(
+            "execution_request_claim",
+            "req-run-1",
+            json!({
+                "id": "req-run-1",
+                "request_id": "req-run-1",
+                "admission_id": "adm-r5-p01",
+                "generation_id": "gen-1",
+                "invocation_digest": "a".repeat(64),
+                "status": "active"
+            }),
+        )?;
+        tx.put_record(
             "execution_prelaunch",
             "adm-r5-p01",
             json!({
@@ -1918,73 +1930,69 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
                 }
             }),
         )?;
-        tx.put_record(
-            "native_attempt",
-            "na-1",
-            json!({
-                "id": "na-1",
-                "schema_version": 1,
-                "summary_policy_version": 2,
-                "attack_root": "/a",
-                "objective_id": "obj-1",
-                "contract": contract_na1,
-                "state": {
-                    "proof_status": "open",
-                    "execution_status": "active",
-                    "witness_mode": "strict_v2",
-                    "root_resolution_eligible": false,
-                    "root_resolution_outcome": null,
-                    "root_witness_kind": null,
-                    "root_witness_acceptance_ids": [],
-                    "root_witness_route_ids": []
-                },
-                "obligations": [ob_exact, ob_diff, ob_cex],
-                "routes": [],
-                "checkpoints": [ck_diff, ck_cex, ck_exact],
-                "acceptances": [acc_diff, acc_cex, acc_exact]
-            }),
-        )?;
+        let na1_doc = json!({
+            "id": "na-1",
+            "schema_version": 1,
+            "summary_policy_version": 2,
+            "attack_root": "/a",
+            "objective_id": "obj-1",
+            "contract": contract_na1,
+            "state": {
+                "proof_status": "open",
+                "execution_status": "active",
+                "witness_mode": "strict_v2",
+                "root_resolution_eligible": false,
+                "root_resolution_outcome": null,
+                "root_witness_kind": null,
+                "root_witness_acceptance_ids": [],
+                "root_witness_route_ids": []
+            },
+            "obligations": [ob_exact, ob_diff, ob_cex],
+            "routes": [],
+            "checkpoints": [ck_diff, ck_cex, ck_exact],
+            "acceptances": [acc_diff, acc_cex, acc_exact]
+        });
+        let na1_dig = compute_canonical_digest(&na1_doc)?;
+        tx.put_record("native_attempt", &na1_dig, na1_doc)?;
         tx.put_record(
             "native_attempt_current",
             &cur_key,
-            json!({"native_attempt_digest": "na-1"}),
+            json!({"native_attempt_digest": na1_dig}),
         )?;
         // Negative control retained from Round 19 P0-1: linkless v2 cross-family native attempt
         // without authenticated review lineage MUST fail closed.
-        tx.put_record(
-            "native_attempt",
-            "na-linkless",
-            json!({
-                "id": "na-linkless",
-                "schema_version": 1,
-                "summary_policy_version": 2,
-                "attack_root": "/a-linkless",
-                "objective_id": "obj-ll",
-                "contract": {
-                    "root_obligation": "obligation-000001",
-                    "proof_policy": "reviewed",
-                    "original_claim": ob_ll["claim"]
-                },
-                "state": {
-                    "proof_status": "open",
-                    "execution_status": "active",
-                    "witness_mode": "strict_v2",
-                    "root_resolution_eligible": false,
-                    "root_resolution_outcome": null,
-                    "root_witness_kind": null,
-                    "root_witness_acceptance_ids": [],
-                    "root_witness_route_ids": []
-                },
-                "obligations": [ob_ll],
-                "routes": [],
-                "checkpoints": [ck_ll],
-                "acceptances": [acc_ll]
-            }),
-        )?;
+        let na_ll_doc = json!({
+            "id": "na-linkless",
+            "schema_version": 1,
+            "summary_policy_version": 2,
+            "attack_root": "/a-linkless",
+            "objective_id": "obj-ll",
+            "contract": {
+                "root_obligation": "obligation-000001",
+                "proof_policy": "reviewed",
+                "original_claim": ob_ll["claim"]
+            },
+            "state": {
+                "proof_status": "open",
+                "execution_status": "active",
+                "witness_mode": "strict_v2",
+                "root_resolution_eligible": false,
+                "root_resolution_outcome": null,
+                "root_witness_kind": null,
+                "root_witness_acceptance_ids": [],
+                "root_witness_route_ids": []
+            },
+            "obligations": [ob_ll],
+            "routes": [],
+            "checkpoints": [ck_ll],
+            "acceptances": [acc_ll]
+        });
+        let na_ll_dig = compute_canonical_digest(&na_ll_doc)?;
+        tx.put_record("native_attempt", &na_ll_dig, na_ll_doc)?;
         tx.put_record(
             "native_attempt_current",
             &cur_key_linkless,
-            json!({"native_attempt_digest": "na-linkless"}),
+            json!({"native_attempt_digest": na_ll_dig}),
         )?;
         Ok(json!({}))
     })?;

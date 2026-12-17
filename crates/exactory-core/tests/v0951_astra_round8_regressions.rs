@@ -2260,48 +2260,64 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
             ));
         }
     }
-    let _ = store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
-        for (ar, oid, step) in [
-            (&mixed_root, "obj-mixed", &mixed_step),
-            (&diamond_root, "obj-diamond", &diamond_base),
-            (&diamond_root, "obj-diamond", &diamond_left),
-            (&diamond_root, "obj-diamond", &diamond_right),
-            (&diamond_root, "obj-diamond", &diamond_top),
-        ] {
-            let sv_key = compute_canonical_digest(&json!({
-                "attack_root": ar,
-                "objective_id": oid,
-                "receipt_sha256": step.receipt_sha
-            }))?;
+    let snap_seed_res =
+        store.mutate_serialized("test.seed_p0c", json!({}), "seed-p0c", |tx, _| {
+            for (ar, oid, step) in [
+                (&mixed_root, "obj-mixed", &mixed_step),
+                (&diamond_root, "obj-diamond", &diamond_base),
+                (&diamond_root, "obj-diamond", &diamond_left),
+                (&diamond_root, "obj-diamond", &diamond_right),
+                (&diamond_root, "obj-diamond", &diamond_top),
+            ] {
+                let sv_key = compute_canonical_digest(&json!({
+                    "attack_root": ar,
+                    "objective_id": oid,
+                    "receipt_sha256": step.receipt_sha
+                }))?;
+                tx.put_record(
+                    "native_step_verification",
+                    &sv_key,
+                    step.step_record.clone(),
+                )?;
+            }
+            for (k, v) in &p0c_link_recs {
+                tx.put_record("native_acceptance_review", k, v.clone())?;
+            }
+            let dig_mixed = compute_canonical_digest(&att_mixed)?;
+            let dig_diamond = compute_canonical_digest(&att_diamond)?;
+            let dig_xf = compute_canonical_digest(&att_xf)?;
+            tx.put_record("native_attempt", &dig_mixed, att_mixed)?;
             tx.put_record(
-                "native_step_verification",
-                &sv_key,
-                step.step_record.clone(),
+                "native_attempt_current",
+                &ptr_bad,
+                json!({"native_attempt_digest": dig_mixed}),
             )?;
-        }
-        for (k, v) in &p0c_link_recs {
-            tx.put_record("native_acceptance_review", k, v.clone())?;
-        }
-        tx.put_record("native_attempt", "att-mixed", att_mixed)?;
-        tx.put_record(
-            "native_attempt_current",
-            &ptr_bad,
-            json!({"native_attempt_digest": "att-mixed"}),
-        )?;
-        tx.put_record("native_attempt", "att-diamond", att_diamond)?;
-        tx.put_record(
-            "native_attempt_current",
-            &ptr_good,
-            json!({"native_attempt_digest": "att-diamond"}),
-        )?;
-        tx.put_record("native_attempt", "att-xf", att_xf)?;
-        tx.put_record(
-            "native_attempt_current",
-            &ptr_xf,
-            json!({"native_attempt_digest": "att-xf"}),
-        )?;
-        Ok(json!({}))
-    })?;
+            tx.put_record("native_attempt", &dig_diamond, att_diamond)?;
+            tx.put_record(
+                "native_attempt_current",
+                &ptr_good,
+                json!({"native_attempt_digest": dig_diamond}),
+            )?;
+            tx.put_record("native_attempt", &dig_xf, att_xf)?;
+            tx.put_record(
+                "native_attempt_current",
+                &ptr_xf,
+                json!({"native_attempt_digest": dig_xf}),
+            )?;
+            Ok(json!({
+                "dig_mixed": dig_mixed,
+                "dig_diamond": dig_diamond,
+                "dig_xf": dig_xf
+            }))
+        })?;
+    let dig_mixed = snap_seed_res["result"]["dig_mixed"]
+        .as_str()
+        .ok_or("dig_mixed")?
+        .to_string();
+    let dig_diamond = snap_seed_res["result"]["dig_diamond"]
+        .as_str()
+        .ok_or("dig_diamond")?
+        .to_string();
 
     let snap = store.load_snapshot()?;
     let mk_claim = |standing: &str, target_id: &str| {
@@ -2322,7 +2338,7 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
     // Mixed dependency MUST FAIL for BOTH whole-attempt AND direct acceptance ID!
     assert!(
         validate_auxiliary_claims_in_verifier_dir(
-            &mk_claim("formally_checked", "att-mixed"),
+            &mk_claim("formally_checked", &dig_mixed),
             &snap,
             &artifacts,
             Some(&verifier_dir),
@@ -2343,7 +2359,7 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
 
     // Full Lean diamond MUST PASS for BOTH whole-attempt AND direct acceptance ID!
     validate_auxiliary_claims_in_verifier_dir(
-        &mk_claim("formally_checked", "att-diamond"),
+        &mk_claim("formally_checked", &dig_diamond),
         &snap,
         &artifacts,
         Some(&verifier_dir),
@@ -3463,9 +3479,27 @@ async fn round8_p1_g_p1_h_p1_i_p1_j_execution_recovery_drain_probes_and_preplan_
                 fs::copy(&src_f, dst_run_dir.join(fname))?;
             }
         }
+        let src_req_id = sealed_pre["request_id"]
+            .as_str()
+            .ok_or("req_id")?
+            .to_string();
+        let mut src_req_claim = snap
+            .get_record("execution_request_claim", &src_req_id)
+            .ok_or("req_claim")?
+            .clone();
+        src_req_claim["status"] = json!("active");
+        let _ = st2.mutate_serialized("execution.prelaunch", json!({}), "pl-s", |tx, _| {
+            tx.put_record("execution_admission", "adm-p1g", src_adm.clone())?;
+            tx.put_record("execution_binding", "adm-p1g", src_bind.clone())?;
+            tx.put_record(
+                "execution_request_claim",
+                &src_req_id,
+                src_req_claim.clone(),
+            )?;
+            tx.put_record("execution_prelaunch", "adm-p1g", sealed_pre.clone())?;
+            Ok(json!({}))
+        })?;
         let rev2 = st2.mutate_serialized("test.seed_sealed", json!({}), "seed-s", |tx, _| {
-            tx.put_record("execution_admission", "adm-p1g", src_adm)?;
-            tx.put_record("execution_binding", "adm-p1g", src_bind)?;
             tx.put_record("execution_prelaunch", "adm-p1g", sealed_pre)?;
             Ok(json!({}))
         })?["revision"]
@@ -4035,7 +4069,20 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
         fs::write(run_dir.join("stderr"), b"")?;
 
         // Direct-spawn v2 prelaunch: pre-spawn stdout MUST classify conservatively as "spawned"!
+        let p2a_inv = "a".repeat(64);
         rev = store.mutate_serialized("test.p2a_direct", json!({}), "p2a-dir", |tx, _| {
+            tx.put_record(
+                "execution_request_claim",
+                "req-p2a",
+                json!({
+                    "id": "req-p2a",
+                    "request_id": "req-p2a",
+                    "admission_id": "adm-p2a",
+                    "generation_id": "gen-p2a",
+                    "invocation_digest": p2a_inv,
+                    "status": "active"
+                }),
+            )?;
             tx.put_record(
                 "execution_prelaunch",
                 "adm-p2a",
@@ -4048,6 +4095,8 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
                     "binding_digest": p2a_bind_dig,
                     "run_id": run_id,
                     "generation_id": "gen-p2a",
+                    "request_id": "req-p2a",
+                    "invocation_digest": p2a_inv,
                     "status": "claimed"
                 }),
             )?;
@@ -4081,6 +4130,8 @@ async fn round8_p1_k_p2_a_p2_b_effective_exec_perms_supervision_and_colab_parity
                     "binding_digest": p2a_bind_dig,
                     "run_id": run_id,
                     "generation_id": "gen-p2a",
+                    "request_id": "req-p2a",
+                    "invocation_digest": p2a_inv,
                     "status": "claimed"
                 }),
             )?;

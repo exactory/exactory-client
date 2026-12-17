@@ -2830,6 +2830,7 @@ fn validate_native_lean_acceptance_formal_targets(
         crate::math_search::validate_delivered_native_root_witness_in_snapshot(native, Some(snap))?;
     crate::problem_v7::validate_native_attempt_delivery_event_and_omissions(
         snap,
+        artifacts,
         native_key_opt,
         native,
         root_witness.is_v2,
@@ -4902,6 +4903,11 @@ fn evaluate_minimum_obligations(
                     attempt_ok = false;
                     continue;
                 };
+                let latest_is_v2 =
+                    crate::math_search::is_v2_delivered_native_summary(latest_native);
+                let latest_dig_valid = !latest_is_v2
+                    || latest_dig
+                        .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()));
                 let latest_stmt = latest_native
                     .pointer("/contract/original_claim/statement")
                     .and_then(Value::as_str);
@@ -4917,7 +4923,8 @@ fn evaluate_minimum_obligations(
                             )
                             .is_ok()
                         });
-                if latest_stmt != current_stmt_text
+                if !latest_dig_valid
+                    || latest_stmt != current_stmt_text
                     || validate_native_lean_acceptance_formal_targets(
                         snap,
                         artifacts,

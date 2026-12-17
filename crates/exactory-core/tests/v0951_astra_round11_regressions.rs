@@ -1923,7 +1923,20 @@ fn round11_p1_5_marker_only_pid_refuses_live_and_cannot_establish_durable_owners
                 "binding_digest": p15_bind_dig
             }),
         )?;
+        let p15_inv = "a".repeat(64);
         tx.put_record("execution_binding", "adm-p15", p15_bind_rec)?;
+        tx.put_record(
+            "execution_request_claim",
+            "req-p15",
+            json!({
+                "id": "req-p15",
+                "request_id": "req-p15",
+                "admission_id": "adm-p15",
+                "generation_id": gen_id,
+                "invocation_digest": p15_inv,
+                "status": "active"
+            }),
+        )?;
         tx.put_record(
             "execution_prelaunch",
             "adm-p15",
@@ -1936,6 +1949,7 @@ fn round11_p1_5_marker_only_pid_refuses_live_and_cannot_establish_durable_owners
                 "protocol_version": 2,
                 "status": "claimed",
                 "request_id": "req-p15",
+                "invocation_digest": p15_inv,
                 "binding_digest": p15_bind_dig,
                 "program_sha256": "b".repeat(64),
                 "backend": "local"
@@ -2171,11 +2185,26 @@ async fn round11_p1_6_same_inode_recovery_temp_mutation_leaves_no_corrupt_dest_a
         .get_record("cycle_plan", "plan-1")
         .ok_or("plan")?
         .clone();
-    let cur_rev = store_rec.mutate_serialized("test.seed_p16", json!({}), "s-p16", |tx, _| {
+    let src_req_id = pre["request_id"].as_str().ok_or("req_id")?.to_string();
+    let mut src_req_claim = snap
+        .get_record("execution_request_claim", &src_req_id)
+        .ok_or("req_claim")?
+        .clone();
+    src_req_claim["status"] = json!("active");
+    let _ = store_rec.mutate_serialized("execution.prelaunch", json!({}), "pl-p16", |tx, _| {
         tx.put_record("cycle", "cyc-1", src_cyc.clone())?;
         tx.put_record("cycle_plan", "plan-1", src_plan.clone())?;
         tx.put_record("execution_admission", "adm-p16", src_adm.clone())?;
         tx.put_record("execution_binding", "adm-p16", src_bind.clone())?;
+        tx.put_record(
+            "execution_request_claim",
+            &src_req_id,
+            src_req_claim.clone(),
+        )?;
+        tx.put_record("execution_prelaunch", "adm-p16", sealed_pre.clone())?;
+        Ok(json!({}))
+    })?;
+    let cur_rev = store_rec.mutate_serialized("test.seed_p16", json!({}), "s-p16", |tx, _| {
         tx.put_record("execution_prelaunch", "adm-p16", sealed_pre.clone())?;
         Ok(json!({}))
     })?["revision"]

@@ -2456,10 +2456,8 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
             let msg = err.to_string();
             assert!(
                 msg.contains("native_attempt_witness_mismatch")
-                    && (msg.contains("do not compose")
-                        || msg.contains("does not form")
-                        || msg.contains("witness")),
-                "{tag}: expected native_attempt_witness_mismatch for extraneous witness discrepancy, got: {msg}"
+                    && (msg.contains("do not compose") || msg.contains("does not form")),
+                "{tag}: expected native_attempt_witness_mismatch with composition diagnostic, got: {msg}"
             );
         }
         Ok(())

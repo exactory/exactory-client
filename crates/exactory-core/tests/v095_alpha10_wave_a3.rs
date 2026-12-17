@@ -1358,53 +1358,58 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
                     }
                 }),
             )?;
-            tx.put_record(
-                "native_attempt",
-                "na-attested",
-                json!({
-                    "id": "na-attested",
-                    "schema_version": 1,
-                    "summary_policy_version": 2,
-                    "attack_root": att_canon_root,
-                    "objective_id": "obj-alpha10",
-                    "contract": att_contract_pre,
-                    "state": {
-                        "proof_status": "proved",
-                        "execution_status": "resolved",
-                        "witness_mode": "strict_v2",
-                        "root_resolution_eligible": true,
-                        "root_resolution_outcome": "proof",
-                        "root_witness_kind": "direct_proof",
-                        "root_witness_acceptance_ids": ["acc-attested"],
-                        "root_witness_route_ids": []
-                    },
-                    "obligations": [{
-                        "id": "obligation-000001",
-                        "status": "accepted",
-                        "proof_policy": "lean-kernel",
-                        "claim": att_claim_obj_pre
-                    }],
-                    "routes": [],
-                    "checkpoints": [{
-                        "id": "checkpoint-attested",
-                        "obligation_id": "obligation-000001",
-                        "kind": "proof",
-                        "claim": att_claim_obj_pre,
-                        "claim_identity": att_claim_id_pre,
-                        "checkpoint_sha256": att_ck_sha_pre,
-                        "result_candidate": att_cand_pre,
-                        "result_candidate_digest": att_cdig_pre
-                    }],
-                    "acceptances": [att_acc]
-                }),
-            )?;
-            Ok(json!({}))
+            let na_attested_doc = json!({
+                "id": "na-attested",
+                "schema_version": 1,
+                "summary_policy_version": 2,
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10",
+                "contract": att_contract_pre,
+                "state": {
+                    "proof_status": "proved",
+                    "execution_status": "resolved",
+                    "witness_mode": "strict_v2",
+                    "root_resolution_eligible": true,
+                    "root_resolution_outcome": "proof",
+                    "root_witness_kind": "direct_proof",
+                    "root_witness_acceptance_ids": ["acc-attested"],
+                    "root_witness_route_ids": []
+                },
+                "obligations": [{
+                    "id": "obligation-000001",
+                    "status": "accepted",
+                    "proof_policy": "lean-kernel",
+                    "claim": att_claim_obj_pre
+                }],
+                "routes": [],
+                "checkpoints": [{
+                    "id": "checkpoint-attested",
+                    "obligation_id": "obligation-000001",
+                    "kind": "proof",
+                    "claim": att_claim_obj_pre,
+                    "claim_identity": att_claim_id_pre,
+                    "checkpoint_sha256": att_ck_sha_pre,
+                    "result_candidate": att_cand_pre,
+                    "result_candidate_digest": att_cdig_pre
+                }],
+                "acceptances": [att_acc]
+            });
+            let na_attested_dig = exactory_core::store::compute_canonical_digest(&na_attested_doc)?;
+            tx.put_record("native_attempt", &na_attested_dig, na_attested_doc)?;
+            Ok(json!({"na_attested_dig": na_attested_dig}))
         },
     )?)?;
+    let na_attested_dig = store
+        .load_snapshot()?
+        .list_kind("native_attempt")
+        .into_iter()
+        .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some("na-attested"))
+        .map(|(k, _)| k)
+        .ok_or("na-attested digest")?;
     for (native_id, expected_err) in [
         ("na-unattested", Some("disallowed standing")),
         ("na-disallowed-axiom", Some("disallowed axiom_check_status")),
-        ("na-attested", None),
+        (na_attested_dig.as_str(), None),
     ] {
         let formal_claim = json!({
             "id": format!("aux-{native_id}"),

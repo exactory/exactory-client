@@ -416,6 +416,18 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
         "req-sim-crash",
         |tx| {
             tx.put_record(
+                "execution_request_claim",
+                "req-crashed-caller",
+                json!({
+                    "id": "req-crashed-caller",
+                    "request_id": "req-crashed-caller",
+                    "admission_id": "adm-recover-1",
+                    "generation_id": "gen-dead-1",
+                    "invocation_digest": "b".repeat(64),
+                    "status": "active"
+                }),
+            )?;
+            tx.put_record(
                 "execution_prelaunch",
                 "adm-recover-1",
                 json!({
@@ -425,6 +437,7 @@ async fn criterion1_concurrent_execution_ownership_replay_and_reconcile() -> Tes
                     "run_id": "dead-run-001",
                     "generation_id": "gen-dead-1",
                     "request_id": "req-crashed-caller",
+                    "invocation_digest": "b".repeat(64),
                     "binding_digest": bind2_digest,
                     "config_sha256": "a".repeat(64),
                     "protocol_version": 2,

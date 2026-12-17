@@ -673,6 +673,18 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
         "req-spawn",
         |tx| {
             tx.put_record(
+                "execution_request_claim",
+                "req-p0a",
+                json!({
+                    "id": "req-p0a",
+                    "request_id": "req-p0a",
+                    "admission_id": "adm-p0a",
+                    "generation_id": "gen-1",
+                    "invocation_digest": "a".repeat(64),
+                    "status": "active"
+                }),
+            )?;
+            tx.put_record(
                 "execution_prelaunch",
                 "adm-p0a",
                 json!({
@@ -681,6 +693,8 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
                     "cycle_id": "cycle-1",
                     "run_id": run_id,
                     "generation_id": "gen-1",
+                    "request_id": "req-p0a",
+                    "invocation_digest": "a".repeat(64),
                     "protocol_version": 2,
                     "status": "spawned",
                     "binding_digest": binding_digest
@@ -774,6 +788,8 @@ fn round4_reg01_p0_a_launcher_disappears_while_child_alive_blocks_relaunch() -> 
                     "cycle_id": "cycle-1",
                     "run_id": run_id,
                     "generation_id": "gen-1",
+                    "request_id": "req-p0a",
+                    "invocation_digest": "a".repeat(64),
                     "protocol_version": 2,
                     "status": "spawned",
                     "child_pid": live_pid,
@@ -2349,17 +2365,43 @@ async fn round4_reg07_p1_a_crash_after_terminal_seal_and_before_summary_recovers
             obj.remove("observation_id");
             obj.remove("observed_at");
         }
+        let src_req_id = src_prelaunch["request_id"]
+            .as_str()
+            .ok_or("src request_id")?
+            .to_string();
+        let mut src_req_claim = src_snap
+            .get_record("execution_request_claim", &src_req_id)
+            .ok_or("src req claim")?
+            .clone();
+        src_req_claim["status"] = json!("active");
         let r0 = ResearchStore::open(ws.path(), false)?
             .load_snapshot()?
             .revision;
-        let r1 = ResearchStore::open(ws.path(), false)?.mutate(
-            "execution.seal_terminal",
+        let r_pre = ResearchStore::open(ws.path(), false)?.mutate(
+            "execution.prelaunch",
             json!({"id": "adm-p1a"}),
             r0,
-            "req-seal",
+            "req-prelaunch-seed",
             |tx| {
                 tx.put_record("execution_admission", "adm-p1a", src_admission.clone())?;
                 tx.put_record("execution_binding", "adm-p1a", src_binding.clone())?;
+                tx.put_record(
+                    "execution_request_claim",
+                    &src_req_id,
+                    src_req_claim.clone(),
+                )?;
+                tx.put_record("execution_prelaunch", "adm-p1a", sealed_pre.clone())?;
+                Ok(json!({}))
+            },
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev_pre")?;
+        let r1 = ResearchStore::open(ws.path(), false)?.mutate(
+            "execution.seal_terminal",
+            json!({"id": "adm-p1a"}),
+            r_pre,
+            "req-seal",
+            |tx| {
                 tx.put_record("execution_prelaunch", "adm-p1a", sealed_pre)?;
                 Ok(json!({}))
             },

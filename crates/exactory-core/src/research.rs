@@ -614,7 +614,7 @@ fn matches_exact_identifier_or_doi(candidate: &str, version_id: &str) -> bool {
 ///   permits a DOI-based `requested_identifier` only when a matched `work` bridges that exact DOI
 ///   to `version_id`).
 /// - Falls back to `record_key` ONLY when BOTH `version_id` and `requested_identifier` are absent.
-pub(crate) fn extract_work_doi(work: &Value) -> Option<String> {
+fn extract_work_doi(work: &Value) -> Option<String> {
     let raw = work.get("doi").and_then(Value::as_str)?.trim();
     if raw.is_empty() {
         return None;
@@ -633,6 +633,20 @@ pub(crate) fn extract_work_doi(work: &Value) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Resolves a normalized DOI bridge from a `work` record ONLY when that work record's storage
+/// key and explicit version fields exactly match `expected_version_id` without revision
+/// contradiction (P1-5).
+pub(crate) fn resolve_validated_work_doi_for_version(
+    work_key: &str,
+    work_rec: &Value,
+    expected_version_id: &str,
+) -> Option<String> {
+    if !matches_authoritative_record_exact_version(Some(work_key), work_rec, expected_version_id) {
+        return None;
+    }
+    extract_work_doi(work_rec)
 }
 
 pub(crate) fn matches_authoritative_record_exact_version_with_doi_bridge(
@@ -761,7 +775,7 @@ fn has_verified_fulltext_capture(tx: &crate::store::StoreTx, version_id: &str) -
         if !matches_authoritative_record_exact_version(Some(work_id.as_str()), work, version_id) {
             return false;
         }
-        let work_doi = extract_work_doi(work);
+        let work_doi = resolve_validated_work_doi_for_version(work_id, work, version_id);
         let work_target_vid = work
             .get("version_id")
             .and_then(Value::as_str)
@@ -872,7 +886,7 @@ fn validate_reading_inspections_binding(
                 reading_allowed_vids.push(v.clone());
             }
         }
-        let work_doi = extract_work_doi(&work);
+        let work_doi = resolve_validated_work_doi_for_version(&work_id, &work, version_id);
         let mut work_sids = BTreeSet::new();
         let mut work_shas = BTreeSet::new();
         collect_artifact_sha256s_for_record(&work, &mut work_shas);
@@ -4060,30 +4074,9 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
     let adm_rec = lookup_record("execution_admission", adm_id)?;
     let prelaunch = lookup_record("execution_prelaunch", adm_id)?;
 
-    let has_v2_prelaunch_marker = prelaunch.get("protocol_version").is_some()
-        || prelaunch.get("launch_supervision").is_some()
-        || prelaunch.get("prospective_plan_pinned").is_some()
-        || prelaunch.get("prospective_plan_id").is_some()
-        || prelaunch.get("prospective_plan_digest").is_some()
-        || prelaunch
-            .get("prospective_validation_requirement_ids")
-            .is_some()
-        || prelaunch
-            .get("prospective_non_validation_requirement_ids")
-            .is_some();
-    let has_v2_exec_marker = exec_rec.get("protocol_version").is_some()
-        || exec_rec.get("evidence_standing").is_some()
-        || exec_rec.get("authenticated_completion").is_some()
-        || exec_rec.get("prospective_plan_pinned").is_some()
-        || exec_rec.get("prospective_plan_id").is_some()
-        || exec_rec.get("prospective_plan_digest").is_some()
-        || exec_rec
-            .get("prospective_validation_requirement_ids")
-            .is_some()
-        || exec_rec
-            .get("prospective_non_validation_requirement_ids")
-            .is_some();
-    let has_v2_binding_marker = binding.get("layout_version").is_some();
+    let resolved_protocol =
+        crate::execution::resolve_managed_execution_protocol_version(exec_rec, prelaunch, binding)
+            .ok()?;
     let has_historical_runtime = exec_rec
         .pointer("/terminal/runtime/version")
         .and_then(Value::as_str)
@@ -4092,11 +4085,18 @@ fn authenticate_managed_execution_binding_and_protocol<'a>(
             .pointer("/terminal/runtime/kind")
             .and_then(Value::as_str)
             .is_none_or(|k| k == "exactory-rust");
-    let is_positive_historical_v1 = has_historical_runtime
-        && !has_v2_prelaunch_marker
-        && !has_v2_exec_marker
-        && !has_v2_binding_marker;
-    let is_v2 = !is_positive_historical_v1;
+    let explicit_v1 =
+        prelaunch.get("protocol_version").is_some() || exec_rec.get("protocol_version").is_some();
+    let is_v2 = if resolved_protocol >= crate::execution::EXECUTION_PROTOCOL_VERSION_V2 {
+        true
+    } else if has_historical_runtime {
+        false
+    } else if explicit_v1 {
+        // Explicit downgrade to protocol_version 1 on a non-historical runtime fails closed (P1-3).
+        return None;
+    } else {
+        true
+    };
 
     let (identity, pre_run_id) = crate::execution::validate_managed_recovery_claim_identity(
         adm_id,
@@ -4592,6 +4592,7 @@ fn resolve_planned_requirements_for_execution<'a>(
                 prelaunch_rec,
                 plans,
                 admissions,
+                cycle,
                 plan_ctx.events,
             )
             .ok()?;
@@ -5552,7 +5553,8 @@ fn validate_source_link_evidence<'a>(
     // and verify link.artifact matches an authoritative artifact on that record.
     let authoritative_record: &'a Value = match (source_id, version_id) {
         (Some(sid), Some(vid)) => {
-            let bridge_doi = lookup_record("work", vid).and_then(extract_work_doi);
+            let bridge_doi = lookup_record("work", vid)
+                .and_then(|work| resolve_validated_work_doi_for_version(vid, work, vid));
             let src_rec = lookup_record("source", sid)?;
             if !matches_authoritative_record_exact_version_with_doi_bridge(
                 Some(sid),
@@ -5576,7 +5578,8 @@ fn validate_source_link_evidence<'a>(
         }
         (Some(sid), None) => lookup_record("source", sid)?,
         (None, Some(vid)) => {
-            let bridge_doi = lookup_record("work", vid).and_then(extract_work_doi);
+            let bridge_doi = lookup_record("work", vid)
+                .and_then(|work| resolve_validated_work_doi_for_version(vid, work, vid));
             if let Some(cap_rec) = lookup_record("fulltext_capture", vid) {
                 if !matches_authoritative_record_exact_version_with_doi_bridge(
                     Some(vid),

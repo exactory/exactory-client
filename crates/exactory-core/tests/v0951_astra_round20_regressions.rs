@@ -14,7 +14,8 @@ use exactory_core::execution::{
 use exactory_core::fs_atomic::compute_sha256_hex;
 use exactory_core::lab::init_study_workspace;
 use exactory_core::math_search::{
-    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, StepVerifyKind, compute_claim_identity,
+    LEAN_FORMAL_TARGET_FILE_NAME, SearchCommandRequest, StepVerifyKind,
+    compute_checkpoint_canonical_digest, compute_claim_identity,
     execute_search_command_in_verifier_dir, verify_attack_step_in_verifier_dir,
 };
 use exactory_core::problem::{
@@ -624,7 +625,8 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
                 obj.insert("checkpoint_sha256".into(), json!(sha));
             }
             obj.insert("reviewer_id".into(), json!(rev_id));
-            obj.insert("blocking_objections".into(), json!([]));
+            obj.entry("blocking_objections")
+                .or_insert_with(|| json!([]));
         }
         let out_ref = arts.put_bytes(
             encode_canonical_json(&out_doc)?.as_bytes(),
@@ -1114,7 +1116,7 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
     // Attack C: Downgrade competing counterexample's review assignment output while keeping pf_id untouched!
     run_cloned_attack(
         "downgrade-ce-rev",
-        "native_review_output_mismatch",
+        "native_review_acceptance_digest_mismatch",
         &|s, st| {
             if let Some(accs) = s["acceptances"].as_array_mut() {
                 for a in accs {
@@ -1127,6 +1129,327 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
             Ok(())
         },
     )?;
+
+    // Attack D (Round 21 P0-1): Status-only counterexample suppression on an eventless store!
+    // Leaving `ce_id` present in `acceptances[]` but flipping `status` from `"accepted"` to
+    // `"superseded"` without an authenticated lifecycle record MUST fail closed!
+    run_cloned_attack(
+        "status-suppress-ce",
+        "native_attempt_acceptance_status_unauthenticated",
+        &|s, _| {
+            set_claiming_pf_resolves(s);
+            if let Some(accs) = s["acceptances"].as_array_mut() {
+                for a in accs {
+                    if a["id"].as_str() == Some(ce_id.as_str()) {
+                        a["status"] = json!("superseded");
+                        a["witness_eligible"] = json!(false);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    // Attack D2 (Round 21 P0-1): Even with a forged `native_acceptance_lifecycle` record claiming
+    // `reason: "controller_invalidated"` on an eventless store, refusal MUST hold because
+    // `controller_invalidated` requires committed `native_math.deliver_attempt` event provenance!
+    run_cloned_attack(
+        "forged-eventless-lc",
+        "native_attempt_acceptance_status_unauthenticated",
+        &|s, st| {
+            set_claiming_pf_resolves(s);
+            let mut sup_acc_val = Value::Null;
+            if let Some(accs) = s["acceptances"].as_array_mut() {
+                for a in accs {
+                    if a["id"].as_str() == Some(ce_id.as_str()) {
+                        a["status"] = json!("invalidated");
+                        a["witness_eligible"] = json!(false);
+                        sup_acc_val = a.clone();
+                    }
+                }
+            }
+            let deliv_dig = compute_delivered_acc_digest(&sup_acc_val)?;
+            let lc_key = compute_canonical_digest(&json!({
+                "attack_root": s["attack_root"],
+                "objective_id": s["objective_id"],
+                "acceptance_id": ce_id,
+                "delivered_acceptance_digest": deliv_dig
+            }))?;
+            let _ = st.mutate_serialized("test.forge_lc", json!({}), "flc", |tx, _| {
+                tx.put_record(
+                    "native_acceptance_lifecycle",
+                    &lc_key,
+                    json!({
+                        "attack_root": s["attack_root"],
+                        "objective_id": s["objective_id"],
+                        "acceptance_id": ce_id,
+                        "status": "invalidated",
+                        "delivered_acceptance_digest": deliv_dig,
+                        "reason": "controller_invalidated"
+                    }),
+                )?;
+                Ok(json!({}))
+            })?;
+            Ok(())
+        },
+    )?;
+
+    // Attack E (Round 21 P0-1): Malformed non-64-hex `native_attempt_digest` key on v2
+    // `native_attempt_current` MUST fail closed in both recording and live readiness!
+    {
+        let ws_e = td.path().join("ws-malformed-key");
+        let _ = init_problem_with_openai_route(&ws_e, stmt)?;
+        let st_e = ResearchStore::open(&ws_e, false)?;
+        let arts_e = st_e.build_artifact_store();
+        for recs in snap_orig.records.values() {
+            for rec in recs.values() {
+                for ptr in ["/packet", "/output"] {
+                    if let Some(aref) = rec.value.pointer(ptr).filter(|v| v.is_object())
+                        && let Ok(parsed) = serde_json::from_value::<ArtifactRef>(aref.clone())
+                        && let Ok(bytes) = arts.read_verified(&parsed)
+                    {
+                        let _ = arts_e.put_bytes(&bytes, &parsed.media_type)?;
+                    }
+                }
+            }
+        }
+        let mut forged = orig_native.clone();
+        set_claiming_pf_resolves(&mut forged);
+        let bad_key = "not-a-64-hex-digest";
+        let r_e = st_e.mutate_serialized("test.bad_key", json!({}), "bk", |tx, _| {
+            for kind in [
+                "review_assignment",
+                "review_attempt",
+                "native_acceptance_review",
+                "native_route_review",
+            ] {
+                for (k, v) in snap_orig.list_kind(kind) {
+                    tx.put_record(kind, &k, v)?;
+                }
+            }
+            tx.put_record("native_attempt", bad_key, forged.clone())?;
+            tx.put_record(
+                "native_attempt_current",
+                &ptr_key,
+                json!({
+                    "attack_root": forged["attack_root"],
+                    "objective_id": forged["objective_id"],
+                    "native_attempt_digest": bad_key,
+                    "summary_policy_version": 2
+                }),
+            )?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("r_e")?;
+        let err_e = record_problem_attempt(
+            &ws_e,
+            json!({
+                "id": "pa-bad-key",
+                "statement_id": "stmt-1",
+                "kind": "solver",
+                "solver": {"native_attempt_digest": bad_key, "applicability": "direct"},
+                "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                "proportion": {"extension_reason": null}
+            }),
+            r_e,
+            "pa-bad-key",
+        )
+        .err()
+        .ok_or("malformed non-64-hex native_attempt key must fail")?;
+        assert!(
+            err_e.to_string().contains("native_attempt_digest_mismatch")
+                || err_e
+                    .to_string()
+                    .contains("expected 64-char lowercase hex SHA-256 digest"),
+            "expected digest format/mismatch error, got: {err_e}"
+        );
+        let _ = st_e.mutate_serialized("test.seed_pa_e", json!({}), "spe", |tx, _| {
+            tx.put_record(
+                "problem_attempt",
+                "pa-bad-key",
+                json!({
+                    "id": "pa-bad-key",
+                    "statement_id": "stmt-1",
+                    "kind": "solver",
+                    "solver": {"native_attempt_digest": bad_key, "applicability": "direct"},
+                    "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []}
+                }),
+            )?;
+            Ok(json!({}))
+        })?;
+        let rdy_e = assess_problem_post_readiness(&ws_e)?;
+        assert!(
+            rdy_e["obligations"].as_array().is_some_and(|a| a
+                .iter()
+                .any(|o| o["code"] == json!("problem_attempt_current_binding_invalid"))),
+            "live readiness must flag malformed non-64-hex native_attempt key: {rdy_e}"
+        );
+    }
+
+    // Positive Control F (Round 21 P0-1): Legitimate authenticated adverse review supersedes the
+    // competing counterexample `ce_id`, second `deliver-attempt` persists authenticated
+    // `native_acceptance_lifecycle` (`adverse_review_supersession`), and BOTH `record_problem_attempt`
+    // and live readiness succeed on the live store AND on a stripped eventless copy!
+    {
+        let ce_ckpt_id = orig_native["acceptances"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|a| a["id"].as_str() == Some(ce_id.as_str()))
+            })
+            .and_then(|a| a["checkpoint_id"].as_str())
+            .ok_or("ce checkpoint_id")?
+            .to_string();
+        let adv_pkt = read_cmd("review-packet", Some(&ce_ckpt_id))?;
+        let adv_sha = adv_pkt["packet_sha256"]
+            .as_str()
+            .ok_or("adv_sha")?
+            .to_string();
+        let mut live_ws_rev = store.load_snapshot()?.revision;
+        attest_ws(
+            &mut live_ws_rev,
+            "asg-adv-ce",
+            "run-adv-ce",
+            &ce_ckpt_id,
+            "result",
+            &adv_pkt,
+            &adv_sha,
+            json!({
+                "decision": "reject",
+                "classification": "analytical",
+                "blocking_objections": ["counterexample fails domain constraint"],
+                "findings": {"openness": {"outcome": "unresolved"}}
+            }),
+        )?;
+        let tree_rev_after_deliv = delivered["revision"].as_u64().ok_or("deliv rev")?;
+        let adv_rev = run(
+            "review",
+            None,
+            json!({
+                "target_id": ce_ckpt_id,
+                "kind": "result",
+                "decision": "reject",
+                "classification": "analytical",
+                "blocking_objections": ["counterexample fails domain constraint"],
+                "reviewer": {"id": "rev-asg-adv-ce", "attestation_id": "review-assignment:asg-adv-ce"},
+                "findings": {"openness": {"outcome": "unresolved"}}
+            }),
+            tree_rev_after_deliv,
+            "rv-adv-ce",
+        )?;
+        assert!(
+            adv_rev["result"]["superseded_acceptances"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(ce_id.as_str()))),
+            "adverse review must supersede counterexample acceptance: {adv_rev}"
+        );
+        let rev_after_adv = adv_rev["revision"].as_u64().ok_or("rev_after_adv")?;
+        let delivered2 = run(
+            "deliver-attempt",
+            None,
+            json!({
+                "workspace": ws.display().to_string(),
+                "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+            }),
+            rev_after_adv,
+            "deliv-p02-after-adv",
+        )?;
+        let dig2 = delivered2["result"]["native_attempt_digest"]
+            .as_str()
+            .ok_or("dig2")?
+            .to_string();
+        let snap2 = store.load_snapshot()?;
+        assert!(
+            !snap2.list_kind("native_acceptance_lifecycle").is_empty(),
+            "second deliver-attempt must persist authenticated native_acceptance_lifecycle record"
+        );
+        let _pa_ok = record_problem_attempt(
+            &ws,
+            json!({
+                "id": "pa-after-adv-ok",
+                "statement_id": "stmt-1",
+                "kind": "solver",
+                "solver": {"native_attempt_digest": dig2, "applicability": "direct"},
+                "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                "proportion": {"extension_reason": null}
+            }),
+            snap2.revision,
+            "pa-after-adv-ok",
+        )?;
+        let rdy2 = assess_problem_post_readiness(&ws)?;
+        let ob2: Vec<&str> = rdy2["obligations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.get("code").and_then(Value::as_str))
+            .collect();
+        assert!(
+            !ob2.contains(&"problem_attempt_current_binding_invalid"),
+            "legitimate adverse-review supersession must pass live readiness: {rdy2}"
+        );
+        assert!(
+            ob2.contains(&"problem_attempt_resolved"),
+            "legitimate adverse-review supersession must resolve root: {rdy2}"
+        );
+
+        // Also verify eventless snapshot copy (no native_math.deliver_attempt events) still passes
+        // because adverse_review_supersession authenticates live against review_assignment + CAS!
+        let ws_evless = td.path().join("ws-adv-eventless-ok");
+        let _ = init_problem_with_openai_route(&ws_evless, stmt)?;
+        let st_ev = ResearchStore::open(&ws_evless, false)?;
+        let arts_ev = st_ev.build_artifact_store();
+        for recs in snap2.records.values() {
+            for rec in recs.values() {
+                for ptr in ["/packet", "/output"] {
+                    if let Some(aref) = rec.value.pointer(ptr).filter(|v| v.is_object())
+                        && let Ok(parsed) = serde_json::from_value::<ArtifactRef>(aref.clone())
+                        && let Ok(bytes) = arts.read_verified(&parsed)
+                    {
+                        let _ = arts_ev.put_bytes(&bytes, &parsed.media_type)?;
+                    }
+                }
+            }
+        }
+        let rev_ev = st_ev.mutate_serialized("test.copy_adv", json!({}), "cadv", |tx, _| {
+            for kind in [
+                "review_assignment",
+                "review_attempt",
+                "native_acceptance_review",
+                "native_acceptance_lifecycle",
+                "native_route_review",
+                "native_attempt",
+                "native_attempt_current",
+            ] {
+                for (k, v) in snap2.list_kind(kind) {
+                    tx.put_record(kind, &k, v)?;
+                }
+            }
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("rev_ev")?;
+        let _pa_ev_ok = record_problem_attempt(
+            &ws_evless,
+            json!({
+                "id": "pa-adv-evless-ok",
+                "statement_id": "stmt-1",
+                "kind": "solver",
+                "solver": {"native_attempt_digest": dig2, "applicability": "direct"},
+                "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                "proportion": {"extension_reason": null}
+            }),
+            rev_ev,
+            "pa-adv-evless-ok",
+        )?;
+        let rdy_ev = assess_problem_post_readiness(&ws_evless)?;
+        assert!(
+            rdy_ev["obligations"].as_array().is_none_or(|a| !a
+                .iter()
+                .any(|o| o["code"] == json!("problem_attempt_current_binding_invalid"))),
+            "eventless snapshot with live-authenticated adverse review supersession must pass readiness: {rdy_ev}"
+        );
+    }
 
     Ok(())
 }
@@ -1462,17 +1785,62 @@ async fn round20_p1_1_same_cycle_plan_substitution_refused_in_live_assessment_an
         .get_record("execution_binding", "adm-1")
         .ok_or("b")?
         .clone();
-    let rec_rev = st_rec.mutate_serialized("test.seed_rec", json!({}), "srec", |tx, _| {
-        tx.put_record("cycle", "cyc-1", cyc_rec.clone())?;
-        tx.put_record("cycle_plan", "plan-orig", p1_rec.clone())?;
-        tx.put_record("cycle_plan", "plan-alt-cycle", p2_rec.clone())?;
-        tx.put_record("execution_admission", "adm-1", adm_rec.clone())?;
-        tx.put_record("execution_binding", "adm-1", bind_rec.clone())?;
-        tx.put_record("execution_prelaunch", "adm-1", sealed_sub_pre.clone())?;
-        Ok(json!({}))
-    })?["revision"]
-        .as_u64()
-        .ok_or("rec_rev")?;
+    let orig_req_id = orig_pre["request_id"]
+        .as_str()
+        .ok_or("orig request_id")?
+        .to_string();
+    let mut active_req_claim = snap
+        .get_record("execution_request_claim", &orig_req_id)
+        .ok_or("orig req claim")?
+        .clone();
+    active_req_claim["status"] = json!("active");
+
+    let seed_rec_state = |tag: &str,
+                          pre_val: Value,
+                          cyc_val: Value,
+                          emit_prelaunch_event: bool|
+     -> Result<u64, Box<dyn Error>> {
+        let mut r = st_rec.mutate_serialized(
+            "test.seed_rec",
+            json!({}),
+            &format!("srec-{tag}"),
+            |tx, _| {
+                tx.put_record("cycle", "cyc-1", cyc_val.clone())?;
+                tx.put_record("cycle_plan", "plan-orig", p1_rec.clone())?;
+                tx.put_record("cycle_plan", "plan-alt-cycle", p2_rec.clone())?;
+                tx.put_record("execution_admission", "adm-1", adm_rec.clone())?;
+                tx.put_record("execution_binding", "adm-1", bind_rec.clone())?;
+                tx.put_record(
+                    "execution_request_claim",
+                    &orig_req_id,
+                    active_req_claim.clone(),
+                )?;
+                if !emit_prelaunch_event {
+                    tx.put_record("execution_prelaunch", "adm-1", pre_val.clone())?;
+                }
+                Ok(json!({}))
+            },
+        )?["revision"]
+            .as_u64()
+            .ok_or("rec_rev")?;
+        if emit_prelaunch_event {
+            r = st_rec.mutate_serialized(
+                "execution.prelaunch",
+                json!({}),
+                &format!("pl-{tag}"),
+                |tx, _| {
+                    tx.put_record("execution_prelaunch", "adm-1", pre_val.clone())?;
+                    Ok(json!({}))
+                },
+            )?["revision"]
+                .as_u64()
+                .ok_or("pl_rev")?;
+        }
+        Ok(r)
+    };
+
+    // Attack C1: Terminal recovery with substituted same-cycle plan must fail!
+    let rec_rev = seed_rec_state("c1", sealed_sub_pre, cyc_rec.clone(), false)?;
     let err_rec_sub = reconcile_experiment_run(
         &ws_rec,
         json!({"admission_id": "adm-1", "reason": "recover substituted plan"}),
@@ -1487,6 +1855,179 @@ async fn round20_p1_1_same_cycle_plan_substitution_refused_in_live_assessment_an
             || err_rec_sub.to_string().contains("prospective"),
         "expected plan mismatch during terminal recovery, got: {err_rec_sub}"
     );
+
+    // Attack C2 (Round 21 P2-1): Terminal recovery with null `prospective_requirements_source` must fail!
+    let mut sealed_null_src = orig_pre.clone();
+    sealed_null_src["status"] = json!("terminal_sealed");
+    sealed_null_src["prospective_requirements_source"] = Value::Null;
+    if let Some(obj) = sealed_null_src.as_object_mut() {
+        obj.remove("execution_id");
+    }
+    let rec_rev_null = seed_rec_state("c2", sealed_null_src, cyc_rec.clone(), false)?;
+    let err_rec_null = reconcile_experiment_run(
+        &ws_rec,
+        json!({"admission_id": "adm-1", "reason": "recover null source"}),
+        rec_rev_null,
+        "rec-null-src",
+    )
+    .err()
+    .ok_or("terminal recovery with null prospective_requirements_source must fail")?;
+    assert!(
+        err_rec_null
+            .to_string()
+            .contains("prospective_requirements_invalid"),
+        "expected prospective_requirements_invalid on terminal recovery, got: {err_rec_null}"
+    );
+
+    // Attack C3 (Round 21 P1-2): Eventless terminal recovery substituting `"cycle"` over governing
+    // `"plan"` (`plan-orig` declares `req-meas` as measurement, while `cyc-1` declares it validation)
+    // MUST fail closed with `prospective_requirements_mismatch`!
+    let mut cyc_with_val = cyc_rec.clone();
+    cyc_with_val["requirements"] = json!([
+        {"id": "req-val", "kind": "validation"},
+        {"id": "req-meas", "kind": "validation"}
+    ]);
+    let cyc_proj = json!({
+        "requirements": [
+            {"id": "req-val", "kind": "validation"},
+            {"id": "req-meas", "kind": "validation"}
+        ]
+    });
+    let cyc_proj_dig = compute_canonical_digest(&cyc_proj)?;
+    let mut sealed_cyc_sub = orig_pre.clone();
+    sealed_cyc_sub["status"] = json!("terminal_sealed");
+    sealed_cyc_sub["prospective_plan_id"] = Value::Null;
+    sealed_cyc_sub["prospective_plan_digest"] = Value::Null;
+    sealed_cyc_sub["prospective_requirements_source"] = json!("cycle");
+    sealed_cyc_sub["prospective_cycle_requirements_projection"] = cyc_proj;
+    sealed_cyc_sub["prospective_cycle_requirements_digest"] = json!(cyc_proj_dig);
+    sealed_cyc_sub["prospective_validation_requirement_ids"] = json!(["req-meas", "req-val"]);
+    sealed_cyc_sub["prospective_non_validation_requirement_ids"] = json!([]);
+    if let Some(obj) = sealed_cyc_sub.as_object_mut() {
+        obj.remove("execution_id");
+    }
+    let rec_rev_cyc = seed_rec_state("c3", sealed_cyc_sub, cyc_with_val, false)?;
+    let err_rec_cyc = reconcile_experiment_run(
+        &ws_rec,
+        json!({"admission_id": "adm-1", "reason": "recover cycle over plan"}),
+        rec_rev_cyc,
+        "rec-cyc-over-plan",
+    )
+    .err()
+    .ok_or("eventless cycle-over-plan substitution on terminal recovery must fail")?;
+    assert!(
+        err_rec_cyc
+            .to_string()
+            .contains("prospective_requirements_mismatch"),
+        "expected prospective_requirements_mismatch for cycle-over-plan substitution, got: {err_rec_cyc}"
+    );
+
+    // Attack C4 (Round 21 P1-3): Missing, null, non-integer, and downgraded `protocol_version`
+    // MUST fail consistently across BOTH sealed terminal recovery AND live assessment!
+    let mut base_sealed_ok = orig_pre.clone();
+    base_sealed_ok["status"] = json!("terminal_sealed");
+    if let Some(obj) = base_sealed_ok.as_object_mut() {
+        obj.remove("execution_id");
+    }
+    for (tag, mutate_proto, exp_rec_err) in [
+        (
+            "missing-unpinned",
+            Box::new(|v: &mut Value| {
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("protocol_version");
+                    m.insert("prospective_plan_pinned".into(), json!(false));
+                }
+            }) as Box<dyn Fn(&mut Value)>,
+            "prospective_requirements_invalid",
+        ),
+        (
+            "null",
+            Box::new(|v: &mut Value| {
+                v["protocol_version"] = Value::Null;
+            }),
+            "prelaunch_protocol_invalid",
+        ),
+        (
+            "non-int",
+            Box::new(|v: &mut Value| {
+                v["protocol_version"] = json!("2");
+            }),
+            "prelaunch_protocol_invalid",
+        ),
+        (
+            "downgrade",
+            Box::new(|v: &mut Value| {
+                v["protocol_version"] = json!(1);
+            }),
+            "prelaunch_protocol_mismatch",
+        ),
+    ] {
+        let mut bad_pre = base_sealed_ok.clone();
+        mutate_proto(&mut bad_pre);
+        let r_p = seed_rec_state(&format!("c4-{tag}"), bad_pre, cyc_rec.clone(), false)?;
+        let err_r = reconcile_experiment_run(
+            &ws_rec,
+            json!({"admission_id": "adm-1", "reason": format!("proto {tag}")}),
+            r_p,
+            &format!("rec-proto-{tag}"),
+        )
+        .err()
+        .ok_or_else(|| format!("sealed terminal recovery must refuse protocol_version {tag}"))?;
+        assert!(
+            err_r.to_string().contains(exp_rec_err),
+            "sealed terminal recovery ({tag}) expected {exp_rec_err}, got: {err_r}"
+        );
+
+        let mut live_pre = orig_pre.clone();
+        let mut live_exec = orig_exec.clone();
+        mutate_proto(&mut live_pre);
+        mutate_proto(&mut live_exec);
+        let live_r = store.mutate_serialized(
+            "test.proto_live",
+            json!({}),
+            &format!("plive-{tag}"),
+            |tx, _| {
+                tx.put_record("execution_prelaunch", "adm-1", live_pre.clone())?;
+                tx.put_record("execution", &exec_id, live_exec.clone())?;
+                Ok(json!({}))
+            },
+        )?["revision"]
+            .as_u64()
+            .ok_or("live_r")?;
+        assert!(
+            record_cycle_assessment(
+                &ws,
+                json!({
+                    "id": format!("asmt-proto-{tag}"),
+                    "cycle_id": "cyc-1",
+                    "disposition": "supported",
+                    "execution_ids": [exec_id],
+                    "validity_checks": [{
+                        "name": "vc-p",
+                        "passed": true,
+                        "execution_id": exec_id,
+                        "output_id": "out-val",
+                        "requirement_id": "req-val"
+                    }]
+                }),
+                live_r,
+                &format!("asmt-proto-{tag}"),
+            )
+            .is_err(),
+            "live assessment must refuse protocol_version case '{tag}'"
+        );
+    }
+
+    // Positive Control C5: With committed `execution.prelaunch` event provenance and intact
+    // `execution_request_claim`, sealed terminal recovery SUCCEEDS cleanly!
+    let rec_rev_ok = seed_rec_state("c5-ok", base_sealed_ok, cyc_rec, true)?;
+    let rec_ok = reconcile_experiment_run(
+        &ws_rec,
+        json!({"admission_id": "adm-1", "reason": "authentic sealed recovery"}),
+        rec_rev_ok,
+        "rec-ok",
+    )?;
+    assert_eq!(rec_ok["result"]["status"], json!("recovered_terminal"));
     Ok(())
 }
 
@@ -1527,6 +2068,7 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
             "backend": "local",
             "binding_digest": bind_dig
         });
+        let inv_dig = "d".repeat(64);
         let make_pre = || {
             let mut p = json!({
                 "id": "adm-1",
@@ -1536,6 +2078,7 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
                 "run_id": run_id,
                 "generation_id": "gen-1",
                 "request_id": "req-own-1",
+                "invocation_digest": inv_dig,
                 "protocol_version": 2,
                 "launch_supervision": "posix_stdin_gate",
                 "status": if stage == "spawned" { "spawned" } else { "claimed" }
@@ -1547,9 +2090,11 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
         };
         let own_claim = json!({
             "id": "req-own-1",
+            "request_id": "req-own-1",
             "admission_id": "adm-1",
             "generation_id": "gen-1",
-            "status": "claimed"
+            "invocation_digest": inv_dig,
+            "status": "active"
         });
         let rec_payload = if stage == "spawned" {
             json!({
@@ -1566,7 +2111,7 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
                         adm: Value,
                         bind: Value,
                         pre: Value,
-                        claim: Value,
+                        claim_opt: Option<Value>,
                         expected_err: Option<&str>|
          -> TestResult {
             let rev =
@@ -1574,7 +2119,9 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
                     tx.put_record("execution_admission", "adm-1", adm.clone())?;
                     tx.put_record("execution_binding", "adm-1", bind.clone())?;
                     tx.put_record("execution_prelaunch", "adm-1", pre.clone())?;
-                    tx.put_record("execution_request_claim", "req-own-1", claim.clone())?;
+                    if let Some(ref c) = claim_opt {
+                        tx.put_record("execution_request_claim", "req-own-1", c.clone())?;
+                    }
                     Ok(json!({}))
                 })?["revision"]
                     .as_u64()
@@ -1621,7 +2168,7 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
             adm_ok.clone(),
             bind_no_id,
             make_pre(),
-            own_claim.clone(),
+            Some(own_claim.clone()),
             Some("binding_admission_mismatch"),
         )?;
 
@@ -1633,7 +2180,7 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
             adm_bad_cyc,
             bind_ok.clone(),
             make_pre(),
-            own_claim.clone(),
+            Some(own_claim.clone()),
             Some("admission_cycle_mismatch"),
         )?;
 
@@ -1645,23 +2192,25 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
             adm_ok.clone(),
             bind_ok.clone(),
             pre_bad_proto,
-            own_claim.clone(),
+            Some(own_claim.clone()),
             Some("prelaunch_protocol_invalid"),
         )?;
 
         // Negative 4: execution_request_claim owned by a different admission!
         let foreign_claim = json!({
             "id": "req-own-1",
+            "request_id": "req-own-1",
             "admission_id": "adm-FOREIGN",
             "generation_id": "gen-foreign",
-            "status": "claimed"
+            "invocation_digest": inv_dig,
+            "status": "active"
         });
         run_case(
             "foreign-claim",
             adm_ok.clone(),
             bind_ok.clone(),
             make_pre(),
-            foreign_claim.clone(),
+            Some(foreign_claim.clone()),
             Some("execution_request_claim_mismatch"),
         )?;
         // Foreign claim MUST remain untouched after refused reconciliation!
@@ -1670,11 +2219,61 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
             .get_record("execution_request_claim", "req-own-1")
             .ok_or("foreign claim")?
             .clone();
-        assert_eq!(still_foreign["status"], json!("claimed"));
+        assert_eq!(still_foreign["status"], json!("active"));
         assert_eq!(still_foreign["admission_id"], json!("adm-FOREIGN"));
 
+        // Negative 5 (Round 21 P1-4): Missing prelaunch.request_id MUST fail closed!
+        let mut pre_no_req = make_pre();
+        if let Some(m) = pre_no_req.as_object_mut() {
+            m.remove("request_id");
+        }
+        run_case(
+            "missing-req-id",
+            adm_ok.clone(),
+            bind_ok.clone(),
+            pre_no_req,
+            Some(own_claim.clone()),
+            Some("execution_request_claim_missing"),
+        )?;
+
+        // Negative 6 (Round 21 P1-4): Missing execution_request_claim record MUST fail closed!
+        let mut pre_unmatched_req = make_pre();
+        pre_unmatched_req["request_id"] = json!("req-does-not-exist");
+        run_case(
+            "missing-claim-rec",
+            adm_ok.clone(),
+            bind_ok.clone(),
+            pre_unmatched_req,
+            None,
+            Some("execution_request_claim_missing"),
+        )?;
+
+        // Negative 7 (Round 21 P1-4): Mismatched invocation_digest on request claim MUST fail!
+        let mut claim_bad_inv = own_claim.clone();
+        claim_bad_inv["invocation_digest"] = json!("e".repeat(64));
+        run_case(
+            "bad-claim-inv",
+            adm_ok.clone(),
+            bind_ok.clone(),
+            make_pre(),
+            Some(claim_bad_inv),
+            Some("execution_request_claim_mismatch"),
+        )?;
+
+        // Negative 8 (Round 21 P1-4): Non-recoverable claim status ("completed") MUST fail!
+        let mut claim_done = own_claim.clone();
+        claim_done["status"] = json!("completed");
+        run_case(
+            "done-claim-status",
+            adm_ok.clone(),
+            bind_ok.clone(),
+            make_pre(),
+            Some(claim_done),
+            Some("execution_request_claim_state_invalid"),
+        )?;
+
         // Positive control: intact admission, binding, prelaunch, and own claim reconcile cleanly!
-        run_case("ok", adm_ok, bind_ok, make_pre(), own_claim, None)?;
+        run_case("ok", adm_ok, bind_ok, make_pre(), Some(own_claim), None)?;
     }
     Ok(())
 }
@@ -1704,52 +2303,140 @@ fn round20_p1_3_p1_4_work_key_contradiction_refused_and_real_doi_fulltext_import
         "relevance": {"text": "R", "status": "present"}
     });
 
-    // Part A (P1-3): work record keyed at v2 (`arxiv:2402.55555v2`) with explicit `version_id: v1`
-    // MUST NOT authorize a v2 source (`src-v2-via-key`) inside a v1 reading inspection!
-    let mut rev = store.mutate_serialized("test.seed_p13", json!({}), "sp13", |tx, _| {
+    // Part A (P1-3 & Round 21 P2-1): First establish a PASSING forward-linked `work.source_id`
+    // positive control, then mutate ONLY the work revision into a contradiction!
+    let mut rev =
+        store.mutate_serialized("test.seed_p13_pos", json!({}), "sp13-pos", |tx, _| {
+            tx.put_record(
+                "work",
+                "arxiv:2402.55555v1",
+                json!({
+                    "id": "arxiv:2402.55555v1",
+                    "version_id": "arxiv:2402.55555v1",
+                    "source_id": "src-fwd-v1"
+                }),
+            )?;
+            tx.put_record(
+                "fulltext_capture",
+                "arxiv:2402.55555v1",
+                json!({
+                    "id": "arxiv:2402.55555v1",
+                    "status": "captured",
+                    "version_id": "arxiv:2402.55555v1",
+                    "requested_identifier": "arxiv:2402.55555v1",
+                    "text": txt_art,
+                    "original": txt_art
+                }),
+            )?;
+            tx.put_record(
+                "source",
+                "src-fwd-v1",
+                json!({
+                    "id": "src-fwd-v1",
+                    "text": txt_art
+                }),
+            )?;
+            tx.put_record(
+                "source",
+                "src-v2-via-key",
+                json!({
+                    "id": "src-v2-via-key",
+                    "work_id": "arxiv:2402.55555v2",
+                    "version_id": "arxiv:2402.55555v2",
+                    "text": txt_art
+                }),
+            )?;
+            // Also seed OpenAlex work for Part B & Part C (DOI-bridged fulltext import + structured evidence).
+            tx.put_record(
+                "work",
+                "openalex:W77777",
+                json!({
+                    "id": "openalex:W77777",
+                    "doi": "10.1000/r20-real-import"
+                }),
+            )?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+    // Positive forward-linked control: consistent v1 work with `work.source_id = src-fwd-v1` SUCCEEDS!
+    let _read_fwd_ok = record_reading(
+        &ws,
+        json!({
+            "id": "read-p13-fwd-ok",
+            "version_id": "arxiv:2402.55555v1",
+            "depth": "fulltext",
+            "note": "Forward-linked work.source_id control matching exact v1 revision.",
+            "notes": seven_notes,
+            "inspections": [{
+                "claim": "Theorem 1",
+                "link": {
+                    "source_id": "src-fwd-v1",
+                    "artifact": txt_art
+                }
+            }]
+        }),
+        rev,
+        "rp13-fwd-ok",
+    )?;
+
+    // Single contradictory revision mutation on `work["arxiv:2402.55555v1"]` (`version_id` -> v2)
+    // plus contradictory work key `arxiv:2402.55555v2` carrying `version_id: v1` MUST FAIL!
+    rev = store.mutate_serialized("test.mutate_work_rev", json!({}), "mwr", |tx, _| {
+        tx.put_record(
+            "work",
+            "arxiv:2402.55555v1",
+            json!({
+                "id": "arxiv:2402.55555v1",
+                "version_id": "arxiv:2402.55555v2",
+                "source_id": "src-fwd-v1"
+            }),
+        )?;
         tx.put_record(
             "work",
             "arxiv:2402.55555v2",
             json!({
                 "id": "arxiv:2402.55555v2",
-                "version_id": "arxiv:2402.55555v1"
-            }),
-        )?;
-        tx.put_record(
-            "fulltext_capture",
-            "arxiv:2402.55555v1",
-            json!({
-                "id": "arxiv:2402.55555v1",
-                "status": "captured",
                 "version_id": "arxiv:2402.55555v1",
-                "requested_identifier": "arxiv:2402.55555v1",
-                "text": txt_art,
-                "original": txt_art
-            }),
-        )?;
-        tx.put_record(
-            "source",
-            "src-v2-via-key",
-            json!({
-                "id": "src-v2-via-key",
-                "work_id": "arxiv:2402.55555v2",
-                "version_id": "arxiv:2402.55555v2",
-                "text": txt_art
-            }),
-        )?;
-        // Also seed OpenAlex work for Part B (P1-4 real DOI-bridged import_fulltext_file).
-        tx.put_record(
-            "work",
-            "openalex:W77777",
-            json!({
-                "id": "openalex:W77777",
-                "doi": "10.1000/r20-real-import"
+                "source_id": "src-v2-via-key"
             }),
         )?;
         Ok(json!({}))
     })?["revision"]
         .as_u64()
-        .ok_or("rev")?;
+        .ok_or("rev_mut")?;
+
+    let err_fwd_mut = record_reading(
+        &ws,
+        json!({
+            "id": "read-p13-fwd-bad",
+            "version_id": "arxiv:2402.55555v1",
+            "depth": "fulltext",
+            "note": "Same forward-linked source after contradictory work revision mutation.",
+            "notes": seven_notes,
+            "inspections": [{
+                "claim": "Theorem 1",
+                "link": {
+                    "source_id": "src-fwd-v1",
+                    "artifact": txt_art
+                }
+            }]
+        }),
+        rev,
+        "rp13-fwd-bad",
+    )
+    .err()
+    .ok_or(
+        "single contradictory work revision mutation must break forward-linked work.source_id",
+    )?;
+    assert!(
+        err_fwd_mut
+            .to_string()
+            .contains("reading_inspection_mismatch")
+            || err_fwd_mut.to_string().contains("inspection"),
+        "expected reading_inspection_mismatch on mutated forward-linked work, got: {err_fwd_mut}"
+    );
 
     let err_p13 = record_reading(
         &ws,
@@ -1835,6 +2522,135 @@ fn round20_p1_3_p1_4_work_key_contradiction_refused_and_real_doi_fulltext_import
         "rp14-ok",
     )?;
     assert!(read_ok["revision"].as_u64().unwrap_or(0) > rev);
+    rev = read_ok["revision"].as_u64().ok_or("read_ok_rev")?;
+
+    // Part C (Round 21 P1-5): Structured source evidence DOI bridge requires revision-validated
+    // `work` records! Compare a positive DOI-backed structured assessment against a negative
+    // control differing ONLY in the authoritative work revision!
+    let _ = record_cycle(
+        &ws,
+        json!({"id": "cyc-doi-bridge", "hypothesis": "DOI-bridged source evidence check"}),
+        rev,
+        "cyc-doi",
+    )?;
+    rev = store.mutate_serialized("test.seed_p15_work", json!({}), "sp15w", |tx, _| {
+        tx.put_record(
+            "work",
+            "arxiv:2402.88888v2",
+            json!({
+                "id": "arxiv:2402.88888v2",
+                "version_id": "arxiv:2402.88888v2",
+                "doi": "10.1000/r20-real-import"
+            }),
+        )?;
+        // Source carrying ONLY a DOI-based `requested_identifier` (no explicit `version_id`),
+        // relying solely on the authoritative `work` DOI bridge!
+        tx.put_record(
+            "source",
+            "src-doi-only-p15",
+            json!({
+                "id": "src-doi-only-p15",
+                "requested_identifier": "doi:10.1000/r20-real-import",
+                "text": imported_art
+            }),
+        )?;
+        Ok(json!({}))
+    })?["revision"]
+        .as_u64()
+        .ok_or("p15w_rev")?;
+    // Positive control: consistent work revision `arxiv:2402.88888v2` authorizes DOI-only source!
+    let asmt_doi_ok_res = record_cycle_assessment(
+        &ws,
+        json!({
+            "id": "asmt-doi-ok",
+            "cycle_id": "cyc-doi-bridge",
+            "disposition": "supported",
+            "result": {
+                "statement": "Supported by DOI-bridged source record.",
+                "evidence": [{
+                    "kind": "source",
+                    "link": {
+                        "source_id": "src-doi-only-p15",
+                        "version_id": "arxiv:2402.88888v2",
+                        "artifact": imported_art
+                    }
+                }]
+            }
+        }),
+        rev,
+        "asmt-doi-ok",
+    )?;
+    let rev_cp_ok = asmt_doi_ok_res["revision"].as_u64().ok_or("rev_cp_ok")?;
+    let _cp_doi_ok = record_checkpoint(
+        &ws,
+        json!({
+            "id": "cp-doi-ok",
+            "cycle_id": "cyc-doi-bridge",
+            "status": "verified",
+            "assessment_id": "asmt-doi-ok"
+        }),
+        rev_cp_ok,
+        "cp-doi-ok",
+    )?;
+
+    // Mutate ONLY `work["arxiv:2402.88888v2"].version_id` from v2 -> v1 (contradictory revision)!
+    rev = store.mutate_serialized("test.mut_p15_work", json!({}), "mp15w", |tx, _| {
+        tx.put_record(
+            "work",
+            "arxiv:2402.88888v2",
+            json!({
+                "id": "arxiv:2402.88888v2",
+                "version_id": "arxiv:2402.88888v1",
+                "doi": "10.1000/r20-real-import"
+            }),
+        )?;
+        Ok(json!({}))
+    })?["revision"]
+        .as_u64()
+        .ok_or("mp15w_rev")?;
+    let asmt_doi_bad_res = record_cycle_assessment(
+        &ws,
+        json!({
+            "id": "asmt-doi-bad",
+            "cycle_id": "cyc-doi-bridge",
+            "disposition": "supported",
+            "result": {
+                "statement": "Must fail positive standing once work revision contradicts key.",
+                "evidence": [{
+                    "kind": "source",
+                    "link": {
+                        "source_id": "src-doi-only-p15",
+                        "version_id": "arxiv:2402.88888v2",
+                        "artifact": imported_art
+                    }
+                }]
+            }
+        }),
+        rev,
+        "asmt-doi-bad",
+    )?;
+    let rev_cp_bad = asmt_doi_bad_res["revision"].as_u64().ok_or("rev_cp_bad")?;
+    let err_doi_bad = record_checkpoint(
+        &ws,
+        json!({
+            "id": "cp-doi-bad",
+            "cycle_id": "cyc-doi-bridge",
+            "status": "verified",
+            "assessment_id": "asmt-doi-bad"
+        }),
+        rev_cp_bad,
+        "cp-doi-bad",
+    )
+    .err()
+    .ok_or(
+        "contradictory work revision must not supply a DOI bridge for structured source evidence",
+    )?;
+    assert!(
+        err_doi_bad
+            .to_string()
+            .contains("checkpoint_assessment_not_positive"),
+        "expected checkpoint_assessment_not_positive after work revision mutation, got: {err_doi_bad}"
+    );
     Ok(())
 }
 
@@ -2373,7 +3189,8 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
                 obj.insert("checkpoint_sha256".into(), json!(sha));
             }
             obj.insert("reviewer_id".into(), json!(rev_id));
-            obj.insert("blocking_objections".into(), json!([]));
+            obj.entry("blocking_objections")
+                .or_insert_with(|| json!([]));
         }
         let out_ref = arts.put_bytes(
             encode_canonical_json(&out_doc)?.as_bytes(),
@@ -2591,7 +3408,7 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    let _ = run(
+    let acc_lean_res = run(
         "accept",
         Some(&cid),
         json!({
@@ -2603,6 +3420,11 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
         tree_rev,
         "acc-lean",
     )?;
+    tree_rev = acc_lean_res["revision"].as_u64().ok_or("acc_lean_rev")?;
+    let acc_lean_id = acc_lean_res["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("acc_lean_id")?
+        .to_string();
 
     // Baseline audit passes while all tracked Lean and ancillary files remain untouched.
     let run_audit = || read_cmd("audit", None);
@@ -2611,6 +3433,55 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
         audit_ok["ok"],
         json!(true),
         "clean Lean step with ancillary file and nested package must pass audit: {audit_ok}"
+    );
+
+    // Round 21 P2-1: Deliver the genuine production Lean 4.37.0 acceptance and verify
+    // `formally_checked` auxiliary claim validation passes with review lineage and FAILS CLOSED
+    // with `native_review_link_missing` when review lineage is removed!
+    let deliv_lean = run(
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        tree_rev,
+        "deliv-lean-p21",
+    )?;
+    let _lean_dig = deliv_lean["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("lean_dig")?;
+    let snap_lean = store.load_snapshot()?;
+    let formal_aux = json!([{
+        "id": "aux-formal-real-lean",
+        "statement": prop,
+        "strength_class": "strong_local",
+        "weakest_sufficient": {"statement": prop, "surplus_justification": null},
+        "support_ref": {"kind": "result", "id": acc_lean_id},
+        "verification_standing": "formally_checked",
+        "falsification_audit": null
+    }]);
+    validate_auxiliary_claims_in_verifier_dir(&formal_aux, &snap_lean, &arts, Some(&verifier_dir))?;
+    let mut snap_lean_no_link = snap_lean.clone();
+    if let Some(links) = snap_lean_no_link
+        .records
+        .get_mut("native_acceptance_review")
+    {
+        links.clear();
+    }
+    let err_formal_no_link = validate_auxiliary_claims_in_verifier_dir(
+        &formal_aux,
+        &snap_lean_no_link,
+        &arts,
+        Some(&verifier_dir),
+    )
+    .err()
+    .ok_or("genuine formally_checked auxiliary claim without review link must fail closed")?;
+    assert!(
+        err_formal_no_link
+            .to_string()
+            .contains("native_review_link_missing"),
+        "expected native_review_link_missing on formally_checked omission, got: {err_formal_no_link}"
     );
 
     // Mutate ONLY ancillary `data/constant.txt` -> audit MUST detect `evidence_lean_source_drift`!
@@ -2640,6 +3511,930 @@ async fn round20_p1_6_p2_1_lean_ancillary_include_str_nested_pkg_and_drift_detec
             .to_string()
             .contains("evidence_lean_source_drift"),
         "mutating nested .lake/packages Lean source must trigger evidence_lean_source_drift: {audit_nested_drift}"
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 8 (Round 21 P1-6): Whole-attempt `formally_checked` citation on a 600-node
+//    real production Lean chain (exceeding the 448-node quadratic budget cliff)
+//    AND real `deliver-attempt` summary export on a 460-node chain BOTH stay
+//    strictly O(V + E) within the 100,000 shared work budget.
+// =========================================================================
+#[tokio::test]
+async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded() -> TestResult {
+    // Part A: Run ONE real production Lean 4.37.0 verification, then validate a 600-node
+    // whole-attempt `formally_checked` linear chain on a 2 MiB stack.
+    let td = tempdir()?;
+    let ws = td.path().join("ws-formal-600");
+    let att_root = td.path().join("att-formal-600");
+    let verifier_dir = td.path().join("verifier-600");
+    let prop = "1 = 1";
+    let stmt_ws =
+        "For every positive natural number n, the formal chain identity 1 = 1 holds uniformly.";
+    let mut ws_rev = init_problem_with_openai_route(&ws, stmt_ws)?;
+    let store = ResearchStore::open(&ws, false)?;
+    let arts = store.build_artifact_store();
+
+    let step_dir = att_root.join("main-600/deterministic/step-1");
+    fs::create_dir_all(&step_dir)?;
+    fs::write(
+        step_dir.join("lean-toolchain"),
+        "leanprover/lean4:v4.37.0\n",
+    )?;
+    fs::write(
+        step_dir.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\npackage main600\n@[default_target]\nlean_lib Main600\n",
+    )?;
+    fs::write(
+        step_dir.join("Main600.lean"),
+        "theorem thm_one_eq_one : 1 = 1 := rfl\n",
+    )?;
+    fs::write(
+        step_dir.join("axioms-check.lean"),
+        "import Main600\n#print axioms thm_one_eq_one\n",
+    )?;
+    let ft_req = json!({
+        "outcome": "proof",
+        "module": "Main600",
+        "declaration": "thm_one_eq_one",
+        "proposition": prop,
+        "claim_statement": prop,
+        "assumption_ids": []
+    });
+    fs::write(
+        step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec_pretty(&ft_req)?,
+    )?;
+    let verify_res = verify_attack_step_in_verifier_dir(
+        &att_root,
+        "main-600",
+        "step-1",
+        StepVerifyKind::Lean,
+        Some(&verifier_dir),
+    )
+    .await?;
+    let log_text = fs::read_to_string(step_dir.join("inspection.log")).unwrap_or_default();
+    assert_eq!(
+        verify_res["status"],
+        json!("pass"),
+        "Lean step 600 failed: verify_res={verify_res}\nlog:\n{log_text}"
+    );
+    let res_bytes = fs::read(step_dir.join("result.json"))?;
+    let res_val: Value = serde_json::from_slice(&res_bytes)?;
+    let res_sha = compute_sha256_hex(&res_bytes);
+    let ledger_dir = verifier_dir.join("verified-steps");
+    let mut step_rec_opt: Option<Value> = None;
+    for entry in fs::read_dir(&ledger_dir)? {
+        let p = entry?.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            let v: Value = serde_json::from_slice(&fs::read(&p)?)?;
+            if v.get("result_sha256").and_then(Value::as_str) == Some(res_sha.as_str()) {
+                step_rec_opt = Some(v);
+                break;
+            }
+        }
+    }
+    let step_rec = step_rec_opt.ok_or("missing signed step verification record in verifier_dir")?;
+    let rcpt_sha = step_rec["receipt_sha256"]
+        .as_str()
+        .ok_or("step_rec receipt_sha256")?
+        .to_string();
+    let formal_target = res_val["formal_target"].clone();
+    let formal_semantics = res_val["formal_semantics"].clone();
+    let exec_id = step_rec["execution_id"]
+        .as_str()
+        .ok_or("exec_id")?
+        .to_string();
+    let ax_status = step_rec["axiom_check_status"]
+        .as_str()
+        .ok_or("axiom_check_status")?
+        .to_string();
+
+    let depth = 600usize;
+    let claim_obj = json!({
+        "statement": prop,
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "lean-kernel",
+        "scope": {"kind": "named", "name": "formal_600"}
+    });
+    let claim_id = compute_claim_identity(&claim_obj)?;
+    let contract = json!({
+        "root_obligation": "obligation-000001",
+        "proof_policy": "lean-kernel",
+        "original_claim": claim_obj
+    });
+    let cdig = compute_canonical_digest(&contract)?;
+    let att_root_str = fs::canonicalize(&att_root)?.display().to_string();
+
+    let mut obs = Vec::with_capacity(depth);
+    let mut cks = Vec::with_capacity(depth);
+    let mut accs = Vec::with_capacity(depth);
+    let mut witness_ids = Vec::with_capacity(depth);
+    let mut extra_asgs: Vec<(String, Value)> = Vec::with_capacity(depth);
+    let mut extra_runs: Vec<(String, Value)> = Vec::with_capacity(depth);
+    let mut extra_links: Vec<(String, Value)> = Vec::with_capacity(depth);
+    let mut first_asg_tmpl: Option<Value> = None;
+    let mut first_run_tmpl: Option<Value> = None;
+
+    for i in 1..=depth {
+        let oid = format!("obligation-{i:06}");
+        let cid = format!("checkpoint-{i:06}");
+        let aid = format!("acceptance-{i:06}");
+        let deps: Vec<String> = if i < depth {
+            vec![format!("acceptance-{:06}", i + 1)]
+        } else {
+            Vec::new()
+        };
+        let cand = json!({
+            "outcome": "proof",
+            "claim_identity": claim_id,
+            "classification": "analytical",
+            "standard": "lean-kernel",
+            "dependency_ids": deps,
+            "formal_target": formal_target,
+            "formal_target_digest": formal_target["formal_target_digest"]
+        });
+        let cand_dig = compute_canonical_digest(&cand)?;
+        let ck_for_sha = json!({
+            "id": cid,
+            "obligation_id": oid,
+            "kind": "proof",
+            "claim": claim_obj,
+            "result_candidate": cand
+        });
+        let ck_sha = compute_checkpoint_canonical_digest(&ck_for_sha)?;
+        let asg_id = format!("asg-f600-{i:06}");
+        let run_id = format!("run-f600-{i:06}");
+        let rev_id = format!("rev-f600-{i:06}");
+        let out_doc = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": cid,
+            "packet_sha256": ck_sha,
+            "checkpoint_sha256": ck_sha,
+            "reviewer_id": rev_id,
+            "decision": "approve",
+            "classification": "analytical",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let out_ref = arts.put_bytes(
+            encode_canonical_json(&out_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        let npkt = ck_for_sha.clone();
+        if i == 1 {
+            ws_rev = create_review_assignment(
+                &ws,
+                json!({
+                    "id": asg_id,
+                    "dossier_id": cid,
+                    "role": "result",
+                    "route_id": "route-openai",
+                    "reviewer_id": rev_id,
+                    "author_id": "author-1",
+                    "context": {
+                        "objective_id": "objective-000001",
+                        "contract_digest": cdig,
+                        "target_id": cid,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha,
+                        "native_packet": npkt
+                    }
+                }),
+                ws_rev,
+                "ca-f600-1",
+            )?["revision"]
+                .as_u64()
+                .ok_or("ca rev")?;
+            ws_rev = record_review_run(
+                &ws,
+                json!({
+                    "id": run_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": out_ref,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": build_verified_context_evidence()
+                }),
+                ws_rev,
+                "rr-f600-1",
+            )?["revision"]
+                .as_u64()
+                .ok_or("rr rev")?;
+            let s1 = store.load_snapshot()?;
+            first_asg_tmpl = s1.get_record("review_assignment", &asg_id).cloned();
+            first_run_tmpl = s1.get_record("review_attempt", &run_id).cloned();
+        } else {
+            let pkt_doc = json!({
+                "review_subject": {
+                    "objective_id": "objective-000001",
+                    "contract_digest": cdig,
+                    "target_id": cid,
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": npkt,
+                    "subject_envelope": {
+                        "schema_version": 2,
+                        "objective_id": "objective-000001",
+                        "contract_digest": cdig,
+                        "target_id": cid,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha
+                    }
+                }
+            });
+            let pkt_ref = arts.put_bytes(
+                encode_canonical_json(&pkt_doc)?.as_bytes(),
+                "application/json",
+            )?;
+            let mut asg_v = first_asg_tmpl.as_ref().ok_or("asg tmpl")?.clone();
+            asg_v["id"] = json!(asg_id);
+            asg_v["dossier_id"] = json!(cid);
+            asg_v["reviewer_id"] = json!(rev_id);
+            asg_v["packet"] = serde_json::to_value(&pkt_ref)?;
+            asg_v["context"] = json!({
+                "objective_id": "objective-000001",
+                "contract_digest": cdig,
+                "target_id": cid,
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha
+            });
+            let mut run_v = first_run_tmpl.as_ref().ok_or("run tmpl")?.clone();
+            run_v["id"] = json!(run_id);
+            run_v["assignment_id"] = json!(asg_id);
+            run_v["output"] = serde_json::to_value(&out_ref)?;
+            extra_asgs.push((asg_id.clone(), asg_v));
+            extra_runs.push((run_id.clone(), run_v));
+        }
+
+        let acc = json!({
+            "id": aid,
+            "obligation_id": oid,
+            "checkpoint_id": cid,
+            "status": "accepted",
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "lean-kernel",
+            "witness_eligible": true,
+            "dependency_ids": deps,
+            "claim": claim_obj,
+            "claim_identity": claim_id,
+            "checkpoint_sha256": ck_sha,
+            "result_candidate_digest": cand_dig,
+            "formal_target": formal_target,
+            "formal_semantics": formal_semantics,
+            "formal_correspondence_standing": "direct_formal_proposition",
+            "axiom_check_status": ax_status,
+            "verified_step_evidence": {
+                "entries": [{
+                    "receipt_sha256": rcpt_sha,
+                    "result_sha256": res_sha,
+                    "execution_id": exec_id,
+                    "kind": "lean",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "axiom_check_status": ax_status
+                }]
+            },
+            "review_assignment_id": asg_id,
+            "acceptance_policy_version": 2,
+            "attestation_invocation_id": run_id,
+            "attestation_output_digest": out_ref.sha256,
+            "independence_standing": "cross_family_attested",
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+        });
+        let deliv_dig = compute_delivered_acc_digest(&acc)?;
+        let link_key = compute_canonical_digest(&json!({
+            "attack_root": att_root_str,
+            "objective_id": "objective-000001",
+            "acceptance_id": aid
+        }))?;
+        extra_links.push((
+            link_key,
+            json!({
+                "attack_root": att_root_str,
+                "objective_id": "objective-000001",
+                "acceptance_id": aid,
+                "checkpoint_id": cid,
+                "delivered_acceptance_digest": deliv_dig,
+                "review": {
+                    "assignment_id": asg_id,
+                    "invocation_id": run_id,
+                    "output_digest": out_ref.sha256,
+                    "reviewer_id": rev_id,
+                    "checkpoint_sha256": ck_sha,
+                    "contract_digest": cdig,
+                    "strict_envelope": true,
+                    "acceptance_policy_version": 2,
+                    "summary_policy_version": 2
+                }
+            }),
+        ));
+        obs.push(json!({"id": oid, "status": "accepted", "proof_policy": "lean-kernel", "claim": claim_obj}));
+        cks.push(json!({
+            "id": cid,
+            "obligation_id": oid,
+            "kind": "proof",
+            "claim": claim_obj,
+            "claim_identity": claim_id,
+            "checkpoint_sha256": ck_sha,
+            "result_candidate": cand,
+            "result_candidate_digest": cand_dig
+        }));
+        accs.push(acc);
+        witness_ids.push(aid);
+    }
+
+    let deep_formal_native = json!({
+        "schema_version": 1,
+        "summary_policy_version": 2,
+        "attack_root": att_root_str,
+        "objective_id": "objective-000001",
+        "contract": contract,
+        "state": {
+            "proof_status": "proved",
+            "execution_status": "resolved",
+            "witness_mode": "strict_v2",
+            "root_resolution_eligible": true,
+            "root_resolution_outcome": "proof",
+            "root_witness_kind": "direct_proof",
+            "root_witness_acceptance_ids": witness_ids,
+            "root_witness_route_ids": []
+        },
+        "obligations": obs,
+        "routes": [],
+        "checkpoints": cks,
+        "acceptances": accs
+    });
+    let deep_dig = compute_native_body_digest(&deep_formal_native)?;
+    let ptr_key = compute_canonical_digest(&json!({
+        "attack_root": att_root_str,
+        "objective_id": "objective-000001"
+    }))?;
+    let sv_key = compute_canonical_digest(&json!({
+        "attack_root": att_root_str,
+        "objective_id": "objective-000001",
+        "receipt_sha256": rcpt_sha
+    }))?;
+    let leaf_link_key = extra_links.last().ok_or("leaf")?.0.clone();
+
+    let _ = store.mutate(
+        "test.seed_formal_600",
+        json!({}),
+        ws_rev,
+        "seed-f600",
+        |tx| {
+            tx.put_record("native_step_verification", &sv_key, step_rec.clone())?;
+            for (k, v) in &extra_asgs {
+                tx.put_record("review_assignment", k, v.clone())?;
+            }
+            for (k, v) in &extra_runs {
+                tx.put_record("review_attempt", k, v.clone())?;
+            }
+            for (k, v) in &extra_links {
+                tx.put_record("native_acceptance_review", k, v.clone())?;
+            }
+            tx.put_record("native_attempt", &deep_dig, deep_formal_native)?;
+            tx.put_record(
+                "native_attempt_current",
+                &ptr_key,
+                json!({
+                    "attack_root": att_root_str,
+                    "objective_id": "objective-000001",
+                    "native_attempt_digest": deep_dig,
+                    "summary_policy_version": 2
+                }),
+            )?;
+            Ok(json!({}))
+        },
+    )?;
+
+    let snap_f600 = store.load_snapshot()?;
+    let ws_clone = ws.clone();
+    let vdir_clone = verifier_dir.clone();
+    let dig_clone = deep_dig.clone();
+    let leaf_k_clone = leaf_link_key.clone();
+    std::thread::Builder::new()
+        .name("r21-formal-600".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || -> Result<(), String> {
+            let st_t = ResearchStore::open(&ws_clone, false).map_err(|e| e.to_string())?;
+            let arts_t = st_t.build_artifact_store();
+            let aux_whole = json!([{
+                "id": "aux-whole-formal-600",
+                "statement": prop,
+                "strength_class": "strong_local",
+                "weakest_sufficient": {"statement": prop, "surplus_justification": null},
+                "support_ref": {"kind": "result", "id": dig_clone},
+                "verification_standing": "formally_checked",
+                "falsification_audit": null
+            }]);
+            let t0 = std::time::Instant::now();
+            validate_auxiliary_claims_in_verifier_dir(
+                &aux_whole,
+                &snap_f600,
+                &arts_t,
+                Some(&vdir_clone),
+            )
+            .map_err(|e| {
+                format!("600-node whole-attempt formally_checked must succeed in O(V+E): {e}")
+            })?;
+            if t0.elapsed().as_secs_f64() > 30.0 {
+                return Err(format!(
+                    "600-node whole-attempt formally_checked too slow: {:?}",
+                    t0.elapsed()
+                ));
+            }
+            let mut snap_missing = snap_f600;
+            if let Some(links) = snap_missing.records.get_mut("native_acceptance_review") {
+                links.remove(&leaf_k_clone);
+            }
+            let err_leaf = validate_auxiliary_claims_in_verifier_dir(
+                &aux_whole,
+                &snap_missing,
+                &arts_t,
+                Some(&vdir_clone),
+            )
+            .err()
+            .ok_or("missing depth-600 review link on whole-attempt formal citation must fail")?;
+            if !err_leaf.to_string().contains("native_review_link_missing") {
+                return Err(format!(
+                    "expected native_review_link_missing, got: {err_leaf}"
+                ));
+            }
+            Ok(())
+        })?
+        .join()
+        .map_err(|_| std::io::Error::other("r21-formal-600 thread panicked"))?
+        .map_err(std::io::Error::other)?;
+
+    // Part B: Real `deliver-attempt` summary export on a 460-node linear acceptance chain
+    // (460 * 459 / 2 = 105,570 > 100,000 budget under unmemoized export) MUST succeed in O(V + E)!
+    let ws_exp = td.path().join("ws-export-460");
+    let att_exp = td.path().join("att-export-460");
+    let exp_stmt = "For every n >= 1, deep export chain lemma E holds.";
+    let mut exp_ws_rev = init_problem_with_openai_route(&ws_exp, exp_stmt)?;
+    let exp_store = ResearchStore::open(&ws_exp, false)?;
+    let exp_arts = exp_store.build_artifact_store();
+    let exp_claim = json!({
+        "statement": exp_stmt,
+        "quantifiers": ["forall n >= 1"],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "export_460"}
+    });
+    let exp_run = |cmd: &str, target: Option<&str>, payload: Value, rev: u64, req: &str| {
+        execute_search_command_in_verifier_dir(
+            &att_exp,
+            &SearchCommandRequest {
+                command: cmd,
+                target,
+                spec: payload,
+                workspace_root: Some(&ws_exp),
+                expected_revision: Some(rev),
+                request_id: Some(req),
+                is_check: false,
+            },
+            Some(&verifier_dir),
+        )
+    };
+    let init_exp = exp_run(
+        "init",
+        None,
+        json!({
+            "schema_version": 1,
+            "original_claim": exp_claim,
+            "assumption_ids": [],
+            "root_obligation": "obligation-000001",
+            "root_attack_slug": "main-exp",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"],
+            "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2},
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        0,
+        "init-exp",
+    )?;
+    let mut exp_tree_rev = init_exp["revision"].as_u64().ok_or("init_exp rev")?;
+    let exp_cdig = init_exp["result"]["contract_digest"]
+        .as_str()
+        .ok_or("exp cdig")?
+        .to_string();
+    exp_tree_rev = exp_run(
+        "focus",
+        None,
+        json!({"session_id": "claude:r21-exp", "focus_request_id": "f-exp"}),
+        exp_tree_rev,
+        "foc-exp",
+    )?["revision"]
+        .as_u64()
+        .ok_or("foc rev")?;
+    let exp_pr = exp_run(
+        "propose",
+        None,
+        json!({
+            "schema_version": 3,
+            "method": "analytic",
+            "category": "main",
+            "relationship": "main",
+            "role": "research",
+            "slug": "main-exp",
+            "native_parent": null,
+            "claim": exp_claim,
+            "task": {"kind": "proof"},
+            "studies": {
+                "problem": "a".repeat(64),
+                "novelty": "b".repeat(64),
+                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+            },
+            "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+            "account": {"mode": "new", "historical_usage": "known"}
+        }),
+        exp_tree_rev,
+        "pr-exp",
+    )?;
+    exp_tree_rev = exp_pr["revision"].as_u64().ok_or("pr rev")?;
+    let exp_pid = exp_pr["result"]["proposal_id"]
+        .as_str()
+        .ok_or("exp pid")?
+        .to_string();
+    let exp_ppkt = execute_search_command_in_verifier_dir(
+        &att_exp,
+        &SearchCommandRequest {
+            command: "review-packet",
+            target: Some(&exp_pid),
+            spec: json!({}),
+            workspace_root: Some(&ws_exp),
+            expected_revision: None,
+            request_id: None,
+            is_check: false,
+        },
+        Some(&verifier_dir),
+    )?;
+    let exp_psha = exp_ppkt["packet_sha256"]
+        .as_str()
+        .ok_or("psha")?
+        .to_string();
+    let p_out_doc = json!({
+        "objective_id": "objective-000001",
+        "contract_digest": exp_cdig,
+        "target_id": exp_pid,
+        "packet_sha256": exp_psha,
+        "reviewer_id": "rev-exp-p",
+        "decision": "approve",
+        "blocking_objections": [],
+        "findings": {}
+    });
+    let p_out_ref = exp_arts.put_bytes(
+        encode_canonical_json(&p_out_doc)?.as_bytes(),
+        "application/json",
+    )?;
+    exp_ws_rev = create_review_assignment(
+        &ws_exp,
+        json!({
+            "id": "asg-exp-p",
+            "dossier_id": exp_pid,
+            "role": "native_math",
+            "route_id": "route-openai",
+            "reviewer_id": "rev-exp-p",
+            "author_id": "author-1",
+            "context": {
+                "objective_id": "objective-000001",
+                "contract_digest": exp_cdig,
+                "target_id": exp_pid,
+                "packet_sha256": exp_psha,
+                "native_packet": exp_ppkt["packet"]
+            }
+        }),
+        exp_ws_rev,
+        "ca-exp-p",
+    )?["revision"]
+        .as_u64()
+        .ok_or("ca rev")?;
+    exp_ws_rev = record_review_run(
+        &ws_exp,
+        json!({
+            "id": "run-exp-p",
+            "assignment_id": "asg-exp-p",
+            "route_id": "route-openai",
+            "status": "completed",
+            "output": p_out_ref,
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": build_verified_context_evidence()
+        }),
+        exp_ws_rev,
+        "rr-exp-p",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rr rev")?;
+    exp_tree_rev = exp_run(
+        "review",
+        None,
+        json!({
+            "target_id": exp_pid,
+            "kind": "proposal",
+            "decision": "approve",
+            "reviewer": {"id": "rev-exp-p", "attestation_id": "review-assignment:asg-exp-p"},
+            "findings": {}
+        }),
+        exp_tree_rev,
+        "rv-exp-p",
+    )?["revision"]
+        .as_u64()
+        .ok_or("rv rev")?;
+    let exp_adm = exp_run("admit", Some(&exp_pid), json!({}), exp_tree_rev, "adm-exp")?;
+    exp_tree_rev = exp_adm["revision"].as_u64().ok_or("adm rev")?;
+    let exp_nid = exp_adm["result"]["node_id"]
+        .as_str()
+        .ok_or("exp nid")?
+        .to_string();
+    let exp_step_dir = att_exp.join("main-exp/deterministic/step-1");
+    fs::create_dir_all(&exp_step_dir)?;
+    let exp_log = b"export 460 reviewed step ok\n";
+    fs::write(exp_step_dir.join("inspection.log"), exp_log)?;
+    let exp_res_bytes = serde_json::to_vec(&json!({
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "evidence",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(exp_log)
+    }))?;
+    fs::write(exp_step_dir.join("result.json"), &exp_res_bytes)?;
+    let exp_res_sha = compute_sha256_hex(&exp_res_bytes);
+
+    // Hydrate 460 chained checkpoints + attested reviews + acceptances directly into `.search/tree.json`
+    // and the workspace store, then invoke REAL `deliver-attempt` summary export!
+    let chain_len = 460usize;
+    let tree_path = att_exp.join(".search/tree.json");
+    let mut tree_doc: Value = serde_json::from_slice(&fs::read(&tree_path)?)?;
+    let exp_claim_id = compute_claim_identity(&exp_claim)?;
+    let mut exp_asg_tmpl: Option<Value> = None;
+    let mut exp_run_tmpl: Option<Value> = None;
+    let mut batch_asgs: Vec<(String, Value)> = Vec::with_capacity(chain_len);
+    let mut batch_runs: Vec<(String, Value)> = Vec::with_capacity(chain_len);
+    let mut next_seq = exp_tree_rev;
+    for k in 1..=chain_len {
+        let cid = format!("checkpoint-{k:06}");
+        let rev_eid = format!("review-{:06}", k + 1);
+        let aid = format!("acceptance-{k:06}");
+        let deps: Vec<String> = if k == 1 {
+            Vec::new()
+        } else {
+            vec![format!("acceptance-{:06}", k - 1)]
+        };
+        let ck_spec = json!({
+            "kind": "proof",
+            "outcome": "proof",
+            "classification": "analytical",
+            "obligation_id": "obligation-000001",
+            "claim": exp_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [exp_res_sha],
+            "standard": "reviewed",
+            "dependency_ids": deps
+        });
+        let cand = json!({
+            "outcome": "proof",
+            "claim_identity": exp_claim_id,
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": deps
+        });
+        let ck_record = json!({
+            "id": cid,
+            "obligation_id": "obligation-000001",
+            "kind": "proof",
+            "node_id": exp_nid,
+            "claim": exp_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "origin_kind": "journal_move",
+            "evidence_digests": [exp_res_sha],
+            "result_candidate": cand
+        });
+        let ck_sha = compute_checkpoint_canonical_digest(&ck_record)?;
+        let asg_id = format!("asg-exp-{k:06}");
+        let run_id = format!("run-exp-{k:06}");
+        let rev_id = format!("rev-exp-{k:06}");
+        let out_doc = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": exp_cdig,
+            "target_id": cid,
+            "packet_sha256": ck_sha,
+            "checkpoint_sha256": ck_sha,
+            "reviewer_id": rev_id,
+            "decision": "approve",
+            "classification": "analytical",
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let out_ref = exp_arts.put_bytes(
+            encode_canonical_json(&out_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        let npkt = ck_record.clone();
+        if k == 1 {
+            exp_ws_rev = create_review_assignment(
+                &ws_exp,
+                json!({
+                    "id": asg_id,
+                    "dossier_id": cid,
+                    "role": "result",
+                    "route_id": "route-openai",
+                    "reviewer_id": rev_id,
+                    "author_id": "author-1",
+                    "context": {
+                        "objective_id": "objective-000001",
+                        "contract_digest": exp_cdig,
+                        "target_id": cid,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha,
+                        "native_packet": npkt
+                    }
+                }),
+                exp_ws_rev,
+                "ca-exp-c1",
+            )?["revision"]
+                .as_u64()
+                .ok_or("ca c1")?;
+            exp_ws_rev = record_review_run(
+                &ws_exp,
+                json!({
+                    "id": run_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": out_ref,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": build_verified_context_evidence()
+                }),
+                exp_ws_rev,
+                "rr-exp-c1",
+            )?["revision"]
+                .as_u64()
+                .ok_or("rr c1")?;
+            let s1 = exp_store.load_snapshot()?;
+            exp_asg_tmpl = s1.get_record("review_assignment", &asg_id).cloned();
+            exp_run_tmpl = s1.get_record("review_attempt", &run_id).cloned();
+        } else {
+            let pkt_doc = json!({
+                "review_subject": {
+                    "objective_id": "objective-000001",
+                    "contract_digest": exp_cdig,
+                    "target_id": cid,
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": npkt,
+                    "subject_envelope": {
+                        "schema_version": 2,
+                        "objective_id": "objective-000001",
+                        "contract_digest": exp_cdig,
+                        "target_id": cid,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha
+                    }
+                }
+            });
+            let pkt_ref = exp_arts.put_bytes(
+                encode_canonical_json(&pkt_doc)?.as_bytes(),
+                "application/json",
+            )?;
+            let mut asg_v = exp_asg_tmpl.as_ref().ok_or("asg tmpl")?.clone();
+            asg_v["id"] = json!(asg_id);
+            asg_v["dossier_id"] = json!(cid);
+            asg_v["reviewer_id"] = json!(rev_id);
+            asg_v["packet"] = serde_json::to_value(&pkt_ref)?;
+            asg_v["context"] = json!({
+                "objective_id": "objective-000001",
+                "contract_digest": exp_cdig,
+                "target_id": cid,
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha
+            });
+            let mut run_v = exp_run_tmpl.as_ref().ok_or("run tmpl")?.clone();
+            run_v["id"] = json!(run_id);
+            run_v["assignment_id"] = json!(asg_id);
+            run_v["output"] = serde_json::to_value(&out_ref)?;
+            batch_asgs.push((asg_id.clone(), asg_v));
+            batch_runs.push((run_id.clone(), run_v));
+        }
+
+        let rev_spec = json!({
+            "target_id": cid,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": rev_id, "attestation_id": format!("review-assignment:{asg_id}")},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let acc_spec = json!({
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": deps
+        });
+        let evs = tree_doc["events"].as_array_mut().ok_or("events")?;
+        for (cmd_name, tgt, sp, res_obj, adm_meta) in [
+            (
+                "checkpoint",
+                Some(exp_nid.as_str()),
+                ck_spec,
+                json!({"checkpoint_id": cid}),
+                json!({}),
+            ),
+            (
+                "review",
+                None,
+                rev_spec,
+                json!({
+                    "review_id": rev_eid,
+                    "standing": "workspace_attested",
+                    "independence_standing": "single_family_degraded",
+                    "performer_independence": "independent_route"
+                }),
+                json!({
+                    "attestation_invocation_id": run_id,
+                    "attestation_output_digest": out_ref.sha256,
+                    "reviewed_packet_sha256": ck_sha,
+                    "standing": "workspace_attested",
+                    "independence_standing": "single_family_degraded",
+                    "performer_independence": "independent_route",
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }),
+            ),
+            (
+                "accept",
+                Some(cid.as_str()),
+                acc_spec,
+                json!({"acceptance_id": aid, "claims_openness": true}),
+                json!({
+                    "attestation_invocation_id": run_id,
+                    "attestation_output_digest": out_ref.sha256,
+                    "review_assignment_id": asg_id,
+                    "independence_standing": "single_family_degraded",
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }),
+            ),
+        ] {
+            next_seq += 1;
+            let sp_dig = compute_canonical_digest(&sp)?;
+            let mut payload = json!({
+                "command": cmd_name,
+                "target": tgt,
+                "spec": sp,
+                "spec_digest": sp_dig,
+                "result": res_obj,
+                "policy_version": 2
+            });
+            if !adm_meta.as_object().is_none_or(Map::is_empty) {
+                payload["admission"] = adm_meta;
+            }
+            evs.push(json!({
+                "sequence": next_seq,
+                "request_id": format!("req-{cmd_name}-{k:06}"),
+                "kind": "service_operation",
+                "payload": payload
+            }));
+        }
+    }
+    exactory_core::fs_atomic::write_atomic_bytes(
+        &tree_path,
+        &serde_json::to_vec(&tree_doc)?,
+        false,
+    )?;
+    let _ = exp_store.mutate("test.seed_exp_460", json!({}), exp_ws_rev, "se460", |tx| {
+        for (k, v) in &batch_asgs {
+            tx.put_record("review_assignment", k, v.clone())?;
+        }
+        for (k, v) in &batch_runs {
+            tx.put_record("review_attempt", k, v.clone())?;
+        }
+        Ok(json!({}))
+    })?;
+
+    let delivered_460 = exp_run(
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws_exp.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        next_seq,
+        "deliv-exp-460",
+    )?;
+    let deliv_accs = delivered_460["result"]["summary"]["acceptances"]
+        .as_array()
+        .ok_or("delivered 460 acceptances")?;
+    assert_eq!(deliv_accs.len(), chain_len);
+    assert!(
+        deliv_accs
+            .iter()
+            .all(|a| a["witness_eligible"] == json!(true)),
+        "all 460 chained acceptances must export witness_eligible=true without hitting quadratic budget limit"
     );
     Ok(())
 }

@@ -18,7 +18,10 @@ use exactory_core::math_search::{
     check_attack_unit, compute_attack_status, execute_search_command,
     execute_search_command_with_resolver, execute_search_command_with_resolver_in_verifier_dir,
 };
-use exactory_core::problem::{init_problem_workspace, record_problem_statement};
+use exactory_core::problem::{
+    assess_problem_post_readiness, init_problem_workspace, record_problem_attempt,
+    record_problem_statement,
+};
 use exactory_core::problem_v7::{
     validate_auxiliary_claims, validate_auxiliary_claims_in_verifier_dir,
 };
@@ -1007,45 +1010,48 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
                     }
                 }),
             ));
-            r6_native_recs.push((
-                na_id.to_string(),
-                json!({
-                    "id": na_id,
-                    "schema_version": 1,
-                    "summary_policy_version": 2,
-                    "attack_root": auth_canon_root,
-                    "objective_id": obj_id,
-                    "contract": contract_obj,
-                    "state": {
-                        "proof_status": "open",
-                        "execution_status": "active",
-                        "witness_mode": "strict_v2",
-                        "root_resolution_eligible": false,
-                        "root_resolution_outcome": null,
-                        "root_witness_kind": null,
-                        "root_witness_acceptance_ids": [],
-                        "root_witness_route_ids": []
-                    },
-                    "obligations": [{
-                        "id": "obligation-000001",
-                        "status": "accepted",
-                        "proof_policy": "lean-kernel",
-                        "claim": ob_claim
-                    }],
-                    "routes": [],
-                    "checkpoints": [{
-                        "id": ck_id,
-                        "obligation_id": "obligation-000001",
-                        "kind": ck_kind,
-                        "claim": ob_claim,
-                        "claim_identity": cid,
-                        "checkpoint_sha256": ck_sha,
-                        "result_candidate": cand,
-                        "result_candidate_digest": cdig
-                    }],
-                    "acceptances": [acc_obj]
-                }),
-            ));
+            let native_body = json!({
+                "id": na_id,
+                "schema_version": 1,
+                "summary_policy_version": 2,
+                "attack_root": auth_canon_root,
+                "objective_id": obj_id,
+                "contract": contract_obj,
+                "state": {
+                    "proof_status": "open",
+                    "execution_status": "active",
+                    "witness_mode": "strict_v2",
+                    "root_resolution_eligible": false,
+                    "root_resolution_outcome": null,
+                    "root_witness_kind": null,
+                    "root_witness_acceptance_ids": [],
+                    "root_witness_route_ids": []
+                },
+                "obligations": [{
+                    "id": "obligation-000001",
+                    "status": "accepted",
+                    "proof_policy": "lean-kernel",
+                    "claim": ob_claim
+                }],
+                "routes": [],
+                "checkpoints": [{
+                    "id": ck_id,
+                    "obligation_id": "obligation-000001",
+                    "kind": ck_kind,
+                    "claim": ob_claim,
+                    "claim_identity": cid,
+                    "checkpoint_sha256": ck_sha,
+                    "result_candidate": cand,
+                    "result_candidate_digest": cdig
+                }],
+                "acceptances": [acc_obj]
+            });
+            let store_key = if na_id == "na-exact" {
+                compute_canonical_digest(&native_body)?
+            } else {
+                na_id.to_string()
+            };
+            r6_native_recs.push((store_key, native_body));
             Ok(())
         };
         // Unrelated Lean proof
@@ -1245,7 +1251,12 @@ fn round6_p0_a_p0_6_formal_claim_binding_and_contradictory_support_aliases() -> 
         );
     }
     // Exact matching Lean proof passes for both whole-attempt and direct acceptance!
-    for id in ["na-exact", "acc-exact"] {
+    let na_exact_key = r6_native_recs
+        .iter()
+        .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some("na-exact"))
+        .map(|(k, _)| k.as_str())
+        .ok_or("na-exact key")?;
+    for id in [na_exact_key, "acc-exact"] {
         validate_auxiliary_claims_in_verifier_dir(
             &make_formal_claim(id),
             &snap,
@@ -1745,10 +1756,96 @@ fn round6_p0_b_historical_v1_accepted_checkpoint_ineligible_for_new_v2_witness()
         },
         Some(&resolver),
         Some(&verifier_dir),
+    )?;
+    let rev6 = comp_ok["revision"].as_u64().ok_or("rev6")?;
+
+    // (d) P1-1: Deliver the migrated v1+v2 attempt into the parent workspace, record a resolving
+    // problem_attempt, and verify live readiness succeeds without rejecting the preserved
+    // unmigrated historical v1 acceptance.
+    let deliv = execute_search_command_with_resolver_in_verifier_dir(
+        &att,
+        &SearchCommandRequest {
+            command: "deliver-attempt",
+            target: None,
+            spec: json!({}),
+            workspace_root: Some(&ws),
+            expected_revision: Some(rev6),
+            request_id: Some("req-deliver-v2-migrated"),
+            is_check: false,
+        },
+        Some(&resolver),
+        Some(&verifier_dir),
+    )?;
+    let native_dig = deliv["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("migrated native_attempt_digest")?
+        .to_string();
+    let deliv_summary = &deliv["result"]["summary"];
+    assert_eq!(
+        deliv_summary["state"]["root_resolution_eligible"],
+        json!(true)
+    );
+    assert_eq!(
+        deliv_summary["state"]["root_witness_acceptance_ids"],
+        json!([acc_v2_id])
+    );
+    let hist_accs = deliv_summary["historical_acceptances"]
+        .as_array()
+        .ok_or("historical_acceptances must preserve unmigrated v1 acceptance")?;
+    assert!(
+        hist_accs.iter().any(|h| {
+            h["id"] == json!("acceptance-000001")
+                && h["acceptance_policy_version"] == json!(1)
+                && h["witness_eligible"] == json!(false)
+        }),
+        "historical_acceptances must retain unmigrated v1 acceptance-000001: {hist_accs:?}"
+    );
+    let snap_after_deliv = store.load_snapshot()?;
+    let stmt_id = snap_after_deliv
+        .list_kind("problem_statement")
+        .keys()
+        .next()
+        .cloned()
+        .ok_or("problem_statement id")?;
+    let mut stmt_doc = snap_after_deliv
+        .get_record("problem_statement", &stmt_id)
+        .ok_or("problem_statement doc")?
+        .clone();
+    stmt_doc["assumption_ids"] = json!(["A1"]);
+    let rev_for_pa =
+        store.mutate_serialized("test.set_stmt_assump", json!({}), "sa1", |tx, _| {
+            tx.put_record("problem_statement", &stmt_id, stmt_doc.clone())?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("rev_for_pa")?;
+    let _pa = record_problem_attempt(
+        &ws,
+        json!({
+            "id": "pa-migrated-v1-v2",
+            "statement_id": stmt_id,
+            "kind": "solver",
+            "solver": {"native_attempt_digest": native_dig, "applicability": "direct"},
+            "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+            "proportion": {"extension_reason": null}
+        }),
+        rev_for_pa,
+        "req-pa-migrated-v1-v2",
+    )?;
+    let rdy = assess_problem_post_readiness(&ws)?;
+    let ob_codes: Vec<&str> = rdy["obligations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("code").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !ob_codes.contains(&"problem_attempt_current_binding_invalid"),
+        "live readiness must accept migrated v1+v2 attempt without binding error: {rdy}"
     );
     assert!(
-        comp_ok.is_ok(),
-        "cleanly migrated v2 checkpoint + accept + complete must succeed: {comp_ok:?}"
+        ob_codes.contains(&"problem_attempt_resolved"),
+        "live readiness must recognize resolved migrated v1+v2 attempt: {rdy}"
     );
     Ok(())
 }
@@ -4294,6 +4391,18 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
             }),
         )?;
         tx.put_record("execution_binding", "adm-j", bind_j_rec)?;
+        tx.put_record(
+            "execution_request_claim",
+            "req-j1",
+            json!({
+                "id": "req-j1",
+                "request_id": "req-j1",
+                "admission_id": "adm-j",
+                "generation_id": "gen-j1",
+                "invocation_digest": "a".repeat(64),
+                "status": "active"
+            }),
+        )?;
         // Durable execution_prelaunch has child_pid WITHOUT child_start_time!
         tx.put_record(
             "execution_prelaunch",
@@ -4573,6 +4682,19 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
         ps_v1_bind["id"] = json!("adm-prespawn-v1");
         ps_v1_bind["binding_digest"] = json!(ps_v1_dig);
         r1 = st_p1.mutate("test.seed_prespawn", json!({}), r1, "seed-ps", |tx| {
+            let ps_inv = "a".repeat(64);
+            tx.put_record(
+                "execution_request_claim",
+                "req-prespawn-v2",
+                json!({
+                    "id": "req-prespawn-v2",
+                    "request_id": "req-prespawn-v2",
+                    "admission_id": "adm-prespawn-v2",
+                    "generation_id": "gen-v2-1",
+                    "invocation_digest": ps_inv,
+                    "status": "active"
+                }),
+            )?;
             tx.put_record(
                 "execution_prelaunch",
                 "adm-prespawn-v2",
@@ -4583,6 +4705,8 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
                     "binding_digest": ps_v2_dig,
                     "run_id": "run-prespawn-v2",
                     "generation_id": "gen-v2-1",
+                    "request_id": "req-prespawn-v2",
+                    "invocation_digest": ps_inv,
                     "protocol_version": 2,
                     "launch_supervision": "posix_stdin_gate",
                     "status": "claimed"
@@ -4696,6 +4820,18 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
             )?;
             tx.put_record("execution_binding", "adm-rec-sym", sym_bind)?;
             tx.put_record(
+                "execution_request_claim",
+                "req-sym-1",
+                json!({
+                    "id": "req-sym-1",
+                    "request_id": "req-sym-1",
+                    "admission_id": "adm-rec-sym",
+                    "generation_id": "gen-sym-1",
+                    "invocation_digest": sym_dig,
+                    "status": "active"
+                }),
+            )?;
+            tx.put_record(
                 "execution_prelaunch",
                 "adm-rec-sym",
                 json!({
@@ -4705,6 +4841,8 @@ async fn round6_p1_j_p1_k_authoritative_durable_identity_and_confined_run_dirs()
                     "binding_digest": sym_dig,
                     "run_id": "run-sym-1",
                     "generation_id": "gen-sym-1",
+                    "request_id": "req-sym-1",
+                    "invocation_digest": sym_dig,
                     "protocol_version": 2,
                     "status": "claimed"
                 }),

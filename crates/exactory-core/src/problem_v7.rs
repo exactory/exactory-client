@@ -25,6 +25,7 @@ use crate::math_search::{
     is_v2_delivered_native_summary, parse_optional_formal_correspondence,
     resolve_review_attestation_in_snapshot,
     validate_delivered_native_acceptance_credit_closure_with_budget,
+    validate_delivered_native_acceptance_credit_closures_batch_with_budget,
     validate_formal_semantics_value, verify_authenticated_step_verification_record_in_verifier_dir,
 };
 use crate::research::{
@@ -366,7 +367,11 @@ fn has_verified_fulltext_capture(snap: &StoreSnapshot, version_id: &str) -> bool
             ) {
                 return false;
             }
-            let work_doi = crate::research::extract_work_doi(&stored.value);
+            let work_doi = crate::research::resolve_validated_work_doi_for_version(
+                work_id,
+                &stored.value,
+                version_id,
+            );
             let work_target_vid = stored
                 .value
                 .get("version_id")
@@ -1110,8 +1115,296 @@ fn validate_authenticated_checkpoint_subject_against_delivered(
     Ok(())
 }
 
+fn is_causal_checkpoint_for_acceptance(
+    acc_by_id: &BTreeMap<&str, &Value>,
+    acc: &Value,
+    target_ckpt_id: &str,
+) -> bool {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&Value> = vec![acc];
+    while let Some(cur) = stack.pop() {
+        if cur
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(target_ckpt_id)
+        {
+            return true;
+        }
+        if let Some(deps) = cur.get("dependency_ids").and_then(Value::as_array) {
+            for dep_val in deps {
+                let Some(dep_id) = dep_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if visited.insert(dep_id)
+                    && let Some(dep_acc) = acc_by_id.get(dep_id)
+                {
+                    stack.push(dep_acc);
+                }
+            }
+        }
+    }
+    false
+}
+
+struct LifecycleTransitionContext<'a> {
+    snap: &'a StoreSnapshot,
+    artifacts_opt: Option<&'a ArtifactStore>,
+    att_root: &'a str,
+    obj_id: &'a str,
+    native: &'a Value,
+    acc_by_id: &'a BTreeMap<&'a str, &'a Value>,
+}
+
+fn validate_native_acceptance_lifecycle_transition(
+    ctx: &LifecycleTransitionContext<'_>,
+    acc_id: &str,
+    acc: &Value,
+    current_deliv_dig: &str,
+) -> CoreResult<()> {
+    let snap = ctx.snap;
+    let artifacts_opt = ctx.artifacts_opt;
+    let att_root = ctx.att_root;
+    let obj_id = ctx.obj_id;
+    let native = ctx.native;
+    let acc_by_id = ctx.acc_by_id;
+    let acc_status = acc
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !matches!(acc_status, "superseded" | "invalidated") {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: v2 acceptance '{acc_id}' carries unsupported status '{acc_status}'"
+        )));
+    }
+    let lc_key = compute_canonical_digest(&json!({
+        "attack_root": att_root,
+        "objective_id": obj_id,
+        "acceptance_id": acc_id,
+        "delivered_acceptance_digest": current_deliv_dig,
+    }))?;
+    let lc = snap
+        .get_record("native_acceptance_lifecycle", &lc_key)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: v2 acceptance '{acc_id}' status '{acc_status}' lacks matching native_acceptance_lifecycle record"
+            ))
+        })?;
+    if lc.get("attack_root").and_then(Value::as_str).map(str::trim) != Some(att_root)
+        || lc
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(obj_id)
+        || lc
+            .get("acceptance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(acc_id)
+        || lc.get("status").and_then(Value::as_str).map(str::trim) != Some(acc_status)
+        || lc
+            .get("delivered_acceptance_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(current_deliv_dig)
+    {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: native_acceptance_lifecycle record for '{acc_id}' disagrees with delivered acceptance identity"
+        )));
+    }
+    let reason = lc
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    match reason {
+        "adverse_review_supersession" => {
+            let Some(art_store) = artifacts_opt else {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse_review_supersession for '{acc_id}' requires artifact store for live adverse review authentication"
+                )));
+            };
+            let adv = lc
+                .get("adverse_review")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_acceptance_status_unauthenticated: lifecycle record for '{acc_id}' missing adverse_review metadata"
+                    ))
+                })?;
+            let req_adv_str = |key: &str| -> CoreResult<&str> {
+                adv.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: lifecycle record for '{acc_id}' missing adverse_review.{key}"
+                        ))
+                    })
+            };
+            let adv_asg_id = req_adv_str("assignment_id")?;
+            let adv_inv_id = req_adv_str("invocation_id")?;
+            let adv_reviewer_id = req_adv_str("reviewer_id")?;
+            let adv_ckpt_id = req_adv_str("checkpoint_id")?;
+            let adv_ckpt_sha = req_adv_str("checkpoint_sha256")?;
+            let adv_contract_dig = req_adv_str("contract_digest")?;
+            let adv_strict = adv
+                .get("strict_envelope")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let adv_out_dig = adv
+                .get("output_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(native_cdig) = native
+                .get("contract_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && adv_contract_dig != native_cdig
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review contract_digest for '{acc_id}' disagrees with native_attempt"
+                )));
+            }
+            if !is_causal_checkpoint_for_acceptance(acc_by_id, acc, adv_ckpt_id) {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint '{adv_ckpt_id}' is not causally linked to acceptance '{acc_id}'"
+                )));
+            }
+            if let Some(ckpt_obj) = native
+                .get("checkpoints")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(adv_ckpt_id))
+            {
+                let live_ckpt_sha =
+                    crate::math_search::compute_checkpoint_canonical_digest(ckpt_obj)?;
+                if live_ckpt_sha != adv_ckpt_sha {
+                    return Err(CoreError::Validation(format!(
+                        "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint_sha256 for '{acc_id}' disagrees with checkpoint '{adv_ckpt_id}'"
+                    )));
+                }
+            }
+            if acc
+                .get("checkpoint_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(adv_ckpt_id)
+                && let Some(acc_csha) = acc
+                    .get("checkpoint_sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && acc_csha != adv_ckpt_sha
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint_sha256 disagrees with acceptance '{acc_id}'"
+                )));
+            }
+            let att_id = format!("review-assignment:{adv_asg_id}");
+            let lookup = crate::math_search::AttestationLookup {
+                attestation_id: &att_id,
+                reviewer_id: adv_reviewer_id,
+                role: "result",
+                target_id: adv_ckpt_id,
+                objective_id: obj_id,
+                checkpoint_sha256: adv_ckpt_sha,
+                packet_sha256: adv_ckpt_sha,
+                contract_digest: adv_contract_dig,
+                require_strict_envelope: adv_strict,
+            };
+            let verified_adv =
+                crate::math_search::resolve_review_attestation_in_snapshot(snap, art_store, &lookup)
+                    .map_err(|e| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: live adverse review authentication failed for acceptance '{acc_id}': {e}"
+                        ))
+                    })?;
+            if verified_adv.invocation_id != adv_inv_id {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review invocation_id '{}' disagrees with lifecycle record '{adv_inv_id}' for '{acc_id}'",
+                    verified_adv.invocation_id
+                )));
+            }
+            if let Some(exp_odig) = adv_out_dig
+                && verified_adv.output_digest.as_deref() != Some(exp_odig)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review output_digest disagrees with lifecycle record for '{acc_id}'"
+                )));
+            }
+            if adv_strict && !verified_adv.output_is_structured_json {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review for '{acc_id}' lacks structured JSON output"
+                )));
+            }
+            let Some(out_dec) = verified_adv.output_decision.as_deref() else {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review for '{acc_id}' is missing structured decision"
+                )));
+            };
+            let has_blocking = verified_adv
+                .output_blocking_objections
+                .as_ref()
+                .is_some_and(|v| !v.is_empty());
+            if out_dec == "approve" && !has_blocking {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: review '{adv_asg_id}' cited for superseding '{acc_id}' is an unblocked approval"
+                )));
+            }
+            Ok(())
+        }
+        "controller_invalidated" => {
+            let has_committed_event = snap.events.iter().rev().any(|ev| {
+                ev.operation == "native_math.deliver_attempt"
+                    && ev.changes.iter().any(|ch| {
+                        ch.kind == "native_acceptance_lifecycle"
+                            && ch.key == lc_key
+                            && ch
+                                .value
+                                .get("acceptance_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                == Some(acc_id)
+                            && ch
+                                .value
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                == Some(acc_status)
+                            && ch
+                                .value
+                                .get("delivered_acceptance_digest")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                == Some(current_deliv_dig)
+                            && ch
+                                .value
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                == Some("controller_invalidated")
+                    })
+            });
+            if !has_committed_event {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: controller_invalidated transition for acceptance '{acc_id}' requires committed native_math.deliver_attempt event provenance"
+                )));
+            }
+            Ok(())
+        }
+        other => Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: unsupported lifecycle transition reason '{other}' for acceptance '{acc_id}'"
+        ))),
+    }
+}
+
 pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
     snap: &StoreSnapshot,
+    artifacts_opt: Option<&ArtifactStore>,
     native_key_opt: Option<&str>,
     native: &Value,
     is_v2: bool,
@@ -1126,9 +1419,16 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if let Some(expected_dig) = native_key_opt
-        && expected_dig.len() == 64
-        && expected_dig.bytes().all(|b| b.is_ascii_hexdigit())
+    let valid_hex_key = native_key_opt
+        .map(str::trim)
+        .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+    if is_v2 && valid_hex_key.is_none() {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_digest_mismatch: v2 native_attempt requires a 64-character canonical SHA-256 store key, got {:?}",
+            native_key_opt
+        )));
+    }
+    if let Some(expected_dig) = valid_hex_key
         && let Some(mut body_obj) = native.as_object().cloned()
     {
         body_obj.remove("provenance");
@@ -1182,58 +1482,127 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
             }
         }
     }
-    // P0-2: Ensure no previously delivered v2 acceptance (such as a competing counterexample)
-    // recorded in `native_acceptance_review` for `(attack_root, objective_id)` has been omitted
-    // from `native_attempt.acceptances`.
-    if is_v2
-        && !att_root.is_empty()
-        && !obj_id.is_empty()
-        && let Some(acc_links) = snap.records.get("native_acceptance_review")
-    {
+    // P0-1 / P0-2: Ensure no v2 acceptance carries an unauthenticated non-accepted lifecycle status
+    // (such as mutating a competing counterexample from "accepted" to "superseded") AND no
+    // previously delivered v2 acceptance recorded in `native_acceptance_review` has been omitted.
+    if is_v2 && !att_root.is_empty() && !obj_id.is_empty() {
         let acceptances = native
             .get("acceptances")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let present_acc_ids: BTreeSet<&str> = acceptances
+        let present_acc_by_id: BTreeMap<&str, &Value> = acceptances
             .iter()
-            .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::trim))
-            .filter(|s| !s.is_empty())
-            .collect();
-        for stored in acc_links.values() {
-            let link = &stored.value;
-            if link
-                .get("attack_root")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(att_root)
-                || link
-                    .get("objective_id")
+            .filter_map(|a| {
+                a.get("id")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    != Some(obj_id)
-            {
+                    .filter(|s| !s.is_empty())
+                    .map(|id| (id, a))
+            })
+            .collect();
+        for acc in acceptances {
+            let status = acc
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if status == ACCEPTED_STATUS_VALUE {
                 continue;
             }
-            let is_v2_link = link
-                .pointer("/review/strict_envelope")
-                .and_then(Value::as_bool)
-                == Some(true)
-                || link
-                    .pointer("/review/summary_policy_version")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|v| v >= 2);
-            if is_v2_link
-                && let Some(link_acc_id) = link
+            let acc_id = acc
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "native_attempt_acceptance_status_unauthenticated: non-accepted entry in v2 native_attempt is missing id"
+                            .into(),
+                    )
+                })?;
+            let current_deliv_dig =
+                crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?;
+            let lc_ctx = LifecycleTransitionContext {
+                snap,
+                artifacts_opt,
+                att_root,
+                obj_id,
+                native,
+                acc_by_id: &present_acc_by_id,
+            };
+            validate_native_acceptance_lifecycle_transition(
+                &lc_ctx,
+                acc_id,
+                acc,
+                &current_deliv_dig,
+            )?;
+        }
+        if let Some(acc_links) = snap.records.get("native_acceptance_review") {
+            for stored in acc_links.values() {
+                let link = &stored.value;
+                if link
+                    .get("attack_root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(att_root)
+                    || link
+                        .get("objective_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(obj_id)
+                {
+                    continue;
+                }
+                let link_acc_policy_ver = link
+                    .pointer("/review/acceptance_policy_version")
+                    .and_then(Value::as_u64);
+                let is_v2_link = link
+                    .pointer("/review/strict_envelope")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || link_acc_policy_ver.is_some_and(|v| v >= 2)
+                    || (link_acc_policy_ver.is_none()
+                        && link
+                            .pointer("/review/summary_policy_version")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|v| v >= 2));
+                if !is_v2_link {
+                    continue;
+                }
+                let Some(link_acc_id) = link
                     .get("acceptance_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                && !present_acc_ids.contains(link_acc_id)
-            {
-                return Err(CoreError::Validation(format!(
-                    "native_attempt_acceptance_omitted: previously delivered acceptance '{link_acc_id}' in native_acceptance_review is missing from native_attempt.acceptances"
-                )));
+                else {
+                    continue;
+                };
+                let Some(acc) = present_acc_by_id.get(link_acc_id).copied() else {
+                    return Err(CoreError::Validation(format!(
+                        "native_attempt_acceptance_omitted: previously delivered acceptance '{link_acc_id}' in native_acceptance_review is missing from native_attempt.acceptances"
+                    )));
+                };
+                let acc_status = acc
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if acc_status == ACCEPTED_STATUS_VALUE
+                    && let Some(link_dig) = link
+                        .get("delivered_acceptance_digest")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let current_deliv_dig =
+                        crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?;
+                    if link_dig != current_deliv_dig {
+                        return Err(CoreError::Validation(format!(
+                            "native_review_acceptance_digest_mismatch: delivered acceptance '{link_acc_id}' canonical digest '{current_deliv_dig}' disagrees with native_acceptance_review digest '{link_dig}'"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -2594,6 +2963,12 @@ pub(crate) fn validate_authenticated_lean_acceptance_in_snapshot(
     Ok(acc_formal_target)
 }
 
+#[derive(Clone, Copy)]
+enum AuxWalkMode {
+    Formal,
+    CrossFamily,
+}
+
 struct AuxValidationCtx<'a> {
     snap: &'a StoreSnapshot,
     artifacts: &'a ArtifactStore,
@@ -2603,6 +2978,9 @@ struct AuxValidationCtx<'a> {
     authenticated_review_standing: BTreeMap<(String, String), bool>,
     validated_closures: BTreeSet<(String, String)>,
     validated_formal_standing: BTreeSet<(String, String)>,
+    validated_formal_subgraphs: BTreeSet<(String, String)>,
+    validated_cross_family_subgraphs: BTreeSet<(String, String)>,
+    cached_assumptions: BTreeMap<(String, String), Option<BTreeSet<String>>>,
 }
 
 impl<'a> AuxValidationCtx<'a> {
@@ -2619,7 +2997,52 @@ impl<'a> AuxValidationCtx<'a> {
             authenticated_review_standing: BTreeMap::new(),
             validated_closures: BTreeSet::new(),
             validated_formal_standing: BTreeSet::new(),
+            validated_formal_subgraphs: BTreeSet::new(),
+            validated_cross_family_subgraphs: BTreeSet::new(),
+            cached_assumptions: BTreeMap::new(),
         }
+    }
+
+    fn is_subgraph_validated(&self, mode: AuxWalkMode, attempt_id: &str, acc_id: &str) -> bool {
+        let key = (attempt_id.to_string(), acc_id.to_string());
+        match mode {
+            AuxWalkMode::Formal => self.validated_formal_subgraphs.contains(&key),
+            AuxWalkMode::CrossFamily => self.validated_cross_family_subgraphs.contains(&key),
+        }
+    }
+
+    fn mark_subgraph_validated(&mut self, mode: AuxWalkMode, attempt_id: &str, acc_id: &str) {
+        if acc_id.is_empty() {
+            return;
+        }
+        let key = (attempt_id.to_string(), acc_id.to_string());
+        match mode {
+            AuxWalkMode::Formal => {
+                self.validated_formal_subgraphs.insert(key);
+            }
+            AuxWalkMode::CrossFamily => {
+                self.validated_cross_family_subgraphs.insert(key);
+            }
+        }
+    }
+
+    fn resolve_cached_assumptions(
+        &mut self,
+        attempt_id: &str,
+        parent: &Value,
+        acc_id: &str,
+        acc: &Value,
+    ) -> CoreResult<Option<BTreeSet<String>>> {
+        if !acc_id.is_empty() {
+            let key = (attempt_id.to_string(), acc_id.to_string());
+            if let Some(cached) = self.cached_assumptions.get(&key) {
+                return Ok(cached.clone());
+            }
+            let parsed = resolve_native_acceptance_assumptions(parent, acc)?;
+            self.cached_assumptions.insert(key, parsed.clone());
+            return Ok(parsed);
+        }
+        resolve_native_acceptance_assumptions(parent, acc)
     }
 
     fn ensure_review_standing(
@@ -2774,28 +3197,8 @@ fn validate_formal_acceptance_standing(
     Ok(acc_formal_target)
 }
 
-fn walk_native_acceptance_dependencies<F>(
-    field: &str,
-    entry: &Value,
-    parent: &Value,
-    err_prefix: &str,
-    ctx: &mut AuxValidationCtx<'_>,
-    mut validate_dep: F,
-) -> CoreResult<()>
-where
-    F: FnMut(&str, &Value, &Value, &mut AuxValidationCtx<'_>) -> CoreResult<()>,
-{
-    enum DepWalkFrame<'a> {
-        Visit {
-            dep_id: &'a str,
-            consumer_id: Option<&'a str>,
-        },
-        Finish {
-            dep_id: &'a str,
-        },
-    }
-
-    let acc_by_id: BTreeMap<&str, &Value> = parent
+fn build_native_acceptance_index(parent: &Value) -> BTreeMap<&str, &Value> {
+    parent
         .get("acceptances")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -2809,14 +3212,53 @@ where
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+struct DepWalkInput<'a> {
+    field: &'a str,
+    attempt_id: &'a str,
+    entry: &'a Value,
+    parent: &'a Value,
+    acc_by_id: &'a BTreeMap<&'a str, &'a Value>,
+    mode: AuxWalkMode,
+    err_prefix: &'a str,
+}
+
+fn walk_native_acceptance_dependencies<F>(
+    input: &DepWalkInput<'_>,
+    ctx: &mut AuxValidationCtx<'_>,
+    mut validate_dep: F,
+) -> CoreResult<()>
+where
+    F: FnMut(&str, &Value, &Value, &mut AuxValidationCtx<'_>) -> CoreResult<()>,
+{
+    let field = input.field;
+    let attempt_id = input.attempt_id;
+    let entry = input.entry;
+    let parent = input.parent;
+    let acc_by_id = input.acc_by_id;
+    let mode = input.mode;
+    let err_prefix = input.err_prefix;
+    enum DepWalkFrame<'a> {
+        Visit {
+            dep_id: &'a str,
+            consumer_id: Option<&'a str>,
+        },
+        Finish {
+            dep_id: &'a str,
+        },
+    }
+
     let self_id = entry
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let root_assumptions = resolve_native_acceptance_assumptions(parent, entry)?;
-    let mut assumptions_cache: BTreeMap<&str, Option<BTreeSet<String>>> = BTreeMap::new();
+    if !self_id.is_empty() && ctx.is_subgraph_validated(mode, attempt_id, self_id) {
+        return Ok(());
+    }
+    let root_assumptions = ctx.resolve_cached_assumptions(attempt_id, parent, self_id, entry)?;
     let mut visiting: BTreeSet<&str> = BTreeSet::new();
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     if !self_id.is_empty() {
@@ -2856,6 +3298,7 @@ where
             DepWalkFrame::Finish { dep_id } => {
                 visiting.remove(dep_id);
                 visited.insert(dep_id);
+                ctx.mark_subgraph_validated(mode, attempt_id, dep_id);
             }
             DepWalkFrame::Visit {
                 dep_id,
@@ -2872,15 +3315,16 @@ where
                         "{err_prefix}: {field} references unknown dependency acceptance '{dep_id}'"
                     ))
                 })?;
-                if !assumptions_cache.contains_key(dep_id) {
-                    let parsed = resolve_native_acceptance_assumptions(parent, dep)?;
-                    assumptions_cache.insert(dep_id, parsed);
-                }
+                let dep_assumptions =
+                    ctx.resolve_cached_assumptions(attempt_id, parent, dep_id, dep)?;
                 let consumer_assumptions = match consumer_id {
-                    Some(cid) => assumptions_cache.get(cid).and_then(Option::as_ref),
+                    Some(cid) => ctx
+                        .cached_assumptions
+                        .get(&(attempt_id.to_string(), cid.to_string()))
+                        .and_then(Option::as_ref),
                     None => root_assumptions.as_ref(),
                 };
-                if let Some(Some(dep_set)) = assumptions_cache.get(dep_id) {
+                if let Some(ref dep_set) = dep_assumptions {
                     let allowed = consumer_assumptions.unwrap_or(&empty_fallback);
                     let extra: Vec<String> = dep_set.difference(allowed).cloned().collect();
                     if !extra.is_empty() {
@@ -2889,7 +3333,7 @@ where
                         )));
                     }
                 }
-                if visited.contains(dep_id) {
+                if visited.contains(dep_id) || ctx.is_subgraph_validated(mode, attempt_id, dep_id) {
                     continue;
                 }
                 validate_dep(field, dep, parent, ctx)?;
@@ -2924,6 +3368,7 @@ where
             }
         }
     }
+    ctx.mark_subgraph_validated(mode, attempt_id, self_id);
     Ok(())
 }
 
@@ -2976,11 +3421,17 @@ fn validate_formal_acceptance(
             )));
         }
     }
+    let acc_by_id = build_native_acceptance_index(parent);
     walk_native_acceptance_dependencies(
-        field,
-        entry,
-        parent,
-        "formal_proof_ineligible",
+        &DepWalkInput {
+            field,
+            attempt_id,
+            entry,
+            parent,
+            acc_by_id: &acc_by_id,
+            mode: AuxWalkMode::Formal,
+            err_prefix: "formal_proof_ineligible",
+        },
         ctx,
         |f, dep, par, walk_ctx| {
             let dep_id = dep
@@ -3067,6 +3518,51 @@ fn validate_formally_checked_result(
         }
         // Whole-attempt formal citation requires every accepted entry (and its transitive
         // dependency chain) to hold full formal standing, preventing partial proof trees.
+        // Build the acceptance index once, verify per-entry formal/Lean standing, authenticate the
+        // whole-attempt credit closure in one O(V + E) batch pass, and reuse memoized subgraph
+        // standing across seeds (P1-6).
+        let acc_by_id = build_native_acceptance_index(native);
+        let accepted_ids: Vec<&str> = accepted
+            .iter()
+            .map(|acc| {
+                acc.get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "formal_proof_ineligible: {field} accepted solver entry missing id"
+                        ))
+                    })
+            })
+            .collect::<CoreResult<Vec<&str>>>()?;
+        // Validate the first entry's own Lean/outcome standing before batch closure checks so
+        // per-entry outcome/verifier errors surface directly, then authenticate all accepted
+        // credit closures in one O(V + E) batch pass before finishing the remaining entries (P1-6).
+        let first_acc = accepted[0];
+        let first_acc_id = accepted_ids[0];
+        if !ctx
+            .validated_formal_standing
+            .contains(&(target_id.to_string(), first_acc_id.to_string()))
+        {
+            let _ = validate_formal_acceptance_standing(
+                field, target_id, first_acc, native, ctx, false,
+            )?;
+        }
+        authenticate_delivered_native_acceptance_closures_batch_in_ctx(
+            field,
+            ctx,
+            target_id,
+            native,
+            &acc_by_id,
+            &accepted_ids,
+            false,
+        )
+        .map_err(|e| {
+            CoreError::Validation(format!(
+                "formal_proof_ineligible: {field} solver proof entries failed strict closure/review authentication: {e}"
+            ))
+        })?;
         for acc in &accepted {
             let acc_id = acc
                 .get("id")
@@ -3079,13 +3575,18 @@ fn validate_formally_checked_result(
                     .contains(&(target_id.to_string(), acc_id.to_string()))
             {
                 let _ =
-                    validate_formal_acceptance_standing(field, target_id, acc, native, ctx, true)?;
+                    validate_formal_acceptance_standing(field, target_id, acc, native, ctx, false)?;
             }
             walk_native_acceptance_dependencies(
-                field,
-                acc,
-                native,
-                "formal_proof_ineligible",
+                &DepWalkInput {
+                    field,
+                    attempt_id: target_id,
+                    entry: acc,
+                    parent: native,
+                    acc_by_id: &acc_by_id,
+                    mode: AuxWalkMode::Formal,
+                    err_prefix: "formal_proof_ineligible",
+                },
                 ctx,
                 |f, dep, par, walk_ctx| {
                     let dep_id = dep
@@ -3128,6 +3629,7 @@ fn validate_formally_checked_result(
         if matched {
             validate_native_attempt_delivery_event_and_omissions(
                 ctx.snap,
+                Some(ctx.artifacts),
                 Some(target_id),
                 native,
                 is_v2_delivered_native_summary(native),
@@ -3177,6 +3679,7 @@ fn validate_formally_checked_result(
     validate_formal_acceptance(field, attempt_id, acc, native, claim, ctx)?;
     validate_native_attempt_delivery_event_and_omissions(
         ctx.snap,
+        Some(ctx.artifacts),
         Some(attempt_id),
         native,
         is_v2_delivered_native_summary(native),
@@ -4482,6 +4985,42 @@ fn authenticate_delivered_native_acceptance_closure_in_ctx(
     Ok(())
 }
 
+fn authenticate_delivered_native_acceptance_closures_batch_in_ctx(
+    field_prefix: &str,
+    ctx: &mut AuxValidationCtx<'_>,
+    attempt_id: &str,
+    native: &Value,
+    acc_by_id: &BTreeMap<&str, &Value>,
+    acceptance_ids: &[&str],
+    require_cross_family: bool,
+) -> CoreResult<()> {
+    let closure = validate_delivered_native_acceptance_credit_closures_batch_with_budget(
+        native,
+        acceptance_ids,
+        Some(ctx.snap),
+        &mut ctx.budget,
+    )?;
+    for dep_id in closure.keys() {
+        let dep_acc = acc_by_id.get(dep_id.as_str()).copied().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_acceptance_ineligible: {field_prefix} contributing acceptance '{dep_id}' missing from native_attempt.acceptances"
+            ))
+        })?;
+        let dep_field = format!("{field_prefix} ({dep_id})");
+        ctx.ensure_review_standing(
+            &dep_field,
+            attempt_id,
+            native,
+            dep_id,
+            dep_acc,
+            require_cross_family,
+        )?;
+        ctx.validated_closures
+            .insert((attempt_id.to_string(), dep_id.clone()));
+    }
+    Ok(())
+}
+
 fn validate_cross_family_native_acceptance_standing(
     field_prefix: &str,
     attempt_id: &str,
@@ -4590,11 +5129,17 @@ fn validate_cross_family_native_acceptance(
         )));
     }
     validate_auxiliary_claim_assumptions(field_prefix, claim, proved.assumption_ids.as_ref())?;
+    let acc_by_id = build_native_acceptance_index(native);
     walk_native_acceptance_dependencies(
-        field_prefix,
-        acc,
-        native,
-        "cross_family_proof_ineligible",
+        &DepWalkInput {
+            field: field_prefix,
+            attempt_id,
+            entry: acc,
+            parent: native,
+            acc_by_id: &acc_by_id,
+            mode: AuxWalkMode::CrossFamily,
+            err_prefix: "cross_family_proof_ineligible",
+        },
         ctx,
         |f, dep, par, walk_ctx| {
             validate_cross_family_native_acceptance_standing(
@@ -4659,6 +5204,7 @@ fn validate_cross_family_attested_claim(
                 }
                 validate_native_attempt_delivery_event_and_omissions(
                     ctx.snap,
+                    Some(ctx.artifacts),
                     Some(target_id),
                     native_attempt,
                     is_v2_delivered_native_summary(native_attempt),
@@ -4698,6 +5244,7 @@ fn validate_cross_family_attested_claim(
                 )?;
                 return validate_native_attempt_delivery_event_and_omissions(
                     ctx.snap,
+                    Some(ctx.artifacts),
                     Some(attempt_id),
                     native,
                     is_v2_delivered_native_summary(native),
@@ -6174,12 +6721,13 @@ mod tests {
                 }
             }),
         );
-        insert_snapshot_record(&mut snap, "native_attempt", "att-current", att_current);
+        let att_current_dig = compute_canonical_digest(&att_current)?;
+        insert_snapshot_record(&mut snap, "native_attempt", &att_current_dig, att_current);
         insert_snapshot_record(
             &mut snap,
             "native_attempt_current",
             &current_key,
-            json!({"native_attempt_digest": "att-current", "summary_policy_version": 2}),
+            json!({"native_attempt_digest": att_current_dig, "summary_policy_version": 2}),
         );
         let step_ver_key =
             compute_native_step_verification_key(&canon_attack_root, "obj-a", &receipt_sha)?;
@@ -6190,7 +6738,7 @@ mod tests {
             step_rec,
         );
         validate_auxiliary_claims_in_verifier_dir(
-            &make_formal_claim_json("att-current"),
+            &make_formal_claim_json(&att_current_dig),
             &snap,
             &artifacts,
             Some(&verifier_dir),
@@ -6221,10 +6769,15 @@ mod tests {
                 "independence_standing": "cross_family_attested"
             }));
         }
-        insert_snapshot_record(&mut mixed_snap, "native_attempt", "att-current", mixed_att);
+        insert_snapshot_record(
+            &mut mixed_snap,
+            "native_attempt",
+            &att_current_dig,
+            mixed_att,
+        );
         assert!(
             validate_auxiliary_claims_in_verifier_dir(
-                &make_formal_claim_json("att-current"),
+                &make_formal_claim_json(&att_current_dig),
                 &mixed_snap,
                 &artifacts,
                 Some(&verifier_dir),
@@ -6245,7 +6798,7 @@ mod tests {
         insert_snapshot_record(
             &mut inherit_snap,
             "native_attempt",
-            "att-current",
+            &att_current_dig,
             json!({
                 "schema_version": 1,
                 "summary_policy_version": 2,
@@ -6287,12 +6840,12 @@ mod tests {
         insert_snapshot_record(
             &mut bad_parent_tier_snap,
             "native_attempt",
-            "att-current",
+            &att_current_dig,
             bad_tier_att,
         );
         assert!(
             validate_auxiliary_claims_in_verifier_dir(
-                &make_formal_claim_json("att-current"),
+                &make_formal_claim_json(&att_current_dig),
                 &bad_parent_tier_snap,
                 &artifacts,
                 Some(&verifier_dir),

@@ -2270,7 +2270,20 @@ async fn round10_p1_4_p1_5_p1_9_recovery_classification_leaf_swap_and_new_unseal
                     "binding_digest": p14_bind_dig
                 }),
             )?;
+            let p14_inv = "a".repeat(64);
             tx.put_record("execution_binding", "adm-p14", p14_bind_rec)?;
+            tx.put_record(
+                "execution_request_claim",
+                "req-p14",
+                json!({
+                    "id": "req-p14",
+                    "request_id": "req-p14",
+                    "admission_id": "adm-p14",
+                    "generation_id": "gen-p14",
+                    "invocation_digest": p14_inv,
+                    "status": "active"
+                }),
+            )?;
             tx.put_record(
                 "execution_prelaunch",
                 "adm-p14",
@@ -2281,6 +2294,8 @@ async fn round10_p1_4_p1_5_p1_9_recovery_classification_leaf_swap_and_new_unseal
                     "binding_digest": p14_bind_dig,
                     "run_id": "run-p14",
                     "generation_id": "gen-p14",
+                    "request_id": "req-p14",
+                    "invocation_digest": p14_inv,
                     "status": "claimed",
                     "protocol_version": 2
                 }),
@@ -2451,10 +2466,29 @@ async fn round10_p1_4_p1_5_p1_9_recovery_classification_leaf_swap_and_new_unseal
                 fs::copy(src_run_dir.join(fname), run_dir.join(fname))?;
             }
         }
-        let rev_sealed =
-            store_rec.mutate_serialized("test.seed_p15_p19", json!({}), "s", |tx, _| {
+        let src_req_id = sealed_pre["request_id"]
+            .as_str()
+            .ok_or("req_id")?
+            .to_string();
+        let mut src_req_claim = snap
+            .get_record("execution_request_claim", &src_req_id)
+            .ok_or("req_claim")?
+            .clone();
+        src_req_claim["status"] = json!("active");
+        let _ =
+            store_rec.mutate_serialized("execution.prelaunch", json!({}), "pl-s", |tx, _| {
                 tx.put_record("execution_admission", "adm-1", src_adm.clone())?;
                 tx.put_record("execution_binding", "adm-1", src_bind.clone())?;
+                tx.put_record(
+                    "execution_request_claim",
+                    &src_req_id,
+                    src_req_claim.clone(),
+                )?;
+                tx.put_record("execution_prelaunch", "adm-1", sealed_pre.clone())?;
+                Ok(json!({}))
+            })?;
+        let rev_sealed =
+            store_rec.mutate_serialized("test.seed_p15_p19", json!({}), "s", |tx, _| {
                 tx.put_record("execution_prelaunch", "adm-1", sealed_pre.clone())?;
                 Ok(json!({}))
             })?["revision"]

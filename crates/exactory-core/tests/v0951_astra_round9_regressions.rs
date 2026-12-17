@@ -2882,6 +2882,16 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
         let log_ref: ArtifactRef = serde_json::from_value(sum["log_artifact"].clone())?;
         let log_bytes = arts_src.read_verified(&log_ref)?;
 
+        let src_req_id = sealed_pre["request_id"]
+            .as_str()
+            .ok_or("req_id")?
+            .to_string();
+        let mut src_req_claim = snap_src
+            .get_record("execution_request_claim", &src_req_id)
+            .ok_or("req_claim")?
+            .clone();
+        src_req_claim["status"] = json!("active");
+
         // Helper to seed a clean recovery workspace missing terminal.json & summary.json.
         let seed_recovery_ws = |dir: &Path| -> Result<u64, Box<dyn Error>> {
             let _ = init_study_workspace(dir, "r9-p1b-rec", None)?;
@@ -2896,9 +2906,18 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
                     fs::copy(src_run_dir.join(fname), rdir.join(fname))?;
                 }
             }
-            let rev = st.mutate_serialized("test.seed", json!({}), "s", |tx, _| {
+            let _ = st.mutate_serialized("execution.prelaunch", json!({}), "pl-s", |tx, _| {
                 tx.put_record("execution_admission", "adm-p1b", src_adm.clone())?;
                 tx.put_record("execution_binding", "adm-p1b", src_bind.clone())?;
+                tx.put_record(
+                    "execution_request_claim",
+                    &src_req_id,
+                    src_req_claim.clone(),
+                )?;
+                tx.put_record("execution_prelaunch", "adm-p1b", sealed_pre.clone())?;
+                Ok(json!({}))
+            })?;
+            let rev = st.mutate_serialized("test.seed", json!({}), "s", |tx, _| {
                 tx.put_record("execution_prelaunch", "adm-p1b", sealed_pre.clone())?;
                 Ok(json!({}))
             })?["revision"]
@@ -3089,6 +3108,8 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
             let mut sup_bind_rec = sup_bind_base;
             sup_bind_rec["id"] = json!(adm_id);
             sup_bind_rec["binding_digest"] = json!(sup_bind_dig);
+            let sup_req_id = format!("req-sup-{idx}");
+            let sup_inv = "b".repeat(64);
             let mut pre = json!({
                 "id": adm_id,
                 "admission_id": adm_id,
@@ -3096,6 +3117,8 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
                 "binding_digest": sup_bind_dig,
                 "run_id": run_id,
                 "generation_id": format!("gen-{idx}"),
+                "request_id": sup_req_id,
+                "invocation_digest": sup_inv,
                 "protocol_version": 2,
                 "status": "claimed"
             });
@@ -3121,6 +3144,18 @@ async fn round9_p1_b_p1_h_p2_c_dirfd_publication_overflow_and_supervision() -> T
                         }),
                     )?;
                     tx.put_record("execution_binding", adm_id, sup_bind_rec)?;
+                    tx.put_record(
+                        "execution_request_claim",
+                        &sup_req_id,
+                        json!({
+                            "id": sup_req_id,
+                            "request_id": sup_req_id,
+                            "admission_id": adm_id,
+                            "generation_id": format!("gen-{idx}"),
+                            "invocation_digest": sup_inv,
+                            "status": "active"
+                        }),
+                    )?;
                     tx.put_record("execution_prelaunch", adm_id, pre)?;
                     Ok(json!({}))
                 },
