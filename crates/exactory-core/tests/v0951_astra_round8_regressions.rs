@@ -2286,23 +2286,41 @@ fn round8_p0_c_transitive_formal_standing_direct_and_attempt_parity() -> TestRes
             let dig_mixed = compute_canonical_digest(&att_mixed)?;
             let dig_diamond = compute_canonical_digest(&att_diamond)?;
             let dig_xf = compute_canonical_digest(&att_xf)?;
+            let mixed_root_val = att_mixed["attack_root"].clone();
+            let mixed_obj_val = att_mixed["objective_id"].clone();
+            let diamond_root_val = att_diamond["attack_root"].clone();
+            let diamond_obj_val = att_diamond["objective_id"].clone();
+            let xf_root_val = att_xf["attack_root"].clone();
+            let xf_obj_val = att_xf["objective_id"].clone();
             tx.put_record("native_attempt", &dig_mixed, att_mixed)?;
             tx.put_record(
                 "native_attempt_current",
                 &ptr_bad,
-                json!({"native_attempt_digest": dig_mixed}),
+                json!({
+                    "attack_root": mixed_root_val,
+                    "objective_id": mixed_obj_val,
+                    "native_attempt_digest": dig_mixed
+                }),
             )?;
             tx.put_record("native_attempt", &dig_diamond, att_diamond)?;
             tx.put_record(
                 "native_attempt_current",
                 &ptr_good,
-                json!({"native_attempt_digest": dig_diamond}),
+                json!({
+                    "attack_root": diamond_root_val,
+                    "objective_id": diamond_obj_val,
+                    "native_attempt_digest": dig_diamond
+                }),
             )?;
             tx.put_record("native_attempt", &dig_xf, att_xf)?;
             tx.put_record(
                 "native_attempt_current",
                 &ptr_xf,
-                json!({"native_attempt_digest": dig_xf}),
+                json!({
+                    "attack_root": xf_root_val,
+                    "objective_id": xf_obj_val,
+                    "native_attempt_digest": dig_xf
+                }),
             )?;
             Ok(json!({
                 "dig_mixed": dig_mixed,

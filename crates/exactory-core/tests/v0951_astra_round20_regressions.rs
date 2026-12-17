@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -31,7 +32,7 @@ use exactory_core::review::{
     register_review_route, set_review_budget,
 };
 use exactory_core::store::{
-    ArtifactRef, ResearchStore, compute_canonical_digest, encode_canonical_json,
+    ArtifactRef, ArtifactStore, ResearchStore, compute_canonical_digest, encode_canonical_json,
 };
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
@@ -1449,6 +1450,394 @@ fn round20_p0_2_corrupt_or_removed_competing_counterexample_cannot_resolve_confl
                 .any(|o| o["code"] == json!("problem_attempt_current_binding_invalid"))),
             "eventless snapshot with live-authenticated adverse review supersession must pass readiness: {rdy_ev}"
         );
+
+        // Round 22 P0-1: Missing, empty, and malformed (whitespace-padded) `attack_root` /
+        // `objective_id` on a v2 summary, as well as mismatched `native_attempt_current` pointer
+        // identity fields, MUST fail closed on BOTH `record_problem_attempt` AND live readiness!
+        let base_nat = snap2
+            .get_record("native_attempt", &dig2)
+            .ok_or("base_nat")?
+            .clone();
+        for (tag, mut_fn) in [
+            (
+                "missing-attack-root",
+                Box::new(|v: &mut Value| {
+                    if let Some(m) = v.as_object_mut() {
+                        m.remove("attack_root");
+                    }
+                }) as Box<dyn Fn(&mut Value)>,
+            ),
+            (
+                "empty-attack-root",
+                Box::new(|v: &mut Value| {
+                    v["attack_root"] = json!("");
+                }),
+            ),
+            (
+                "padded-attack-root",
+                Box::new(|v: &mut Value| {
+                    v["attack_root"] = json!(" /tmp/padded ");
+                }),
+            ),
+            (
+                "missing-objective-id",
+                Box::new(|v: &mut Value| {
+                    if let Some(m) = v.as_object_mut() {
+                        m.remove("objective_id");
+                    }
+                }),
+            ),
+            (
+                "empty-objective-id",
+                Box::new(|v: &mut Value| {
+                    v["objective_id"] = json!("   ");
+                }),
+            ),
+        ] {
+            let ws_id = td.path().join(format!("ws-p01-{tag}"));
+            let _ = init_problem_with_openai_route(&ws_id, stmt)?;
+            let st_id = ResearchStore::open(&ws_id, false)?;
+            let arts_id = st_id.build_artifact_store();
+            for recs in snap2.records.values() {
+                for rec in recs.values() {
+                    for ptr in ["/packet", "/output"] {
+                        if let Some(aref) = rec.value.pointer(ptr).filter(|v| v.is_object())
+                            && let Ok(parsed) = serde_json::from_value::<ArtifactRef>(aref.clone())
+                            && let Ok(bytes) = arts.read_verified(&parsed)
+                        {
+                            let _ = arts_id.put_bytes(&bytes, &parsed.media_type)?;
+                        }
+                    }
+                }
+            }
+            let mut bad_nat = base_nat.clone();
+            mut_fn(&mut bad_nat);
+            let bad_dig = compute_native_body_digest(&bad_nat)?;
+            let bad_ptr_key = compute_canonical_digest(&json!({
+                "attack_root": bad_nat.get("attack_root").and_then(Value::as_str).unwrap_or(""),
+                "objective_id": bad_nat.get("objective_id").and_then(Value::as_str).unwrap_or(""),
+            }))?;
+            let r_id = st_id.mutate_serialized("test.seed_p01", json!({}), tag, |tx, _| {
+                for kind in [
+                    "review_assignment",
+                    "review_attempt",
+                    "native_acceptance_review",
+                    "native_acceptance_lifecycle",
+                    "native_route_review",
+                ] {
+                    for (k, v) in snap2.list_kind(kind) {
+                        tx.put_record(kind, &k, v)?;
+                    }
+                }
+                tx.put_record("native_attempt", &bad_dig, bad_nat.clone())?;
+                tx.put_record(
+                    "native_attempt_current",
+                    &bad_ptr_key,
+                    json!({
+                        "attack_root": bad_nat.get("attack_root").cloned().unwrap_or(Value::Null),
+                        "objective_id": bad_nat.get("objective_id").cloned().unwrap_or(Value::Null),
+                        "native_attempt_digest": bad_dig,
+                        "summary_policy_version": 2
+                    }),
+                )?;
+                Ok(json!({}))
+            })?["revision"]
+                .as_u64()
+                .ok_or("r_id")?;
+            let err_pa = record_problem_attempt(
+                &ws_id,
+                json!({
+                    "id": format!("pa-{tag}"),
+                    "statement_id": "stmt-1",
+                    "kind": "solver",
+                    "solver": {"native_attempt_digest": bad_dig, "applicability": "direct"},
+                    "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                    "proportion": {"extension_reason": null}
+                }),
+                r_id,
+                &format!("pa-{tag}"),
+            )
+            .err()
+            .ok_or_else(|| format!("record_problem_attempt must fail for {tag}"))?;
+            assert!(
+                err_pa
+                    .to_string()
+                    .contains("native_attempt_identity_missing"),
+                "expected native_attempt_identity_missing for {tag}, got: {err_pa}"
+            );
+            // Also seed problem_attempt directly and verify live readiness fails closed!
+            let _ = st_id.mutate_serialized("test.seed_pa_rdy", json!({}), &format!("pr-{tag}"), |tx, _| {
+                tx.put_record(
+                    "problem_attempt",
+                    &format!("pa-rdy-{tag}"),
+                    json!({
+                        "id": format!("pa-rdy-{tag}"),
+                        "statement_id": "stmt-1",
+                        "kind": "solver",
+                        "solver": {"native_attempt_digest": bad_dig, "applicability": "direct"},
+                        "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                        "proportion": {"extension_reason": null}
+                    }),
+                )?;
+                Ok(json!({}))
+            })?;
+            let rdy_bad = assess_problem_post_readiness(&ws_id)?;
+            assert!(
+                rdy_bad["obligations"].as_array().is_some_and(|a| a
+                    .iter()
+                    .any(|o| o["code"] == json!("problem_attempt_current_binding_invalid"))),
+                "live readiness must fail closed for {tag}: {rdy_bad}"
+            );
+        }
+
+        // Round 22 P0-1 pointer identity mismatch control on `native_attempt_current`.
+        {
+            let ws_ptr = td.path().join("ws-p01-ptr-mismatch");
+            let _ = init_problem_with_openai_route(&ws_ptr, stmt)?;
+            let st_ptr = ResearchStore::open(&ws_ptr, false)?;
+            let arts_ptr = st_ptr.build_artifact_store();
+            for recs in snap2.records.values() {
+                for rec in recs.values() {
+                    for ptr in ["/packet", "/output"] {
+                        if let Some(aref) = rec.value.pointer(ptr).filter(|v| v.is_object())
+                            && let Ok(parsed) = serde_json::from_value::<ArtifactRef>(aref.clone())
+                            && let Ok(bytes) = arts.read_verified(&parsed)
+                        {
+                            let _ = arts_ptr.put_bytes(&bytes, &parsed.media_type)?;
+                        }
+                    }
+                }
+            }
+            let r_ptr =
+                st_ptr.mutate_serialized("test.ptr_mis", json!({}), "ptrmis", |tx, _| {
+                    for kind in [
+                        "review_assignment",
+                        "review_attempt",
+                        "native_acceptance_review",
+                        "native_acceptance_lifecycle",
+                        "native_route_review",
+                        "native_attempt",
+                    ] {
+                        for (k, v) in snap2.list_kind(kind) {
+                            tx.put_record(kind, &k, v)?;
+                        }
+                    }
+                    for (k, mut v) in snap2.list_kind("native_attempt_current") {
+                        v["objective_id"] = json!("objective-forged");
+                        tx.put_record("native_attempt_current", &k, v)?;
+                    }
+                    Ok(json!({}))
+                })?["revision"]
+                    .as_u64()
+                    .ok_or("r_ptr")?;
+            let err_ptr = record_problem_attempt(
+                &ws_ptr,
+                json!({
+                    "id": "pa-ptr-mis",
+                    "statement_id": "stmt-1",
+                    "kind": "solver",
+                    "solver": {"native_attempt_digest": dig2, "applicability": "direct"},
+                    "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                    "proportion": {"extension_reason": null}
+                }),
+                r_ptr,
+                "pa-ptr-mis",
+            )
+            .err()
+            .ok_or("mismatched native_attempt_current identity must fail")?;
+            assert!(
+                err_ptr
+                    .to_string()
+                    .contains("native_attempt_identity_mismatch"),
+                "expected native_attempt_identity_mismatch, got: {err_ptr}"
+            );
+        }
+
+        // Round 22 P0-2: Four independent single-mutation controls on the live-authenticated
+        // eventless adverse-review supersession snapshot (`snap2`):
+        // (1) causal-dependency tampering on superseded acceptance,
+        // (2) checkpoint_sha256 tampering inside `native.checkpoints[]`,
+        // (3) contract tampering inside `native.contract`,
+        // (4) adverse referee output subject (`target_id`) disagreement.
+        type P02MutatorFn<'a> = dyn Fn(
+                &mut Value,
+                &mut BTreeMap<String, Value>,
+                &mut BTreeMap<String, Value>,
+                &ArtifactStore,
+            ) -> TestResult
+            + 'a;
+        let run_p02_control = |tag: &str,
+                               mutate_fn: &P02MutatorFn<'_>,
+                               expected_code: &str|
+         -> TestResult {
+            let ws_c = td.path().join(format!("ws-p02-{tag}"));
+            let _ = init_problem_with_openai_route(&ws_c, stmt)?;
+            let st_c = ResearchStore::open(&ws_c, false)?;
+            let arts_c = st_c.build_artifact_store();
+            for recs in snap2.records.values() {
+                for rec in recs.values() {
+                    for ptr in ["/packet", "/output"] {
+                        if let Some(aref) = rec.value.pointer(ptr).filter(|v| v.is_object())
+                            && let Ok(parsed) = serde_json::from_value::<ArtifactRef>(aref.clone())
+                            && let Ok(bytes) = arts.read_verified(&parsed)
+                        {
+                            let _ = arts_c.put_bytes(&bytes, &parsed.media_type)?;
+                        }
+                    }
+                }
+            }
+            let mut nat_c = base_nat.clone();
+            let mut lc_map = snap2.list_kind("native_acceptance_lifecycle");
+            let mut ra_map = snap2.list_kind("review_attempt");
+            mutate_fn(&mut nat_c, &mut lc_map, &mut ra_map, &arts_c)?;
+            let dig_c = compute_native_body_digest(&nat_c)?;
+            let cur_key_c = compute_canonical_digest(&json!({
+                "attack_root": nat_c["attack_root"],
+                "objective_id": nat_c["objective_id"]
+            }))?;
+            let r_c = st_c.mutate_serialized("test.p02_ctrl", json!({}), tag, |tx, _| {
+                for kind in [
+                    "review_assignment",
+                    "native_acceptance_review",
+                    "native_route_review",
+                ] {
+                    for (k, v) in snap2.list_kind(kind) {
+                        tx.put_record(kind, &k, v)?;
+                    }
+                }
+                for (k, v) in &ra_map {
+                    tx.put_record("review_attempt", k, v.clone())?;
+                }
+                for (k, v) in &lc_map {
+                    tx.put_record("native_acceptance_lifecycle", k, v.clone())?;
+                }
+                tx.put_record("native_attempt", &dig_c, nat_c.clone())?;
+                tx.put_record(
+                    "native_attempt_current",
+                    &cur_key_c,
+                    json!({
+                        "attack_root": nat_c["attack_root"],
+                        "objective_id": nat_c["objective_id"],
+                        "native_attempt_digest": dig_c,
+                        "summary_policy_version": 2
+                    }),
+                )?;
+                Ok(json!({}))
+            })?["revision"]
+                .as_u64()
+                .ok_or("r_c")?;
+            let err = record_problem_attempt(
+                &ws_c,
+                json!({
+                    "id": format!("pa-p02-{tag}"),
+                    "statement_id": "stmt-1",
+                    "kind": "solver",
+                    "solver": {"native_attempt_digest": dig_c, "applicability": "direct"},
+                    "outcomes": {"resolved": true, "footholds": [], "unresolved": [], "obstructions": []},
+                    "proportion": {"extension_reason": null}
+                }),
+                r_c,
+                &format!("pa-p02-{tag}"),
+            )
+            .err()
+            .ok_or_else(|| format!("P0-2 control '{tag}' must fail closed"))?;
+            assert!(
+                err.to_string().contains(expected_code),
+                "P0-2 control '{tag}' expected {expected_code}, got: {err}"
+            );
+            Ok(())
+        };
+
+        // P0-2 Control 1: Tampering superseded acceptance `dependency_ids` (even while re-keying
+        // lifecycle record to the new digest) MUST fail closed against the original
+        // `native_acceptance_review` projection digest!
+        run_p02_control(
+            "dep-tamper",
+            &|nat, lc_map, _, _| {
+                let accs = nat["acceptances"].as_array_mut().ok_or("accs")?;
+                let ce_acc = accs
+                    .iter_mut()
+                    .find(|a| a["id"].as_str() == Some(ce_id.as_str()))
+                    .ok_or("ce_acc")?;
+                ce_acc["dependency_ids"] = json!(["acceptance-forged-causal"]);
+                let new_deliv_dig = compute_delivered_acc_digest(ce_acc)?;
+                let mut rekeyed = BTreeMap::new();
+                for (_, mut lv) in std::mem::take(lc_map) {
+                    lv["delivered_acceptance_digest"] = json!(new_deliv_dig);
+                    let new_k = compute_canonical_digest(&json!({
+                        "attack_root": lv["attack_root"],
+                        "objective_id": lv["objective_id"],
+                        "acceptance_id": lv["acceptance_id"],
+                        "delivered_acceptance_digest": new_deliv_dig
+                    }))?;
+                    rekeyed.insert(new_k, lv);
+                }
+                *lc_map = rekeyed;
+                Ok(())
+            },
+            "native_review_acceptance_digest_mismatch",
+        )?;
+
+        // P0-2 Control 2: Mutating `checkpoint_sha256` inside `native.checkpoints[]` array MUST
+        // fail closed because checkpoints are now resolved from the array (not `as_object()`).
+        run_p02_control(
+            "ckpt-array-tamper",
+            &|nat, _, _, _| {
+                let cks = nat["checkpoints"].as_array_mut().ok_or("cks")?;
+                let ck = cks
+                    .iter_mut()
+                    .find(|c| c["id"].as_str() == Some(ce_ckpt_id.as_str()))
+                    .ok_or("ce ckpt")?;
+                ck["checkpoint_sha256"] = json!("b".repeat(64));
+                Ok(())
+            },
+            "native_attempt_acceptance_status_unauthenticated",
+        )?;
+
+        // P0-2 Control 3: Mutating `native.contract` MUST fail closed because `contract_digest`
+        // is computed from `native.contract` rather than optional top-level `contract_digest`.
+        run_p02_control(
+            "contract-tamper",
+            &|nat, _, _, _| {
+                nat["contract"]["requested_outcome"] = json!("counterexample");
+                Ok(())
+            },
+            "native_attempt_acceptance_status_unauthenticated",
+        )?;
+
+        // P0-2 Control 4: Disagreement on referee output `target_id` (even when `output_digest`
+        // matches the tampered CAS output) MUST fail closed via `verify_review_against_attestation_output`.
+        run_p02_control(
+            "referee-subject-tamper",
+            &|_, lc_map, ra_map, arts_c| {
+                let bad_out = json!({
+                    "objective_id": "objective-000001",
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-wrong-target",
+                    "packet_sha256": adv_sha,
+                    "checkpoint_sha256": adv_sha,
+                    "reviewer_id": "rev-asg-adv-ce",
+                    "decision": "reject",
+                    "classification": "analytical",
+                    "blocking_objections": ["counterexample fails domain constraint"],
+                    "findings": {"openness": {"outcome": "unresolved"}}
+                });
+                let bad_ref = arts_c.put_bytes(
+                    encode_canonical_json(&bad_out)?.as_bytes(),
+                    "application/json",
+                )?;
+                if let Some(ra) = ra_map.get_mut("run-adv-ce") {
+                    ra["output"] = serde_json::to_value(&bad_ref)?;
+                }
+                for lv in lc_map.values_mut() {
+                    if let Some(adv) = lv.get_mut("adverse_review").and_then(Value::as_object_mut) {
+                        adv.insert("output_digest".into(), json!(bad_ref.sha256));
+                    }
+                }
+                Ok(())
+            },
+            "attestation_target_mismatch",
+        )?;
     }
 
     Ok(())
@@ -2020,7 +2409,7 @@ async fn round20_p1_1_same_cycle_plan_substitution_refused_in_live_assessment_an
 
     // Positive Control C5: With committed `execution.prelaunch` event provenance and intact
     // `execution_request_claim`, sealed terminal recovery SUCCEEDS cleanly!
-    let rec_rev_ok = seed_rec_state("c5-ok", base_sealed_ok, cyc_rec, true)?;
+    let rec_rev_ok = seed_rec_state("c5-ok", base_sealed_ok.clone(), cyc_rec.clone(), true)?;
     let rec_ok = reconcile_experiment_run(
         &ws_rec,
         json!({"admission_id": "adm-1", "reason": "authentic sealed recovery"}),
@@ -2028,6 +2417,243 @@ async fn round20_p1_1_same_cycle_plan_substitution_refused_in_live_assessment_an
         "rec-ok",
     )?;
     assert_eq!(rec_ok["result"]["status"], json!("recovered_terminal"));
+
+    // Round 22 P2-1: Single-mutation missing `protocol_version` control (keeping prospective pins
+    // intact!) with malformed v1-shaped `spawn.json` (`protocol_version: 1`, `status: "spawning"`)
+    // MUST still classify as v2 and fail closed inside `read_spawn_marker_identity`!
+    {
+        let ws_sp = td.path().join("ws-p21-spawn-proto");
+        let _ = init_study_workspace(&ws_sp, "r22-p21-spawn", None)?;
+        let st_sp = ResearchStore::open(&ws_sp, false)?;
+        let run_sp = "run-p21-spawn";
+        let rdir_sp = ws_sp.join("research/runs").join(run_sp);
+        fs::create_dir_all(rdir_sp.join("work"))?;
+        fs::write(rdir_sp.join("stdout"), b"")?;
+        fs::write(rdir_sp.join("stderr"), b"")?;
+        fs::write(
+            rdir_sp.join("spawn.json"),
+            serde_json::to_vec(&json!({
+                "run_id": run_sp,
+                "generation_id": orig_pre["generation_id"],
+                "protocol_version": 1,
+                "status": "spawning",
+                "pid": 999_997u32
+            }))?,
+        )?;
+        let mut pre_no_proto = orig_pre.clone();
+        if let Some(m) = pre_no_proto.as_object_mut() {
+            m.remove("protocol_version");
+            m.remove("execution_id");
+        }
+        pre_no_proto["run_id"] = json!(run_sp);
+        pre_no_proto["status"] = json!("spawned");
+        let sp_req_id = pre_no_proto["request_id"]
+            .as_str()
+            .ok_or("sp req_id")?
+            .to_string();
+        let sp_inv = pre_no_proto["invocation_digest"]
+            .as_str()
+            .ok_or("sp inv")?
+            .to_string();
+        let sp_gen = pre_no_proto["generation_id"]
+            .as_str()
+            .ok_or("sp gen")?
+            .to_string();
+        let live_snap_sp = store.load_snapshot()?;
+        let orig_adm_sp = live_snap_sp
+            .get_record("execution_admission", "adm-1")
+            .ok_or("orig_adm_sp")?
+            .clone();
+        let orig_bind_sp = live_snap_sp
+            .get_record("execution_binding", "adm-1")
+            .ok_or("orig_bind_sp")?
+            .clone();
+        let r_sp = st_sp.mutate_serialized("test.p21_spawn", json!({}), "sp21", |tx, _| {
+            tx.put_record("execution_admission", "adm-1", orig_adm_sp.clone())?;
+            tx.put_record("execution_binding", "adm-1", orig_bind_sp.clone())?;
+            tx.put_record(
+                "execution_request_claim",
+                &sp_req_id,
+                json!({
+                    "id": sp_req_id,
+                    "request_id": sp_req_id,
+                    "admission_id": "adm-1",
+                    "generation_id": sp_gen,
+                    "invocation_digest": sp_inv,
+                    "status": "active"
+                }),
+            )?;
+            tx.put_record("execution_prelaunch", "adm-1", pre_no_proto.clone())?;
+            Ok(json!({}))
+        })?["revision"]
+            .as_u64()
+            .ok_or("r_sp")?;
+        let sp_err = preview_reconcile_experiment_run(
+            &ws_sp,
+            json!({"admission_id": "adm-1", "confirm_terminated": true, "termination_evidence": "dead"}),
+            r_sp,
+            "prev-sp21",
+        )
+        .err()
+        .ok_or("missing protocol_version with v2 pins must enforce v2 spawn.json schema")?;
+        assert!(
+            sp_err
+                .to_string()
+                .contains("execution_spawn_marker_mismatch"),
+            "expected execution_spawn_marker_mismatch for v2-pinned missing protocol_version, got: {sp_err}"
+        );
+    }
+
+    // Round 22 P1-1: A valid cycle-governed execution (`prospective_requirements_source: "cycle"`,
+    // launched BEFORE any `cycle_plan` exists) MUST remain valid for live assessment AND sealed
+    // recovery AFTER a later `record_cycle_plan` (without any caller `recorded_revision` field)
+    // is recorded on the same cycle!
+    {
+        let ws_p11 = td.path().join("ws-p11-later-plan");
+        let _ = init_study_workspace(&ws_p11, "r22-p11-later-plan", None)?;
+        fs::create_dir_all(ws_p11.join("experiment/code"))?;
+        let script11_path = ws_p11.join("experiment/code/run.py");
+        fs::write(
+            &script11_path,
+            "import json\nwith open('val.json', 'w') as f:\n    json.dump({'ok': True}, f)\nprint(json.dumps({'metric': 1.5}))\n",
+        )?;
+        let prog11_sha = compute_sha256_hex(&fs::read(&script11_path)?);
+        let st_p11 = ResearchStore::open(&ws_p11, false)?;
+        let mut r11 = st_p11.load_snapshot()?.revision;
+        r11 = record_cycle(
+            &ws_p11,
+            json!({
+                "id": "cyc-later",
+                "hypothesis": "Cycle-governed before plan exists",
+                "requirements": [
+                    {"id": "req-cyc-val", "description": "cycle validity", "kind": "validation"}
+                ]
+            }),
+            r11,
+            "c-later",
+        )?["revision"]
+            .as_u64()
+            .ok_or("c-later")?;
+        let adm11 = record_execution_admission(
+            &ws_p11,
+            json!({
+                "id": "adm-later",
+                "cycle_id": "cyc-later",
+                "command": {
+                    "argv": ["python3", script11_path.to_string_lossy()],
+                    "program": {"path": "code/run.py", "sha256": prog11_sha},
+                    "inputs": [],
+                    "versions": {"python": "3"},
+                    "seed": 7,
+                    "seed_reason": "fixed"
+                },
+                "reserved_units": 1
+            }),
+            r11,
+            "adm-later",
+        )?;
+        r11 = adm11["revision"].as_u64().ok_or("adm11")?;
+        let bind11 = bind_experiment_run_request(
+            &ws_p11,
+            &RunBindingRequest {
+                admission_id: "adm-later".into(),
+                cycle_id: Some("cyc-later".into()),
+                script: "code/run.py".into(),
+                backend: "local".into(),
+                timeout_seconds: 15.0,
+                seed: Some(7),
+                inputs: Vec::new(),
+                declared_outputs: None,
+                outputs: Some(vec![RunOutputEntry::Spec(DeclaredOutputSpec {
+                    id: Some("out-val".into()),
+                    path: "val.json".into(),
+                    media_type: Some("application/json".into()),
+                    requirement_id: Some("req-cyc-val".into()),
+                    optional: false,
+                })]),
+                metric_output: None,
+                interpreter: Some("python3".into()),
+                args: None,
+                usage_unit: None,
+            },
+            r11,
+            "bind-later",
+            false,
+        )?;
+        r11 = bind11["revision"].as_u64().ok_or("bind11")?;
+        let run11 = run_admitted_experiment(
+            &ws_p11,
+            &RunExperimentOptions {
+                admission_id: "adm-later".into(),
+                script: "code/run.py".into(),
+                backend: "local".into(),
+                timeout_seconds: 15.0,
+                seed: Some(7),
+                stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+                expected_revision: Some(r11),
+                request_id: "run-later".into(),
+            },
+        )
+        .await?;
+        assert_eq!(run11["status"], json!("completed"));
+        let run11_id = run11["run_id"].as_str().ok_or("run11_id")?.to_string();
+        let exec11_id = format!("launched-{run11_id}");
+        r11 = st_p11.load_snapshot()?.revision;
+        // Positive BEFORE later plan is recorded.
+        let asmt_before = record_cycle_assessment(
+            &ws_p11,
+            json!({
+                "id": "asmt-before-later-plan",
+                "cycle_id": "cyc-later",
+                "disposition": "supported",
+                "execution_ids": [exec11_id],
+                "validity_checks": [{
+                    "name": "vc-before",
+                    "passed": true,
+                    "execution_id": exec11_id,
+                    "output_id": "out-val",
+                    "requirement_id": "req-cyc-val"
+                }]
+            }),
+            r11,
+            "asmt-before-later",
+        )?;
+        r11 = asmt_before["revision"].as_u64().ok_or("asmt_before")?;
+        // Record a NEW `cycle_plan` AFTER launch (notice no `recorded_revision` in payload!).
+        let later_plan = record_cycle_plan(
+            &ws_p11,
+            json!({
+                "id": "plan-recorded-after-launch",
+                "cycle_id": "cyc-later",
+                "hypothesis": "Added after adm-later already launched",
+                "requirements": [
+                    {"id": "req-later-only", "description": "post-launch requirement", "kind": "validation"}
+                ]
+            }),
+            r11,
+            "plan-after-launch",
+        )?;
+        r11 = later_plan["revision"].as_u64().ok_or("later_plan")?;
+        // Positive AFTER later plan is recorded: earlier cycle-governed execution MUST STILL pass!
+        let _asmt_after = record_cycle_assessment(
+            &ws_p11,
+            json!({
+                "id": "asmt-after-later-plan",
+                "cycle_id": "cyc-later",
+                "disposition": "supported",
+                "execution_ids": [exec11_id],
+                "validity_checks": [{
+                    "name": "vc-after",
+                    "passed": true,
+                    "execution_id": exec11_id,
+                    "output_id": "out-val",
+                    "requirement_id": "req-cyc-val"
+                }]
+            }),
+            r11,
+            "asmt-after-later",
+        )?;
+    }
     Ok(())
 }
 
@@ -2274,6 +2900,36 @@ fn round20_p1_2_non_terminal_reconcile_enforces_identity_protocol_and_request_cl
 
         // Positive control: intact admission, binding, prelaunch, and own claim reconcile cleanly!
         run_case("ok", adm_ok, bind_ok, make_pre(), Some(own_claim), None)?;
+    }
+    // Round 22 P2-2: Launch MUST reject `request_id` with leading or trailing whitespace so a
+    // committed claim can never be stranded by key normalization mismatch!
+    {
+        let td_ws = tempdir()?;
+        let ws_ws = td_ws.path().join("ws-req-ws");
+        let _ = init_study_workspace(&ws_ws, "r22-p22-ws", None)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let ws_err = rt
+            .block_on(run_admitted_experiment(
+                &ws_ws,
+                &RunExperimentOptions {
+                    admission_id: "adm-ws".into(),
+                    script: "experiment/code/s.py".into(),
+                    backend: "local".into(),
+                    timeout_seconds: 5.0,
+                    seed: None,
+                    stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+                    expected_revision: None,
+                    request_id: " req-padded ".into(),
+                },
+            ))
+            .err()
+            .ok_or("whitespace-padded request_id must be rejected at launch")?;
+        assert!(
+            ws_err.to_string().contains("surrounding whitespace"),
+            "expected surrounding whitespace error for request_id, got: {ws_err}"
+        );
     }
     Ok(())
 }
@@ -4435,6 +5091,556 @@ async fn round21_p1_6_whole_attempt_formal_600_and_deep_summary_export_bounded()
             .iter()
             .all(|a| a["witness_eligible"] == json!(true)),
         "all 460 chained acceptances must export witness_eligible=true without hitting quadratic budget limit"
+    );
+
+    // Part C (Round 22 P1-2): 460 DISTINCT obligations (obligation-000001..obligation-000460) with
+    // one proof acceptance per obligation chained `acc_k -> acc_{k+1}` (`obligation-000001` owns
+    // `acceptance-000001`, which depends on `acceptance-000002`, ..., down to `acceptance-000460`)!
+    // Exercises REAL `deliver-attempt` witness-table construction AND summary export without hitting
+    // the 100,000-unit solver work budget.
+    {
+        let ws_dist = td.path().join("ws-dist-460");
+        let att_dist = td.path().join("att-dist-460");
+        let root_dist_stmt =
+            "For every positive integer n, distinct-obligation chain root obligation 1 holds.";
+        let mut d_ws_rev = init_problem_with_openai_route(&ws_dist, root_dist_stmt)?;
+        let d_store = ResearchStore::open(&ws_dist, false)?;
+        let d_arts = d_store.build_artifact_store();
+        let d_run = |cmd: &str, target: Option<&str>, payload: Value, rev: u64, req: &str| {
+            execute_search_command_in_verifier_dir(
+                &att_dist,
+                &SearchCommandRequest {
+                    command: cmd,
+                    target,
+                    spec: payload,
+                    workspace_root: Some(&ws_dist),
+                    expected_revision: Some(rev),
+                    request_id: Some(req),
+                    is_check: false,
+                },
+                Some(&verifier_dir),
+            )
+        };
+        let d_claim = |idx: usize| {
+            json!({
+                "statement": if idx == 1 {
+                    root_dist_stmt.to_string()
+                } else {
+                    format!("For every positive integer n, distinct-obligation lemma {idx} holds.")
+                },
+                "quantifiers": [],
+                "assumption_ids": [],
+                "proof_policy": "reviewed",
+                "scope": {"kind": "named", "name": format!("dist_ob_{idx}")}
+            })
+        };
+        let init_d = d_run(
+            "init",
+            None,
+            json!({
+                "schema_version": 1,
+                "original_claim": d_claim(1),
+                "assumption_ids": [],
+                "root_obligation": "obligation-000001",
+                "root_attack_slug": "main-dist",
+                "requested_outcome": "proof",
+                "proof_policy": "reviewed",
+                "required_deliverables": ["proof.tex"],
+                "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2},
+                "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+            }),
+            0,
+            "init-dist",
+        )?;
+        let mut d_tree_rev = init_d["revision"].as_u64().ok_or("init_d rev")?;
+        let d_cdig = init_d["result"]["contract_digest"]
+            .as_str()
+            .ok_or("d_cdig")?
+            .to_string();
+        d_tree_rev = d_run(
+            "focus",
+            None,
+            json!({"session_id": "claude:r22-dist", "focus_request_id": "f-dist"}),
+            d_tree_rev,
+            "foc-dist",
+        )?["revision"]
+            .as_u64()
+            .ok_or("foc-dist")?;
+        let d_step_dir = att_dist.join("deterministic/step-1");
+        fs::create_dir_all(&d_step_dir)?;
+        let d_log = b"distinct 460 step ok\n";
+        fs::write(d_step_dir.join("inspection.log"), d_log)?;
+        let d_res_bytes = serde_json::to_vec(&json!({
+            "step": "step-1",
+            "kind": "certificate",
+            "status": "evidence",
+            "exit_code": 0,
+            "log_sha256": compute_sha256_hex(d_log)
+        }))?;
+        fs::write(d_step_dir.join("result.json"), &d_res_bytes)?;
+        let d_res_sha = compute_sha256_hex(&d_res_bytes);
+
+        let d_tree_path = att_dist.join(".search/tree.json");
+        let mut d_tree_doc: Value = serde_json::from_slice(&fs::read(&d_tree_path)?)?;
+        let mut d_seq = d_tree_rev;
+        let put_cas_dist =
+            |bytes: &[u8], media_type: &str| -> Result<ArtifactRef, Box<dyn Error>> {
+                let sha = compute_sha256_hex(bytes);
+                let rel = format!("research/sources/objects/{sha}");
+                let full = ws_dist.join(&rel);
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !full.exists() {
+                    fs::write(&full, bytes)?;
+                }
+                Ok(ArtifactRef {
+                    sha256: sha,
+                    path: rel,
+                    size: bytes.len() as u64,
+                    media_type: media_type.to_string(),
+                })
+            };
+        let mut d_asg_tmpl: Option<Value> = None;
+        let mut d_run_tmpl: Option<Value> = None;
+        let mut d_batch_asgs: Vec<(String, Value)> = Vec::with_capacity(chain_len);
+        let mut d_batch_runs: Vec<(String, Value)> = Vec::with_capacity(chain_len);
+
+        // Emit obligations 2..=460 first via `propose` events (creating one distinct obligation
+        // per proposal without needing to admit them because checkpoints use external_result).
+        {
+            let evs = d_tree_doc["events"].as_array_mut().ok_or("d events")?;
+            for k in 2..=chain_len {
+                let oid = format!("obligation-{k:06}");
+                let pid = format!("proposal-{:06}", k - 1);
+                let ob_spec = json!({
+                    "schema_version": 3,
+                    "method": "analytic",
+                    "category": "main",
+                    "relationship": "prerequisite",
+                    "role": "research",
+                    "slug": format!("dist-ob-{k:06}"),
+                    "native_parent": null,
+                    "claim": d_claim(k),
+                    "task": {"kind": "proof"},
+                    "studies": {
+                        "problem": "a".repeat(64),
+                        "novelty": "b".repeat(64),
+                        "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                    },
+                    "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+                    "account": {"mode": "new", "historical_usage": "known"}
+                });
+                let sp_dig = compute_canonical_digest(&ob_spec)?;
+                d_seq += 1;
+                evs.push(json!({
+                    "sequence": d_seq,
+                    "request_id": format!("req-ob-{k:06}"),
+                    "kind": "service_operation",
+                    "payload": {
+                        "command": "propose",
+                        "target": null,
+                        "spec": ob_spec,
+                        "spec_digest": sp_dig,
+                        "result": {"proposal_id": pid, "obligation_id": oid},
+                        "policy_version": 2
+                    }
+                }));
+            }
+        }
+        // Emit leaf-to-root external_result checkpoints, attested reviews, and acceptances
+        // (`obligation-000460` -> ... -> `obligation-000001`), where each acceptance depends on
+        // the immediately preceding acceptance (owning the next distinct obligation).
+        for step in 1..=chain_len {
+            let ob_num = chain_len + 1 - step; // 460 down to 1
+            let oid = format!("obligation-{ob_num:06}");
+            let cid = format!("checkpoint-{step:06}");
+            let rev_eid = format!("review-{step:06}");
+            let aid = format!("acceptance-{step:06}");
+            let cl = d_claim(ob_num);
+            let cl_id = compute_claim_identity(&cl)?;
+            let deps: Vec<String> = if step == 1 {
+                Vec::new()
+            } else {
+                vec![format!("acceptance-{:06}", step - 1)]
+            };
+            let ck_spec = json!({
+                "kind": "proof",
+                "outcome": "proof",
+                "classification": "analytical",
+                "obligation_id": oid,
+                "claim": cl,
+                "origin": {"kind": "external_result", "citation": format!("lemma-{ob_num}")},
+                "evidence_digests": [d_res_sha],
+                "standard": "reviewed",
+                "dependency_ids": deps
+            });
+            let cand = json!({
+                "outcome": "proof",
+                "claim_identity": cl_id,
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": deps
+            });
+            let ck_record = json!({
+                "id": cid,
+                "obligation_id": oid,
+                "kind": "proof",
+                "node_id": null,
+                "claim": cl,
+                "origin": {"kind": "external_result", "citation": format!("lemma-{ob_num}")},
+                "origin_kind": "external_result",
+                "evidence_digests": [d_res_sha],
+                "result_candidate": cand
+            });
+            let ck_sha = compute_checkpoint_canonical_digest(&ck_record)?;
+            let asg_id = format!("asg-dist-{step:06}");
+            let run_id = format!("run-dist-{step:06}");
+            let rev_id = format!("rev-dist-{step:06}");
+            let out_doc = json!({
+                "objective_id": "objective-000001",
+                "contract_digest": d_cdig,
+                "target_id": cid,
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha,
+                "reviewer_id": rev_id,
+                "decision": "approve",
+                "classification": "analytical",
+                "blocking_objections": [],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            let out_ref = if step == 1 {
+                d_arts.put_bytes(
+                    encode_canonical_json(&out_doc)?.as_bytes(),
+                    "application/json",
+                )?
+            } else {
+                put_cas_dist(
+                    encode_canonical_json(&out_doc)?.as_bytes(),
+                    "application/json",
+                )?
+            };
+            if step == 1 {
+                d_ws_rev = create_review_assignment(
+                    &ws_dist,
+                    json!({
+                        "id": asg_id,
+                        "dossier_id": cid,
+                        "role": "result",
+                        "route_id": "route-openai",
+                        "reviewer_id": rev_id,
+                        "author_id": "author-1",
+                        "context": {
+                            "objective_id": "objective-000001",
+                            "contract_digest": d_cdig,
+                            "target_id": cid,
+                            "packet_sha256": ck_sha,
+                            "checkpoint_sha256": ck_sha,
+                            "native_packet": ck_record
+                        }
+                    }),
+                    d_ws_rev,
+                    "ca-dist-1",
+                )?["revision"]
+                    .as_u64()
+                    .ok_or("ca-dist-1")?;
+                d_ws_rev = record_review_run(
+                    &ws_dist,
+                    json!({
+                        "id": run_id,
+                        "assignment_id": asg_id,
+                        "route_id": "route-openai",
+                        "status": "completed",
+                        "output": out_ref,
+                        "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                        "context_evidence": build_verified_context_evidence()
+                    }),
+                    d_ws_rev,
+                    "rr-dist-1",
+                )?["revision"]
+                    .as_u64()
+                    .ok_or("rr-dist-1")?;
+                let s1 = d_store.load_snapshot()?;
+                d_asg_tmpl = s1.get_record("review_assignment", &asg_id).cloned();
+                d_run_tmpl = s1.get_record("review_attempt", &run_id).cloned();
+            } else {
+                let pkt_doc = json!({
+                    "review_subject": {
+                        "objective_id": "objective-000001",
+                        "contract_digest": d_cdig,
+                        "target_id": cid,
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha,
+                        "native_packet": ck_record,
+                        "subject_envelope": {
+                            "schema_version": 2,
+                            "objective_id": "objective-000001",
+                            "contract_digest": d_cdig,
+                            "target_id": cid,
+                            "packet_sha256": ck_sha,
+                            "checkpoint_sha256": ck_sha
+                        }
+                    }
+                });
+                let pkt_ref = put_cas_dist(
+                    encode_canonical_json(&pkt_doc)?.as_bytes(),
+                    "application/json",
+                )?;
+                let mut asg_v = d_asg_tmpl.as_ref().ok_or("d asg tmpl")?.clone();
+                asg_v["id"] = json!(asg_id);
+                asg_v["dossier_id"] = json!(cid);
+                asg_v["reviewer_id"] = json!(rev_id);
+                asg_v["packet"] = serde_json::to_value(&pkt_ref)?;
+                asg_v["context"] = json!({
+                    "objective_id": "objective-000001",
+                    "contract_digest": d_cdig,
+                    "target_id": cid,
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha
+                });
+                let mut run_v = d_run_tmpl.as_ref().ok_or("d run tmpl")?.clone();
+                run_v["id"] = json!(run_id);
+                run_v["assignment_id"] = json!(asg_id);
+                run_v["output"] = serde_json::to_value(&out_ref)?;
+                d_batch_asgs.push((asg_id.clone(), asg_v));
+                d_batch_runs.push((run_id.clone(), run_v));
+            }
+            let rev_spec = json!({
+                "target_id": cid,
+                "kind": "result",
+                "decision": "approve",
+                "classification": "analytical",
+                "reviewer": {"id": rev_id, "attestation_id": format!("review-assignment:{asg_id}")},
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            let acc_spec = json!({
+                "outcome": "proof",
+                "classification": "analytical",
+                "standard": "reviewed",
+                "dependency_ids": deps
+            });
+            let evs = d_tree_doc["events"].as_array_mut().ok_or("d evs")?;
+            for (cmd_name, tgt, sp, res_obj, adm_meta) in [
+                (
+                    "checkpoint",
+                    None,
+                    ck_spec,
+                    json!({"checkpoint_id": cid}),
+                    json!({}),
+                ),
+                (
+                    "review",
+                    None,
+                    rev_spec,
+                    json!({
+                        "review_id": rev_eid,
+                        "standing": "workspace_attested",
+                        "independence_standing": "single_family_degraded",
+                        "performer_independence": "independent_route"
+                    }),
+                    json!({
+                        "attestation_invocation_id": run_id,
+                        "attestation_output_digest": out_ref.sha256,
+                        "reviewed_packet_sha256": ck_sha,
+                        "standing": "workspace_attested",
+                        "independence_standing": "single_family_degraded",
+                        "performer_independence": "independent_route",
+                        "isolation_assurance_tier": "harness_constructed_http_wire"
+                    }),
+                ),
+                (
+                    "accept",
+                    Some(cid.as_str()),
+                    acc_spec,
+                    json!({"acceptance_id": aid, "claims_openness": true}),
+                    json!({
+                        "attestation_invocation_id": run_id,
+                        "attestation_output_digest": out_ref.sha256,
+                        "review_assignment_id": asg_id,
+                        "independence_standing": "single_family_degraded",
+                        "isolation_assurance_tier": "harness_constructed_http_wire"
+                    }),
+                ),
+            ] {
+                d_seq += 1;
+                let sp_dig = compute_canonical_digest(&sp)?;
+                let mut payload = json!({
+                    "command": cmd_name,
+                    "target": tgt,
+                    "spec": sp,
+                    "spec_digest": sp_dig,
+                    "result": res_obj,
+                    "policy_version": 2
+                });
+                if !adm_meta.as_object().is_none_or(Map::is_empty) {
+                    payload["admission"] = adm_meta;
+                }
+                evs.push(json!({
+                    "sequence": d_seq,
+                    "request_id": format!("req-dist-{cmd_name}-{step:06}"),
+                    "kind": "service_operation",
+                    "payload": payload
+                }));
+            }
+        }
+        exactory_core::fs_atomic::write_atomic_bytes(
+            &d_tree_path,
+            &serde_json::to_vec(&d_tree_doc)?,
+            false,
+        )?;
+        let _ = d_store.mutate("test.seed_dist_460", json!({}), d_ws_rev, "sd460", |tx| {
+            for (k, v) in &d_batch_asgs {
+                tx.put_record("review_assignment", k, v.clone())?;
+            }
+            for (k, v) in &d_batch_runs {
+                tx.put_record("review_attempt", k, v.clone())?;
+            }
+            Ok(json!({}))
+        })?;
+        let delivered_dist = d_run(
+            "deliver-attempt",
+            None,
+            json!({
+                "workspace": ws_dist.display().to_string(),
+                "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+            }),
+            d_seq,
+            "deliv-dist-460",
+        )?;
+        let dist_summary = &delivered_dist["result"]["summary"];
+        assert_eq!(
+            dist_summary["state"]["root_resolution_eligible"],
+            json!(true)
+        );
+        assert_eq!(
+            dist_summary["state"]["root_witness_acceptance_ids"]
+                .as_array()
+                .map(Vec::len),
+            Some(chain_len),
+            "460 distinct obligations must produce a full 460-acceptance root witness without hitting solver budget"
+        );
+        let dist_accs = dist_summary["acceptances"].as_array().ok_or("dist accs")?;
+        assert_eq!(dist_accs.len(), chain_len);
+        assert!(
+            dist_accs
+                .iter()
+                .all(|a| a["witness_eligible"] == json!(true)),
+            "all 460 distinct-obligation acceptances must export witness_eligible=true"
+        );
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 9 (Round 22 P1-3): When `deliver-attempt` is the VERY FIRST v2 operation on
+//    an open pure-v1 journal (`max_policy_version == 1`), summary export,
+//    scope selection, and provenance verification all use the same resolved
+//    StrictV2 mode so historical unmigrated v1 acceptances partition cleanly
+//    into `historical_acceptances[]` without false failures or orphaned links.
+// =========================================================================
+#[test]
+fn round22_p1_3_first_v2_deliver_attempt_on_open_v1_journal_uses_consistent_witness_mode()
+-> TestResult {
+    const GOLDEN_V0950: &str = include_str!("fixtures/v0950_golden_math_search.json");
+    let fixture: Value = serde_json::from_str(GOLDEN_V0950)?;
+    let td = tempdir()?;
+    let ws = td.path().join("ws");
+    let att_root = td.path().join("attack");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&att_root)?;
+    let ws_canon = fs::canonicalize(&ws)?;
+    let att_canon = fs::canonicalize(&att_root)?;
+    let ws_s = ws_canon.to_string_lossy();
+    let att_s = att_canon.to_string_lossy();
+
+    fs::create_dir_all(ws_canon.join(".exactory"))?;
+    fs::write(
+        ws_canon.join(".exactory/store-v2.json"),
+        serde_json::to_string_pretty(&fixture["problem_store_v2_before_deliver"])?,
+    )?;
+    if let Some(cas) = fixture["problem_cas_artifacts"].as_object() {
+        for (rel, body) in cas {
+            let p = ws_canon.join(rel);
+            if let Some(par) = p.parent() {
+                fs::create_dir_all(par)?;
+            }
+            fs::write(&p, body.as_str().ok_or("cas text")?)?;
+        }
+    }
+    let step_dir = att_canon.join("root-v1/deterministic/step-1");
+    fs::create_dir_all(&step_dir)?;
+    fs::write(
+        step_dir.join("inspection.log"),
+        fixture["step_evidence_log_utf8"].as_str().ok_or("log")?,
+    )?;
+    fs::write(
+        step_dir.join("result.json"),
+        fixture["step_evidence_result_json_raw"]
+            .as_str()
+            .ok_or("raw step result json")?,
+    )?;
+    let tree_str = serde_json::to_string_pretty(&fixture["tree_before_deliver"])?
+        .replace("__WS_ROOT__", &ws_s)
+        .replace("__ATTACK_ROOT__", &att_s);
+    let mut tree_val: Value = serde_json::from_str(&tree_str)?;
+    // Truncate right before `complete` (and its closure review) so this is an OPEN pure-v1
+    // journal (`max_policy_version == 1`, zero closures, zero v2 operations recorded yet) holding
+    // an unmigrated v1 acceptance!
+    if let Some(evs) = tree_val["events"].as_array_mut() {
+        evs.retain(|e| {
+            e.get("sequence")
+                .and_then(Value::as_u64)
+                .is_some_and(|s| s <= 11)
+        });
+    }
+    let open_rev = tree_val["events"]
+        .as_array()
+        .map(Vec::len)
+        .ok_or("open_rev")? as u64;
+    fs::create_dir_all(att_canon.join(".search"))?;
+    fs::write(
+        att_canon.join(".search/tree.json"),
+        serde_json::to_string_pretty(&tree_val)?,
+    )?;
+
+    // Even if the historical v1 step file on disk is absent, `deliver-attempt` (the VERY FIRST v2
+    // command on this open v1 journal!) must consistently partition the unmigrated v1 acceptance
+    // into `historical_acceptances[]` and exclude it from v2 active scope without creating an
+    // orphaned `native_acceptance_review` link.
+    fs::remove_file(step_dir.join("result.json"))?;
+    let deliv = execute_search_command_in_verifier_dir(
+        &att_canon,
+        &SearchCommandRequest {
+            command: "deliver-attempt",
+            target: None,
+            spec: json!({
+                "workspace": ws_canon.display().to_string(),
+                "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+            }),
+            workspace_root: Some(&ws_canon),
+            expected_revision: Some(open_rev),
+            request_id: Some("first-v2-deliver-on-open-v1"),
+            is_check: false,
+        },
+        None,
+    )?;
+    let summary = &deliv["result"]["summary"];
+    assert_eq!(summary["state"]["witness_mode"], json!("strict_v2"));
+    assert_eq!(
+        summary["acceptances"].as_array().map(Vec::len),
+        Some(0),
+        "unmigrated v1 acceptances must be excluded from active v2 acceptances on first v2 delivery: {summary}"
+    );
+    assert!(
+        summary["historical_acceptances"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "unmigrated v1 acceptances must be preserved in historical_acceptances[]: {summary}"
+    );
+    let snap_after = ResearchStore::open(&ws_canon, false)?.load_snapshot()?;
+    assert!(
+        snap_after.list_kind("native_acceptance_review").is_empty(),
+        "no orphaned native_acceptance_review link may be emitted for historical_acceptances[] entries"
     );
     Ok(())
 }

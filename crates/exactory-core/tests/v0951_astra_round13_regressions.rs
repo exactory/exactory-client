@@ -1264,7 +1264,11 @@ async fn round13_p0_1_lean_formal_target_binding_trivial_refusal_and_independent
                 tx.put_record(
                     "native_attempt_current",
                     &cex_ptr_key,
-                    json!({"native_attempt_digest": cex_forged_dig}),
+                    json!({
+                        "attack_root": "/tmp/forged-cex-r14",
+                        "objective_id": "obj-forged-cex",
+                        "native_attempt_digest": cex_forged_dig
+                    }),
                 )?;
                 Ok(json!({}))
             },
@@ -4658,7 +4662,7 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                         }
                     }]
                 }),
-                "evidence_verifier_record_missing",
+                "native_attempt_identity_missing",
             ),
         ];
         for (idx, (label, nat_doc, expected_code)) in cases.iter().enumerate() {
@@ -4676,7 +4680,11 @@ async fn round15_p0_1_p0_2_p1_1_reduction_premise_binding_pending_correspondence
                     tx.put_record(
                         "native_attempt_current",
                         &cur_key,
-                        json!({"native_attempt_digest": dig}),
+                        json!({
+                            "attack_root": nat_doc["attack_root"],
+                            "objective_id": nat_doc["objective_id"],
+                            "native_attempt_digest": dig
+                        }),
                     )?;
                     Ok(json!({}))
                 },
@@ -6139,7 +6147,11 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
                 tx.put_record(
                     "native_attempt_current",
                     &forged_neg_ptr,
-                    json!({"native_attempt_digest": forged_neg_dig}),
+                    json!({
+                        "attack_root": forged_neg["attack_root"],
+                        "objective_id": forged_neg["objective_id"],
+                        "native_attempt_digest": forged_neg_dig
+                    }),
                 )?;
                 Ok(json!({}))
             })?["revision"]
@@ -6622,7 +6634,11 @@ async fn round16_p0_1_lean_cross_project_same_text_different_semantics_refused_a
                     tx.put_record(
                         "native_attempt_current",
                         &m_ptr,
-                        json!({"native_attempt_digest": m_dig}),
+                        json!({
+                            "attack_root": mutated["attack_root"],
+                            "objective_id": mutated["objective_id"],
+                            "native_attempt_digest": m_dig
+                        }),
                     )?;
                     Ok(json!({}))
                 },
@@ -7530,7 +7546,11 @@ async fn round16_p1_1_p1_2_p1_3_correspondence_revalidation_mixed_route_witness_
                     tx.put_record(
                         "native_attempt_current",
                         &mut_ptr,
-                        json!({"native_attempt_digest": mut_dig}),
+                        json!({
+                            "attack_root": mutated["attack_root"],
+                            "objective_id": mutated["objective_id"],
+                            "native_attempt_digest": mut_dig
+                        }),
                     )?;
                     Ok(json!({}))
                 },

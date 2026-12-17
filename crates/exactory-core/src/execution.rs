@@ -257,6 +257,7 @@ impl ResolvedSpawnIdentity {
 fn read_spawn_marker_identity(
     run_dir: Option<&Path>,
     prelaunch: &Value,
+    protocol_version: u64,
 ) -> CoreResult<ResolvedSpawnIdentity> {
     let expected_run_id = prelaunch
         .get("run_id")
@@ -311,16 +312,12 @@ fn read_spawn_marker_identity(
                 )));
             }
         }
-        let prelaunch_protocol = prelaunch
-            .get("protocol_version")
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
         let marker_status = obj
             .get("status")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if prelaunch_protocol >= EXECUTION_PROTOCOL_VERSION_V2 {
+        if protocol_version >= EXECUTION_PROTOCOL_VERSION_V2 {
             let marker_proto = obj.get("protocol_version").and_then(Value::as_u64);
             if marker_proto != Some(EXECUTION_PROTOCOL_VERSION_V2) {
                 return Err(CoreError::Validation(format!(
@@ -4679,8 +4676,7 @@ pub fn preview_reconcile_experiment_run(
     let owner_request_id = existing
         .get("request_id")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
     let req_claim_opt =
         owner_request_id.and_then(|rid| snap.get_record("execution_request_claim", rid));
     validate_managed_reconcile_request_claim(
@@ -4711,7 +4707,8 @@ pub fn preview_reconcile_experiment_run(
     );
     // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1, P1-5).
     if !recovery.is_sealed_terminal {
-        let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
+        let spawn_ident =
+            read_spawn_marker_identity(run_dir_opt.as_deref(), existing, protocol_version)?;
         if let Some(ident) = spawn_ident.liveness_target()
             && is_spawned_process_alive(ident)?
         {
@@ -4785,7 +4782,8 @@ pub fn preview_reconcile_experiment_run(
     }
 
     if recovery.was_spawned {
-        let spawn_ident = read_spawn_marker_identity(run_dir_opt.as_deref(), existing)?;
+        let spawn_ident =
+            read_spawn_marker_identity(run_dir_opt.as_deref(), existing, protocol_version)?;
         if let Some(ident) = spawn_ident.liveness_target()
             && is_spawned_process_alive(ident)?
         {
@@ -4978,8 +4976,7 @@ fn validate_managed_reconcile_request_claim(
     let owner_request_id = prelaunch
         .get("request_id")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
     let is_v2 = protocol_version >= EXECUTION_PROTOCOL_VERSION_V2;
     if is_v2 {
         let req_id = owner_request_id.ok_or_else(|| {
@@ -5010,11 +5007,7 @@ fn validate_request_claim_ownership(
     req_claim: &Value,
     is_v2: bool,
 ) -> CoreResult<()> {
-    let claim_id = req_claim
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let claim_id = req_claim.get("id").and_then(Value::as_str).unwrap_or("");
     if !claim_id.is_empty() && claim_id != owner_request_id {
         return Err(CoreError::Validation(format!(
             "execution_request_claim_mismatch: execution_request_claim id '{claim_id}' disagrees with key '{owner_request_id}'"
@@ -5029,7 +5022,6 @@ fn validate_request_claim_ownership(
         let claim_req_id = req_claim
             .get("request_id")
             .and_then(Value::as_str)
-            .map(str::trim)
             .unwrap_or("");
         if claim_req_id != owner_request_id {
             return Err(CoreError::Validation(format!(
@@ -5243,28 +5235,36 @@ pub(crate) fn validate_prospective_prelaunch_consistency(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // P1-2: Enforce launch-time governing-plan precedence via the exact same
-    // `resolve_committed_cycle_plan` + `compute_prospective_requirements_from_sources` contract
-    // used at launch, preventing eventless or mutated recovery from substituting `"cycle"` over a
-    // governing plan that declares requirements.
+    // P1-1 / P1-2: Reconstruct launch-time governing `cycle_plan` and `cycle` state directly from
+    // committed store events through `prelaunch_rev` (never trusting caller-supplied
+    // `recorded_revision` payload fields), then enforce the exact launch-time precedence contract.
     if let Some(adm_val) = admissions.get(admission_id) {
-        let plans_at_launch: BTreeMap<String, Value> = match committed_opt {
-            Some((_, prelaunch_rev)) => plans
-                .iter()
-                .filter(|(_, pval)| {
-                    pval.get("recorded_revision")
-                        .and_then(Value::as_u64)
-                        .is_none_or(|rev| rev <= prelaunch_rev)
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            None => plans.clone(),
-        };
+        let (plans_at_launch, cycle_at_launch): (BTreeMap<String, Value>, Option<Value>) =
+            match committed_opt {
+                Some((_, prelaunch_rev)) => {
+                    let mut reconstructed_plans = BTreeMap::new();
+                    let mut reconstructed_cycle: Option<Value> = None;
+                    for ev in events {
+                        if ev.revision > prelaunch_rev {
+                            continue;
+                        }
+                        for ch in &ev.changes {
+                            if ch.kind == "cycle_plan" {
+                                reconstructed_plans.insert(ch.key.clone(), ch.value.clone());
+                            } else if ch.kind == "cycle" && ch.key == cycle_id {
+                                reconstructed_cycle = Some(ch.value.clone());
+                            }
+                        }
+                    }
+                    (reconstructed_plans, reconstructed_cycle)
+                }
+                None => (plans.clone(), None),
+            };
         let expected_gov_plan =
             resolve_committed_cycle_plan(&plans_at_launch, adm_val, cycle_id, admission_id)?;
         let expected_snapshot = crate::research::compute_prospective_requirements_from_sources(
             expected_gov_plan.as_ref().map(|(_, pval)| pval),
-            cycle_opt,
+            cycle_at_launch.as_ref().or(cycle_opt),
         )?;
         if src != expected_snapshot.source {
             return Err(CoreError::Validation(format!(
@@ -5721,7 +5721,7 @@ pub fn reconcile_experiment_run_with_publish_hook(
             let owner_request_id = existing
                 .get("request_id")
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or("")
                 .to_string();
             let req_claim_opt = if owner_request_id.is_empty() {
@@ -5757,7 +5757,8 @@ pub fn reconcile_experiment_run_with_publish_hook(
 
             // Run liveness check BEFORE accepting any unsealed terminal evidence (P0-1, P1-5).
             if !recovery.is_sealed_terminal {
-                let liveness_ident = read_spawn_marker_identity(run_dir.as_deref(), &existing)?;
+                let liveness_ident =
+                    read_spawn_marker_identity(run_dir.as_deref(), &existing, protocol_version)?;
                 if let Some(ident) = liveness_ident.liveness_target()
                     && is_spawned_process_alive(ident)?
                 {
@@ -5878,7 +5879,8 @@ pub fn reconcile_experiment_run_with_publish_hook(
             }
 
             if recovery.was_spawned {
-                let spawn_ident = read_spawn_marker_identity(run_dir.as_deref(), &existing)?;
+                let spawn_ident =
+                    read_spawn_marker_identity(run_dir.as_deref(), &existing, protocol_version)?;
                 if let Some(ident) = spawn_ident.liveness_target()
                     && is_spawned_process_alive(ident)?
                 {
@@ -6571,8 +6573,10 @@ pub async fn run_admitted_experiment(
             "stream_limit_bytes must be greater than zero".into(),
         ));
     }
-    if options.request_id.trim().is_empty() {
-        return Err(CoreError::Usage("request_id must not be empty".into()));
+    if options.request_id.trim().is_empty() || options.request_id != options.request_id.trim() {
+        return Err(CoreError::Usage(
+            "request_id must not be empty or contain surrounding whitespace".into(),
+        ));
     }
 
     let store = ResearchStore::open(workspace, false)?;

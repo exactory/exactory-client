@@ -2253,7 +2253,7 @@ fn verify_review_semantic_claims(
     Ok(())
 }
 
-fn verify_review_against_attestation_output(
+pub(crate) fn verify_review_against_attestation_output(
     review: &Value,
     verified: &VerifiedReviewAttestation,
     lookup: &AttestationLookup<'_>,
@@ -6236,6 +6236,18 @@ pub(crate) fn compute_delivered_acceptance_canonical_digest(acc: &Value) -> Core
         }
     }
     compute_canonical_digest(&Value::Object(proj))
+}
+
+/// Computes the canonical digest of a delivered acceptance projection normalized to
+/// `status = "accepted"`, allowing parent lifecycle verification to authenticate that every
+/// immutable mathematical field of a superseded or invalidated acceptance matches its original
+/// `native_acceptance_review` record (P0-2).
+pub(crate) fn compute_delivered_acceptance_as_accepted_digest(acc: &Value) -> CoreResult<String> {
+    let mut normalized = acc.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.insert("status".into(), Value::String("accepted".into()));
+    }
+    compute_delivered_acceptance_canonical_digest(&normalized)
 }
 
 /// Canonical digest over the immutable mathematical fields of a delivered route projection,
@@ -11412,16 +11424,106 @@ fn is_precompiled_lean_artifact_file(file_name: &str) -> bool {
 }
 
 /// Copies the exact confined Lean source/config/ancillary inventory from
+struct StagedLeanBuild {
+    staged_digests: BTreeMap<String, String>,
+    synthesized_manifest_digest: Option<String>,
+    build_output_writable_dirs: Vec<PathBuf>,
+}
+
+fn collect_staged_source_dirs_bottom_up(
+    root: &Path,
+    writable_dirs: &BTreeSet<PathBuf>,
+) -> CoreResult<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if writable_dirs.contains(&cur) {
+            continue;
+        }
+        dirs.push(cur.clone());
+        for entry in fs::read_dir(&cur).map_err(|e| CoreError::format_io(&cur, e))? {
+            let entry = entry.map_err(|e| CoreError::format_io(&cur, e))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| CoreError::format_io(&path, e))?;
+            if meta.file_type().is_dir() && !writable_dirs.contains(&path) {
+                stack.push(path);
+            }
+        }
+    }
+    dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
+    Ok(dirs)
+}
+
+fn extract_lean_package_name(bytes: &[u8], cfg_file: &str, fallback: &str) -> String {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return fallback.to_string();
+    };
+    if cfg_file == "lakefile.toml" {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("name") {
+                let rest = rest.trim_start();
+                if let Some(val_part) = rest.strip_prefix('=') {
+                    let val_part = val_part.trim();
+                    if let Some(quoted) = val_part.strip_prefix('"')
+                        && let Some(end_idx) = quoted.find('"')
+                    {
+                        let parsed = quoted[..end_idx].trim();
+                        if !parsed.is_empty() {
+                            return parsed.to_string();
+                        }
+                    } else if let Some(quoted) = val_part.strip_prefix('\'')
+                        && let Some(end_idx) = quoted.find('\'')
+                    {
+                        let parsed = quoted[..end_idx].trim();
+                        if !parsed.is_empty() {
+                            return parsed.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    } else if cfg_file == "lakefile.lean" {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("package ") {
+                let token = rest.split_whitespace().next().unwrap_or("");
+                let cleaned = token.trim_start_matches('«').trim_end_matches('»').trim();
+                if !cleaned.is_empty() {
+                    return cleaned.to_string();
+                }
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+/// Copies every confined Lean source/config/ancillary file selected by
 /// `collect_confined_lean_source_entries` into an exclusive verifier-owned clean build directory
-/// (excluding all precompiled build outputs and refusing symlinks anywhere in `step_dir`) and
-/// returns the SHA-256 digest of the exact staged bytes written for every entry (P1-6, P2-1).
+/// (excluding all precompiled build outputs and refusing symlinks anywhere in `step_dir`), freezes
+/// the entire staged source directory namespace read-only while exposing only explicit `.lake/build`
+/// and `.lake/config` build-output directories writable, and returns the exact staged byte digests
+/// (P1-4, P1-6, P2-1).
 fn stage_clean_lean_build_dir(
     step_dir: &Path,
     clean_build_dir: &Path,
-) -> CoreResult<BTreeMap<String, String>> {
+) -> CoreResult<StagedLeanBuild> {
     fs::create_dir_all(clean_build_dir).map_err(|e| CoreError::format_io(clean_build_dir, e))?;
     let entries = collect_confined_lean_source_entries(step_dir)?;
     let mut staged_digests = BTreeMap::new();
+    let mut nested_pkgs: Vec<(String, String, String)> = Vec::new();
+    let mut root_pkg_name = "staged_lean_project".to_string();
     for (rel_path, src_path) in entries {
         let bytes = read_confined_regular_file(step_dir, &src_path, &rel_path)?;
         let dst_file = clean_build_dir.join(&rel_path);
@@ -11431,7 +11533,27 @@ fn stage_clean_lean_build_dir(
         fs::write(&dst_file, &bytes).map_err(|e| CoreError::format_io(&dst_file, e))?;
         #[cfg(unix)]
         {
-            let _ = fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o400));
+            fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o400))
+                .map_err(|e| CoreError::format_io(&dst_file, e))?;
+        }
+        if rel_path == "lakefile.toml" || rel_path == "lakefile.lean" {
+            root_pkg_name = extract_lean_package_name(&bytes, &rel_path, &root_pkg_name);
+        } else if let Some((pkg_dir_rel, cfg_file)) = rel_path
+            .strip_suffix("/lakefile.lean")
+            .map(|p| (p, "lakefile.lean"))
+            .or_else(|| {
+                rel_path
+                    .strip_suffix("/lakefile.toml")
+                    .map(|p| (p, "lakefile.toml"))
+            })
+            && !pkg_dir_rel.is_empty()
+            && let Some(dir_name) = Path::new(pkg_dir_rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+        {
+            let pkg_name = extract_lean_package_name(&bytes, cfg_file, dir_name);
+            nested_pkgs.push((pkg_dir_rel.to_string(), pkg_name, cfg_file.to_string()));
         }
         staged_digests.insert(rel_path, compute_sha256_hex(&bytes));
     }
@@ -11440,25 +11562,102 @@ fn stage_clean_lean_build_dir(
             "evidence_lean_sources_missing: lean step contains no tracked Lean source files".into(),
         ));
     }
-    Ok(staged_digests)
+    nested_pkgs.sort();
+    nested_pkgs.dedup();
+
+    // Synthesize a deterministic read-only lake-manifest.json when none is pre-staged so `lake build`
+    // never needs write access to the staged source root directory on either macOS or Linux (P1-4).
+    let synthesized_manifest_digest = if !staged_digests.contains_key("lake-manifest.json") {
+        let pkg_entries: Vec<Value> = nested_pkgs
+            .iter()
+            .map(|(dir_rel, pkg_name, cfg_file)| {
+                json!({
+                    "type": "path",
+                    "scope": "",
+                    "name": pkg_name,
+                    "manifestFile": "lake-manifest.json",
+                    "inherited": false,
+                    "dir": dir_rel,
+                    "copy": false,
+                    "configFile": cfg_file,
+                })
+            })
+            .collect();
+        let manifest_doc = json!({
+            "version": "1.3.0",
+            "packagesDir": ".lake/packages",
+            "packages": pkg_entries,
+            "name": root_pkg_name,
+            "lakeDir": ".lake",
+            "fixedToolchain": false,
+        });
+        let manifest_bytes = encode_canonical_json(&manifest_doc)?.into_bytes();
+        let manifest_path = clean_build_dir.join("lake-manifest.json");
+        fs::write(&manifest_path, &manifest_bytes)
+            .map_err(|e| CoreError::format_io(&manifest_path, e))?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o400))
+                .map_err(|e| CoreError::format_io(&manifest_path, e))?;
+        }
+        Some(compute_sha256_hex(&manifest_bytes))
+    } else {
+        None
+    };
+
+    let mut raw_writable_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut build_output_writable_dirs: Vec<PathBuf> = Vec::new();
+    let mut register_output_dir = |rel_dir: PathBuf| -> CoreResult<()> {
+        fs::create_dir_all(&rel_dir).map_err(|e| CoreError::format_io(&rel_dir, e))?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&rel_dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| CoreError::format_io(&rel_dir, e))?;
+        }
+        raw_writable_dirs.insert(rel_dir.clone());
+        let canon = fs::canonicalize(&rel_dir).map_err(|e| CoreError::format_io(&rel_dir, e))?;
+        push_unique_path(&mut build_output_writable_dirs, canon);
+        Ok(())
+    };
+    register_output_dir(clean_build_dir.join(".lake").join("build"))?;
+    register_output_dir(clean_build_dir.join(".lake").join("config"))?;
+    for (pkg_dir_rel, _, _) in &nested_pkgs {
+        let pkg_lake = clean_build_dir.join(pkg_dir_rel).join(".lake");
+        register_output_dir(pkg_lake.join("build"))?;
+        register_output_dir(pkg_lake.join("config"))?;
+    }
+
+    #[cfg(unix)]
+    {
+        for ro_dir in collect_staged_source_dirs_bottom_up(clean_build_dir, &raw_writable_dirs)? {
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500))
+                .map_err(|e| CoreError::format_io(&ro_dir, e))?;
+        }
+    }
+
+    Ok(StagedLeanBuild {
+        staged_digests,
+        synthesized_manifest_digest,
+        build_output_writable_dirs,
+    })
 }
 
 /// Verifies after compilation that every tracked staged source/ancillary file inside
-/// `clean_build_dir` still matches the exact pre-build `staged_digests` (allowing only newly
-/// generated `lake-manifest.json` files when not present in `staged_digests`) (P1-7).
+/// `clean_build_dir` (including any verifier-synthesized `lake-manifest.json`) matches the exact
+/// pre-build staged inventory with zero additions, removals, or modifications (P1-4, P1-7).
 fn verify_staged_lean_build_sources_unchanged(
     clean_build_dir: &Path,
     staged_digests: &BTreeMap<String, String>,
+    synthesized_manifest_digest: Option<&str>,
 ) -> CoreResult<()> {
     let canon_build_dir =
         fs::canonicalize(clean_build_dir).map_err(|e| CoreError::format_io(clean_build_dir, e))?;
-    let mut post_staged = collect_confined_lean_source_digests(&canon_build_dir)?;
-    post_staged.retain(|rel, _| {
-        let is_new_manifest = (rel == "lake-manifest.json" || rel.ends_with("/lake-manifest.json"))
-            && !staged_digests.contains_key(rel);
-        !is_new_manifest
-    });
-    if post_staged != *staged_digests {
+    let post_staged = collect_confined_lean_source_digests(&canon_build_dir)?;
+    let mut expected = staged_digests.clone();
+    if let Some(manifest_dig) = synthesized_manifest_digest {
+        expected.insert("lake-manifest.json".to_string(), manifest_dig.to_string());
+    }
+    if post_staged != expected {
         return Err(CoreError::Validation(
             "evidence_lean_source_drift: staged Lean source or ancillary files inside build directory changed during compilation".into(),
         ));
@@ -12327,6 +12526,7 @@ struct OwnedTempDirGuard(PathBuf);
 
 impl Drop for OwnedTempDirGuard {
     fn drop(&mut self) {
+        make_tree_writable_recursive(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -12366,6 +12566,8 @@ struct VerifierSandbox {
     backend: &'static str,
     wrapper_program: PathBuf,
     writable_paths: Vec<PathBuf>,
+    readonly_subpaths: Vec<PathBuf>,
+    writable_override_subpaths: Vec<PathBuf>,
     readonly_file_paths: Vec<PathBuf>,
     private_tmp_dir: PathBuf,
     deny_paths: Vec<PathBuf>,
@@ -12403,6 +12605,14 @@ fn build_macos_sandbox_profile(sb: &VerifierSandbox) -> CoreResult<String> {
     );
     for path in &sb.writable_paths {
         let raw = validate_macos_sandbox_literal_path(path, "writable sandbox path")?;
+        profile.push_str(&format!("(allow file-write* (subpath \"{raw}\"))\n"));
+    }
+    for path in &sb.readonly_subpaths {
+        let raw = validate_macos_sandbox_literal_path(path, "read-only staged source tree")?;
+        profile.push_str(&format!("(deny file-write* (subpath \"{raw}\"))\n"));
+    }
+    for path in &sb.writable_override_subpaths {
+        let raw = validate_macos_sandbox_literal_path(path, "writable build output subpath")?;
         profile.push_str(&format!("(allow file-write* (subpath \"{raw}\"))\n"));
     }
     for path in &sb.readonly_file_paths {
@@ -12459,6 +12669,16 @@ async fn run_sanitized_step_with_env_and_sandbox(
                 .arg("--proc")
                 .arg("/proc");
             for path in &sb.writable_paths {
+                if path.exists() {
+                    wrapped.arg("--bind").arg(path).arg(path);
+                }
+            }
+            for path in &sb.readonly_subpaths {
+                if path.exists() {
+                    wrapped.arg("--ro-bind").arg(path).arg(path);
+                }
+            }
+            for path in &sb.writable_override_subpaths {
                 if path.exists() {
                     wrapped.arg("--bind").arg(path).arg(path);
                 }
@@ -12695,6 +12915,8 @@ async fn probe_and_build_verifier_sandbox(
                 backend: SANDBOX_BACKEND_MACOS,
                 wrapper_program,
                 writable_paths: writable_paths.clone(),
+                readonly_subpaths: Vec::new(),
+                writable_override_subpaths: Vec::new(),
                 readonly_file_paths: Vec::new(),
                 private_tmp_dir: private_tmp_dir.to_path_buf(),
                 deny_paths: deny_paths.clone(),
@@ -12716,6 +12938,8 @@ async fn probe_and_build_verifier_sandbox(
                 backend: SANDBOX_BACKEND_LINUX_BWRAP,
                 wrapper_program,
                 writable_paths: writable_paths.clone(),
+                readonly_subpaths: Vec::new(),
+                writable_override_subpaths: Vec::new(),
                 readonly_file_paths: Vec::new(),
                 private_tmp_dir: private_tmp_dir.to_path_buf(),
                 deny_paths: deny_paths.clone(),
@@ -12990,6 +13214,8 @@ async fn probe_and_build_verifier_sandbox(
         backend: candidate.backend,
         wrapper_program: candidate.wrapper_program,
         writable_paths: candidate.writable_paths,
+        readonly_subpaths: Vec::new(),
+        writable_override_subpaths: Vec::new(),
         readonly_file_paths: Vec::new(),
         private_tmp_dir: candidate.private_tmp_dir,
         deny_paths: final_deny,
@@ -13905,49 +14131,70 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
             // staged bytes written there, verify they match `pre_source_digests` BEFORE building,
             // and sign that exact staged inventory so a transient staging-window swap cannot slip
             // different bytes into `lake build`.
-            let (build_dir_path, staged_source_digests, build_out) = if let Some(sb) =
-                sandbox.as_ref()
-            {
-                let clean_build_dir = sb
-                    .private_tmp_dir
-                    .join(format!("lean-build-{check_salt:016x}"));
-                let staged = stage_clean_lean_build_dir(&dir, &clean_build_dir)?;
-                if staged != pre_source_digests {
-                    return Err(CoreError::Validation(
+            let (build_dir_path, staged_source_digests, synthesized_manifest_digest, build_out) =
+                if let Some(sb) = sandbox.as_ref() {
+                    let clean_build_dir = sb
+                        .private_tmp_dir
+                        .join(format!("lean-build-{check_salt:016x}"));
+                    let staged_build = stage_clean_lean_build_dir(&dir, &clean_build_dir)?;
+                    if staged_build.staged_digests != pre_source_digests {
+                        return Err(CoreError::Validation(
                             "evidence_toctou_mismatch: Lean staged source bytes disagreed with initial source snapshot".into(),
                         ));
-                }
-                let canon_clean_build = fs::canonicalize(&clean_build_dir)
-                    .map_err(|e| CoreError::format_io(&clean_build_dir, e))?;
-                // P1-7: Enforce OS-sandbox read-only protection on every staged source and
-                // ancillary file inside `canon_clean_build` while keeping `.lake/build` writable.
-                let mut build_sandbox = sb.clone();
-                for rel in staged.keys() {
-                    let staged_file = canon_clean_build.join(rel);
-                    let canon_file = fs::canonicalize(&staged_file)
-                        .map_err(|e| CoreError::format_io(&staged_file, e))?;
-                    push_unique_path(&mut build_sandbox.readonly_file_paths, canon_file);
-                }
-                let out = run_sanitized_step_with_path_and_sandbox(
-                    &exec_prog,
-                    &["build", target_module],
-                    &canon_clean_build,
-                    safe_path_opt.as_deref(),
-                    Some(&build_sandbox),
-                )
-                .await?;
-                (canon_clean_build, staged, out)
-            } else {
-                let out = run_sanitized_step_with_path_and_sandbox(
-                    &exec_prog,
-                    &["build"],
-                    &dir,
-                    safe_path_opt.as_deref(),
-                    sandbox.as_ref(),
-                )
-                .await?;
-                (dir.clone(), pre_source_digests.clone(), out)
-            };
+                    }
+                    let canon_clean_build = fs::canonicalize(&clean_build_dir)
+                        .map_err(|e| CoreError::format_io(&clean_build_dir, e))?;
+                    // P1-4 / P1-7: Freeze the entire staged source tree read-only inside the OS
+                    // sandbox, re-allowing writes ONLY inside pre-created `.lake/build` and
+                    // `.lake/config` build-output directories.
+                    let mut build_sandbox = sb.clone();
+                    push_unique_path(
+                        &mut build_sandbox.readonly_subpaths,
+                        canon_clean_build.clone(),
+                    );
+                    for out_dir in &staged_build.build_output_writable_dirs {
+                        push_unique_path(
+                            &mut build_sandbox.writable_override_subpaths,
+                            out_dir.clone(),
+                        );
+                    }
+                    for rel in staged_build.staged_digests.keys() {
+                        let staged_file = canon_clean_build.join(rel);
+                        let canon_file = fs::canonicalize(&staged_file)
+                            .map_err(|e| CoreError::format_io(&staged_file, e))?;
+                        push_unique_path(&mut build_sandbox.readonly_file_paths, canon_file);
+                    }
+                    if staged_build.synthesized_manifest_digest.is_some() {
+                        let manifest_file = canon_clean_build.join("lake-manifest.json");
+                        let canon_manifest = fs::canonicalize(&manifest_file)
+                            .map_err(|e| CoreError::format_io(&manifest_file, e))?;
+                        push_unique_path(&mut build_sandbox.readonly_file_paths, canon_manifest);
+                    }
+                    let out = run_sanitized_step_with_path_and_sandbox(
+                        &exec_prog,
+                        &["build", target_module],
+                        &canon_clean_build,
+                        safe_path_opt.as_deref(),
+                        Some(&build_sandbox),
+                    )
+                    .await?;
+                    (
+                        canon_clean_build,
+                        staged_build.staged_digests,
+                        staged_build.synthesized_manifest_digest,
+                        out,
+                    )
+                } else {
+                    let out = run_sanitized_step_with_path_and_sandbox(
+                        &exec_prog,
+                        &["build"],
+                        &dir,
+                        safe_path_opt.as_deref(),
+                        sandbox.as_ref(),
+                    )
+                    .await?;
+                    (dir.clone(), pre_source_digests.clone(), None, out)
+                };
             let mut log = build_out.combined_log;
             let mut final_source_digests = staged_source_digests.clone();
             let mut formal_semantics_val = Value::Null;
@@ -14243,6 +14490,7 @@ async fn verify_attack_step_internal(req: &StepVerifyRequest<'_>) -> CoreResult<
                     verify_staged_lean_build_sources_unchanged(
                         &build_dir_path,
                         &staged_source_digests,
+                        synthesized_manifest_digest.as_deref(),
                     )?;
                 }
                 let post_source_digests = collect_confined_lean_source_digests(&dir)?;
@@ -14700,11 +14948,16 @@ struct RouteAuthorization {
 }
 
 #[derive(Debug, Clone)]
-struct ObligationProofWitness {
-    acceptance_ids: BTreeSet<String>,
-    acceptance_policies: BTreeMap<String, String>,
-    route_ids: BTreeSet<String>,
-    route_authorizations: BTreeMap<String, RouteAuthorization>,
+enum CompactObligationWitness {
+    Direct {
+        acceptance_id: String,
+        effective_policy: &'static str,
+    },
+    Reduction {
+        auth: RouteAuthorization,
+        route_effective_policy: &'static str,
+        premises: Vec<std::sync::Arc<CompactObligationWitness>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -14717,12 +14970,25 @@ struct RootProofWitness {
 }
 
 struct ObligationWitnessTable {
-    proved_witnesses: BTreeMap<String, ObligationProofWitness>,
+    proved_witnesses: BTreeMap<String, std::sync::Arc<CompactObligationWitness>>,
     raw_proved_obs: BTreeSet<String>,
     disproved_obs: BTreeSet<String>,
     conflicted_obs: BTreeSet<String>,
     excluded_positive_obs: BTreeSet<String>,
     remaining_budget: WitnessWorkBudget,
+}
+
+fn is_evidence_conflict_error(err: &CoreError) -> bool {
+    matches!(err, CoreError::Validation(msg) if msg.starts_with("evidence_conflict:"))
+}
+
+fn is_witness_resource_limit_error(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Validation(msg)
+            if msg.contains("witness_solver_resource_limit")
+                || msg.contains("native_attempt_witness_resource_limit")
+    )
 }
 
 fn is_route_established(route: &Value) -> bool {
@@ -15548,6 +15814,283 @@ fn collect_valid_acceptance_dependencies(
     ))
 }
 
+/// Computes the exact set of acceptances that lie on or can reach any cycle in the controller's
+/// explicit `dependency_ids` graph in O(V + E) time via iterative reverse Kahn peeling (P1-2).
+fn compute_controller_acceptances_reaching_cycle(
+    state: &ControllerState,
+    budget: &mut WitnessWorkBudget,
+) -> CoreResult<BTreeSet<String>> {
+    let mut out_deg: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rev_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (aid, acc) in &state.acceptances {
+        budget.charge(1, "witness_solver_resource_limit")?;
+        let Some(acc_obj) = acc.as_object() else {
+            out_deg.insert(aid.clone(), 0);
+            continue;
+        };
+        let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{aid}'"))?;
+        let mut unique_in_graph: BTreeSet<String> = BTreeSet::new();
+        for dep in deps {
+            budget.charge(1, "witness_solver_resource_limit")?;
+            if state.acceptances.contains_key(&dep) {
+                unique_in_graph.insert(dep);
+            }
+        }
+        out_deg.insert(aid.clone(), unique_in_graph.len());
+        for dep in unique_in_graph {
+            rev_adj.entry(dep).or_default().push(aid.clone());
+        }
+    }
+    let mut queue: VecDeque<String> = out_deg
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(aid, _)| aid.clone())
+        .collect();
+    while let Some(sink) = queue.pop_front() {
+        budget.charge(1, "witness_solver_resource_limit")?;
+        if let Some(parents) = rev_adj.get(&sink) {
+            for parent in parents {
+                budget.charge(1, "witness_solver_resource_limit")?;
+                if let Some(deg) = out_deg.get_mut(parent)
+                    && *deg > 0
+                {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(parent.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out_deg
+        .into_iter()
+        .filter(|&(_, deg)| deg > 0)
+        .map(|(aid, _)| aid)
+        .collect())
+}
+
+/// Validates a single controller acceptance seed and its entire transitive explicit dependency
+/// closure in amortized O(V + E) time using shared per-`(acceptance_id, incoming_policy)` DAG
+/// memoization over acyclic acceptances (P1-2).
+fn is_controller_acceptance_dep_closure_valid_memoized(
+    state: &ControllerState,
+    seed_aid: &str,
+    incoming_policy: &'static str,
+    ctx: &mut WitnessSolverContext<'_>,
+) -> CoreResult<bool> {
+    let reaches_cycle = ctx.reaches_cycle;
+    let disproved_obs = ctx.disproved_obs;
+    let mode = ctx.mode;
+    let proof_dep_memo = &mut ctx.dep_valid_memo;
+    let budget = &mut *ctx.budget;
+    enum DepFrame {
+        Enter {
+            acc_id: String,
+            pol: &'static str,
+            is_seed: bool,
+        },
+        Exit {
+            acc_id: String,
+            pol: &'static str,
+            cacheable_proof: bool,
+            children: Vec<(String, &'static str)>,
+        },
+    }
+
+    if reaches_cycle.contains(seed_aid) {
+        return Ok(false);
+    }
+    let Some(seed_acc) = state.acceptances.get(seed_aid) else {
+        return Ok(false);
+    };
+    let seed_is_proof = seed_acc.get("outcome").and_then(Value::as_str) == Some("proof");
+    if seed_is_proof
+        && let Some(&cached) = proof_dep_memo.get(&(seed_aid.to_string(), incoming_policy))
+    {
+        return Ok(cached);
+    }
+
+    let mut root_result: Option<bool> = None;
+    let mut stack: Vec<DepFrame> = vec![DepFrame::Enter {
+        acc_id: seed_aid.to_string(),
+        pol: incoming_policy,
+        is_seed: true,
+    }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            DepFrame::Exit {
+                acc_id,
+                pol,
+                cacheable_proof,
+                children,
+            } => {
+                let ok = children.iter().all(|(cid, cpol)| {
+                    proof_dep_memo
+                        .get(&(cid.clone(), *cpol))
+                        .copied()
+                        .unwrap_or(false)
+                });
+                if cacheable_proof {
+                    proof_dep_memo.insert((acc_id.clone(), pol), ok);
+                }
+                if acc_id == seed_aid && pol == incoming_policy && root_result.is_none() {
+                    root_result = Some(ok);
+                }
+            }
+            DepFrame::Enter {
+                acc_id,
+                pol,
+                is_seed,
+            } => {
+                let key = (acc_id.clone(), pol);
+                if !is_seed && proof_dep_memo.contains_key(&key) {
+                    continue;
+                }
+                budget.charge(1, "witness_solver_resource_limit")?;
+                let record_outcome =
+                    |val: bool,
+                     is_seed_node: bool,
+                     cacheable: bool,
+                     memo: &mut BTreeMap<(String, &'static str), bool>,
+                     root_out: &mut Option<bool>| {
+                        if cacheable {
+                            memo.insert((acc_id.clone(), pol), val);
+                        }
+                        if is_seed_node {
+                            *root_out = Some(val);
+                        }
+                    };
+                if reaches_cycle.contains(&acc_id) {
+                    record_outcome(false, is_seed, !is_seed, proof_dep_memo, &mut root_result);
+                    continue;
+                }
+                let Some(acc) = state.acceptances.get(&acc_id) else {
+                    record_outcome(false, is_seed, !is_seed, proof_dep_memo, &mut root_result);
+                    continue;
+                };
+                let outcome = acc.get("outcome").and_then(Value::as_str).unwrap_or("");
+                let cacheable_proof = !is_seed || outcome == "proof";
+                if !is_acceptance_eligible_for_witness(state, acc, mode)? {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                if !is_seed && outcome != "proof" {
+                    record_outcome(false, is_seed, true, proof_dep_memo, &mut root_result);
+                    continue;
+                }
+                let Some(ob_id) = acc.get("obligation_id").and_then(Value::as_str) else {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                };
+                if (!is_seed || outcome != "counterexample") && disproved_obs.contains(ob_id) {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                let effective_policy =
+                    canonicalize_proof_policy(resolve_effective_acceptance_policy(state, acc, pol));
+                if !acceptance_satisfies_policy(acc, effective_policy) {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                let acc_obj = acc.as_object().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "proof_witness_invalid: acceptance '{acc_id}' must be a JSON object"
+                    ))
+                })?;
+                let deps = parse_strict_dependency_ids(acc_obj, &format!("acceptance '{acc_id}'"))?;
+                let cur_assumptions = resolve_obligation_assumption_ids(state, ob_id)?;
+                let mut children: Vec<(String, &'static str)> = Vec::with_capacity(deps.len());
+                let mut edge_invalid = false;
+                for dep in deps {
+                    budget.charge(1, "witness_solver_resource_limit")?;
+                    if dep == acc_id || reaches_cycle.contains(&dep) {
+                        edge_invalid = true;
+                        break;
+                    }
+                    let Some(dep_acc) = state.acceptances.get(&dep) else {
+                        edge_invalid = true;
+                        break;
+                    };
+                    let Some(dep_ob_id) = dep_acc.get("obligation_id").and_then(Value::as_str)
+                    else {
+                        edge_invalid = true;
+                        break;
+                    };
+                    let dep_assumptions = resolve_obligation_assumption_ids(state, dep_ob_id)?;
+                    if !dep_assumptions.is_subset(&cur_assumptions) {
+                        edge_invalid = true;
+                        break;
+                    }
+                    children.push((dep, effective_policy));
+                }
+                if edge_invalid {
+                    record_outcome(
+                        false,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                if children.is_empty() {
+                    record_outcome(
+                        true,
+                        is_seed,
+                        cacheable_proof,
+                        proof_dep_memo,
+                        &mut root_result,
+                    );
+                    continue;
+                }
+                let to_visit: Vec<(String, &'static str)> = children
+                    .iter()
+                    .filter(|(cid, cpol)| !proof_dep_memo.contains_key(&(cid.clone(), *cpol)))
+                    .cloned()
+                    .collect();
+                stack.push(DepFrame::Exit {
+                    acc_id,
+                    pol,
+                    cacheable_proof,
+                    children,
+                });
+                for (cid, cpol) in to_visit.into_iter().rev() {
+                    stack.push(DepFrame::Enter {
+                        acc_id: cid,
+                        pol: cpol,
+                        is_seed: false,
+                    });
+                }
+            }
+        }
+    }
+    Ok(root_result.unwrap_or(false))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RequiredLeanSemantics {
     proposition_norm: String,
@@ -15555,13 +16098,18 @@ struct RequiredLeanSemantics {
     conclusion_semantic_digest: String,
 }
 
+type ObligationWitnessMemoKey = (String, &'static str, Option<RequiredLeanSemantics>);
+type SharedCompactWitness = std::sync::Arc<CompactObligationWitness>;
+
 struct WitnessSolverContext<'a> {
     direct_proofs: &'a BTreeMap<String, Vec<String>>,
+    reaches_cycle: &'a BTreeSet<String>,
     disproved_obs: ExcludedObsView<'a>,
     valid_routes_by_concl: &'a BTreeMap<String, Vec<(Vec<String>, RouteAuthorization)>>,
     mode: WitnessEligibilityMode,
-    visiting: BTreeSet<(String, String, Option<RequiredLeanSemantics>)>,
-    memo: BTreeMap<(String, String, Option<RequiredLeanSemantics>), Option<ObligationProofWitness>>,
+    visiting: BTreeSet<ObligationWitnessMemoKey>,
+    memo: BTreeMap<ObligationWitnessMemoKey, Option<SharedCompactWitness>>,
+    dep_valid_memo: BTreeMap<(String, &'static str), bool>,
     budget: &'a mut WitnessWorkBudget,
 }
 
@@ -15651,7 +16199,7 @@ fn solve_positive_obligation_witness(
     required_lean_semantics: Option<&RequiredLeanSemantics>,
     depth: usize,
     ctx: &mut WitnessSolverContext<'_>,
-) -> CoreResult<(Option<ObligationProofWitness>, bool)> {
+) -> CoreResult<(Option<std::sync::Arc<CompactObligationWitness>>, bool)> {
     ctx.budget.charge(1, "witness_solver_resource_limit")?;
     if depth > MAX_WITNESS_ROUTE_DEPTH {
         return Err(CoreError::Validation(format!(
@@ -15662,10 +16210,11 @@ fn solve_positive_obligation_witness(
         return Ok((None, false));
     }
     let local_policy = resolve_obligation_policy(state, obligation_id);
-    let effective_policy = select_stricter_proof_policy(required_policy, local_policy);
+    let effective_policy =
+        canonicalize_proof_policy(select_stricter_proof_policy(required_policy, local_policy));
     let memo_key = (
         obligation_id.to_string(),
-        effective_policy.to_string(),
+        effective_policy,
         required_lean_semantics.cloned(),
     );
     if let Some(cached) = ctx.memo.get(&memo_key) {
@@ -15675,7 +16224,7 @@ fn solve_positive_obligation_witness(
         return Ok((None, true));
     }
 
-    let mut result: Option<ObligationProofWitness> = None;
+    let mut result: Option<std::sync::Arc<CompactObligationWitness>> = None;
     let mut hit_cycle = false;
     if let Some(direct_accs) = ctx.direct_proofs.get(obligation_id) {
         // direct_proofs entries are pre-sorted by (policy rank, correspondence rank, id) in
@@ -15715,23 +16264,16 @@ fn solve_positive_obligation_witness(
                     continue;
                 }
             }
-            let mut seed = BTreeMap::new();
-            seed.insert(aid.clone(), effective_policy.to_string());
-            if let Some(expanded_policies) = collect_valid_acceptance_dependencies(
+            if is_controller_acceptance_dep_closure_valid_memoized(
                 state,
-                &seed,
-                None,
-                ctx.disproved_obs,
-                ctx.mode,
-                ctx.budget,
+                aid,
+                effective_policy,
+                ctx,
             )? {
-                let acceptance_ids: BTreeSet<String> = expanded_policies.keys().cloned().collect();
-                result = Some(ObligationProofWitness {
-                    acceptance_ids,
-                    acceptance_policies: expanded_policies,
-                    route_ids: BTreeSet::new(),
-                    route_authorizations: BTreeMap::new(),
-                });
+                result = Some(std::sync::Arc::new(CompactObligationWitness::Direct {
+                    acceptance_id: aid.clone(),
+                    effective_policy,
+                }));
                 break;
             }
         }
@@ -15744,8 +16286,11 @@ fn solve_positive_obligation_witness(
             // Propagate reduction acceptance standard into premises BEFORE solving them (P1-1),
             // require every premise's assumption set to stay contained in the conclusion's (P0-2),
             // and bind Lean reduction premises 1-to-1 to exact kernel semantic digests (P0-1).
-            let route_effective_policy =
-                resolve_route_effective_policy(state, auth, effective_policy);
+            let route_effective_policy = canonicalize_proof_policy(resolve_route_effective_policy(
+                state,
+                auth,
+                effective_policy,
+            ));
             if !route_authorization_satisfies_policy(state, auth, route_effective_policy) {
                 continue;
             }
@@ -15771,9 +16316,8 @@ fn solve_positive_obligation_witness(
                 } else {
                     None
                 };
-            let mut combined_policies: BTreeMap<String, String> = BTreeMap::new();
-            let mut combined_routes = BTreeSet::new();
-            let mut combined_auths = BTreeMap::new();
+            let mut premise_witnesses: Vec<std::sync::Arc<CompactObligationWitness>> =
+                Vec::with_capacity(premises.len());
             let mut all_ok = true;
             for p in premises {
                 let prem_req_sem = if let Some(ref lb) = lean_binding {
@@ -15797,47 +16341,32 @@ fn solve_positive_obligation_witness(
                     hit_cycle = true;
                 }
                 match pw_opt {
-                    Some(pw) if !pw.acceptance_ids.is_empty() => {
-                        merge_stricter_acceptance_policies(
-                            &mut combined_policies,
-                            &pw.acceptance_policies,
-                        );
-                        combined_routes.extend(pw.route_ids);
-                        combined_auths.extend(pw.route_authorizations);
-                    }
-                    _ => {
+                    Some(pw) => premise_witnesses.push(pw),
+                    None => {
                         all_ok = false;
                         break;
                     }
                 }
             }
             if all_ok {
-                if let Some(ref red_acc) = auth.acceptance_id {
-                    let entry = combined_policies
-                        .entry(red_acc.clone())
-                        .or_insert_with(|| route_effective_policy.to_string());
-                    *entry = select_stricter_proof_policy(entry.as_str(), route_effective_policy)
-                        .to_string();
-                }
-                if let Some(expanded_policies) = collect_valid_acceptance_dependencies(
-                    state,
-                    &combined_policies,
-                    None,
-                    ctx.disproved_obs,
-                    ctx.mode,
-                    ctx.budget,
-                )? && !expanded_policies.is_empty()
-                {
-                    let acceptance_ids: BTreeSet<String> =
-                        expanded_policies.keys().cloned().collect();
-                    combined_routes.insert(auth.route_id.clone());
-                    combined_auths.insert(auth.route_id.clone(), auth.clone());
-                    result = Some(ObligationProofWitness {
-                        acceptance_ids,
-                        acceptance_policies: expanded_policies,
-                        route_ids: combined_routes,
-                        route_authorizations: combined_auths,
-                    });
+                let red_acc_ok = if let Some(ref red_acc) = auth.acceptance_id {
+                    is_controller_acceptance_dep_closure_valid_memoized(
+                        state,
+                        red_acc,
+                        route_effective_policy,
+                        ctx,
+                    )?
+                } else {
+                    true
+                };
+                let has_supporting_acceptance =
+                    auth.acceptance_id.is_some() || !premise_witnesses.is_empty();
+                if red_acc_ok && has_supporting_acceptance {
+                    result = Some(std::sync::Arc::new(CompactObligationWitness::Reduction {
+                        auth: auth.clone(),
+                        route_effective_policy,
+                        premises: premise_witnesses,
+                    }));
                     break;
                 }
             }
@@ -15934,9 +16463,11 @@ fn compute_obligation_witnesses_with_mode(
         }
     }
 
-    // P0-1, P1-7: Compute canonical well-founded 3-valued disproof bounds `(L*, U*)` via monotone
-    // Van Gelder alternating fixpoint under a single shared work budget across the entire table.
+    // P0-1, P1-2, P1-7: Compute global cycle reachability once in O(V + E), then compute
+    // canonical well-founded 3-valued disproof bounds `(L*, U*)` and compact shared DAG witnesses
+    // under a single shared work budget across the entire table.
     let mut budget = WitnessWorkBudget::new(MAX_WITNESS_WORK_UNITS);
+    let reaches_cycle = compute_controller_acceptances_reaching_cycle(state, &mut budget)?;
     let all_obs: BTreeSet<String> = state.obligations.keys().cloned().collect();
     let bounds = compute_well_founded_disproof_bounds(&all_obs, |excluded| {
         budget.charge(1, "witness_solver_resource_limit")?;
@@ -15988,6 +16519,7 @@ fn compute_obligation_witnesses_with_mode(
         let local_policy = resolve_obligation_policy(state, oid);
         let mut check_ctx = WitnessSolverContext {
             direct_proofs: &direct_proofs,
+            reaches_cycle: &reaches_cycle,
             disproved_obs: ExcludedObsView {
                 set: &bounds.possibly_disproved,
                 exempt_ob: Some(oid.as_str()),
@@ -15996,6 +16528,7 @@ fn compute_obligation_witnesses_with_mode(
             mode,
             visiting: BTreeSet::new(),
             memo: BTreeMap::new(),
+            dep_valid_memo: BTreeMap::new(),
             budget: &mut budget,
         };
         let (pos_opt, _) =
@@ -16013,6 +16546,7 @@ fn compute_obligation_witnesses_with_mode(
 
     let mut solver_ctx = WitnessSolverContext {
         direct_proofs: &direct_proofs,
+        reaches_cycle: &reaches_cycle,
         disproved_obs: ExcludedObsView {
             set: &excluded_positive_obs,
             exempt_ob: None,
@@ -16021,6 +16555,7 @@ fn compute_obligation_witnesses_with_mode(
         mode,
         visiting: BTreeSet::new(),
         memo: BTreeMap::new(),
+        dep_valid_memo: BTreeMap::new(),
         budget: &mut budget,
     };
     let mut proved_witnesses = BTreeMap::new();
@@ -16069,18 +16604,82 @@ fn compute_root_proof_witness_from_table(
             "evidence_conflict: root obligation has both accepted proof and counterexample".into(),
         ));
     }
-    if let Some(w) = table.proved_witnesses.get(root_id) {
-        if w.acceptance_ids.is_empty() {
+    if let Some(root_compact) = table.proved_witnesses.get(root_id).cloned() {
+        // Materialize the full transitive root witness ONCE in O(V + E) from the compact DAG.
+        let mut seed_policies: BTreeMap<String, String> = BTreeMap::new();
+        let mut route_ids: BTreeSet<String> = BTreeSet::new();
+        let mut route_authorizations: BTreeMap<String, RouteAuthorization> = BTreeMap::new();
+        let mut seen_ptrs: BTreeSet<usize> = BTreeSet::new();
+        let mut work: Vec<std::sync::Arc<CompactObligationWitness>> = vec![root_compact];
+        while let Some(node) = work.pop() {
+            let ptr = std::sync::Arc::as_ptr(&node) as usize;
+            if !seen_ptrs.insert(ptr) {
+                continue;
+            }
+            table
+                .remaining_budget
+                .charge(1, "witness_solver_resource_limit")?;
+            match node.as_ref() {
+                CompactObligationWitness::Direct {
+                    acceptance_id,
+                    effective_policy,
+                } => {
+                    let entry = seed_policies
+                        .entry(acceptance_id.clone())
+                        .or_insert_with(|| (*effective_policy).to_string());
+                    *entry =
+                        select_stricter_proof_policy(entry.as_str(), effective_policy).to_string();
+                }
+                CompactObligationWitness::Reduction {
+                    auth,
+                    route_effective_policy,
+                    premises,
+                } => {
+                    route_ids.insert(auth.route_id.clone());
+                    route_authorizations.insert(auth.route_id.clone(), auth.clone());
+                    if let Some(ref red_acc) = auth.acceptance_id {
+                        let entry = seed_policies
+                            .entry(red_acc.clone())
+                            .or_insert_with(|| (*route_effective_policy).to_string());
+                        *entry =
+                            select_stricter_proof_policy(entry.as_str(), route_effective_policy)
+                                .to_string();
+                    }
+                    for prem in premises {
+                        work.push(std::sync::Arc::clone(prem));
+                    }
+                }
+            }
+        }
+        let expanded_policies = collect_valid_acceptance_dependencies(
+            state,
+            &seed_policies,
+            None,
+            ExcludedObsView {
+                set: &table.excluded_positive_obs,
+                exempt_ob: None,
+            },
+            mode,
+            &mut table.remaining_budget,
+        )?
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "proof_witness_empty: root obligation proof lacks valid supporting acceptances"
+                    .into(),
+            )
+        })?;
+        if expanded_policies.is_empty() {
             return Err(CoreError::Validation(
                 "proof_witness_empty: root obligation proof lacks supporting acceptances".into(),
             ));
         }
+        let acceptance_ids: Vec<String> = expanded_policies.keys().cloned().collect();
         return Ok(Some(RootProofWitness {
             outcome: "proof",
-            acceptance_ids: w.acceptance_ids.iter().cloned().collect(),
-            acceptance_policies: w.acceptance_policies.clone(),
-            route_ids: w.route_ids.iter().cloned().collect(),
-            route_authorizations: w.route_authorizations.values().cloned().collect(),
+            acceptance_ids,
+            acceptance_policies: expanded_policies,
+            route_ids: route_ids.into_iter().collect(),
+            route_authorizations: route_authorizations.into_values().collect(),
         }));
     }
     if table.disproved_obs.contains(root_id) {
@@ -16231,7 +16830,7 @@ fn compute_acceptance_witness_eligibility_memoized(
                 if memo.contains_key(&key) {
                     continue;
                 }
-                budget.charge(1, "summary_acceptance_eligibility")?;
+                budget.charge(1, "witness_solver_resource_limit")?;
                 if active_nodes.contains(&acc_id) {
                     memo.insert(key, false);
                     continue;
@@ -19192,6 +19791,21 @@ fn build_attempt_summary(attack_root: &Path, state: &ControllerState) -> CoreRes
     build_attempt_summary_for_policy(attack_root, state, state.max_policy_version)
 }
 
+fn resolve_delivery_witness_mode(
+    state: &ControllerState,
+    effective_policy_version: u64,
+) -> WitnessEligibilityMode {
+    if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
+        if resolve_active_closure(state).is_some() {
+            resolve_closure_witness_mode(state)
+        } else {
+            WitnessEligibilityMode::StrictV2
+        }
+    } else {
+        WitnessEligibilityMode::HistoricalV1Closure
+    }
+}
+
 fn build_attempt_summary_for_policy(
     attack_root: &Path,
     state: &ControllerState,
@@ -19286,34 +19900,18 @@ fn build_attempt_summary_with_root_str(
         })
         .collect();
     let mut v2_eligibility = if effective_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2 {
-        let witness_mode = if resolve_active_closure(state).is_some() {
-            resolve_closure_witness_mode(state)
-        } else {
-            WitnessEligibilityMode::StrictV2
-        };
+        let witness_mode = resolve_delivery_witness_mode(state, effective_policy_version);
         let mut table = compute_obligation_witnesses_with_mode(state, witness_mode)?;
         let root_witness =
             match compute_root_proof_witness_from_table(state, &mut table, witness_mode) {
                 Ok(w) => w,
-                Err(err)
-                    if err
-                        .to_string()
-                        .contains("native_attempt_witness_resource_limit") =>
-                {
-                    return Err(err);
-                }
-                Err(_) => None,
+                Err(err) if is_evidence_conflict_error(&err) => None,
+                Err(err) => return Err(err),
             };
         let active_closure_witness = match resolve_active_closure(state) {
             Some(cls) => match validate_active_closure_witness(state, cls) {
                 Ok(w) => Some(w),
-                Err(err)
-                    if err
-                        .to_string()
-                        .contains("native_attempt_witness_resource_limit") =>
-                {
-                    return Err(err);
-                }
+                Err(err) if is_witness_resource_limit_error(&err) => return Err(err),
                 Err(_) => None,
             },
             None => None,
@@ -20112,13 +20710,11 @@ fn resolve_closure_witness_mode(state: &ControllerState) -> WitnessEligibilityMo
 fn collect_scoped_acceptance_ids(
     state: &ControllerState,
     scope: &DeliveryVerificationScope<'_>,
+    witness_mode: WitnessEligibilityMode,
 ) -> CoreResult<BTreeSet<String>> {
     match scope {
         DeliveryVerificationScope::AllAttempt => {
-            let is_strict_v2_tree = state.max_policy_version >= SEARCH_EVENT_POLICY_VERSION_V2
-                && resolve_active_closure(state).is_none_or(|_| {
-                    resolve_closure_witness_mode(state) == WitnessEligibilityMode::StrictV2
-                });
+            let is_strict_v2 = witness_mode == WitnessEligibilityMode::StrictV2;
             Ok(state
                 .acceptances
                 .iter()
@@ -20126,7 +20722,7 @@ fn collect_scoped_acceptance_ids(
                     if acc.get("status").and_then(Value::as_str) != Some("accepted") {
                         return false;
                     }
-                    if is_strict_v2_tree {
+                    if is_strict_v2 {
                         let acc_ver = state
                             .acceptance_policy_versions
                             .get(*aid)
@@ -20843,6 +21439,8 @@ struct VerifiedLifecycleTransition {
     superseded_checkpoint_id: String,
     checkpoint_sha256: String,
     reviewer_id: String,
+    decision: String,
+    blocking_objections: Vec<Value>,
     strict_envelope: bool,
     attestation: VerifiedReviewAttestation,
 }
@@ -20859,9 +21457,10 @@ fn verify_accepted_attestations(
     state: &ControllerState,
     resolver: &dyn AttestationResolver,
     scope: &DeliveryVerificationScope<'_>,
+    witness_mode: WitnessEligibilityMode,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<VerifiedDeliveryLineage> {
-    let scoped_acceptance_ids = collect_scoped_acceptance_ids(state, scope)?;
+    let scoped_acceptance_ids = collect_scoped_acceptance_ids(state, scope, witness_mode)?;
     let verified_route_reviews =
         verify_delivery_lineage_provenance(state, resolver, scope, &scoped_acceptance_ids)?;
     let closure_witness_policies = match scope {
@@ -21047,10 +21646,12 @@ fn verify_accepted_attestations(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let has_blocking = adverse_rv
+            let blocking_objections = adverse_rv
                 .get("blocking_objections")
                 .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty());
+                .cloned()
+                .unwrap_or_default();
+            let has_blocking = !blocking_objections.is_empty();
             if decision == "approve" && !has_blocking {
                 return Err(CoreError::Validation(format!(
                     "native_attempt_acceptance_status_unauthenticated: review '{sup_rev_id}' superseding acceptance '{acc_id}' is an unblocked approval"
@@ -21067,6 +21668,8 @@ fn verify_accepted_attestations(
                     superseded_checkpoint_id: sup_ckpt_id.to_string(),
                     checkpoint_sha256: sup_ckpt_sha,
                     reviewer_id: reviewer_id.to_string(),
+                    decision: decision.to_string(),
+                    blocking_objections,
                     strict_envelope: is_v2_rv,
                     attestation: verified_adv,
                 },
@@ -21118,8 +21721,10 @@ fn deliver_attempt_records(
     on_delivery_verified: Option<&DeliveryVerifiedHook<'_>>,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
-    // Pass v2 effective policy explicitly so the first post-migration deliver-attempt on a v1
-    // journal omits invalidated historical closures while keeping active v1 closures intact (P2-D).
+    // Resolve effective delivery witness mode ONCE for v2 delivery and pass it uniformly through
+    // summary export, acceptance scope selection, and provenance verification (P1-3, P2-D).
+    let delivery_witness_mode =
+        resolve_delivery_witness_mode(state, SEARCH_EVENT_POLICY_VERSION_V2);
     let mut summary =
         build_attempt_summary_for_policy(attack_root, state, SEARCH_EVENT_POLICY_VERSION_V2)?;
     apply_attempt_authoring_provenance(&mut summary, state, Some(spec))?;
@@ -21175,6 +21780,7 @@ fn deliver_attempt_records(
             state,
             &resolver,
             &DeliveryVerificationScope::AllAttempt,
+            delivery_witness_mode,
             verifier_dir_opt,
         )?;
         let verified_assignments = verified_lineage.assignments;
@@ -21366,6 +21972,14 @@ fn deliver_attempt_records(
                             adv_meta.insert(
                                 "reviewer_id".into(),
                                 Value::String(tr.reviewer_id.clone()),
+                            );
+                            adv_meta.insert(
+                                "decision".into(),
+                                Value::String(tr.decision.clone()),
+                            );
+                            adv_meta.insert(
+                                "blocking_objections".into(),
+                                Value::Array(tr.blocking_objections.clone()),
                             );
                             adv_meta.insert(
                                 "checkpoint_id".into(),
@@ -21608,11 +22222,14 @@ fn deliver_closure_record(
         let resolver = WorkspaceAttestationResolver::with_pinned_snapshot(&store, &snap);
         // Verify ONLY the active closure's exact contributing lineage + live step evidence against
         // this exact pinned snapshot before revision-checked commit (P1-C, P1-12).
+        let closure_witness_mode =
+            resolve_delivery_witness_mode(state, SEARCH_EVENT_POLICY_VERSION_V2);
         let verified_cls_lineage = verify_accepted_attestations(
             attack_root,
             state,
             &resolver,
             &DeliveryVerificationScope::ActiveClosure(closure),
+            closure_witness_mode,
             verifier_dir_opt,
         )?;
         let verified_cls_steps = verified_cls_lineage.step_verifications;
@@ -25637,7 +26254,9 @@ mod tests {
         // Coordinated transient mutation right before staging, followed by restoration afterward:
         // live post-digests match pre-digests, yet staged_digests captures the exact staged bytes!
         fs::write(&data_path, b"transient-staged-tag")?;
-        let staged_digests = stage_clean_lean_build_dir(&canon_step, &clean_dir)?;
+        let staged_build = stage_clean_lean_build_dir(&canon_step, &clean_dir)?;
+        let staged_digests = staged_build.staged_digests;
+        let synth_manifest = staged_build.synthesized_manifest_digest;
         fs::write(&data_path, b"original-tag")?;
         let post_digests = collect_confined_lean_source_digests(&canon_step)?;
 
@@ -25655,26 +26274,169 @@ mod tests {
             Some(compute_sha256_hex(&staged_bytes).as_str()),
             "staged digest must equal SHA-256 of exact bytes written to clean build dir"
         );
+        // P1-4: Staged source directory namespace is locked read-only (0o500) so creating a new
+        // transient file inside `clean_dir` or `clean_dir/data` is rejected at runtime, while
+        // `.lake/build` remains writable.
+        assert!(
+            fs::write(clean_dir.join("transient_forged.lean"), b"evil").is_err(),
+            "staged Lean source root must deny creating new transient files"
+        );
+        assert!(
+            fs::write(clean_dir.join("data/transient.txt"), b"evil").is_err(),
+            "staged Lean ancillary subdir must deny creating new transient files"
+        );
+        fs::write(clean_dir.join(".lake/build/probe.olean"), b"ok")?;
         // Clean build dir passes post-compilation staged-source verification while untouched.
-        verify_staged_lean_build_sources_unchanged(&clean_dir, &staged_digests)?;
+        verify_staged_lean_build_sources_unchanged(
+            &clean_dir,
+            &staged_digests,
+            synth_manifest.as_deref(),
+        )?;
 
         // P1-7: Controlled build-side mutation of an ancillary file inside `clean_dir` while
         // leaving live `step_dir` untouched MUST fail closed with `evidence_lean_source_drift`!
         #[cfg(unix)]
         {
+            fs::set_permissions(clean_dir.join("data"), fs::Permissions::from_mode(0o700))?;
             fs::set_permissions(
                 clean_dir.join("data/tag.txt"),
                 fs::Permissions::from_mode(0o600),
             )?;
         }
         fs::write(clean_dir.join("data/tag.txt"), b"build-side-tampered-tag")?;
-        let drift_err = verify_staged_lean_build_sources_unchanged(&clean_dir, &staged_digests)
-            .err()
-            .ok_or("build-side ancillary mutation must trigger evidence_lean_source_drift")?;
+        let drift_err = verify_staged_lean_build_sources_unchanged(
+            &clean_dir,
+            &staged_digests,
+            synth_manifest.as_deref(),
+        )
+        .err()
+        .ok_or("build-side ancillary mutation must trigger evidence_lean_source_drift")?;
         assert!(
             drift_err.to_string().contains("evidence_lean_source_drift"),
             "expected evidence_lean_source_drift on build-side staged mutation, got: {drift_err}"
         );
+        make_tree_writable_recursive(&clean_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lean_staging_os_sandbox_denies_transient_source_creation_and_allows_lake_build()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempdir()?;
+        let attack_root = td.path().join("attack");
+        let step_dir = attack_root.join("main/deterministic/step-1");
+        let verifier_dir = td.path().join("verifier");
+        let private_tmp = td.path().join("priv-tmp");
+        let imm_dir = td.path().join("imm-in");
+        let empty_mask = td.path().join("empty-mask");
+        fs::create_dir_all(step_dir.join(".lake/packages/nestedPkg"))?;
+        fs::create_dir_all(&verifier_dir)?;
+        fs::create_dir_all(&private_tmp)?;
+        fs::create_dir_all(&imm_dir)?;
+        fs::create_dir_all(&empty_mask)?;
+        fs::write(
+            step_dir.join("Main.lean"),
+            b"theorem ok_prop : True := trivial\n",
+        )?;
+        fs::write(
+            step_dir.join(".lake/packages/nestedPkg/lakefile.lean"),
+            b"import Lake\n",
+        )?;
+        fs::write(
+            step_dir.join(".lake/packages/nestedPkg/Nested.lean"),
+            b"def x : Nat := 0\n",
+        )?;
+        let canon_attack = fs::canonicalize(&attack_root)?;
+        let canon_step = fs::canonicalize(&step_dir)?;
+        let canon_ver = fs::canonicalize(&verifier_dir)?;
+        let canon_priv = fs::canonicalize(&private_tmp)?;
+        let canon_imm = fs::canonicalize(&imm_dir)?;
+        let canon_mask = fs::canonicalize(&empty_mask)?;
+
+        let Some(sb) = probe_and_build_verifier_sandbox(
+            &canon_ver,
+            &verifier_dir,
+            &canon_attack,
+            &canon_step,
+            &canon_priv,
+            &canon_imm,
+            &canon_mask,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let clean_dir = canon_priv.join("lean-build-sb-test");
+        let staged = stage_clean_lean_build_dir(&canon_step, &clean_dir)?;
+        let canon_clean = fs::canonicalize(&clean_dir)?;
+        // Relax Unix directory bits back to 0o700 so this test specifically proves OS-sandbox
+        // enforcement (not merely Unix DAC mode 0o500!) blocks creating transient source files.
+        make_tree_writable_recursive(&canon_clean);
+        let mut build_sb = sb.clone();
+        push_unique_path(&mut build_sb.readonly_subpaths, canon_clean.clone());
+        for out_dir in &staged.build_output_writable_dirs {
+            push_unique_path(&mut build_sb.writable_override_subpaths, out_dir.clone());
+        }
+
+        let probe_root_create = format!(
+            "echo forged > '{}'",
+            canon_clean.join("transient_evil.lean").display()
+        );
+        let root_out = run_sanitized_step_with_path_and_sandbox(
+            "/bin/sh",
+            &["-c", &probe_root_create],
+            &canon_clean,
+            None,
+            Some(&build_sb),
+        )
+        .await?;
+        assert_ne!(
+            root_out.exit_code, 0,
+            "OS sandbox must block creating a transient file in staged source root even with 0o700 dirs"
+        );
+        assert!(!canon_clean.join("transient_evil.lean").exists());
+
+        let probe_nested_create = format!(
+            "echo forged > '{}'",
+            canon_clean
+                .join(".lake/packages/nestedPkg/evil.lean")
+                .display()
+        );
+        let nested_out = run_sanitized_step_with_path_and_sandbox(
+            "/bin/sh",
+            &["-c", &probe_nested_create],
+            &canon_clean,
+            None,
+            Some(&build_sb),
+        )
+        .await?;
+        assert_ne!(
+            nested_out.exit_code, 0,
+            "OS sandbox must block creating a transient file in staged nested package source dir"
+        );
+        assert!(
+            !canon_clean
+                .join(".lake/packages/nestedPkg/evil.lean")
+                .exists()
+        );
+
+        let probe_build_write = format!(
+            "echo ok > '{}'",
+            canon_clean.join(".lake/build/allowed.olean").display()
+        );
+        let build_out = run_sanitized_step_with_path_and_sandbox(
+            "/bin/sh",
+            &["-c", &probe_build_write],
+            &canon_clean,
+            None,
+            Some(&build_sb),
+        )
+        .await?;
+        assert_eq!(
+            build_out.exit_code, 0,
+            "OS sandbox must allow writing build outputs inside .lake/build"
+        );
+        assert!(canon_clean.join(".lake/build/allowed.olean").is_file());
         Ok(())
     }
 }

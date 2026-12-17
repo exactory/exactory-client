@@ -5327,23 +5327,39 @@ fn round6_p1_l_attempt_wide_delivery_enforces_active_closure_inherited_policies(
     )?;
     rev = seq_acc;
 
-    let del_att_open_err = run(
+    // Under Round 21/22 unified StrictV2 delivery, an open unmigrated v1 journal partitions its
+    // historical v1 acceptances into `historical_acceptances[]` with `witness_eligible: false` and
+    // `root_resolution_eligible: false` (granting zero credit and emitting zero orphaned review
+    // links), while closed historical v1 journals (part c below) enforce inherited lean-kernel
+    // policy strictly via `evidence_policy_mismatch`.
+    let del_att_open_ok = run(
         "deliver-attempt",
         None,
         json!({"workspace": ws.path().to_string_lossy()}),
         rev,
         "del-att-inh-open",
-    )
-    .err()
-    .ok_or(
-        "deliver-attempt must reject inherited lean-kernel policy violation on reviewed premise",
     )?;
-    assert!(
-        del_att_open_err
-            .to_string()
-            .contains("evidence_policy_mismatch"),
-        "expected evidence_policy_mismatch on open deliver-attempt, got: {del_att_open_err}"
+    let open_sum = &del_att_open_ok["result"]["summary"];
+    assert_eq!(open_sum["state"]["witness_mode"], json!("strict_v2"));
+    assert_eq!(
+        open_sum["state"]["root_resolution_eligible"],
+        json!(false),
+        "open unmigrated v1 journal must not grant root resolution credit under strict_v2: {open_sum}"
     );
+    assert_eq!(open_sum["acceptances"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        open_sum["historical_acceptances"].as_array().map(Vec::len),
+        Some(2),
+        "both unmigrated v1 acceptances must be partitioned into historical_acceptances: {open_sum}"
+    );
+    // Restore the pure v1 journal before part (c) appends historical v1 closure events, and sync
+    // `prob_rev` with the workspace store after part (b)'s open delivery commit.
+    prob_rev = store.load_snapshot()?.revision;
+    write_atomic_bytes(
+        &att.join(".search/tree.json"),
+        &serde_json::to_vec_pretty(&tv)?,
+        false,
+    )?;
 
     // (c) Post-closure (historical v1 closure carrying [acc_prem_id, acceptance-000002]):
     // audit, deliver-closure, AND deliver-attempt ALL fail closed due to inherited lean-kernel policy!

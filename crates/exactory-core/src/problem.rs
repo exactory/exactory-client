@@ -3194,26 +3194,33 @@ pub fn record_problem_attempt_in_verifier_dir(
                 LOCAL_UNATTESTED_REVIEW_REFUSED_ERR_MSG.into(),
             ));
         }
-        let attack_root = native
-            .get("attack_root")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let objective_id = native
-            .get("objective_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let current_key = compute_canonical_digest(&json!({
-            "attack_root": attack_root,
-            "objective_id": objective_id,
-        }))?;
-        let current_ptr = snap
-            .get_record("native_attempt_current", &current_key)
-            .and_then(|p| p.get("native_attempt_digest"))
-            .and_then(Value::as_str);
-        if current_ptr != Some(digest) {
-            return Err(CoreError::Validation(format!(
-                "problem_attempt_superseded: native_attempt '{digest}' is not the latest delivered snapshot"
-            )));
+        let is_v2_native = crate::math_search::is_v2_delivered_native_summary(native);
+        if is_v2_native {
+            let _ = crate::problem_v7::validate_v2_native_attempt_current_pointer(
+                &snap, native, digest,
+            )?;
+        } else {
+            let attack_root = native
+                .get("attack_root")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let objective_id = native
+                .get("objective_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let current_key = compute_canonical_digest(&json!({
+                "attack_root": attack_root,
+                "objective_id": objective_id,
+            }))?;
+            let current_ptr = snap
+                .get_record("native_attempt_current", &current_key)
+                .and_then(|p| p.get("native_attempt_digest"))
+                .and_then(Value::as_str);
+            if current_ptr != Some(digest) {
+                return Err(CoreError::Validation(format!(
+                    "problem_attempt_superseded: native_attempt '{digest}' is not the latest delivered snapshot"
+                )));
+            }
         }
         let orig_claim = &native["contract"]["original_claim"];
         if orig_claim["scope"].get("kind").and_then(Value::as_str) != Some("named") {
@@ -4871,22 +4878,44 @@ fn evaluate_minimum_obligations(
                     attempt_ok = false;
                     continue;
                 };
-                let attack_root = recorded_native
-                    .get("attack_root")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let objective_id = recorded_native
-                    .get("objective_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let recorded_is_v2 =
+                    crate::math_search::is_v2_delivered_native_summary(recorded_native);
+                let identity_opt = if recorded_is_v2 {
+                    crate::problem_v7::extract_required_v2_native_identity(recorded_native).ok()
+                } else {
+                    Some((
+                        recorded_native
+                            .get("attack_root")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        recorded_native
+                            .get("objective_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ))
+                };
+                let Some((attack_root, objective_id)) = identity_opt else {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                };
                 let current_key = compute_canonical_digest(&json!({
                     "attack_root": attack_root,
                     "objective_id": objective_id,
                 }))
                 .ok();
-                let latest_dig = current_key
+                let current_ptr_rec = current_key
                     .as_deref()
-                    .and_then(|k| snap.get_record("native_attempt_current", k))
+                    .and_then(|k| snap.get_record("native_attempt_current", k));
+                let latest_dig = current_ptr_rec
                     .and_then(|p| p.get("native_attempt_digest"))
                     .and_then(Value::as_str);
                 let latest_native = latest_dig.and_then(|d| snap.get_record("native_attempt", d));
@@ -4905,9 +4934,18 @@ fn evaluate_minimum_obligations(
                 };
                 let latest_is_v2 =
                     crate::math_search::is_v2_delivered_native_summary(latest_native);
-                let latest_dig_valid = !latest_is_v2
-                    || latest_dig
-                        .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()));
+                let latest_pointer_valid = if latest_is_v2 {
+                    latest_dig.is_some_and(|d| {
+                        crate::problem_v7::validate_v2_native_attempt_current_pointer(
+                            snap,
+                            latest_native,
+                            d,
+                        )
+                        .is_ok_and(|(lr, lo)| lr == attack_root && lo == objective_id)
+                    })
+                } else {
+                    true
+                };
                 let latest_stmt = latest_native
                     .pointer("/contract/original_claim/statement")
                     .and_then(Value::as_str);
@@ -4923,7 +4961,7 @@ fn evaluate_minimum_obligations(
                             )
                             .is_ok()
                         });
-                if !latest_dig_valid
+                if !latest_pointer_valid
                     || latest_stmt != current_stmt_text
                     || validate_native_lean_acceptance_formal_targets(
                         snap,

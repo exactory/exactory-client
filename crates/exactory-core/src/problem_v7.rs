@@ -588,6 +588,94 @@ fn validate_optional_formal_guards(field: &str, record: &Value) -> CoreResult<()
     Ok(())
 }
 
+fn is_canonical_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Extracts mandatory canonical `(attack_root, objective_id)` identity fields from a v2
+/// `native_attempt` summary, failing closed when either field is missing, empty, or contains
+/// surrounding whitespace (P0-1).
+pub(crate) fn extract_required_v2_native_identity(native: &Value) -> CoreResult<(&str, &str)> {
+    let attack_root = native
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_identity_missing: v2 native_attempt requires non-empty canonical attack_root"
+                    .into(),
+            )
+        })?;
+    let objective_id = native
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .ok_or_else(|| {
+            CoreError::Validation(
+                "native_attempt_identity_missing: v2 native_attempt requires non-empty canonical objective_id"
+                    .into(),
+            )
+        })?;
+    Ok((attack_root, objective_id))
+}
+
+/// Validates that `native_attempt_current` exists for a v2 `native_attempt`, that its lookup key
+/// agrees with both its stored `(attack_root, objective_id)` fields and the referenced native
+/// record, and that its `native_attempt_digest` matches `expected_digest` (P0-1).
+pub(crate) fn validate_v2_native_attempt_current_pointer<'a>(
+    snap: &StoreSnapshot,
+    native: &'a Value,
+    expected_digest: &str,
+) -> CoreResult<(&'a str, &'a str)> {
+    let (attack_root, objective_id) = extract_required_v2_native_identity(native)?;
+    if !is_canonical_sha256_hex(expected_digest) {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_digest_mismatch: v2 native_attempt requires a 64-character canonical lowercase hex SHA-256 store key, got '{expected_digest}'"
+        )));
+    }
+    let current_key = compute_canonical_digest(&json!({
+        "attack_root": attack_root,
+        "objective_id": objective_id,
+    }))?;
+    let ptr = snap
+        .get_record("native_attempt_current", &current_key)
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "problem_attempt_superseded: native_attempt '{expected_digest}' has no current pointer for ('{attack_root}', '{objective_id}')"
+            ))
+        })?;
+    validate_v2_pointer_record_fields(ptr, attack_root, objective_id, expected_digest)?;
+    Ok((attack_root, objective_id))
+}
+
+fn validate_v2_pointer_record_fields(
+    ptr: &Value,
+    expected_attack_root: &str,
+    expected_objective_id: &str,
+    expected_digest: &str,
+) -> CoreResult<()> {
+    let ptr_root = ptr
+        .get("attack_root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.trim() == *s);
+    let ptr_obj = ptr
+        .get("objective_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.trim() == *s);
+    if ptr_root != Some(expected_attack_root) || ptr_obj != Some(expected_objective_id) {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_identity_mismatch: native_attempt_current identity ({ptr_root:?}, {ptr_obj:?}) disagrees with native_attempt ('{expected_attack_root}', '{expected_objective_id}')"
+        )));
+    }
+    let ptr_dig = ptr.get("native_attempt_digest").and_then(Value::as_str);
+    if ptr_dig != Some(expected_digest) {
+        return Err(CoreError::Validation(format!(
+            "problem_attempt_superseded: native_attempt '{expected_digest}' is not the latest delivered snapshot"
+        )));
+    }
+    Ok(())
+}
+
 fn collect_native_acceptance_review_links<'a>(
     snap: &'a StoreSnapshot,
     native: &Value,
@@ -604,16 +692,26 @@ fn collect_native_acceptance_review_links<'a>(
     else {
         return Vec::new();
     };
-    let attack_root = native
-        .get("attack_root")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let objective_id = native
-        .get("objective_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let is_v2 = crate::math_search::is_v2_delivered_native_summary(native);
+    let (attack_root, objective_id) = if is_v2 {
+        match extract_required_v2_native_identity(native) {
+            Ok((r, o)) => (Some(r), Some(o)),
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        (
+            native
+                .get("attack_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            native
+                .get("objective_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    };
     let checkpoint_id = acc
         .get("checkpoint_id")
         .and_then(Value::as_str)
@@ -632,23 +730,31 @@ fn collect_native_acceptance_review_links<'a>(
             {
                 return false;
             }
-            if let Some(root) = attack_root
-                && link
-                    .get("attack_root")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(root)
-            {
-                return false;
-            }
-            if let Some(obj_id) = objective_id
-                && link
-                    .get("objective_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(obj_id)
-            {
-                return false;
+            if is_v2 {
+                if link.get("attack_root").and_then(Value::as_str) != attack_root
+                    || link.get("objective_id").and_then(Value::as_str) != objective_id
+                {
+                    return false;
+                }
+            } else {
+                if let Some(root) = attack_root
+                    && link
+                        .get("attack_root")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(root)
+                {
+                    return false;
+                }
+                if let Some(obj_id) = objective_id
+                    && link
+                        .get("objective_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(obj_id)
+                {
+                    return false;
+                }
             }
             if let Some(ckpt_id) = checkpoint_id
                 && link
@@ -1115,21 +1221,222 @@ fn validate_authenticated_checkpoint_subject_against_delivered(
     Ok(())
 }
 
-fn is_causal_checkpoint_for_acceptance(
-    acc_by_id: &BTreeMap<&str, &Value>,
-    acc: &Value,
-    target_ckpt_id: &str,
-) -> bool {
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut stack: Vec<&Value> = vec![acc];
-    while let Some(cur) = stack.pop() {
-        if cur
-            .get("checkpoint_id")
+fn extract_sorted_string_list(val: Option<&Value>, label: &str) -> CoreResult<Vec<String>> {
+    let Some(raw) = val else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: {label} must be an array of strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: {label} contains invalid entry"
+                ))
+            })?;
+        out.push(s.to_string());
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn verify_causal_acceptance_subject_binding(
+    ctx: &LifecycleTransitionContext<'_>,
+    cur_id: &str,
+    cur_acc: &Value,
+) -> CoreResult<(&'static str, String, String)> {
+    let cur_ckpt_id = cur_acc
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' missing checkpoint_id"
+            ))
+        })?;
+    let cur_ckpt_sha = cur_acc
+        .get("checkpoint_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' missing checkpoint_sha256"
+            ))
+        })?;
+    let ckpt_entry = ctx.ckpt_by_id.get(cur_ckpt_id).copied().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' references unknown checkpoint '{cur_ckpt_id}' in native_attempt.checkpoints"
+        ))
+    })?;
+    let entry_ckpt_sha = ckpt_entry
+        .get("checkpoint_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' in native_attempt.checkpoints missing checkpoint_sha256"
+            ))
+        })?;
+    if entry_ckpt_sha != cur_ckpt_sha {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' checkpoint_sha256 '{cur_ckpt_sha}' disagrees with checkpoint '{cur_ckpt_id}' digest '{entry_ckpt_sha}'"
+        )));
+    }
+    let cand = ckpt_entry
+        .get("result_candidate")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' missing result_candidate for v2 acceptance '{cur_id}'"
+            ))
+        })?;
+    let computed_cand_dig = compute_canonical_digest(cand)?;
+    let acc_cand_dig = cur_acc
+        .get("result_candidate_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' missing result_candidate_digest"
+            ))
+        })?;
+    if acc_cand_dig != computed_cand_dig {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' result_candidate_digest '{acc_cand_dig}' disagrees with checkpoint '{cur_ckpt_id}' candidate digest '{computed_cand_dig}'"
+        )));
+    }
+    if let Some(entry_cand_dig) = ckpt_entry
+        .get("result_candidate_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && entry_cand_dig != computed_cand_dig
+    {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' result_candidate_digest disagrees with computed candidate digest"
+        )));
+    }
+    let acc_deps =
+        extract_sorted_string_list(cur_acc.get("dependency_ids"), "acceptance.dependency_ids")?;
+    let cand_deps = extract_sorted_string_list(
+        cand.get("dependency_ids"),
+        "checkpoint.result_candidate.dependency_ids",
+    )?;
+    if acc_deps != cand_deps {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' dependency_ids disagree with checkpoint '{cur_ckpt_id}' result_candidate"
+        )));
+    }
+    // If this acceptance was not already authenticated against a prior `native_acceptance_review`
+    // record in the snapshot, authenticate its own original approving review assignment against
+    // `(obj_id, native_contract_digest, cur_ckpt_id, cur_ckpt_sha)` so an attacker cannot inject
+    // an unlinked fake dependency chain in an eventless store (P0-2).
+    if !ctx.authenticated_linked_ids.contains(cur_id) {
+        let Some(art_store) = ctx.artifacts_opt else {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: unlinked acceptance '{cur_id}' requires artifact store to authenticate original subject"
+            )));
+        };
+        let asg_id = cur_acc
+            .get("review_assignment_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            == Some(target_ckpt_id)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: unlinked acceptance '{cur_id}' missing review_assignment_id"
+                ))
+            })?;
+        let asg_rec = ctx
+            .snap
+            .get_record("review_assignment", asg_id)
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: unlinked acceptance '{cur_id}' references missing review_assignment '{asg_id}'"
+                ))
+            })?;
+        let orig_reviewer = asg_rec
+            .get("reviewer_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: review_assignment '{asg_id}' for '{cur_id}' missing reviewer_id"
+                ))
+            })?;
+        let orig_att_id = format!("review-assignment:{asg_id}");
+        let orig_lookup = crate::math_search::AttestationLookup {
+            attestation_id: &orig_att_id,
+            reviewer_id: orig_reviewer,
+            role: "result",
+            target_id: cur_ckpt_id,
+            objective_id: ctx.obj_id,
+            checkpoint_sha256: cur_ckpt_sha,
+            packet_sha256: cur_ckpt_sha,
+            contract_digest: ctx.native_contract_digest,
+            require_strict_envelope: true,
+        };
+        let orig_verified = crate::math_search::resolve_review_attestation_in_snapshot(
+            ctx.snap,
+            art_store,
+            &orig_lookup,
+        )
+        .map_err(|e| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: original subject authentication failed for '{cur_id}': {e}"
+            ))
+        })?;
+        if let Some(exp_inv) = cur_acc
+            .get("attestation_invocation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && orig_verified.invocation_id != exp_inv
         {
-            return true;
+            return Err(CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: original review invocation_id disagrees for '{cur_id}'"
+            )));
+        }
+        if let Some(exp_out) = cur_acc
+            .get("attestation_output_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && orig_verified.output_digest.as_deref() != Some(exp_out)
+        {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: original review output_digest disagrees for '{cur_id}'"
+            )));
+        }
+    }
+    Ok(("ok", cur_ckpt_id.to_string(), cur_ckpt_sha.to_string()))
+}
+
+fn find_authenticated_causal_acceptance_for_checkpoint<'a>(
+    ctx: &LifecycleTransitionContext<'a>,
+    start_id: &'a str,
+    start_acc: &'a Value,
+    target_ckpt_id: &str,
+) -> CoreResult<Option<&'a Value>> {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    visited.insert(start_id);
+    let mut stack: Vec<(&str, &Value)> = vec![(start_id, start_acc)];
+    while let Some((cur_id, cur)) = stack.pop() {
+        let (_, cur_ckpt_id, _) = verify_causal_acceptance_subject_binding(ctx, cur_id, cur)?;
+        if cur_ckpt_id == target_ckpt_id {
+            return Ok(Some(cur));
         }
         if let Some(deps) = cur.get("dependency_ids").and_then(Value::as_array) {
             for dep_val in deps {
@@ -1137,14 +1444,14 @@ fn is_causal_checkpoint_for_acceptance(
                     continue;
                 };
                 if visited.insert(dep_id)
-                    && let Some(dep_acc) = acc_by_id.get(dep_id)
+                    && let Some(dep_acc) = ctx.acc_by_id.get(dep_id).copied()
                 {
-                    stack.push(dep_acc);
+                    stack.push((dep_id, dep_acc));
                 }
             }
         }
     }
-    false
+    Ok(None)
 }
 
 struct LifecycleTransitionContext<'a> {
@@ -1152,8 +1459,10 @@ struct LifecycleTransitionContext<'a> {
     artifacts_opt: Option<&'a ArtifactStore>,
     att_root: &'a str,
     obj_id: &'a str,
-    native: &'a Value,
+    native_contract_digest: &'a str,
+    ckpt_by_id: &'a BTreeMap<&'a str, &'a Value>,
     acc_by_id: &'a BTreeMap<&'a str, &'a Value>,
+    authenticated_linked_ids: &'a BTreeSet<&'a str>,
 }
 
 fn validate_native_acceptance_lifecycle_transition(
@@ -1166,8 +1475,6 @@ fn validate_native_acceptance_lifecycle_transition(
     let artifacts_opt = ctx.artifacts_opt;
     let att_root = ctx.att_root;
     let obj_id = ctx.obj_id;
-    let native = ctx.native;
-    let acc_by_id = ctx.acc_by_id;
     let acc_status = acc
         .get("status")
         .and_then(Value::as_str)
@@ -1191,12 +1498,8 @@ fn validate_native_acceptance_lifecycle_transition(
                 "native_attempt_acceptance_status_unauthenticated: v2 acceptance '{acc_id}' status '{acc_status}' lacks matching native_acceptance_lifecycle record"
             ))
         })?;
-    if lc.get("attack_root").and_then(Value::as_str).map(str::trim) != Some(att_root)
-        || lc
-            .get("objective_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some(obj_id)
+    if lc.get("attack_root").and_then(Value::as_str) != Some(att_root)
+        || lc.get("objective_id").and_then(Value::as_str) != Some(obj_id)
         || lc
             .get("acceptance_id")
             .and_then(Value::as_str)
@@ -1259,49 +1562,57 @@ fn validate_native_acceptance_lifecycle_transition(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Some(native_cdig) = native
-                .get("contract_digest")
+            if adv_strict && adv_out_dig.is_none() {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: strict adverse review for '{acc_id}' missing adverse_review.output_digest"
+                )));
+            }
+            if adv_contract_dig != ctx.native_contract_digest {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review contract_digest '{adv_contract_dig}' for '{acc_id}' disagrees with native_attempt contract digest '{}'",
+                    ctx.native_contract_digest
+                )));
+            }
+            let adv_ckpt_entry = ctx.ckpt_by_id.get(adv_ckpt_id).copied().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint '{adv_ckpt_id}' is missing from native_attempt.checkpoints"
+                ))
+            })?;
+            let live_ckpt_sha = adv_ckpt_entry
+                .get("checkpoint_sha256")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && adv_contract_dig != native_cdig
-            {
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_acceptance_status_unauthenticated: checkpoint '{adv_ckpt_id}' in native_attempt.checkpoints missing checkpoint_sha256"
+                    ))
+                })?;
+            if live_ckpt_sha != adv_ckpt_sha {
                 return Err(CoreError::Validation(format!(
-                    "native_attempt_acceptance_status_unauthenticated: adverse review contract_digest for '{acc_id}' disagrees with native_attempt"
+                    "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint_sha256 '{adv_ckpt_sha}' for '{acc_id}' disagrees with checkpoint '{adv_ckpt_id}' digest '{live_ckpt_sha}'"
                 )));
             }
-            if !is_causal_checkpoint_for_acceptance(acc_by_id, acc, adv_ckpt_id) {
+            let Some(causal_acc) =
+                find_authenticated_causal_acceptance_for_checkpoint(ctx, acc_id, acc, adv_ckpt_id)?
+            else {
                 return Err(CoreError::Validation(format!(
                     "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint '{adv_ckpt_id}' is not causally linked to acceptance '{acc_id}'"
                 )));
-            }
-            if let Some(ckpt_obj) = native
-                .get("checkpoints")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(adv_ckpt_id))
-            {
-                let live_ckpt_sha =
-                    crate::math_search::compute_checkpoint_canonical_digest(ckpt_obj)?;
-                if live_ckpt_sha != adv_ckpt_sha {
-                    return Err(CoreError::Validation(format!(
-                        "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint_sha256 for '{acc_id}' disagrees with checkpoint '{adv_ckpt_id}'"
-                    )));
-                }
-            }
-            if acc
-                .get("checkpoint_id")
+            };
+            let causal_csha = causal_acc
+                .get("checkpoint_sha256")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                == Some(adv_ckpt_id)
-                && let Some(acc_csha) = acc
-                    .get("checkpoint_sha256")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                && acc_csha != adv_ckpt_sha
-            {
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_acceptance_status_unauthenticated: causal acceptance for '{acc_id}' missing checkpoint_sha256"
+                    ))
+                })?;
+            if causal_csha != adv_ckpt_sha {
                 return Err(CoreError::Validation(format!(
-                    "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint_sha256 disagrees with acceptance '{acc_id}'"
+                    "native_attempt_acceptance_status_unauthenticated: adverse review checkpoint_sha256 '{adv_ckpt_sha}' disagrees with causal acceptance checkpoint_sha256 '{causal_csha}' for '{acc_id}'"
                 )));
             }
             let att_id = format!("review-assignment:{adv_asg_id}");
@@ -1313,7 +1624,7 @@ fn validate_native_acceptance_lifecycle_transition(
                 objective_id: obj_id,
                 checkpoint_sha256: adv_ckpt_sha,
                 packet_sha256: adv_ckpt_sha,
-                contract_digest: adv_contract_dig,
+                contract_digest: ctx.native_contract_digest,
                 require_strict_envelope: adv_strict,
             };
             let verified_adv =
@@ -1336,11 +1647,58 @@ fn validate_native_acceptance_lifecycle_transition(
                     "native_attempt_acceptance_status_unauthenticated: adverse review output_digest disagrees with lifecycle record for '{acc_id}'"
                 )));
             }
-            if adv_strict && !verified_adv.output_is_structured_json {
-                return Err(CoreError::Validation(format!(
-                    "native_attempt_acceptance_status_unauthenticated: adverse review for '{acc_id}' lacks structured JSON output"
-                )));
-            }
+            let claimed_decision = match adv.get("decision") {
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: adverse_review.decision for '{acc_id}' must be a non-empty string"
+                        ))
+                    })?
+                    .to_string(),
+                None => verified_adv
+                    .output_decision
+                    .clone()
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: adverse review for '{acc_id}' is missing structured decision"
+                        ))
+                    })?,
+            };
+            let claimed_blocking: Vec<Value> = match adv.get("blocking_objections") {
+                Some(v) => v
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: adverse_review.blocking_objections for '{acc_id}' must be an array"
+                        ))
+                    })?,
+                None => verified_adv
+                    .output_blocking_objections
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            };
+            let adv_review_claim = json!({
+                "decision": claimed_decision,
+                "blocking_objections": claimed_blocking,
+            });
+            crate::math_search::verify_review_against_attestation_output(
+                &adv_review_claim,
+                &verified_adv,
+                &lookup,
+                &format!("adverse review '{adv_asg_id}' superseding acceptance '{acc_id}'"),
+            )
+            .map_err(|e| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: adverse review output verification failed for '{acc_id}': {e}"
+                ))
+            })?;
             let Some(out_dec) = verified_adv.output_decision.as_deref() else {
                 return Err(CoreError::Validation(format!(
                     "native_attempt_acceptance_status_unauthenticated: adverse review for '{acc_id}' is missing structured decision"
@@ -1409,22 +1767,26 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
     native: &Value,
     is_v2: bool,
 ) -> CoreResult<()> {
-    let att_root = native
-        .get("attack_root")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let obj_id = native
-        .get("objective_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let valid_hex_key = native_key_opt
-        .map(str::trim)
-        .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (att_root, obj_id) = if is_v2 {
+        extract_required_v2_native_identity(native)?
+    } else {
+        (
+            native
+                .get("attack_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or(""),
+            native
+                .get("objective_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or(""),
+        )
+    };
+    let valid_hex_key = native_key_opt.filter(|k| is_canonical_sha256_hex(k));
     if is_v2 && valid_hex_key.is_none() {
         return Err(CoreError::Validation(format!(
-            "native_attempt_digest_mismatch: v2 native_attempt requires a 64-character canonical SHA-256 store key, got {:?}",
+            "native_attempt_digest_mismatch: v2 native_attempt requires a 64-character canonical lowercase hex SHA-256 store key, got {:?}",
             native_key_opt
         )));
     }
@@ -1440,7 +1802,7 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
                 "native_attempt_digest_mismatch: stored native_attempt body digest '{actual_dig}' disagrees with store key '{expected_dig}'"
             )));
         }
-        // P0-2: Bind the delivered native summary to the latest committed
+        // P0-1 / P0-2: Bind the delivered native summary to the latest committed
         // `native_math.deliver_attempt` event for `(attack_root, objective_id)` whenever the
         // store holds any controller delivery event for this objective.
         if !att_root.is_empty() && !obj_id.is_empty() {
@@ -1450,18 +1812,8 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
                 }
                 for ch in &ev.changes {
                     if ch.kind == "native_attempt_current"
-                        && ch
-                            .value
-                            .get("attack_root")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            == Some(att_root)
-                        && ch
-                            .value
-                            .get("objective_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            == Some(obj_id)
+                        && ch.value.get("attack_root").and_then(Value::as_str) == Some(att_root)
+                        && ch.value.get("objective_id").and_then(Value::as_str) == Some(obj_id)
                     {
                         return ch
                             .value
@@ -1482,10 +1834,10 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
             }
         }
     }
-    // P0-1 / P0-2: Ensure no v2 acceptance carries an unauthenticated non-accepted lifecycle status
-    // (such as mutating a competing counterexample from "accepted" to "superseded") AND no
-    // previously delivered v2 acceptance recorded in `native_acceptance_review` has been omitted.
-    if is_v2 && !att_root.is_empty() && !obj_id.is_empty() {
+    // P0-1 / P0-2: Authenticate every previously delivered v2 acceptance link first (forbidding
+    // omissions and pinning all 22 immutable mathematical fields across BOTH accepted and
+    // superseded/invalidated entries), then authenticate every non-accepted lifecycle transition.
+    if is_v2 {
         let acceptances = native
             .get("acceptances")
             .and_then(Value::as_array)
@@ -1501,56 +1853,12 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
                     .map(|id| (id, a))
             })
             .collect();
-        for acc in acceptances {
-            let status = acc
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if status == ACCEPTED_STATUS_VALUE {
-                continue;
-            }
-            let acc_id = acc
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "native_attempt_acceptance_status_unauthenticated: non-accepted entry in v2 native_attempt is missing id"
-                            .into(),
-                    )
-                })?;
-            let current_deliv_dig =
-                crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?;
-            let lc_ctx = LifecycleTransitionContext {
-                snap,
-                artifacts_opt,
-                att_root,
-                obj_id,
-                native,
-                acc_by_id: &present_acc_by_id,
-            };
-            validate_native_acceptance_lifecycle_transition(
-                &lc_ctx,
-                acc_id,
-                acc,
-                &current_deliv_dig,
-            )?;
-        }
+        let mut authenticated_linked_ids: BTreeSet<&str> = BTreeSet::new();
         if let Some(acc_links) = snap.records.get("native_acceptance_review") {
             for stored in acc_links.values() {
                 let link = &stored.value;
-                if link
-                    .get("attack_root")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(att_root)
-                    || link
-                        .get("objective_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(obj_id)
+                if link.get("attack_root").and_then(Value::as_str) != Some(att_root)
+                    || link.get("objective_id").and_then(Value::as_str) != Some(obj_id)
                 {
                     continue;
                 }
@@ -1588,21 +1896,98 @@ pub(crate) fn validate_native_attempt_delivery_event_and_omissions(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                if acc_status == ACCEPTED_STATUS_VALUE
-                    && let Some(link_dig) = link
-                        .get("delivered_acceptance_digest")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                if let Some(link_dig) = link
+                    .get("delivered_acceptance_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    let current_deliv_dig =
-                        crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?;
-                    if link_dig != current_deliv_dig {
+                    let expected_proj_dig = if acc_status == ACCEPTED_STATUS_VALUE {
+                        crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?
+                    } else {
+                        crate::math_search::compute_delivered_acceptance_as_accepted_digest(acc)?
+                    };
+                    if link_dig != expected_proj_dig {
                         return Err(CoreError::Validation(format!(
-                            "native_review_acceptance_digest_mismatch: delivered acceptance '{link_acc_id}' canonical digest '{current_deliv_dig}' disagrees with native_acceptance_review digest '{link_dig}'"
+                            "native_review_acceptance_digest_mismatch: delivered acceptance '{link_acc_id}' canonical mathematical projection digest '{expected_proj_dig}' disagrees with native_acceptance_review digest '{link_dig}'"
                         )));
                     }
+                    authenticated_linked_ids.insert(link_acc_id);
                 }
+            }
+        }
+        let has_non_accepted = acceptances.iter().any(|acc| {
+            acc.get("status").and_then(Value::as_str).map(str::trim) != Some(ACCEPTED_STATUS_VALUE)
+        });
+        if has_non_accepted {
+            let contract_obj = native
+                .get("contract")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "native_attempt_acceptance_status_unauthenticated: v2 native_attempt missing contract object"
+                            .into(),
+                    )
+                })?;
+            let native_contract_digest = compute_canonical_digest(contract_obj)?;
+            let checkpoints_arr = native
+                .get("checkpoints")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "native_attempt_acceptance_status_unauthenticated: v2 native_attempt missing checkpoints array"
+                            .into(),
+                    )
+                })?;
+            let mut ckpt_by_id: BTreeMap<&str, &Value> = BTreeMap::new();
+            for ckpt in checkpoints_arr {
+                if let Some(cid) = ckpt
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ckpt_by_id.insert(cid, ckpt);
+                }
+            }
+            let lc_ctx = LifecycleTransitionContext {
+                snap,
+                artifacts_opt,
+                att_root,
+                obj_id,
+                native_contract_digest: &native_contract_digest,
+                ckpt_by_id: &ckpt_by_id,
+                acc_by_id: &present_acc_by_id,
+                authenticated_linked_ids: &authenticated_linked_ids,
+            };
+            for acc in acceptances {
+                let status = acc
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if status == ACCEPTED_STATUS_VALUE {
+                    continue;
+                }
+                let acc_id = acc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "native_attempt_acceptance_status_unauthenticated: non-accepted entry in v2 native_attempt is missing id"
+                                .into(),
+                        )
+                    })?;
+                let current_deliv_dig =
+                    crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?;
+                validate_native_acceptance_lifecycle_transition(
+                    &lc_ctx,
+                    acc_id,
+                    acc,
+                    &current_deliv_dig,
+                )?;
             }
         }
     }
@@ -2125,16 +2510,26 @@ fn collect_native_route_review_links<'a>(
     let Some(links) = snap.records.get("native_route_review") else {
         return Vec::new();
     };
-    let attack_root = native
-        .get("attack_root")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let objective_id = native
-        .get("objective_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let is_v2 = crate::math_search::is_v2_delivered_native_summary(native);
+    let (attack_root, objective_id) = if is_v2 {
+        match extract_required_v2_native_identity(native) {
+            Ok((r, o)) => (Some(r), Some(o)),
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        (
+            native
+                .get("attack_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            native
+                .get("objective_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    };
     links
         .values()
         .map(|stored| &stored.value)
@@ -2145,23 +2540,31 @@ fn collect_native_route_review_links<'a>(
             if link.get("review_id").and_then(Value::as_str).map(str::trim) != Some(review_id) {
                 return false;
             }
-            if let Some(root) = attack_root
-                && link
-                    .get("attack_root")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(root)
-            {
-                return false;
-            }
-            if let Some(obj_id) = objective_id
-                && link
-                    .get("objective_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(obj_id)
-            {
-                return false;
+            if is_v2 {
+                if link.get("attack_root").and_then(Value::as_str) != attack_root
+                    || link.get("objective_id").and_then(Value::as_str) != objective_id
+                {
+                    return false;
+                }
+            } else {
+                if let Some(root) = attack_root
+                    && link
+                        .get("attack_root")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(root)
+                {
+                    return false;
+                }
+                if let Some(obj_id) = objective_id
+                    && link
+                        .get("objective_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        != Some(obj_id)
+                {
+                    return false;
+                }
             }
             true
         })
@@ -3457,17 +3860,24 @@ fn is_native_attempt_superseded(
     attempt_id: &str,
     native: &Value,
 ) -> CoreResult<bool> {
+    let is_v2 = crate::math_search::is_v2_delivered_native_summary(native);
+    let (attack_root, objective_id) = if is_v2 {
+        extract_required_v2_native_identity(native)?
+    } else {
+        (
+            native
+                .get("attack_root")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            native
+                .get("objective_id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    };
     let Some(current_records) = snap.records.get("native_attempt_current") else {
         return Ok(false);
     };
-    let attack_root = native
-        .get("attack_root")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let objective_id = native
-        .get("objective_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
     let current_key = compute_canonical_digest(&json!({
         "attack_root": attack_root,
         "objective_id": objective_id,
@@ -3475,6 +3885,23 @@ fn is_native_attempt_superseded(
     let Some(current_record) = current_records.get(&current_key) else {
         return Ok(false);
     };
+    if is_v2 {
+        let ptr_root = current_record
+            .value
+            .get("attack_root")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.trim() == *s);
+        let ptr_obj = current_record
+            .value
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.trim() == *s);
+        if ptr_root != Some(attack_root) || ptr_obj != Some(objective_id) {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_identity_mismatch: native_attempt_current identity ({ptr_root:?}, {ptr_obj:?}) disagrees with native_attempt ('{attack_root}', '{objective_id}')"
+            )));
+        }
+    }
     let current_ptr = current_record
         .value
         .get("native_attempt_digest")
@@ -6727,7 +7154,12 @@ mod tests {
             &mut snap,
             "native_attempt_current",
             &current_key,
-            json!({"native_attempt_digest": att_current_dig, "summary_policy_version": 2}),
+            json!({
+                "attack_root": canon_attack_root,
+                "objective_id": "obj-a",
+                "native_attempt_digest": att_current_dig,
+                "summary_policy_version": 2
+            }),
         );
         let step_ver_key =
             compute_native_step_verification_key(&canon_attack_root, "obj-a", &receipt_sha)?;

@@ -1957,7 +1957,11 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
         tx.put_record(
             "native_attempt_current",
             &cur_key,
-            json!({"native_attempt_digest": na1_dig}),
+            json!({
+                "attack_root": "/a",
+                "objective_id": "obj-1",
+                "native_attempt_digest": na1_dig
+            }),
         )?;
         // Negative control retained from Round 19 P0-1: linkless v2 cross-family native attempt
         // without authenticated review lineage MUST fail closed.
@@ -1992,7 +1996,11 @@ fn round5_p0_6_problem_v7_strict_author_lineage_blocking_objections_duplicates_a
         tx.put_record(
             "native_attempt_current",
             &cur_key_linkless,
-            json!({"native_attempt_digest": na_ll_dig}),
+            json!({
+                "attack_root": "/a-linkless",
+                "objective_id": "obj-ll",
+                "native_attempt_digest": na_ll_dig
+            }),
         )?;
         Ok(json!({}))
     })?;
