@@ -26777,9 +26777,39 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
         "expected native_route_review_superseded in parent validation, got: {parent_t2_err}"
     );
 
-    // ---- Part B: Genuinely newer reduction approval T3 (> T2) restores route eligibility and
-    //      succeeds end-to-end through `accept`, `complete`, `audit`, `deliver-closure`,
-    //      `deliver-attempt`, and parent `record_problem_attempt`! ----
+    // ---- Part B (Round 34 P1-1): Same-journal T1 -> T2 -> T3 reduction recovery and redelivery
+    //      on `att_root` ITSELF (the exact same attack root that already accepted `acc_red_id` at
+    //      T1, completed, and delivered `dig_pre_t2`), PLUS store-only T2 displacement control! ----
+    let att_store_only_t2 = td.path().join("att-r35-store-only-t2");
+    copy_tree_dir(&att_root, &att_store_only_t2)?;
+    let mut seq_store_only = seq;
+
+    // B1: Submit adverse route review T2 on `att_root` -> MUST supersede `acc_red_id`!
+    let rv_t2_resp = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": route_id,
+            "kind": "result",
+            "decision": "reject",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt-t2", "attestation_id": "review-assignment:asg-rt-t2-rej"},
+            "blocking_objections": ["newer route implication rejection T2"],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-rt-t2-same-journal"),
+    )?;
+    seq = rv_t2_resp["revision"].as_u64().ok_or("seq")?;
+    assert!(
+        rv_t2_resp["result"]["superseded_acceptances"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(acc_red_id.as_str()))),
+        "adverse route review T2 must supersede active reduction acceptance '{acc_red_id}': {rv_t2_resp}"
+    );
+
+    // Record genuinely newer reduction approval T3 (> T2) in workspace store.
     record_native_review(
         "asg-red-t3-app",
         "run-red-t3-app",
@@ -26792,8 +26822,8 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
         "approve",
         vec![],
     )?;
-    seq_pre_accept = run(
-        &att_pre_accept,
+    seq = run(
+        &att_root,
         "review",
         None,
         json!({
@@ -26804,13 +26834,13 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
             "reviewer": {"id": "rev-red-t3", "attestation_id": "review-assignment:asg-red-t3-app"},
             "findings": {"openness": {"outcome": "supported_open"}}
         }),
-        Some(seq_pre_accept),
-        Some("rv-red-t3"),
+        Some(seq),
+        Some("rv-red-t3-same-journal"),
     )?["revision"]
         .as_u64()
         .ok_or("seq")?;
     let acc_red_t3 = run(
-        &att_pre_accept,
+        &att_root,
         "accept",
         Some(&ck_red_id),
         json!({
@@ -26819,17 +26849,21 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
             "standard": "reviewed",
             "dependency_ids": []
         }),
-        Some(seq_pre_accept),
-        Some("acc-red-t3"),
+        Some(seq),
+        Some("acc-red-t3-same-journal"),
     )?;
-    seq_pre_accept = acc_red_t3["revision"].as_u64().ok_or("seq")?;
+    seq = acc_red_t3["revision"].as_u64().ok_or("seq")?;
     let acc_red_t3_id = acc_red_t3["result"]["acceptance_id"]
         .as_str()
         .ok_or("acc_red_t3")?
         .to_string();
+    assert_ne!(
+        acc_red_t3_id, acc_red_id,
+        "T3 re-approval must create a new reduction acceptance id"
+    );
 
     let cls_pkt_t3 = run(
-        &att_pre_accept,
+        &att_root,
         "review-packet",
         Some("objective-000001"),
         json!({}),
@@ -26848,8 +26882,8 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
         "approve",
         vec![],
     )?;
-    seq_pre_accept = run(
-        &att_pre_accept,
+    seq = run(
+        &att_root,
         "review",
         None,
         json!({
@@ -26860,52 +26894,80 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
             "reviewer": {"id": "rev-cls-t4", "attestation_id": "review-assignment:asg-cls-t4"},
             "findings": {"openness": {"outcome": "supported_open"}}
         }),
-        Some(seq_pre_accept),
-        Some("rv-cls-t4"),
+        Some(seq),
+        Some("rv-cls-t4-same-journal"),
     )?["revision"]
         .as_u64()
         .ok_or("seq")?;
-    seq_pre_accept = run(
-        &att_pre_accept,
+    seq = run(
+        &att_root,
         "complete",
         None,
         json!({"acceptance_ids": [&acc_l_id, &acc_red_t3_id], "deliverables": ["proof.tex"]}),
-        Some(seq_pre_accept),
-        Some("comp-t3"),
+        Some(seq),
+        Some("comp-t3-same-journal"),
     )?["revision"]
         .as_u64()
         .ok_or("seq")?;
     assert_eq!(
-        run(&att_pre_accept, "audit", None, json!({}), None, None)?["ok"],
+        run(&att_root, "audit", None, json!({}), None, None)?["ok"],
         json!(true),
-        "audit must pass after genuinely newer reduction approval T3"
+        "same-journal audit must pass after T2 route supersession + T3 reduction re-approval"
     );
-    seq_pre_accept = run(
-        &att_pre_accept,
+    seq = run(
+        &att_root,
         "deliver-closure",
         None,
         json!({"workspace": ws.display().to_string()}),
-        Some(seq_pre_accept),
-        Some("del-cls-t3"),
+        Some(seq),
+        Some("del-cls-t3-same-journal"),
     )?["revision"]
         .as_u64()
         .ok_or("seq")?;
     let del_att_t3 = run(
-        &att_pre_accept,
+        &att_root,
         "deliver-attempt",
         None,
         json!({
             "workspace": ws.display().to_string(),
             "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
         }),
-        Some(seq_pre_accept),
-        Some("del-att-t3"),
+        Some(seq),
+        Some("del-att-t3-same-journal"),
     )?;
     let dig_t3 = del_att_t3["result"]["native_attempt_digest"]
         .as_str()
         .ok_or("dig_t3")?
         .to_string();
-    let pa_rev = store.load_snapshot()?.revision;
+
+    // Verify persisted `route_adverse_review_supersession` lifecycle record AND parent validation!
+    let snap_t3 = store.load_snapshot()?;
+    let has_route_adv_lc = snap_t3
+        .records
+        .get("native_acceptance_lifecycle")
+        .is_some_and(|tbl| {
+            tbl.values().any(|rec| {
+                rec.value.get("acceptance_id").and_then(Value::as_str) == Some(acc_red_id.as_str())
+                    && rec.value.get("status").and_then(Value::as_str) == Some("superseded")
+                    && rec.value.get("reason").and_then(Value::as_str)
+                        == Some("route_adverse_review_supersession")
+            })
+        });
+    assert!(
+        has_route_adv_lc,
+        "same-journal redelivery must persist route_adverse_review_supersession lifecycle for '{acc_red_id}'"
+    );
+    let native_t3 = snap_t3
+        .get_record("native_attempt", &dig_t3)
+        .ok_or("native_t3")?;
+    let _ = validate_delivered_native_attempt_full_with_stats(
+        &snap_t3,
+        Some(&arts),
+        Some(&dig_t3),
+        native_t3,
+        None,
+    )?;
+    let pa_rev = snap_t3.revision;
     let _ = record_problem_attempt(
         &ws,
         json!({
@@ -26924,6 +26986,95 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
         pa_rev,
         "pa-r34-t3",
     )?;
+
+    // B2: Store-only T2 recovery on `att_store_only_t2` (T2 never submitted to journal): accepting
+    //     T3 displaces prior T1 reduction acceptance as `"invalidated"` so same-journal `audit`
+    //     passes cleanly without stranded accepted T1!
+    seq_store_only = run(
+        &att_store_only_t2,
+        "review",
+        None,
+        json!({
+            "target_id": ck_red_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-red-t3", "attestation_id": "review-assignment:asg-red-t3-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq_store_only),
+        Some("rv-red-t3-store-only"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let acc_red_so = run(
+        &att_store_only_t2,
+        "accept",
+        Some(&ck_red_id),
+        json!({
+            "outcome": "reduction",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq_store_only),
+        Some("acc-red-t3-store-only"),
+    )?;
+    seq_store_only = acc_red_so["revision"].as_u64().ok_or("seq")?;
+    let acc_red_so_id = acc_red_so["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("acc_red_so_id")?
+        .to_string();
+    let cls_pkt_so = run(
+        &att_store_only_t2,
+        "review-packet",
+        Some("objective-000001"),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-cls-t5-so",
+        "run-cls-t5-so",
+        "rev-cls-t5-so",
+        "objective-000001",
+        &cls_pkt_so["packet"],
+        cls_pkt_so["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq_store_only = run(
+        &att_store_only_t2,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t5-so", "attestation_id": "review-assignment:asg-cls-t5-so"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq_store_only),
+        Some("rv-cls-t5-so"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let _ = run(
+        &att_store_only_t2,
+        "complete",
+        None,
+        json!({"acceptance_ids": [&acc_l_id, &acc_red_so_id], "deliverables": ["proof.tex"]}),
+        Some(seq_store_only),
+        Some("comp-t3-so"),
+    )?;
+    assert_eq!(
+        run(&att_store_only_t2, "audit", None, json!({}), None, None)?["ok"],
+        json!(true),
+        "store-only T2 recovery must displace T1 reduction and pass audit"
+    );
     Ok(())
 }
 
@@ -27440,6 +27591,100 @@ fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult
         "parent_review_record_scans must record live route + chronology review scans, got {}",
         stats.parent_review_record_scans
     );
+
+    // Control #5 (Round 34 P2-1): Adding 3 failed `review_attempt` records + 2
+    // `review_output_correction` records to 10 existing candidate assignments (`50` extra records
+    // total, zero new assignments) MUST be reflected in BOTH index build (`+50`) AND
+    // `assess_assignment_state_indexed` chronology scan accounting (`>= +50` additional scans)!
+    {
+        let mut snap_multi = snap.clone();
+        let target_asgs: Vec<String> = (0..5)
+            .map(|i| format!("asg-rt-{i:02}"))
+            .chain((0..5).map(|j| format!("asg-noise-{j:03}")))
+            .collect();
+        let mut added_records = 0usize;
+        for (idx, asg_id) in target_asgs.iter().enumerate() {
+            for k in 0..3 {
+                let fail_id = format!("run-extra-fail-{idx:02}-{k}");
+                let fail_val = json!({
+                    "id": fail_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "origin": "instrumented",
+                    "status": "failed",
+                    "error": "transient timeout",
+                    "recorded_revision": 500 + (idx * 10 + k) as u64
+                });
+                snap_multi
+                    .records
+                    .entry("review_attempt".into())
+                    .or_default()
+                    .insert(
+                        fail_id,
+                        exactory_core::store::StoredRecord {
+                            digest: compute_canonical_digest(&fail_val)?,
+                            value: fail_val,
+                        },
+                    );
+                added_records += 1;
+            }
+            for k in 0..2 {
+                let corr_id = format!("corr-extra-{idx:02}-{k}");
+                let corr_val = json!({
+                    "id": corr_id,
+                    "assignment_id": asg_id,
+                    "status": "superseded",
+                    "reason": "format retry",
+                    "recorded_revision": 600 + (idx * 10 + k) as u64
+                });
+                snap_multi
+                    .records
+                    .entry("review_output_correction".into())
+                    .or_default()
+                    .insert(
+                        corr_id,
+                        exactory_core::store::StoredRecord {
+                            digest: compute_canonical_digest(&corr_val)?,
+                            value: corr_val,
+                        },
+                    );
+                added_records += 1;
+            }
+        }
+        assert_eq!(added_records, 50);
+        let native_multi = snap_multi
+            .get_record("native_attempt", &dig)
+            .ok_or("native_multi")?;
+        let stats_multi = validate_delivered_native_attempt_full_with_stats(
+            &snap_multi,
+            Some(&arts),
+            Some(&dig),
+            native_multi,
+            None,
+        )?;
+        assert_eq!(
+            stats_multi.lifecycle.chronology_scope_resolutions, 1,
+            "multi-attempt snapshot must still build packet index ONCE"
+        );
+        let added_attempts = target_asgs.len() * 3;
+        let scan_delta = stats_multi
+            .lifecycle
+            .review_record_scans
+            .saturating_sub(stats.lifecycle.review_record_scans);
+        assert!(
+            scan_delta >= added_records + added_attempts,
+            "lifecycle.review_record_scans delta ({scan_delta}) must reflect BOTH index build (+{added_records}) AND assess_assignment_state_indexed attempt scans (>= +{added_attempts}) across multi-attempt assignments (before={}, after={})",
+            stats.lifecycle.review_record_scans,
+            stats_multi.lifecycle.review_record_scans
+        );
+        let parent_scan_delta = stats_multi
+            .parent_review_record_scans
+            .saturating_sub(stats.parent_review_record_scans);
+        assert!(
+            parent_scan_delta >= 25,
+            "parent_review_record_scans delta ({parent_scan_delta}) must reflect extra attempts and output corrections on established route assignments"
+        );
+    }
 
     // Negative check: record a late store adverse review on the 20th route -> parent validation
     // MUST catch it on the shared memo!

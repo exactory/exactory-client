@@ -3206,6 +3206,7 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
         stats.lifecycle.chronology_scope_index_membership_checks +=
             shared_chronology_memo.scope_index_membership_checks;
         stats.lifecycle.lifecycle_event_scans += shared_chronology_memo.event_scans;
+        stats.lifecycle.review_record_scans += shared_chronology_memo.review_record_scans;
     }
     Ok(stats)
 }

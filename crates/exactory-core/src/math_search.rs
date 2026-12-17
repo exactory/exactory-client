@@ -1290,11 +1290,13 @@ pub(crate) struct VerifiedModernBlindPacketMeta {
 }
 
 /// Validates mandatory modern blind-packet structure (`native_packet`, versioned
-/// `review_subject.subject_envelope`), unconditional internal digest agreement, and agreement
-/// between stored assignment scope/digest metadata (`objective_id`, `contract_digest`,
-/// `target_id`, `checkpoint_sha256`, `packet_sha256`) and the authenticated packet envelope
-/// (Round 32 P0-1 & P1-2, Round 33 P1-2).
+/// `review_subject.subject_envelope`), unconditional internal digest agreement, agreement between
+/// every present original inline or CAS-referenced native packet and the verified embedded
+/// `native_packet`, and agreement between stored assignment scope/digest metadata (`objective_id`,
+/// `contract_digest`, `target_id`, `checkpoint_sha256`, `packet_sha256`) and the authenticated
+/// packet envelope (Round 32 P0-1 & P1-2, Round 33 P1-2, Round 34 P1-2).
 pub(crate) fn validate_modern_blind_packet_and_assignment_scope(
+    artifacts: &ArtifactStore,
     assignment: &Value,
     assignment_id: &str,
     parsed_packet: &Value,
@@ -1659,6 +1661,60 @@ pub(crate) fn validate_modern_blind_packet_and_assignment_scope(
         }
     }
 
+    // Round 34 P1-2: Resolve and compare EVERY present original inline or CAS-referenced
+    // native-packet representation on the assignment and blind packet against the verified
+    // embedded `native_packet` digest BEFORE applicability filtering.
+    let verify_original_native_packet = |container: &Value,
+                                         ptr: &str,
+                                         require_cas_ref: bool,
+                                         source_label: &str|
+     -> CoreResult<()> {
+        let Some(val) = container.pointer(ptr).filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let resolved_pkt = if require_cas_ref || crate::review::is_cas_artifact_ref_object(val) {
+            let (parsed, _) = crate::review::read_cas_native_packet(
+                    val,
+                    Some(artifacts),
+                    &format!("{source_label}:{ptr}"),
+                )
+                .map_err(|err| {
+                    CoreError::Validation(format!(
+                        "attestation_subject_mismatch: review_assignment '{assignment_id}' {source_label} {ptr} CAS verification failed: {err}"
+                    ))
+                })?;
+            parsed
+        } else if val.is_object() {
+            if val.as_object().is_some_and(Map::is_empty) {
+                return Err(CoreError::Validation(format!(
+                    "attestation_subject_mismatch: review_assignment '{assignment_id}' {source_label} {ptr} must not be an empty object"
+                )));
+            }
+            val.clone()
+        } else {
+            return Err(CoreError::Validation(format!(
+                "attestation_subject_mismatch: review_assignment '{assignment_id}' {source_label} {ptr} must be a JSON object or CAS ArtifactRef"
+            )));
+        };
+        let orig_digest = compute_canonical_digest(&resolved_pkt)?;
+        if orig_digest != actual_subject_digest {
+            return Err(CoreError::Validation(format!(
+                "attestation_subject_mismatch: review_assignment '{assignment_id}' {source_label} {ptr} digest '{orig_digest}' disagrees with verified blind-packet native_packet '{actual_subject_digest}'"
+            )));
+        }
+        Ok(())
+    };
+    verify_original_native_packet(assignment, "/context/native_packet", false, "assignment")?;
+    verify_original_native_packet(assignment, "/context/native_packet_ref", true, "assignment")?;
+    verify_original_native_packet(
+        parsed_packet,
+        "/review_subject/native_packet_ref",
+        true,
+        "packet",
+    )?;
+    verify_original_native_packet(parsed_packet, "/context/native_packet", false, "packet")?;
+    verify_original_native_packet(parsed_packet, "/context/native_packet_ref", true, "packet")?;
+
     Ok(VerifiedModernBlindPacketMeta {
         is_checkpoint_pkt,
         actual_subject_digest,
@@ -1771,6 +1827,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
             )))
         })?;
         let meta = validate_modern_blind_packet_and_assignment_scope(
+            artifacts,
             assignment,
             assignment_id,
             parsed_packet,
@@ -19301,6 +19358,49 @@ fn compute_root_support_with_policy(
     }
 }
 
+fn collect_active_reduction_acceptances_for_route(
+    state: &ControllerState,
+    route_id: &str,
+    exclude_acc_id: Option<&str>,
+) -> Vec<String> {
+    let est_acc_id = state.routes.get(route_id).and_then(|r| {
+        if let Some(est) = r.get("establishment") {
+            (est.get("kind").and_then(Value::as_str) == Some("reduction_acceptance"))
+                .then(|| est.get("acceptance_id").and_then(Value::as_str))
+                .flatten()
+        } else {
+            r.get("acceptance_id").and_then(Value::as_str)
+        }
+    });
+    state
+        .acceptances
+        .iter()
+        .filter(|(aid, acc)| {
+            if exclude_acc_id == Some(aid.as_str()) {
+                return false;
+            }
+            if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+                return false;
+            }
+            if acc.get("route_id").and_then(Value::as_str).map(str::trim) == Some(route_id) {
+                return true;
+            }
+            if est_acc_id == Some(aid.as_str()) {
+                return true;
+            }
+            acc.get("checkpoint_id")
+                .and_then(Value::as_str)
+                .and_then(|cid| state.checkpoints.get(cid))
+                .is_some_and(|ckpt| {
+                    ckpt.get("kind").and_then(Value::as_str) == Some("reduction")
+                        && ckpt.get("route_id").and_then(Value::as_str).map(str::trim)
+                            == Some(route_id)
+                })
+        })
+        .map(|(aid, _)| aid.clone())
+        .collect()
+}
+
 fn invalidate_acceptances_and_closure(
     state: &mut ControllerState,
     seed_acceptance_ids: Vec<String>,
@@ -19937,6 +20037,8 @@ fn apply_operation(
                             "route_classification_mismatch: route review classification '{cls}' disagrees with route '{target_id}' classification '{route_cls}'"
                         )));
                     }
+                    let active_route_reductions =
+                        collect_active_reduction_acceptances_for_route(state, target_id, None);
                     if let Some(route_obj) = state
                         .routes
                         .get_mut(target_id)
@@ -19966,6 +20068,48 @@ fn apply_operation(
                             );
                         } else {
                             route_obj.remove("establishment");
+                        }
+                    }
+                    // Round 34 P1-1: Keep reduction acceptance lifecycle synchronized with route
+                    // establishment changes so an adverse route review supersedes active reduction
+                    // acceptances bound to that route (recording authenticated route supersession
+                    // metadata), and a direct approving route review displaces prior reduction
+                    // acceptances as controller-invalidated without leaving stale accepted entries
+                    // that block same-journal recovery.
+                    if !active_route_reductions.is_empty() {
+                        if !is_approving_unblocked {
+                            let superseded = invalidate_acceptances_and_closure(
+                                state,
+                                active_route_reductions,
+                                "superseded",
+                                policy_version,
+                            )?;
+                            for aid in &superseded {
+                                if let Some(am) = state
+                                    .acceptances
+                                    .get_mut(aid)
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    am.insert(
+                                        "superseded_by_review_id".into(),
+                                        Value::String(rev_id.clone()),
+                                    );
+                                    am.insert(
+                                        "superseded_via_route_id".into(),
+                                        Value::String(target_id.to_string()),
+                                    );
+                                }
+                            }
+                            if let Some(resp_obj) = resp.as_object_mut() {
+                                resp_obj.insert("superseded_acceptances".into(), json!(superseded));
+                            }
+                        } else {
+                            let _ = invalidate_acceptances_and_closure(
+                                state,
+                                active_route_reductions,
+                                "invalidated",
+                                policy_version,
+                            )?;
                         }
                     }
                     refresh_obligation_statuses_with_policy(state, policy_version)?;
@@ -21086,24 +21230,40 @@ fn apply_operation(
                 .is_some_and(|acc| is_acceptance_formal_correspondence_settled(acc, ob_policy));
             if let Some(route_id) = verified_reduction_route_id
                 && acc_settled
-                && let Some(route_obj) = state
+            {
+                // Round 34 P1-1: Displace any prior active reduction acceptances bound to this
+                // route before updating `route.establishment` so same-journal T1 -> T2 -> T3
+                // recovery (including store-only T2 rejections) never strands stale accepted
+                // reductions.
+                let displaced_reductions =
+                    collect_active_reduction_acceptances_for_route(state, &route_id, Some(&acc_id));
+                if !displaced_reductions.is_empty() {
+                    let _ = invalidate_acceptances_and_closure(
+                        state,
+                        displaced_reductions,
+                        "invalidated",
+                        policy_version,
+                    )?;
+                }
+                if let Some(route_obj) = state
                     .routes
                     .get_mut(&route_id)
                     .and_then(Value::as_object_mut)
-            {
-                route_obj.insert("status".into(), Value::String("established".into()));
-                // Mutually exclusive establishment: strip legacy top-level fields on change (P1-D).
-                route_obj.remove("acceptance_id");
-                route_obj.remove("review_id");
-                route_obj.insert(
-                    "establishment".into(),
-                    json!({
-                        "kind": "reduction_acceptance",
-                        "acceptance_id": acc_id,
-                        "checkpoint_id": ckpt_id,
-                        "review_id": review_id_opt,
-                    }),
-                );
+                {
+                    route_obj.insert("status".into(), Value::String("established".into()));
+                    // Mutually exclusive establishment: strip legacy top-level fields on change (P1-D).
+                    route_obj.remove("acceptance_id");
+                    route_obj.remove("review_id");
+                    route_obj.insert(
+                        "establishment".into(),
+                        json!({
+                            "kind": "reduction_acceptance",
+                            "acceptance_id": acc_id,
+                            "checkpoint_id": ckpt_id,
+                            "review_id": review_id_opt,
+                        }),
+                    );
+                }
             }
             refresh_obligation_statuses_with_policy(state, policy_version)?;
             // Recompute active closure validity when new evidence introduces a contradiction or alters
@@ -23647,6 +23807,8 @@ struct VerifiedLifecycleTransition {
     checkpoint_id: String,
     superseded_checkpoint_id: String,
     checkpoint_sha256: String,
+    superseded_route_id: Option<String>,
+    superseded_route_packet_sha256: Option<String>,
     reviewer_id: String,
     decision: String,
     blocking_objections: Vec<Value>,
@@ -23913,47 +24075,102 @@ fn verify_accepted_attestations(
                     "local_unattested_review_refused: adverse review '{sup_rev_id}' superseding acceptance '{acc_id}' lacks a review-assignment attestation"
                 )));
             }
-            let sup_ckpt_id = acc
-                .get("superseded_via_checkpoint_id")
-                .or_else(|| acc.get("checkpoint_id"))
+            let sup_route_id_opt = acc
+                .get("superseded_via_route_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "native_attempt_acceptance_status_unauthenticated: superseded acceptance '{acc_id}' missing checkpoint_id"
-                    ))
-                })?;
-            let sup_ckpt = state.checkpoints.get(sup_ckpt_id).ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "attestation_checkpoint_missing: superseded acceptance '{acc_id}' references unknown checkpoint '{sup_ckpt_id}'"
-                ))
-            })?;
-            let sup_ckpt_sha = compute_checkpoint_canonical_digest(sup_ckpt)?;
+                .filter(|s| !s.is_empty());
             let is_v2_rv = state
                 .review_policy_versions
                 .get(sup_rev_id)
                 .copied()
                 .unwrap_or(1)
                 >= SEARCH_EVENT_POLICY_VERSION_V2;
-            let lookup = AttestationLookup {
-                attestation_id: att_id,
-                reviewer_id,
-                role: "result",
-                target_id: sup_ckpt_id,
-                objective_id: state.objective_id.as_str(),
-                checkpoint_sha256: &sup_ckpt_sha,
-                packet_sha256: &sup_ckpt_sha,
-                contract_digest: state.contract_digest.as_str(),
-                require_strict_envelope: is_v2_rv,
-            };
-            let verified_adv = resolver.resolve_historical_review_attestation(&lookup)?;
-            verify_adverse_review_against_attestation_output(
-                adverse_rv,
-                &verified_adv,
-                &lookup,
-                &format!("adverse review '{sup_rev_id}' superseding acceptance '{acc_id}'"),
-            )?;
+            let (sup_ckpt_id, sup_ckpt_sha, sup_route_id, sup_route_pkt_sha, verified_adv) =
+                if let Some(route_id) = sup_route_id_opt {
+                    if !state.routes.contains_key(route_id) {
+                        return Err(CoreError::Validation(format!(
+                            "attestation_target_mismatch: superseded acceptance '{acc_id}' references unknown route '{route_id}'"
+                        )));
+                    }
+                    let route_pkt_sha = compute_target_review_packet_digest(state, Some(route_id))?;
+                    let lookup = AttestationLookup {
+                        attestation_id: att_id,
+                        reviewer_id,
+                        role: "result",
+                        target_id: route_id,
+                        objective_id: state.objective_id.as_str(),
+                        checkpoint_sha256: "",
+                        packet_sha256: &route_pkt_sha,
+                        contract_digest: state.contract_digest.as_str(),
+                        require_strict_envelope: is_v2_rv,
+                    };
+                    let verified_adv = resolver.resolve_historical_review_attestation(&lookup)?;
+                    verify_adverse_review_against_attestation_output(
+                        adverse_rv,
+                        &verified_adv,
+                        &lookup,
+                        &format!(
+                            "adverse route review '{sup_rev_id}' superseding acceptance '{acc_id}'"
+                        ),
+                    )?;
+                    let own_ckpt_id = acc
+                        .get("checkpoint_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    (
+                        own_ckpt_id,
+                        String::new(),
+                        Some(route_id.to_string()),
+                        Some(route_pkt_sha),
+                        verified_adv,
+                    )
+                } else {
+                    let sup_ckpt_id = acc
+                    .get("superseded_via_checkpoint_id")
+                    .or_else(|| acc.get("checkpoint_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: superseded acceptance '{acc_id}' missing checkpoint_id"
+                        ))
+                    })?;
+                    let sup_ckpt = state.checkpoints.get(sup_ckpt_id).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "attestation_checkpoint_missing: superseded acceptance '{acc_id}' references unknown checkpoint '{sup_ckpt_id}'"
+                    ))
+                })?;
+                    let sup_ckpt_sha = compute_checkpoint_canonical_digest(sup_ckpt)?;
+                    let lookup = AttestationLookup {
+                        attestation_id: att_id,
+                        reviewer_id,
+                        role: "result",
+                        target_id: sup_ckpt_id,
+                        objective_id: state.objective_id.as_str(),
+                        checkpoint_sha256: &sup_ckpt_sha,
+                        packet_sha256: &sup_ckpt_sha,
+                        contract_digest: state.contract_digest.as_str(),
+                        require_strict_envelope: is_v2_rv,
+                    };
+                    let verified_adv = resolver.resolve_historical_review_attestation(&lookup)?;
+                    verify_adverse_review_against_attestation_output(
+                        adverse_rv,
+                        &verified_adv,
+                        &lookup,
+                        &format!("adverse review '{sup_rev_id}' superseding acceptance '{acc_id}'"),
+                    )?;
+                    (
+                        sup_ckpt_id.to_string(),
+                        sup_ckpt_sha,
+                        None,
+                        None,
+                        verified_adv,
+                    )
+                };
             let decision = adverse_rv
                 .get("decision")
                 .and_then(Value::as_str)
@@ -23981,10 +24198,12 @@ fn verify_accepted_attestations(
                     checkpoint_id: acc
                         .get("checkpoint_id")
                         .and_then(Value::as_str)
-                        .unwrap_or(sup_ckpt_id)
+                        .unwrap_or(sup_ckpt_id.as_str())
                         .to_string(),
-                    superseded_checkpoint_id: sup_ckpt_id.to_string(),
+                    superseded_checkpoint_id: sup_ckpt_id,
                     checkpoint_sha256: sup_ckpt_sha,
+                    superseded_route_id: sup_route_id,
+                    superseded_route_packet_sha256: sup_route_pkt_sha,
                     reviewer_id: reviewer_id.to_string(),
                     decision: decision.to_string(),
                     blocking_objections,
@@ -24227,14 +24446,6 @@ fn deliver_attempt_records(
                     Value::Array(tr.blocking_objections.clone()),
                 );
                 adv_meta.insert(
-                    "checkpoint_id".into(),
-                    Value::String(tr.superseded_checkpoint_id.clone()),
-                );
-                adv_meta.insert(
-                    "checkpoint_sha256".into(),
-                    Value::String(tr.checkpoint_sha256.clone()),
-                );
-                adv_meta.insert(
                     "contract_digest".into(),
                     Value::String(state.contract_digest.clone()),
                 );
@@ -24243,10 +24454,30 @@ fn deliver_attempt_records(
                     "checkpoint_id".into(),
                     Value::String(tr.checkpoint_id.clone()),
                 );
-                lc_obj.insert(
-                    "reason".into(),
-                    Value::String("adverse_review_supersession".into()),
-                );
+                if let (Some(route_id), Some(route_pkt_sha)) = (
+                    tr.superseded_route_id.as_ref(),
+                    tr.superseded_route_packet_sha256.as_ref(),
+                ) {
+                    adv_meta.insert("route_id".into(), Value::String(route_id.clone()));
+                    adv_meta.insert("packet_sha256".into(), Value::String(route_pkt_sha.clone()));
+                    lc_obj.insert(
+                        "reason".into(),
+                        Value::String("route_adverse_review_supersession".into()),
+                    );
+                } else {
+                    adv_meta.insert(
+                        "checkpoint_id".into(),
+                        Value::String(tr.superseded_checkpoint_id.clone()),
+                    );
+                    adv_meta.insert(
+                        "checkpoint_sha256".into(),
+                        Value::String(tr.checkpoint_sha256.clone()),
+                    );
+                    lc_obj.insert(
+                        "reason".into(),
+                        Value::String("adverse_review_supersession".into()),
+                    );
+                }
                 lc_obj.insert("adverse_review".into(), Value::Object(adv_meta));
             } else {
                 if let Some(cid) = acc.get("checkpoint_id") {
@@ -25441,8 +25672,31 @@ fn build_audit_report(
                 "detail": err.to_string(),
             }));
         }
-        // Round 31 P1-1: Audit monotonic ordering of causal adverse-review supersessions so a
-        // superseded acceptance whose recorded adverse review predates its own approval is flagged.
+        // Round 31 P1-1 & Round 34 P1-1: Audit monotonic ordering of causal adverse-review
+        // supersessions (both checkpoint and route adverse reviews) so a superseded acceptance
+        // whose recorded adverse review predates its own approval is flagged.
+        let sup_ordering_target = acc
+            .get("superseded_via_checkpoint_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| *s == checkpoint_id)
+            .or_else(|| {
+                acc.get("superseded_via_route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && (acc.get("route_id").and_then(Value::as_str).map(str::trim)
+                                == Some(*s)
+                                || state
+                                    .checkpoints
+                                    .get(checkpoint_id)
+                                    .and_then(|c| c.get("route_id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    == Some(*s))
+                    })
+            });
         if acc.get("status").and_then(Value::as_str) == Some("superseded")
             && let Some(active_resolver) = resolver
             && let Some(sup_rev_id) = acc
@@ -25450,11 +25704,7 @@ fn build_audit_report(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Some(sup_ckpt_id) = acc
-                .get("superseded_via_checkpoint_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| *s == checkpoint_id)
+            && let Some(sup_target_id) = sup_ordering_target
             && let Some(sup_rv) = state.reviews.get(sup_rev_id)
         {
             match (
@@ -25462,7 +25712,7 @@ fn build_audit_report(
                     state,
                     sup_rev_id,
                     sup_rv,
-                    sup_ckpt_id,
+                    sup_target_id,
                     active_resolver,
                 ),
                 resolve_acceptance_ordering_invocation_id(state, acc_id, acc, active_resolver),
@@ -25482,7 +25732,7 @@ fn build_audit_report(
                             "code": "adverse_review_ordering_invalid",
                             "record_id": acc_id,
                             "detail": format!(
-                                "adverse review '{sup_rev_id}' (rev={adv_rev}) superseding acceptance '{acc_id}' on checkpoint '{checkpoint_id}' predates acceptance approval (rev={orig_rev})"
+                                "adverse review '{sup_rev_id}' (rev={adv_rev}) superseding acceptance '{acc_id}' on target '{sup_target_id}' predates acceptance approval (rev={orig_rev})"
                             ),
                         }));
                     }
@@ -25890,7 +26140,13 @@ fn resolve_review_record_ordering_invocation_id(
         .replayed_review_packet_digests
         .get(rev_id)
         .cloned()
-        .unwrap_or_else(|| ckpt_sha.clone());
+        .unwrap_or_else(|| {
+            if !ckpt_sha.is_empty() {
+                ckpt_sha.clone()
+            } else {
+                compute_target_review_packet_digest(state, Some(target_id)).unwrap_or_default()
+            }
+        });
     let is_v2 = state
         .review_policy_versions
         .get(rev_id)

@@ -3256,7 +3256,7 @@ pub(crate) fn classify_assignment_native_math_provenance(
     }
 }
 
-fn is_cas_artifact_ref_object(val: &Value) -> bool {
+pub(crate) fn is_cas_artifact_ref_object(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
@@ -3267,7 +3267,7 @@ fn is_cas_artifact_ref_object(val: &Value) -> bool {
         && obj.get("media_type").is_some_and(Value::is_string)
 }
 
-fn read_cas_native_packet(
+pub(crate) fn read_cas_native_packet(
     raw_ref: &Value,
     artifacts: Option<&ArtifactStore>,
     field_name: &str,
@@ -5147,16 +5147,37 @@ impl<'a> ReviewSnapshotIndex<'a> {
                                 .entry(target_id)
                                 .or_default()
                                 .push(aid.as_str());
-                        } else if let Some(dossier_id) = val
-                            .get("dossier_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            result_assignments_by_target
-                                .entry(dossier_id)
-                                .or_default()
-                                .push(aid.as_str());
+                        } else {
+                            let dossier_id_opt = val
+                                .get("dossier_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(dossier_id) = dossier_id_opt {
+                                result_assignments_by_target
+                                    .entry(dossier_id)
+                                    .or_default()
+                                    .push(aid.as_str());
+                            }
+                            // Round 34 P0-1: Mirror `verify_non_checkpoint_target_binding`
+                            // objective-target semantics so historical objective-bound closure
+                            // reviews without redundant `target_id` or `packet_sha256` (carrying
+                            // an unrelated statement `dossier_id`) are discovered by `objective_id`.
+                            let explicit_obj_id = val
+                                .pointer("/review_subject/objective_id")
+                                .or_else(|| val.pointer("/context/objective_id"))
+                                .or_else(|| val.get("objective_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(obj_id) = explicit_obj_id
+                                && Some(obj_id) != dossier_id_opt
+                            {
+                                result_assignments_by_target
+                                    .entry(obj_id)
+                                    .or_default()
+                                    .push(aid.as_str());
+                            }
                         }
                         let mut seen_digests: [&str; 4] = [""; 4];
                         let mut seen_digest_len = 0usize;
