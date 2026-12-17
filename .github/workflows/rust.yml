@@ -12,7 +12,7 @@ jobs:
   rust-check:
     name: Rust CLI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +27,30 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+      - name: Install pinned Lean 4.37.0 (elan), pdfinfo, and sandbox runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils bubblewrap
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+            dpkg-query -W -f='${Package} ${Version}\n' bubblewrap poppler-utils
+            bwrap --version
+            bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/sh -c 'exit 0'
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew list poppler >/dev/null 2>&1 || brew install poppler
+          fi
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lake" --version
+          lean_ver="$("$HOME/.elan/bin/lean" --version)"
+          echo "$lean_ver"
+          exact_lean_ver="$(printf '%s\n' "$lean_ver" | head -n 1 | sed -nE 's/^Lean \(version ([^, )]+).*/\1/p')"
+          if [ "$exact_lean_ver" != "4.37.0" ]; then
+            echo "Expected exact Lean version 4.37.0, parsed '$exact_lean_ver' from '$lean_ver'" >&2
+            exit 1
+          fi
+          pdfinfo -v 2>&1 | head -n 1 || true
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Reject inline lint suppressions
@@ -38,6 +62,7 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests
+        timeout-minutes: 25
         run: cargo test --workspace --locked
       - name: Build release binary
         run: cargo build --release --locked --bin exactory

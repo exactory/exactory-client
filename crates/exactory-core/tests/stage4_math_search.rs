@@ -3,7 +3,7 @@ use exactory_core::math_search::{
     SearchCommandRequest, StepVerifyKind, TaskAction, add_journal_move, check_attack_unit,
     classify_lean_axioms, compute_attack_budget, compute_attack_status, compute_claim_identity,
     execute_search_command, finish_attack, init_attack, is_native_attempt_resolved,
-    manage_attack_task, plan_attack, rank_attack, stall_attack, verify_attack_step,
+    manage_attack_task, plan_attack, rank_attack, stall_attack, verify_attack_step_in_verifier_dir,
 };
 use exactory_core::problem::{
     init_problem_workspace, record_problem_attempt, record_problem_statement,
@@ -125,10 +125,10 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
     let root = tmp.path().join("attack");
     init_attack(&root, "root-prob", None)?;
     init_attack(&root, "child-case", Some("root-prob"))?;
-    // Grandchild native nesting must fail.
-    assert!(init_attack(&root, "grand-child", Some("child-case")).is_err());
+    // Multi-level native nesting (grandchild) is supported up to MAX_NATIVE_NESTING_DEPTH.
+    init_attack(&root, "grand-child", Some("child-case"))?;
 
-    // Parent cannot finish while child lacks units/FINISHED.json.
+    // Parent cannot finish while child or grandchild lacks units/FINISHED.json.
     let root_dir = root.join("root-prob");
     std::fs::write(root_dir.join("study/problem.md"), "problem study notes")?;
     std::fs::write(root_dir.join("novelty.md"), "novelty notes")?;
@@ -138,7 +138,11 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
             .is_some_and(|e| e.to_string().contains("unfinished_children"))
     );
 
-    // Finish child in stage 3 (solved-in-literature).
+    // Finish grandchild and child in stage 3 (solved-in-literature).
+    let grand_dir = root.join("grand-child");
+    std::fs::write(grand_dir.join("study/problem.md"), "grandchild study")?;
+    std::fs::write(grand_dir.join("novelty.md"), "grandchild novelty")?;
+    finish_attack(&root, "grand-child")?;
     let child_dir = root.join("child-case");
     std::fs::write(child_dir.join("study/problem.md"), "child study")?;
     std::fs::write(child_dir.join("novelty.md"), "child novelty")?;
@@ -185,7 +189,16 @@ async fn exercises_native_attack_harness_nesting_journal_certificate_and_units()
     let step_dir = root_dir.join("deterministic/step-1");
     std::fs::create_dir_all(&step_dir)?;
     std::fs::write(step_dir.join("check.sh"), "#!/bin/sh\necho verified\n")?;
-    let ver = verify_attack_step(&root, "root-prob", "step-1", StepVerifyKind::Certificate).await?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
+    let ver = verify_attack_step_in_verifier_dir(
+        &root,
+        "root-prob",
+        "step-1",
+        StepVerifyKind::Certificate,
+        Some(&verifier_dir),
+    )
+    .await?;
     assert_eq!(ver["status"], "pass");
 
     // Append valid 14-key journal move with closes=true.
@@ -269,6 +282,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
             "title": "Girth-Seven Bipartite Spectral Bound",
             "area": "math.CO",
             "statement": stmt,
+            "assumption_ids": ["A1"],
             "resolution_criteria": "Provide a complete proof of S(G) >= 2 for all finite 5-regular girth-seven bipartite graphs or exhibit a counterexample.",
             "neighbours": []
         }),
@@ -316,14 +330,16 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         "pr-probe-1",
     )?;
     prev = p_probe["revision"].as_u64().ok_or("no prev")?;
-    let review_out_ref = ResearchStore::open(prob_ws.path(), false)?
-        .build_artifact_store()
-        .put_bytes(b"{\"decision\":\"approve\"}", "application/json")?;
     let seed_attested_assignment = |reviewer: &str,
                                     role: &str,
                                     context: Value,
+                                    output_json: Value,
                                     prev_rev: u64|
      -> Result<u64, Box<dyn std::error::Error>> {
+        let out_bytes = serde_json::to_vec(&output_json)?;
+        let review_out_ref = ResearchStore::open(prob_ws.path(), false)?
+            .build_artifact_store()
+            .put_bytes(&out_bytes, "application/json")?;
         let asg_id = format!("asg-{reviewer}");
         let inv_id = format!("inv-{reviewer}");
         let asg_rcpt = create_review_assignment(
@@ -357,18 +373,6 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         assert_eq!(run_rcpt["result"]["route_id"], "r-main");
         Ok(run_rcpt["revision"].as_u64().ok_or("no prev")?)
     };
-    prev = seed_attested_assignment(
-        "rev-1",
-        "native_math",
-        json!({"target_id": "proposal-000001"}),
-        prev,
-    )?;
-    prev = seed_attested_assignment(
-        "rev-3",
-        "result",
-        json!({"objective_id": "objective-000001"}),
-        prev,
-    )?;
 
     let run_cmd = |cmd: &str,
                    target: Option<&str>,
@@ -481,6 +485,30 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         .is_err()
     );
 
+    let prop_packet = run_cmd(
+        "review-packet",
+        Some(&prop_id),
+        json!({}),
+        None,
+        None,
+        false,
+    )?;
+    let prop_sha = prop_packet["packet_sha256"]
+        .as_str()
+        .ok_or("no prop packet_sha256")?
+        .to_string();
+    prev = seed_attested_assignment(
+        "rev-1",
+        "native_math",
+        json!({"target_id": prop_id, "packet_sha256": prop_sha, "native_packet": prop_packet["packet"]}),
+        json!({
+            "decision": "approve",
+            "target_id": prop_id,
+            "packet_sha256": prop_sha,
+            "blocking_objections": []
+        }),
+        prev,
+    )?;
     let r1 = run_cmd(
         "review",
         None,
@@ -522,6 +550,7 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         "step": "step-01",
         "kind": "certificate",
         "status": "pass",
+        "exit_code": 0,
         "log_sha256": compute_sha256_hex(log_bytes)
     }))?;
     std::fs::write(step_dir.join("result.json"), &result_bytes)?;
@@ -557,10 +586,34 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
         .as_str()
         .ok_or("no checkpoint_sha256")?
         .to_string();
+    let ckpt_objective_id = ckpt_packet["objective_id"]
+        .as_str()
+        .ok_or("no objective_id")?
+        .to_string();
+    let ckpt_contract_digest = ckpt_packet["contract_digest"]
+        .as_str()
+        .ok_or("no contract_digest")?
+        .to_string();
     prev = seed_attested_assignment(
         "rev-2",
         "result",
-        json!({"checkpoint_sha256": ckpt_sha}),
+        json!({
+            "objective_id": ckpt_objective_id,
+            "contract_digest": ckpt_contract_digest,
+            "checkpoint_sha256": ckpt_sha,
+            "packet_sha256": ckpt_sha,
+            "native_packet": ckpt_packet["packet"]
+        }),
+        json!({
+            "decision": "approve",
+            "objective_id": ckpt_objective_id,
+            "contract_digest": ckpt_contract_digest,
+            "target_id": ckpt_id,
+            "packet_sha256": ckpt_sha,
+            "checkpoint_sha256": ckpt_sha,
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
         prev,
     )?;
     let rr = run_cmd(
@@ -593,6 +646,31 @@ fn exercises_managed_search_controller_invalidation_closure_and_solver_attempt_b
     rev = acc["revision"].as_u64().ok_or("no rev")?;
 
     // Complete objective -> proved / resolved.
+    let obj_packet = run_cmd(
+        "review-packet",
+        Some("objective-000001"),
+        json!({}),
+        None,
+        None,
+        false,
+    )?;
+    let obj_sha = obj_packet["packet_sha256"]
+        .as_str()
+        .ok_or("no obj packet_sha256")?
+        .to_string();
+    prev = seed_attested_assignment(
+        "rev-3",
+        "result",
+        json!({"objective_id": "objective-000001", "packet_sha256": obj_sha, "native_packet": obj_packet["packet"]}),
+        json!({
+            "decision": "approve",
+            "target_id": "objective-000001",
+            "packet_sha256": obj_sha,
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        prev,
+    )?;
     let cr = run_cmd(
         "review",
         None,

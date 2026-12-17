@@ -18,7 +18,10 @@ use crate::fs_atomic::{
     compute_file_hashes, compute_sha256_hex, ensure_private_dir, read_regular_file_capped,
     write_atomic_bytes,
 };
-use crate::math_search::{STANDING_LOCAL_UNATTESTED_REVIEW, is_native_attempt_resolved};
+use crate::math_search::{
+    ExpectedReductionPremise, STANDING_LOCAL_UNATTESTED_REVIEW,
+    resolve_native_attempt_resolution_outcome_in_snapshot,
+};
 use crate::openness::{
     BETA_VENUE_DEFERRED_TAG, BETA_VENUE_RECHECK_OBLIGATION, assess_openness,
     is_latest_openness_beta_venue_deferred,
@@ -32,9 +35,9 @@ pub use crate::problem_v7::{
     verify_claim_links_against_github_links,
 };
 use crate::problem_v7::{
-    inspect_v7_auxiliary_standing, parse_stored_v7_auxiliary_claims, validate_auxiliary_claims,
-    validate_classical_contrast, validate_community_size, validate_optional_origin_mode,
-    validate_scarcity_ground_with_known,
+    inspect_v7_auxiliary_standing, parse_stored_v7_auxiliary_claims,
+    validate_auxiliary_claims_in_verifier_dir, validate_classical_contrast,
+    validate_community_size, validate_optional_origin_mode, validate_scarcity_ground_with_known,
 };
 use crate::review::{
     IndependenceStanding, ModelLineage, PROBLEM_REVIEW_PROTOCOL, PROBLEM_REVIEW_PROTOCOL_V6,
@@ -2343,11 +2346,1007 @@ pub fn record_problem_statement(
     )
 }
 
+fn parse_strict_outcome_array<'a>(
+    outcomes: &'a Map<String, Value>,
+    field_name: &str,
+) -> CoreResult<&'a [Value]> {
+    match outcomes.get(field_name) {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(CoreError::Validation(format!(
+            "outcomes_invalid: outcomes.{field_name} must be an array"
+        ))),
+    }
+}
+
+fn require_outcome_non_empty_str<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+    context: &str,
+) -> CoreResult<&'a str> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "outcomes_invalid: {context} requires non-empty string '{field}'"
+            ))
+        })
+}
+
+fn validate_unresolved_outcomes(outcomes: &Map<String, Value>) -> CoreResult<()> {
+    for (idx, item) in parse_strict_outcome_array(outcomes, "unresolved")?
+        .iter()
+        .enumerate()
+    {
+        let item_obj = item.as_object().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "outcomes_invalid: outcomes.unresolved[{idx}] must be an object"
+            ))
+        })?;
+        let _ = require_outcome_non_empty_str(
+            item_obj,
+            "description",
+            &format!("outcomes.unresolved[{idx}]"),
+        )?;
+    }
+    Ok(())
+}
+
+fn extract_assumption_ids_set(raw: Option<&Value>, label: &str) -> CoreResult<BTreeSet<String>> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(BTreeSet::new());
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        CoreError::Validation(format!("{label} must be an array of non-empty strings"))
+    })?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!("{label} must contain only non-empty strings"))
+            })?;
+        set.insert(s.to_string());
+    }
+    Ok(set)
+}
+
+fn resolve_native_root_assumption_ids(native: &Value) -> CoreResult<BTreeSet<String>> {
+    let mut assumptions = extract_assumption_ids_set(
+        native.pointer("/contract/original_claim/assumption_ids"),
+        "native_attempt.contract.original_claim.assumption_ids",
+    )?;
+    assumptions.extend(extract_assumption_ids_set(
+        native.pointer("/contract/assumption_ids"),
+        "native_attempt.contract.assumption_ids",
+    )?);
+    let root_ob_id = native
+        .pointer("/contract/root_obligation")
+        .and_then(Value::as_str)
+        .unwrap_or("obligation-000001");
+    if let Some(obligations) = native.get("obligations").and_then(Value::as_array) {
+        for ob in obligations {
+            if ob.get("id").and_then(Value::as_str) == Some(root_ob_id) {
+                assumptions.extend(extract_assumption_ids_set(
+                    ob.pointer("/claim/assumption_ids"),
+                    "native_attempt.obligations[root].claim.assumption_ids",
+                )?);
+            }
+        }
+    }
+    Ok(assumptions)
+}
+
+fn check_native_resolution_assumptions_for_statement(
+    snap: &StoreSnapshot,
+    native: &Value,
+    stmt: &Value,
+) -> CoreResult<(bool, Option<String>)> {
+    let Some(outcome) = resolve_native_attempt_resolution_outcome_in_snapshot(native, Some(snap))
+    else {
+        return Ok((false, None));
+    };
+    let native_assumptions = resolve_native_root_assumption_ids(native)?;
+    let parent_assumptions = extract_assumption_ids_set(
+        stmt.get("assumption_ids"),
+        "problem_statement.assumption_ids",
+    )?;
+    match outcome {
+        "proof" => {
+            let extra: Vec<String> = native_assumptions
+                .difference(&parent_assumptions)
+                .cloned()
+                .collect();
+            if extra.is_empty() {
+                Ok((true, None))
+            } else {
+                Ok((
+                    false,
+                    Some(format!(
+                        "conditional native root proof requires assumptions {extra:?} absent from parent problem_statement"
+                    )),
+                ))
+            }
+        }
+        "counterexample" => {
+            if native_assumptions == parent_assumptions {
+                Ok((true, None))
+            } else {
+                let extra: Vec<String> = native_assumptions
+                    .difference(&parent_assumptions)
+                    .cloned()
+                    .collect();
+                let missing: Vec<String> = parent_assumptions
+                    .difference(&native_assumptions)
+                    .cloned()
+                    .collect();
+                Ok((
+                    false,
+                    Some(format!(
+                        "native root counterexample assumption set {native_assumptions:?} does not match parent problem_statement assumption set {parent_assumptions:?} (extra: {extra:?}, missing: {missing:?})"
+                    )),
+                ))
+            }
+        }
+        _ => Ok((false, None)),
+    }
+}
+
+fn parse_strict_claim_assumptions_set(
+    claim_obj: &Value,
+    field_label: &str,
+) -> CoreResult<BTreeSet<String>> {
+    match claim_obj.get("assumption_ids") {
+        None => Ok(BTreeSet::new()),
+        Some(Value::Array(items)) => {
+            let mut out = BTreeSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                let id = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_invalid: {field_label}.assumption_ids[{idx}] must be a non-empty string"
+                        ))
+                    })?;
+                out.insert(id.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(CoreError::Validation(format!(
+            "evidence_formal_target_invalid: {field_label}.assumption_ids must be an array of non-empty strings"
+        ))),
+    }
+}
+
+fn resolve_expected_reduction_premises_indexed(
+    field: &str,
+    rid: &str,
+    subject_index: &crate::problem_v7::DeliveredNativeIndexes<'_>,
+    subject_scans: &mut usize,
+) -> CoreResult<Vec<ExpectedReductionPremise>> {
+    *subject_scans += 1;
+    let route_rec = subject_index.route_by_id.get(rid).copied().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
+        ))
+    })?;
+    let prem_ids = route_rec
+        .get("premises")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
+            ))
+        })?;
+    let mut expected_list = Vec::with_capacity(prem_ids.len());
+    for (pidx, pid_val) in prem_ids.iter().enumerate() {
+        let pid = pid_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
+                ))
+            })?;
+        *subject_scans += 1;
+        let pob = subject_index
+            .ob_by_id
+            .get(pid)
+            .copied()
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
+                ))
+            })?;
+        let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
+            ))
+        })?;
+        let pstmt = pclaim
+            .get("statement")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
+                ))
+            })?;
+        let passumps = parse_strict_claim_assumptions_set(
+            pclaim,
+            &format!("{field} route '{rid}' premise '{pid}'.claim"),
+        )?;
+        expected_list.push(ExpectedReductionPremise {
+            obligation_id: pid.to_string(),
+            claim_statement: pstmt.to_string(),
+            assumption_ids: passumps,
+        });
+    }
+    Ok(expected_list)
+}
+
+fn validate_native_lean_acceptance_formal_targets(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native: &Value,
+    native_key_opt: Option<&str>,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<()> {
+    let _ = validate_delivered_native_attempt_full_with_stats(
+        snap,
+        artifacts,
+        native_key_opt,
+        native,
+        verifier_dir_opt,
+    )?;
+    Ok(())
+}
+
+/// Validates BOTH Lean formal-target / step-evidence bindings AND composed root witness + live
+/// review lineage for a delivered `native_attempt` using ONE shared set of snapshot and subject
+/// indexes (Round 27 P2-2), returning combined scan statistics across both phases.
+pub fn validate_delivered_native_attempt_full_with_stats(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native_key_opt: Option<&str>,
+    native: &Value,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<ParentNativeAttemptValidationStats> {
+    let is_v2_summary = crate::math_search::is_v2_delivered_native_summary(native);
+
+    let acceptances = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let subject_index = crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
+    let mut shared_review_index: Option<crate::review::ReviewSnapshotIndex<'_>> = None;
+    let mut shared_link_index: Option<crate::problem_v7::NativeLinkIndex<'_>> = None;
+    let mut lean_stats = ParentNativeAttemptValidationStats {
+        parent_subject_record_scans: subject_index.indexed_subject_count,
+        ..ParentNativeAttemptValidationStats::default()
+    };
+    let root_ob = native
+        .pointer("/contract/root_obligation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("obligation-000001");
+    let contract_claim_opt = native
+        .pointer("/contract/original_claim")
+        .filter(|v| v.is_object());
+    let contract_stmt_opt = contract_claim_opt
+        .and_then(|c| c.get("statement"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let contract_assumptions_opt = contract_claim_opt
+        .map(|c| parse_strict_claim_assumptions_set(c, "native_attempt.contract.original_claim"))
+        .transpose()?;
+
+    for (idx, acc) in acceptances.iter().enumerate() {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        if acc.get("standard").and_then(Value::as_str) != Some("lean-kernel") {
+            continue;
+        }
+        let acc_id = acc
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("acceptance");
+        let field = format!("native_attempt.acceptances[{idx}] ({acc_id})");
+        let acc_outcome = acc
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_invalid: {field} is missing outcome"
+                ))
+            })?;
+        // P1-3: Require the referenced obligation to exist and strictly decode its statement and
+        // assumption_ids so missing or malformed mathematical subject bindings can never disable
+        // target verification.
+        let ob_id = acc
+            .get("obligation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} is missing obligation_id"
+                ))
+            })?;
+        lean_stats.parent_subject_record_scans += 1;
+        let ob_rec = subject_index.ob_by_id.get(ob_id).copied().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} references missing obligation '{ob_id}'"
+            ))
+        })?;
+        let ob_claim = ob_rec
+            .get("claim")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} obligation '{ob_id}' is missing claim object"
+                ))
+            })?;
+        let ob_stmt = ob_claim
+            .get("statement")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} obligation '{ob_id}' is missing claim.statement"
+                ))
+            })?;
+        let ob_assumptions = parse_strict_claim_assumptions_set(
+            ob_claim,
+            &format!("{field} obligation '{ob_id}'.claim"),
+        )?;
+        if ob_id == root_ob {
+            if let Some(c_stmt) = contract_stmt_opt
+                && c_stmt != ob_stmt
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} root obligation '{ob_id}' statement disagrees with contract.original_claim.statement"
+                )));
+            }
+            if let Some(ref c_assumps) = contract_assumptions_opt
+                && *c_assumps != ob_assumptions
+            {
+                return Err(CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} root obligation '{ob_id}' assumption_ids disagree with contract.original_claim.assumption_ids"
+                )));
+            }
+        }
+        let expected_route_premises: Option<Vec<ExpectedReductionPremise>> = if acc_outcome
+            == "reduction"
+        {
+            if is_v2_summary {
+                let rid = acc
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "evidence_formal_target_mismatch: {field} v2 reduction acceptance is missing route_id"
+                        ))
+                    })?;
+                Some(resolve_expected_reduction_premises_indexed(
+                    &field,
+                    rid,
+                    &subject_index,
+                    &mut lean_stats.parent_subject_record_scans,
+                )?)
+            } else if let Some(rid) = acc
+                .get("route_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !subject_index.route_by_id.is_empty()
+            {
+                Some(resolve_expected_reduction_premises_indexed(
+                    &field,
+                    rid,
+                    &subject_index,
+                    &mut lean_stats.parent_subject_record_scans,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let is_eligible_for_credit =
+            acc.get("witness_eligible").and_then(Value::as_bool) != Some(false);
+        // P1-1, P0-2, P1-3, Round 27 P2-2: Unconditionally validate every accepted lean-kernel
+        // counterexample, proof, or reduction against the shared authenticated Lean evidence
+        // validator using ONE shared set of snapshot/subject indexes.
+        if matches!(acc_outcome, "counterexample" | "proof" | "reduction") {
+            let review_idx = shared_review_index.get_or_insert_with(|| {
+                let idx = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
+                lean_stats.parent_review_record_scans += idx.indexed_record_count;
+                idx
+            });
+            let link_idx = shared_link_index.get_or_insert_with(|| {
+                let idx = crate::problem_v7::NativeLinkIndex::build_from_snapshot(snap);
+                lean_stats.parent_link_scans += idx.indexed_link_count;
+                idx
+            });
+            let parent_indexes = crate::problem_v7::ParentReviewIndexes {
+                review: review_idx,
+                links: link_idx,
+                subjects: &subject_index,
+            };
+            let (_, delta) =
+                crate::problem_v7::validate_authenticated_lean_acceptance_in_snapshot_with_stats(
+                    snap,
+                    artifacts,
+                    &crate::problem_v7::AuthenticatedLeanAcceptanceCheck {
+                        field: &field,
+                        entry: acc,
+                        parent: native,
+                        expected_claim_statement: Some(ob_stmt),
+                        expected_assumptions: Some(&ob_assumptions),
+                        expected_outcome: acc_outcome,
+                        expected_route_premises: expected_route_premises.as_deref(),
+                        require_settled_correspondence: is_eligible_for_credit,
+                        require_live_review: false,
+                        require_production: true,
+                        verifier_dir_opt,
+                        indexes_opt: Some(parent_indexes),
+                    },
+                )?;
+            lean_stats.parent_link_scans += delta.link_scans;
+            lean_stats.parent_review_record_scans += delta.review_record_scans;
+            lean_stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+            lean_stats.parent_subject_record_scans += delta.subject_record_scans;
+        }
+    }
+    // P0-2: Independently validate the composed root witness (explicit summary_policy_version or
+    // positive historical provenance, well-founded conflict resolution, mandatory checkpoint/claim
+    // binding, policy agreement, Lean semantic edge equality, and exact exported witness ids) plus
+    // indexed live review lineage across all accepted entries and established routes, reusing the
+    // already-built indexes with zero duplicate index construction.
+    let mut lineage_stats = validate_delivered_native_attempt_review_lineage_with_shared_indexes(
+        snap,
+        artifacts,
+        native_key_opt,
+        native,
+        Some(&subject_index),
+        &mut shared_review_index,
+        &mut shared_link_index,
+    )?;
+    lineage_stats.parent_link_scans += lean_stats.parent_link_scans;
+    lineage_stats.parent_review_record_scans += lean_stats.parent_review_record_scans;
+    lineage_stats.parent_assignment_supersession_scans +=
+        lean_stats.parent_assignment_supersession_scans;
+    lineage_stats.parent_subject_record_scans += lean_stats.parent_subject_record_scans;
+    Ok(lineage_stats)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ParentNativeAttemptValidationStats {
+    pub lifecycle: crate::problem_v7::LifecycleValidationStats,
+    pub parent_link_scans: usize,
+    pub parent_review_record_scans: usize,
+    pub parent_assignment_supersession_scans: usize,
+    pub parent_subject_record_scans: usize,
+}
+
+pub fn validate_delivered_native_attempt_review_lineage_with_stats(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native_key_opt: Option<&str>,
+    native: &Value,
+) -> CoreResult<ParentNativeAttemptValidationStats> {
+    let mut review_index_opt = None;
+    let mut link_index_opt = None;
+    validate_delivered_native_attempt_review_lineage_with_shared_indexes(
+        snap,
+        artifacts,
+        native_key_opt,
+        native,
+        None,
+        &mut review_index_opt,
+        &mut link_index_opt,
+    )
+}
+
+fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
+    snap: &'a StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native_key_opt: Option<&str>,
+    native: &'a Value,
+    shared_subject_index: Option<&'a crate::problem_v7::DeliveredNativeIndexes<'a>>,
+    shared_review_index: &mut Option<crate::review::ReviewSnapshotIndex<'a>>,
+    shared_link_index: &mut Option<crate::problem_v7::NativeLinkIndex<'a>>,
+) -> CoreResult<ParentNativeAttemptValidationStats> {
+    let acceptances = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let routes = native
+        .get("routes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let root_witness =
+        crate::math_search::validate_delivered_native_root_witness_in_snapshot(native, Some(snap))?;
+    let mut stats = ParentNativeAttemptValidationStats::default();
+    let owned_subject_index;
+    let subject_index = if let Some(pre) = shared_subject_index {
+        pre
+    } else {
+        owned_subject_index = crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
+        stats.parent_subject_record_scans += owned_subject_index.indexed_subject_count;
+        &owned_subject_index
+    };
+    let mut shared_chronology_memo = crate::problem_v7::PinnedChronologyMemo::new();
+    let lifecycle_stats =
+        crate::problem_v7::validate_native_attempt_delivery_event_and_omissions_with_shared_indexes(
+            crate::problem_v7::NativeDeliveryValidationInput {
+                snap,
+                artifacts_opt: artifacts,
+                native_key_opt,
+                native,
+                is_v2: root_witness.is_v2,
+                shared_subject_index: Some(subject_index),
+            },
+            shared_review_index,
+            Some(&mut shared_chronology_memo),
+        )?;
+    stats.lifecycle = lifecycle_stats;
+    if root_witness.resolved || root_witness.is_v2 {
+        let Some(art_store) = artifacts else {
+            return Err(CoreError::Validation(
+                "native_review_artifacts_missing: resolving or v2 native_attempt requires artifact store for live review lineage authentication"
+                    .into(),
+            ));
+        };
+        let review_index = shared_review_index.get_or_insert_with(|| {
+            let idx = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
+            stats.parent_review_record_scans += idx.indexed_record_count;
+            idx
+        });
+        let link_index = shared_link_index.get_or_insert_with(|| {
+            let idx = crate::problem_v7::NativeLinkIndex::build_from_snapshot(snap);
+            stats.parent_link_scans += idx.indexed_link_count;
+            idx
+        });
+        let parent_indexes = crate::problem_v7::ParentReviewIndexes {
+            review: review_index,
+            links: link_index,
+            subjects: subject_index,
+        };
+        let acc_by_id: BTreeMap<&str, &Value> = acceptances
+            .iter()
+            .filter_map(|a| {
+                a.get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| (id, a))
+            })
+            .collect();
+        let mut authed_acc_ids: BTreeSet<String> = BTreeSet::new();
+        let mut authed_acc_invocations: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for acc_id in &root_witness.witness_acceptance_ids {
+            let acc = acc_by_id.get(acc_id.as_str()).copied().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_witness_mismatch: witness acceptance '{acc_id}' missing from native_attempt.acceptances"
+                ))
+            })?;
+            let field = format!("native_attempt.witness_acceptance ({acc_id})");
+            let res = crate::problem_v7::validate_live_native_acceptance_review_standing_indexed(
+                &field,
+                snap,
+                art_store,
+                native,
+                acc,
+                false,
+                Some(parent_indexes),
+            )?;
+            stats.parent_link_scans += res.scan_delta.link_scans;
+            stats.parent_review_record_scans += res.scan_delta.review_record_scans;
+            stats.parent_assignment_supersession_scans +=
+                res.scan_delta.assignment_supersession_scans;
+            stats.parent_subject_record_scans += res.scan_delta.subject_record_scans;
+            authed_acc_invocations.insert(acc_id.clone(), (res.assignment_id, res.invocation_id));
+            authed_acc_ids.insert(acc_id.clone());
+        }
+        // P0-2: Authenticate ALL accepted records (including competing proofs and counterexamples)
+        // relevant to conflict determination on v2 summaries, not only selected witness entries.
+        if root_witness.is_v2 {
+            for acc in acceptances {
+                if acc.get("status").and_then(Value::as_str).map(str::trim) != Some("accepted") {
+                    continue;
+                }
+                let acc_id = acc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(
+                            "native_attempt_witness_invalid: accepted entry in v2 native_attempt is missing id".into(),
+                        )
+                    })?;
+                if !authed_acc_ids.insert(acc_id.to_string()) {
+                    continue;
+                }
+                let field = format!("native_attempt.acceptance ({acc_id})");
+                let res =
+                    crate::problem_v7::validate_live_native_acceptance_review_standing_indexed(
+                        &field,
+                        snap,
+                        art_store,
+                        native,
+                        acc,
+                        false,
+                        Some(parent_indexes),
+                    )?;
+                stats.parent_link_scans += res.scan_delta.link_scans;
+                stats.parent_review_record_scans += res.scan_delta.review_record_scans;
+                stats.parent_assignment_supersession_scans +=
+                    res.scan_delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += res.scan_delta.subject_record_scans;
+                authed_acc_invocations
+                    .insert(acc_id.to_string(), (res.assignment_id, res.invocation_id));
+            }
+        }
+        let mut authed_route_ids: BTreeSet<String> = BTreeSet::new();
+        for route_id in &root_witness.witness_route_ids {
+            let route = subject_index
+                .route_by_id
+                .get(route_id.as_str())
+                .copied()
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_attempt_witness_mismatch: witness route '{route_id}' missing from native_attempt.routes"
+                    ))
+                })?;
+            let est_kind = route
+                .pointer("/establishment/kind")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if route.get("acceptance_id").and_then(Value::as_str).is_some() {
+                        Some("reduction_acceptance")
+                    } else if route.get("review_id").and_then(Value::as_str).is_some() {
+                        Some("route_review")
+                    } else {
+                        None
+                    }
+                });
+            if est_kind == Some("route_review") {
+                let req_pol = root_witness
+                    .witness_route_policies
+                    .get(route_id)
+                    .map(String::as_str)
+                    .unwrap_or("reviewed");
+                let field = format!("native_attempt.witness_route ({route_id})");
+                let delta = crate::problem_v7::validate_live_native_route_review_standing_indexed(
+                    &crate::problem_v7::LiveNativeRouteStandingRequest {
+                        field_prefix: &field,
+                        snap,
+                        artifacts: art_store,
+                        native,
+                        route,
+                        required_policy: req_pol,
+                        indexes_opt: Some(parent_indexes),
+                    },
+                    Some(&mut shared_chronology_memo),
+                )?;
+                stats.parent_link_scans += delta.link_scans;
+                stats.parent_review_record_scans += delta.review_record_scans;
+                stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += delta.subject_record_scans;
+                authed_route_ids.insert(route_id.clone());
+            } else if est_kind == Some("reduction_acceptance") {
+                let est_acc_id = route
+                    .pointer("/establishment/acceptance_id")
+                    .or_else(|| route.get("acceptance_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_route_review_unauthenticated: witness route '{route_id}' reduction establishment is missing acceptance_id"
+                        ))
+                    })?;
+                let (asg_id, inv_id) = authed_acc_invocations.get(est_acc_id).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_route_review_unauthenticated: witness route '{route_id}' references unauthenticated reduction acceptance '{est_acc_id}'"
+                    ))
+                })?;
+                let field = format!("native_attempt.witness_route ({route_id})");
+                let delta =
+                    crate::problem_v7::validate_live_native_reduction_route_chronology_indexed(
+                        &crate::problem_v7::LiveNativeReductionRouteChronologyRequest {
+                            field_prefix: &field,
+                            snap,
+                            artifacts: art_store,
+                            native,
+                            route,
+                            acceptance_id: est_acc_id,
+                            approving_assignment_id: asg_id,
+                            approving_invocation_id: inv_id,
+                            indexes: parent_indexes,
+                        },
+                        &mut shared_chronology_memo,
+                    )?;
+                stats.parent_link_scans += delta.link_scans;
+                stats.parent_review_record_scans += delta.review_record_scans;
+                stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += delta.subject_record_scans;
+                authed_route_ids.insert(route_id.clone());
+            }
+        }
+        if root_witness.is_v2 {
+            for route in routes {
+                let is_established = matches!(
+                    route.get("status").and_then(Value::as_str),
+                    Some("established" | "accepted")
+                );
+                if !is_established {
+                    continue;
+                }
+                let est_kind = route
+                    .pointer("/establishment/kind")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        if route.get("acceptance_id").and_then(Value::as_str).is_some() {
+                            Some("reduction_acceptance")
+                        } else if route.get("review_id").and_then(Value::as_str).is_some() {
+                            Some("route_review")
+                        } else {
+                            None
+                        }
+                    });
+                let Some(route_id) = route
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !authed_route_ids.insert(route_id.to_string()) {
+                    continue;
+                }
+                if est_kind == Some("route_review") {
+                    let req_pol = route
+                        .get("conclusion")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .and_then(|cid| subject_index.ob_by_id.get(cid).copied())
+                        .and_then(|o| o.get("proof_policy"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("reviewed");
+                    let field = format!("native_attempt.route ({route_id})");
+                    let delta =
+                        crate::problem_v7::validate_live_native_route_review_standing_indexed(
+                            &crate::problem_v7::LiveNativeRouteStandingRequest {
+                                field_prefix: &field,
+                                snap,
+                                artifacts: art_store,
+                                native,
+                                route,
+                                required_policy: req_pol,
+                                indexes_opt: Some(parent_indexes),
+                            },
+                            Some(&mut shared_chronology_memo),
+                        )?;
+                    stats.parent_link_scans += delta.link_scans;
+                    stats.parent_review_record_scans += delta.review_record_scans;
+                    stats.parent_assignment_supersession_scans +=
+                        delta.assignment_supersession_scans;
+                    stats.parent_subject_record_scans += delta.subject_record_scans;
+                } else if est_kind == Some("reduction_acceptance") {
+                    let est_acc_id = route
+                        .pointer("/establishment/acceptance_id")
+                        .or_else(|| route.get("acceptance_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_route_review_unauthenticated: route '{route_id}' reduction establishment is missing acceptance_id"
+                            ))
+                        })?;
+                    let (asg_id, inv_id) =
+                        authed_acc_invocations.get(est_acc_id).ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_route_review_unauthenticated: route '{route_id}' references unauthenticated reduction acceptance '{est_acc_id}'"
+                            ))
+                        })?;
+                    let field = format!("native_attempt.route ({route_id})");
+                    let delta =
+                        crate::problem_v7::validate_live_native_reduction_route_chronology_indexed(
+                            &crate::problem_v7::LiveNativeReductionRouteChronologyRequest {
+                                field_prefix: &field,
+                                snap,
+                                artifacts: art_store,
+                                native,
+                                route,
+                                acceptance_id: est_acc_id,
+                                approving_assignment_id: asg_id,
+                                approving_invocation_id: inv_id,
+                                indexes: parent_indexes,
+                            },
+                            &mut shared_chronology_memo,
+                        )?;
+                    stats.parent_link_scans += delta.link_scans;
+                    stats.parent_review_record_scans += delta.review_record_scans;
+                    stats.parent_assignment_supersession_scans +=
+                        delta.assignment_supersession_scans;
+                    stats.parent_subject_record_scans += delta.subject_record_scans;
+                }
+            }
+        }
+        stats.lifecycle.chronology_candidate_scans += shared_chronology_memo.candidate_scans;
+        stats.lifecycle.chronology_adv_auth_calls += shared_chronology_memo.adv_auth_calls;
+        stats.lifecycle.chronology_scope_resolutions += shared_chronology_memo.scope_resolutions;
+        stats.lifecycle.chronology_scope_index_membership_checks +=
+            shared_chronology_memo.scope_index_membership_checks;
+        stats.lifecycle.lifecycle_event_scans += shared_chronology_memo.event_scans;
+        stats.lifecycle.review_record_scans += shared_chronology_memo.review_record_scans;
+    }
+    Ok(stats)
+}
+
+fn validate_solver_attempt_outcome_evidence(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native: &Value,
+    outcomes: &Map<String, Value>,
+) -> CoreResult<()> {
+    let acceptances = native
+        .get("acceptances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let root_ob = native["contract"]
+        .get("root_obligation")
+        .and_then(Value::as_str)
+        .unwrap_or("obligation-000001");
+    validate_unresolved_outcomes(outcomes)?;
+    let mut shared_budget =
+        crate::math_search::WitnessWorkBudget::new(crate::math_search::MAX_WITNESS_WORK_UNITS);
+    for (field_name, expect_non_root) in [("footholds", false), ("obstructions", true)] {
+        let items = parse_strict_outcome_array(outcomes, field_name)?;
+        for (idx, item) in items.iter().enumerate() {
+            let item_ctx = format!("solver outcomes.{field_name}[{idx}]");
+            let item_obj = item.as_object().ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
+                ))
+            })?;
+            let _ = require_outcome_non_empty_str(item_obj, "claim", &item_ctx)?;
+            if expect_non_root {
+                let _ = require_outcome_non_empty_str(item_obj, "scope", &item_ctx)?;
+            }
+            let ev_obj = item_obj
+                .get("evidence")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx} requires an 'evidence' object"
+                    ))
+                })?;
+            let ev_kind =
+                require_outcome_non_empty_str(ev_obj, "kind", &format!("{item_ctx}.evidence"))?;
+            if ev_kind != "acceptance" {
+                return Err(CoreError::Validation(format!(
+                    "outcomes_invalid: {item_ctx}.evidence.kind must be 'acceptance' for solver attempts (got '{ev_kind}')"
+                )));
+            }
+            if ev_obj.contains_key("reading_id") || ev_obj.contains_key("version_id") {
+                return Err(CoreError::Validation(format!(
+                    "outcomes_invalid: {item_ctx}.evidence for kind 'acceptance' must not include reading fields"
+                )));
+            }
+            let acc_id = require_outcome_non_empty_str(
+                ev_obj,
+                "acceptance_id",
+                &format!("{item_ctx}.evidence"),
+            )?;
+            let matched = acceptances.iter().find(|a| {
+                a.get("id").and_then(Value::as_str) == Some(acc_id)
+                    && a.get("status").and_then(Value::as_str) == Some("accepted")
+                    && if expect_non_root {
+                        a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
+                            && matches!(
+                                a.get("outcome").and_then(Value::as_str),
+                                Some("obstruction" | "counterexample")
+                            )
+                    } else {
+                        matches!(
+                            a.get("outcome").and_then(Value::as_str),
+                            Some("proof" | "reduction")
+                        )
+                    }
+            });
+            if matched.is_none() {
+                return Err(CoreError::Validation(if expect_non_root {
+                    format!(
+                        "problem_attempt_evidence_missing: obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
+                    )
+                } else {
+                    format!(
+                        "problem_attempt_evidence_missing: foothold acceptance '{acc_id}' must be an accepted proof or reduction"
+                    )
+                }));
+            }
+            let art_store = artifacts.ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_review_artifacts_missing: {item_ctx} requires artifact store for live review lineage authentication"
+                ))
+            })?;
+            crate::problem_v7::authenticate_delivered_native_acceptance_closure_with_budget(
+                &item_ctx,
+                snap,
+                art_store,
+                native,
+                acc_id,
+                false,
+                &mut shared_budget,
+            )
+            .map_err(|e| {
+                CoreError::Validation(if expect_non_root {
+                    format!(
+                        "problem_attempt_evidence_missing: obstruction acceptance '{acc_id}' failed strict validation or review authentication: {e}"
+                    )
+                } else {
+                    format!(
+                        "problem_attempt_evidence_missing: foothold acceptance '{acc_id}' failed strict validation or review authentication: {e}"
+                    )
+                })
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn is_native_attempt_resolved_for_statement(
+    snap: &StoreSnapshot,
+    native: &Value,
+    stmt: &Value,
+) -> CoreResult<bool> {
+    Ok(check_native_resolution_assumptions_for_statement(snap, native, stmt)?.0)
+}
+
 pub fn record_problem_attempt(
     workspace: &Path,
     payload: Value,
     expected_revision: u64,
     request_id: &str,
+) -> CoreResult<Value> {
+    record_problem_attempt_in_verifier_dir(workspace, payload, expected_revision, request_id, None)
+}
+
+pub fn record_problem_attempt_in_verifier_dir(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
     let obj = require_obj(&payload, "problem attempt payload")?;
     let id = require_str(obj, "id")?.to_string();
@@ -2450,26 +3449,33 @@ pub fn record_problem_attempt(
                 LOCAL_UNATTESTED_REVIEW_REFUSED_ERR_MSG.into(),
             ));
         }
-        let attack_root = native
-            .get("attack_root")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let objective_id = native
-            .get("objective_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let current_key = compute_canonical_digest(&json!({
-            "attack_root": attack_root,
-            "objective_id": objective_id,
-        }))?;
-        let current_ptr = snap
-            .get_record("native_attempt_current", &current_key)
-            .and_then(|p| p.get("native_attempt_digest"))
-            .and_then(Value::as_str);
-        if current_ptr != Some(digest) {
-            return Err(CoreError::Validation(format!(
-                "problem_attempt_superseded: native_attempt '{digest}' is not the latest delivered snapshot"
-            )));
+        let is_v2_native = crate::math_search::is_v2_delivered_native_summary(native);
+        if is_v2_native {
+            let _ = crate::problem_v7::validate_v2_native_attempt_current_pointer(
+                &snap, native, digest,
+            )?;
+        } else {
+            let attack_root = native
+                .get("attack_root")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let objective_id = native
+                .get("objective_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let current_key = compute_canonical_digest(&json!({
+                "attack_root": attack_root,
+                "objective_id": objective_id,
+            }))?;
+            let current_ptr = snap
+                .get_record("native_attempt_current", &current_key)
+                .and_then(|p| p.get("native_attempt_digest"))
+                .and_then(Value::as_str);
+            if current_ptr != Some(digest) {
+                return Err(CoreError::Validation(format!(
+                    "problem_attempt_superseded: native_attempt '{digest}' is not the latest delivered snapshot"
+                )));
+            }
         }
         let orig_claim = &native["contract"]["original_claim"];
         if orig_claim["scope"].get("kind").and_then(Value::as_str) != Some("named") {
@@ -2485,7 +3491,22 @@ pub fn record_problem_attempt(
                 "problem_attempt_statement_mismatch: native attempt statement differs from current statement".into(),
             ));
         }
-        if resolved != is_native_attempt_resolved(native) {
+        let artifacts = store.build_artifact_store();
+        validate_native_lean_acceptance_formal_targets(
+            &snap,
+            Some(&artifacts),
+            native,
+            Some(digest),
+            verifier_dir_opt,
+        )?;
+        let (effective_resolved, assumption_mismatch_reason) =
+            check_native_resolution_assumptions_for_statement(&snap, native, &current)?;
+        if resolved && let Some(reason) = assumption_mismatch_reason {
+            return Err(CoreError::Validation(format!(
+                "problem_attempt_assumption_mismatch: {reason}"
+            )));
+        }
+        if resolved != effective_resolved {
             return Err(CoreError::Validation(
                 "problem_attempt_outcome_mismatch: outcomes.resolved differs from delivered native attempt state".into(),
             ));
@@ -2506,49 +3527,7 @@ pub fn record_problem_attempt(
                 ));
             }
         }
-        let root_ob = native["contract"]
-            .get("root_obligation")
-            .and_then(Value::as_str)
-            .unwrap_or("obligation-000001");
-        if let Some(footholds) = outcomes.get("footholds").and_then(Value::as_array) {
-            for fh in footholds {
-                if let Some(acc_id) = fh["evidence"].get("acceptance_id").and_then(Value::as_str) {
-                    let valid = acceptances.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(acc_id)
-                            && a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("proof" | "reduction")
-                            )
-                    });
-                    if !valid {
-                        return Err(CoreError::Validation(format!(
-                            "foothold acceptance '{acc_id}' must be an accepted proof or reduction"
-                        )));
-                    }
-                }
-            }
-        }
-        if let Some(obstructions) = outcomes.get("obstructions").and_then(Value::as_array) {
-            for ob in obstructions {
-                if let Some(acc_id) = ob["evidence"].get("acceptance_id").and_then(Value::as_str) {
-                    let valid = acceptances.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(acc_id)
-                            && a.get("status").and_then(Value::as_str) == Some("accepted")
-                            && a.get("obligation_id").and_then(Value::as_str) != Some(root_ob)
-                            && matches!(
-                                a.get("outcome").and_then(Value::as_str),
-                                Some("obstruction" | "counterexample")
-                            )
-                    });
-                    if !valid {
-                        return Err(CoreError::Validation(format!(
-                            "obstruction acceptance '{acc_id}' must be an accepted non-root obstruction or counterexample"
-                        )));
-                    }
-                }
-            }
-        }
+        validate_solver_attempt_outcome_evidence(&snap, Some(&artifacts), native, outcomes)?;
         let native_provenance = native
             .get("authoring_provenance")
             .filter(|v| !v.is_null())
@@ -2578,6 +3557,7 @@ pub fn record_problem_attempt(
     } else if kind == "literature" {
         let lit = require_obj(&obj["literature"], "literature")?;
         let mut lit_errors: Vec<String> = Vec::new();
+        let mut valid_lit_readings: BTreeSet<(String, String)> = BTreeSet::new();
         if lit
             .get("description")
             .and_then(Value::as_str)
@@ -2630,6 +3610,8 @@ pub fn record_problem_attempt(
                                     lit_errors.push(format!(
                                         "literature attempt reading '{rid}' must be a fulltext reading for '{vid}'"
                                     ));
+                                } else {
+                                    valid_lit_readings.insert((vid.to_string(), rid.to_string()));
                                 }
                             }
                         }
@@ -2639,6 +3621,57 @@ pub fn record_problem_attempt(
         }
         if !lit_errors.is_empty() {
             return Err(CoreError::Validation(lit_errors.join("; ")));
+        }
+        validate_unresolved_outcomes(outcomes)?;
+        for (field_name, require_scope) in [("footholds", false), ("obstructions", true)] {
+            let items = parse_strict_outcome_array(outcomes, field_name)?;
+            for (idx, item) in items.iter().enumerate() {
+                let item_ctx = format!("literature outcomes.{field_name}[{idx}]");
+                let item_obj = item.as_object().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "outcomes_invalid: outcomes.{field_name}[{idx}] must be an object"
+                    ))
+                })?;
+                let _ = require_outcome_non_empty_str(item_obj, "claim", &item_ctx)?;
+                if require_scope {
+                    let _ = require_outcome_non_empty_str(item_obj, "scope", &item_ctx)?;
+                }
+                let ev_obj = item_obj
+                    .get("evidence")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "outcomes_invalid: {item_ctx} requires an 'evidence' object"
+                        ))
+                    })?;
+                let ev_kind =
+                    require_outcome_non_empty_str(ev_obj, "kind", &format!("{item_ctx}.evidence"))?;
+                if ev_kind != "reading" {
+                    return Err(CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx}.evidence.kind must be 'reading' for literature attempts (got '{ev_kind}')"
+                    )));
+                }
+                if ev_obj.contains_key("acceptance_id") {
+                    return Err(CoreError::Validation(format!(
+                        "outcomes_invalid: {item_ctx}.evidence for kind 'reading' must not include acceptance_id"
+                    )));
+                }
+                let vid = require_outcome_non_empty_str(
+                    ev_obj,
+                    "version_id",
+                    &format!("{item_ctx}.evidence"),
+                )?;
+                let rid = require_outcome_non_empty_str(
+                    ev_obj,
+                    "reading_id",
+                    &format!("{item_ctx}.evidence"),
+                )?;
+                if !valid_lit_readings.contains(&(vid.to_string(), rid.to_string())) {
+                    return Err(CoreError::Validation(format!(
+                        "problem_attempt_evidence_missing: literature {field_name} reading '{rid}' for version '{vid}' is not bound in literature.readings"
+                    )));
+                }
+            }
         }
     }
 
@@ -3277,6 +4310,7 @@ fn validate_v7_value_fields(
     artifacts: &ArtifactStore,
     obj: &Map<String, Value>,
     validated_accounts: &ValidatedAccountIds,
+    verifier_dir_opt: Option<&Path>,
 ) -> Result<ValidatedV7ValueFields, Vec<String>> {
     let mut errors = Vec::new();
     let require_field = |field: &str| -> CoreResult<&Value> {
@@ -3286,9 +4320,9 @@ fn validate_v7_value_fields(
             ))
         })
     };
-    let auxiliary_claims = match require_field("auxiliary_claims")
-        .and_then(|raw| validate_auxiliary_claims(raw, snap, artifacts))
-    {
+    let auxiliary_claims = match require_field("auxiliary_claims").and_then(|raw| {
+        validate_auxiliary_claims_in_verifier_dir(raw, snap, artifacts, verifier_dir_opt)
+    }) {
         Ok(val) => Some(val),
         Err(err) => {
             errors.push(err.to_string());
@@ -3448,6 +4482,7 @@ fn validate_problem_value_payload(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     payload: &Value,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<(String, Value, Option<ValidatedV7ValueFields>)> {
     let src = RecordSource::Snapshot(snap);
     let obj = require_obj(payload, "problem value payload")?;
@@ -3523,7 +4558,8 @@ fn validate_problem_value_payload(
         }
     }
     let v7_fields = if is_v7 {
-        match validate_v7_value_fields(snap, artifacts, obj, &validated_accounts) {
+        match validate_v7_value_fields(snap, artifacts, obj, &validated_accounts, verifier_dir_opt)
+        {
             Ok(fields) => Some(fields),
             Err(mut v7_errs) => {
                 errors.append(&mut v7_errs);
@@ -3550,11 +4586,19 @@ fn validate_problem_value_payload(
 }
 
 pub fn preview_problem_value(workspace: &Path, payload: &Value) -> CoreResult<Value> {
+    preview_problem_value_in_verifier_dir(workspace, payload, None)
+}
+
+pub fn preview_problem_value_in_verifier_dir(
+    workspace: &Path,
+    payload: &Value,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let snap = store.load_snapshot()?;
     let artifacts = store.build_artifact_store();
     let (_id, forming_evidence, _v7_fields) =
-        validate_problem_value_payload(&snap, &artifacts, payload)?;
+        validate_problem_value_payload(&snap, &artifacts, payload, verifier_dir)?;
     Ok(json!({
         "valid": true,
         "evidence_count": forming_evidence["evidence_count"],
@@ -3569,6 +4613,16 @@ pub fn record_problem_value(
     expected_revision: u64,
     request_id: &str,
 ) -> CoreResult<Value> {
+    record_problem_value_in_verifier_dir(workspace, payload, expected_revision, request_id, None)
+}
+
+pub fn record_problem_value_in_verifier_dir(
+    workspace: &Path,
+    payload: Value,
+    expected_revision: u64,
+    request_id: &str,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let artifacts = store.build_artifact_store();
     let payload_for_tx = payload.clone();
@@ -3580,7 +4634,7 @@ pub fn record_problem_value(
         |tx| {
             let snap = store.load_snapshot()?;
             let (id, forming_evidence, v7_fields) =
-                validate_problem_value_payload(&snap, &artifacts, &payload_for_tx)?;
+                validate_problem_value_payload(&snap, &artifacts, &payload_for_tx, verifier_dir)?;
             let mut rec = payload_for_tx.as_object().cloned().unwrap_or_default();
             rec.insert("accounts_version".into(), json!(2));
             if let Some(v7) = v7_fields {
@@ -3979,7 +5033,11 @@ fn evaluate_problem_reviews(snap: &StoreSnapshot) -> Vec<Value> {
     obligations
 }
 
-fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool, bool, bool) {
+fn evaluate_minimum_obligations(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
+) -> (Vec<Value>, bool, bool, bool, bool) {
     let mut obligations = Vec::new();
     let current_cands = find_current_candidates(snap);
     let mut expected_keys: Vec<String> = current_cands.keys().cloned().collect();
@@ -4046,16 +5104,164 @@ fn evaluate_minimum_obligations(snap: &StoreSnapshot) -> (Vec<Value>, bool, bool
         }
         obligations.push(Value::Object(entry));
         attempt_ok = false;
-    } else if attempts
-        .iter()
-        .any(|a| a["outcomes"].get("resolved").and_then(Value::as_bool) == Some(true))
-    {
-        obligations.push(Value::Object(build_statement_obligation(
-            "problem_attempt_resolved",
-            has_stmt,
-            stmt_id,
-        )));
-        attempt_ok = false;
+    } else {
+        let current_stmt_text = stmt
+            .as_ref()
+            .and_then(|s| s.get("statement"))
+            .and_then(Value::as_str);
+        let mut any_resolved = false;
+        for a in &attempts {
+            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind == "solver" {
+                let recorded_dig = a
+                    .pointer("/solver/native_attempt_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let recorded_native =
+                    recorded_dig.and_then(|d| snap.get_record("native_attempt", d));
+                let Some(recorded_native) = recorded_native else {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                };
+                let recorded_is_v2 =
+                    crate::math_search::is_v2_delivered_native_summary(recorded_native);
+                let identity_opt = if recorded_is_v2 {
+                    crate::problem_v7::extract_required_v2_native_identity(recorded_native).ok()
+                } else {
+                    Some((
+                        recorded_native
+                            .get("attack_root")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        recorded_native
+                            .get("objective_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ))
+                };
+                let Some((attack_root, objective_id)) = identity_opt else {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                };
+                let current_key = compute_canonical_digest(&json!({
+                    "attack_root": attack_root,
+                    "objective_id": objective_id,
+                }))
+                .ok();
+                let current_ptr_rec = current_key
+                    .as_deref()
+                    .and_then(|k| snap.get_record("native_attempt_current", k));
+                let latest_dig = current_ptr_rec
+                    .and_then(|p| p.get("native_attempt_digest"))
+                    .and_then(Value::as_str);
+                let latest_native = latest_dig.and_then(|d| snap.get_record("native_attempt", d));
+                let Some(latest_native) = latest_native else {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                };
+                let latest_is_v2 =
+                    crate::math_search::is_v2_delivered_native_summary(latest_native);
+                let latest_pointer_valid = if latest_is_v2 {
+                    latest_dig.is_some_and(|d| {
+                        crate::problem_v7::validate_v2_native_attempt_current_pointer(
+                            snap,
+                            latest_native,
+                            d,
+                        )
+                        .is_ok_and(|(lr, lo)| lr == attack_root && lo == objective_id)
+                    })
+                } else {
+                    true
+                };
+                let latest_stmt = latest_native
+                    .pointer("/contract/original_claim/statement")
+                    .and_then(Value::as_str);
+                let outcomes_valid =
+                    a.get("outcomes")
+                        .and_then(Value::as_object)
+                        .is_none_or(|outcomes_obj| {
+                            validate_solver_attempt_outcome_evidence(
+                                snap,
+                                artifacts,
+                                latest_native,
+                                outcomes_obj,
+                            )
+                            .is_ok()
+                        });
+                if !latest_pointer_valid
+                    || latest_stmt != current_stmt_text
+                    || validate_native_lean_acceptance_formal_targets(
+                        snap,
+                        artifacts,
+                        latest_native,
+                        latest_dig,
+                        verifier_dir_opt,
+                    )
+                    .is_err()
+                    || !outcomes_valid
+                {
+                    let mut entry = build_statement_obligation(
+                        "problem_attempt_current_binding_invalid",
+                        has_stmt,
+                        stmt_id,
+                    );
+                    if let Some(aid) = a.get("id").and_then(Value::as_str) {
+                        entry.insert("attempt_id".into(), Value::String(aid.to_string()));
+                    }
+                    obligations.push(Value::Object(entry));
+                    attempt_ok = false;
+                    continue;
+                }
+                if let Some(current_stmt_rec) = stmt.as_ref()
+                    && is_native_attempt_resolved_for_statement(
+                        snap,
+                        latest_native,
+                        current_stmt_rec,
+                    )
+                    .unwrap_or(false)
+                {
+                    any_resolved = true;
+                }
+            } else if a["outcomes"].get("resolved").and_then(Value::as_bool) == Some(true) {
+                any_resolved = true;
+            }
+        }
+        if any_resolved {
+            obligations.push(Value::Object(build_statement_obligation(
+                "problem_attempt_resolved",
+                has_stmt,
+                stmt_id,
+            )));
+            attempt_ok = false;
+        }
     }
 
     let open_obs = assess_openness(snap);
@@ -4121,10 +5327,11 @@ pub fn record_problem_decision(
 
     if action == "post" {
         let is_v7 = is_meta_problem_review_v7(meta);
-        let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap);
+        let artifacts = store.build_artifact_store();
+        let (mut obs, _, _, _, _) = evaluate_minimum_obligations(&snap, Some(&artifacts), None);
         obs.extend(evaluate_problem_reviews(&snap));
         if is_v7 {
-            let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
+            let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
             let verified_families = collect_verified_live_model_families(&snap);
             append_v7_auxiliary_obligations(&mut obs, &aux_status, verified_families.len());
             if verified_families.len() >= 3 {
@@ -4142,7 +5349,6 @@ pub fn record_problem_decision(
                 }
             }
         }
-        let artifacts = store.build_artifact_store();
         let (is_beta_deferred, beta_items) =
             is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
         if is_beta_deferred {
@@ -4193,7 +5399,7 @@ pub fn record_problem_posted(
         |tx| {
             let snap = store.load_snapshot()?;
             let _ = require_problem_meta(&snap)?;
-            let readiness = compute_problem_post_readiness_with_artifacts(&snap, &artifacts)?;
+            let readiness = compute_problem_post_readiness_with_artifacts(&snap, &artifacts, None)?;
             if readiness.get("ready").and_then(Value::as_bool) != Some(true) {
                 return Err(CoreError::Validation(format!(
                     "problem_not_ready_to_post: {}",
@@ -4735,6 +5941,7 @@ struct V7AuxiliaryStatus {
     has_session_only_strong_local: bool,
     has_isolated_same_family_strong_local: bool,
     parse_error: Option<String>,
+    support_error: Option<String>,
 }
 
 impl V7AuxiliaryStatus {
@@ -4771,7 +5978,11 @@ fn find_active_problem_value(snap: &StoreSnapshot) -> Option<&Value> {
         })
 }
 
-fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliaryStatus {
+fn inspect_workspace_v7_auxiliary_status(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
+) -> V7AuxiliaryStatus {
     let is_v7 = snap
         .get_record("problem_meta", "workspace")
         .is_some_and(is_meta_problem_review_v7);
@@ -4781,6 +5992,7 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
             has_session_only_strong_local: false,
             has_isolated_same_family_strong_local: false,
             parse_error: None,
+            support_error: None,
         };
     }
     let Some(value_rec) = find_active_problem_value(snap) else {
@@ -4789,16 +6001,38 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
             has_session_only_strong_local: false,
             has_isolated_same_family_strong_local: false,
             parse_error: None,
+            support_error: None,
         };
     };
     match parse_stored_v7_auxiliary_claims(value_rec) {
         Ok(claims) => {
             let flags = inspect_v7_auxiliary_standing(&claims);
+            // Revalidate live auxiliary support against current snapshot and verified CAS artifacts
+            // so superseded native proofs or contaminated/revoked reviews cannot keep stale credit (P1-A).
+            let support_error = if let Some(raw_claims) =
+                value_rec.get("auxiliary_claims").filter(|v| !v.is_null())
+            {
+                if let Some(art_store) = artifacts {
+                    validate_auxiliary_claims_in_verifier_dir(
+                        raw_claims,
+                        snap,
+                        art_store,
+                        verifier_dir_opt,
+                    )
+                    .err()
+                    .map(|e| e.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             V7AuxiliaryStatus {
                 has_unsurvived_strong_local: flags.has_unsurvived,
                 has_session_only_strong_local: flags.has_session_only,
                 has_isolated_same_family_strong_local: flags.has_isolated_same_family,
                 parse_error: None,
+                support_error,
             }
         }
         Err(err) => V7AuxiliaryStatus {
@@ -4806,6 +6040,7 @@ fn inspect_workspace_v7_auxiliary_status(snap: &StoreSnapshot) -> V7AuxiliarySta
             has_session_only_strong_local: false,
             has_isolated_same_family_strong_local: false,
             parse_error: Some(err.to_string()),
+            support_error: None,
         },
     }
 }
@@ -4815,6 +6050,12 @@ fn append_v7_auxiliary_obligations(
     status: &V7AuxiliaryStatus,
     verified_family_count: usize,
 ) {
+    if let Some(detail) = &status.support_error {
+        obligations.push(json!({
+            "code": "problem_auxiliary_claims_stale",
+            "detail": detail,
+        }));
+    }
     if status.has_unsurvived_strong_local {
         let mut entry = Map::new();
         entry.insert(
@@ -5111,6 +6352,8 @@ fn is_v7_cross_family_review_missing(
 
 fn build_problem_post_readiness(
     snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    verifier_dir_opt: Option<&Path>,
     aux_status: &V7AuxiliaryStatus,
     beta_deferral: Option<Vec<Value>>,
 ) -> Value {
@@ -5118,7 +6361,7 @@ fn build_problem_post_readiness(
         .get_record("problem_meta", "workspace")
         .is_some_and(is_meta_problem_review_v7);
     let (mut min_obs, has_slate, has_stmt, attempt_ok, mut open_ok) =
-        evaluate_minimum_obligations(snap);
+        evaluate_minimum_obligations(snap, artifacts, verifier_dir_opt);
     let is_beta_deferred = beta_deferral.is_some();
     if let Some(beta_items) = beta_deferral {
         append_beta_venue_recheck_obligation(&mut min_obs, beta_items);
@@ -5216,27 +6459,40 @@ fn build_problem_post_readiness(
 fn compute_problem_post_readiness_with_artifacts(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
+    verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
-    let aux_status = inspect_workspace_v7_auxiliary_status(snap);
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, Some(artifacts), verifier_dir_opt);
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(snap, artifacts)?;
     Ok(build_problem_post_readiness(
         snap,
+        Some(artifacts),
+        verifier_dir_opt,
         &aux_status,
         is_beta_deferred.then_some(beta_items),
     ))
 }
 
-pub(crate) fn compute_problem_post_readiness_from_snapshot(snap: &StoreSnapshot) -> Value {
-    let aux_status = inspect_workspace_v7_auxiliary_status(snap);
-    build_problem_post_readiness(snap, &aux_status, None)
+pub(crate) fn compute_problem_post_readiness_from_snapshot(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+) -> Value {
+    let aux_status = inspect_workspace_v7_auxiliary_status(snap, artifacts, None);
+    build_problem_post_readiness(snap, artifacts, None, &aux_status, None)
 }
 
 pub fn assess_problem_post_readiness(workspace: &Path) -> CoreResult<Value> {
+    assess_problem_post_readiness_in_verifier_dir(workspace, None)
+}
+
+pub fn assess_problem_post_readiness_in_verifier_dir(
+    workspace: &Path,
+    verifier_dir: Option<&Path>,
+) -> CoreResult<Value> {
     let store = ResearchStore::open(workspace, false)?;
     let artifacts = store.build_artifact_store();
     let snap = store.load_snapshot()?;
     let _ = require_problem_meta(&snap)?;
-    compute_problem_post_readiness_with_artifacts(&snap, &artifacts)
+    compute_problem_post_readiness_with_artifacts(&snap, &artifacts, verifier_dir)
 }
 
 struct ExportBindingCandidate {
@@ -6744,10 +8000,15 @@ pub fn export_problem_bundle_with_kind(
         .is_some_and(is_meta_problem_review_v7);
     let stmt = find_current_statement(&snap)
         .ok_or_else(|| CoreError::Validation("problem_statement_missing".into()))?;
-    let aux_status = inspect_workspace_v7_auxiliary_status(&snap);
+    let aux_status = inspect_workspace_v7_auxiliary_status(&snap, Some(&artifacts), None);
     let (is_beta_deferred, beta_items) = is_latest_openness_beta_venue_deferred(&snap, &artifacts)?;
-    let mut readiness =
-        build_problem_post_readiness(&snap, &aux_status, is_beta_deferred.then_some(beta_items));
+    let mut readiness = build_problem_post_readiness(
+        &snap,
+        Some(&artifacts),
+        None,
+        &aux_status,
+        is_beta_deferred.then_some(beta_items),
+    );
     if export_kind == "problem" && readiness.get("ready").and_then(Value::as_bool) != Some(true) {
         return Err(CoreError::Validation(format!(
             "problem_not_ready_to_export: cannot export with --kind problem while readiness is false (unresolved obligations: {}); pass --kind problem-override only with explicit override authorization",

@@ -474,7 +474,49 @@
       "description": "An earlier statement of the same mathematical content."
     }
   },
+  "gate-override": {
+    "id": "override-direction-1",
+    "gate": "direction",
+    "instruction": "context/owner-instruction.txt",
+    "reason": "Owner explicitly authorized continuing past the direction gate."
+  },
   "gate-auto-pass": {"stop_id": "SERIES_STOP_ID"},
+  "budget": {
+    "id": "budget-1",
+    "resources": [
+      {
+        "kind": "compute",
+        "limit": 3600,
+        "unit": "seconds"
+      }
+    ],
+    "reason": "Approved compute budget for the planned study cycles."
+  },
+  "cycle-plan": {
+    "id": "cycle-plan-1",
+    "cycle_id": "cycle-1",
+    "summary": "Frozen plan for the primary discriminating experiment.",
+    "admissions": ["run-1"]
+  },
+  "select-bundle": {
+    "id": "active",
+    "bundle_id": "bundle-1",
+    "reason": "Select verified publication bundle for deposit packaging."
+  },
+  "check-claims": {
+    "claims": [
+      {
+        "id": "claim-1",
+        "dependencies": [
+          {
+            "kind": "reading",
+            "key": "reading-1",
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      }
+    ]
+  },
   "problem-post-time": {
     "post_id": "external-post-1",
     "posted_at": "2026-11-04T14:49:22.236Z",
@@ -2391,6 +2433,7 @@
         "media_type": "application/json"
       }
     ],
+    "metric_output": "results/result.json",
     "usage_unit": "execution"
   },
   "reconcile-run": {

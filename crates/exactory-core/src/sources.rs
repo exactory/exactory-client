@@ -601,6 +601,24 @@ pub fn match_versioned_work_id(spec: &ScholarlySourceSpec, left: &str, right: &s
     norm_left.eq_ignore_ascii_case(&norm_right)
 }
 
+/// Compares two scholarly identifiers for version-bound evidence agreement while preserving
+/// explicit revision suffixes (such as `arxiv:2401.00001v1` vs `arxiv:2401.00001v2` and
+/// `hexagon:2612.01095v1` vs `hexagon:2612.01095v2`).
+#[must_use]
+pub fn match_exact_evidence_version_id(
+    spec: &ScholarlySourceSpec,
+    left: &str,
+    right: &str,
+) -> bool {
+    let (Some(norm_left), Some(norm_right)) = (
+        normalize_comparable_evidence_version_id(spec, left),
+        normalize_comparable_evidence_version_id(spec, right),
+    ) else {
+        return false;
+    };
+    norm_left.eq_ignore_ascii_case(&norm_right)
+}
+
 pub fn validate_filter_byte_limits(
     spec: &ScholarlySourceSpec,
     params: &[(&str, &str)],
@@ -1006,17 +1024,25 @@ fn normalize_optional_trimmed(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn normalize_comparable_work_id(spec: &ScholarlySourceSpec, raw_id: &str) -> Option<String> {
+fn normalize_comparable_evidence_version_id(
+    spec: &ScholarlySourceSpec,
+    raw_id: &str,
+) -> Option<String> {
     let trimmed = raw_id.trim();
     let remainder = strip_ascii_prefix_ignore_case(trimmed, spec.id_prefix).unwrap_or(trimmed);
     let bare = remainder.trim().trim_end_matches('/').trim();
     if !is_clean_bare_id(bare, allows_bare_id_colon(spec)) {
         return None;
     }
+    Some(bare.to_string())
+}
+
+fn normalize_comparable_work_id(spec: &ScholarlySourceSpec, raw_id: &str) -> Option<String> {
+    let bare = normalize_comparable_evidence_version_id(spec, raw_id)?;
     if spec.has_version_suffix {
-        Some(strip_version_suffix(bare))
+        Some(strip_version_suffix(&bare))
     } else {
-        Some(bare.to_string())
+        Some(bare)
     }
 }
 
@@ -1606,6 +1632,59 @@ mod tests {
             hexagon,
             &empty_entry,
             "2612.01095v1"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn match_exact_evidence_version_id_preserves_explicit_revisions() -> CoreResult<()> {
+        let arxiv = require_scholarly_source("arxiv")?;
+        let hexagon = require_scholarly_source("hexagon")?;
+        let doi = require_scholarly_source("doi")?;
+        assert!(match_exact_evidence_version_id(
+            arxiv,
+            "arxiv:2401.00001v1",
+            "ARXIV:2401.00001V1/"
+        ));
+        assert!(!match_exact_evidence_version_id(
+            arxiv,
+            "arxiv:2401.00001v1",
+            "arxiv:2401.00001v2"
+        ));
+        assert!(!match_exact_evidence_version_id(
+            arxiv,
+            "arxiv:2401.00001v1",
+            "arxiv:2401.00001"
+        ));
+        assert!(match_exact_evidence_version_id(
+            hexagon,
+            "hexagon:2612.01095v2",
+            "HEXAGON:2612.01095V2"
+        ));
+        assert!(!match_exact_evidence_version_id(
+            hexagon,
+            "hexagon:2612.01095v1",
+            "hexagon:2612.01095v2"
+        ));
+        assert!(!match_exact_evidence_version_id(
+            hexagon,
+            "hexagon:2612.01095v1",
+            "hexagon:2612.01095"
+        ));
+        assert!(!match_exact_evidence_version_id(
+            arxiv,
+            "arxiv:2401.00001v1",
+            "hexagon:2401.00001v1"
+        ));
+        assert!(match_exact_evidence_version_id(
+            doi,
+            "DOI:10.1000/Test.v1",
+            "10.1000/test.v1"
+        ));
+        assert!(!match_exact_evidence_version_id(
+            doi,
+            "doi:10.1000/test.v1",
+            "doi:10.1000/test.v2"
         ));
         Ok(())
     }

@@ -870,12 +870,84 @@ fn record_native_openness_run(
     )
 }
 
+fn put_typed_claim_approval_output(
+    workspace: &Path,
+    claims: &[(&str, &str, Value)],
+) -> Result<ArtifactRef, Box<dyn Error>> {
+    let entries: Vec<Value> = claims
+        .iter()
+        .map(|(cid, stmt, support_ref)| {
+            json!({
+                "claim_id": cid,
+                "decision": "approve",
+                "statement": stmt,
+                "support_ref": support_ref,
+                "blocking_objections": []
+            })
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "blocking_objections": [],
+        "claims": entries
+    }))?;
+    Ok(ResearchStore::open(workspace, false)?
+        .build_artifact_store()
+        .put_bytes(&bytes, "application/json")?)
+}
+
+fn default_google_authoring_provenance() -> Value {
+    json!([{
+        "model_family": "google",
+        "serving_provider": "google",
+        "model": "gemini-3.5-pro",
+        "adapter": "google_gemini_v1"
+    }])
+}
+
 #[test]
 fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audit() -> TestResult {
     let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
-    rev = record_statement(root, "stmt-1", None, None, rev)?;
+    rev = record_statement(
+        root,
+        "stmt-1",
+        None,
+        Some(default_google_authoring_provenance()),
+        rev,
+    )?;
+    let reading_support = json!({
+        "kind": "reading",
+        "reading_id": SAMPLE_READING_ID,
+        "version_id": SAMPLE_VERSION_ID,
+        "locator": "Proposition 1.2"
+    });
+    let strong_stmt = "For every integer n >= 2, the balanced sequence attains B(n) = n^2.";
+    let claim_review_ref = put_typed_claim_approval_output(
+        root,
+        &[
+            ("aux-mismatch", strong_stmt, reading_support.clone()),
+            ("aux-surplus", strong_stmt, reading_support.clone()),
+            ("pv-inconclusive", strong_stmt, reading_support.clone()),
+            ("pv-refuted", strong_stmt, reading_support.clone()),
+            ("aux-survived", strong_stmt, reading_support),
+        ],
+    )?;
+    rev = record_completed_assignment(
+        root,
+        AssignmentSpec {
+            assignment_id: "asg-aux-reading",
+            run_id: "run-aux-reading",
+            route_id: "route-openai",
+            dossier_id: "stmt-1",
+            role: "result",
+            reviewer_id: "rev-aux-reading",
+            context: json!({"reading_id": SAMPLE_READING_ID}),
+        },
+        &claim_review_ref,
+        rev,
+    )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
     let empty_accounts = build_base_accounts(json!([]), json!([]));
 
@@ -933,76 +1005,465 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
         json!(true)
     );
 
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
+    let att_dir = root.join("alpha10-att");
+    let step_dir = att_dir.join("main/deterministic/step-lean");
+    fs::create_dir_all(att_dir.join(".search"))?;
+    fs::create_dir_all(&step_dir)?;
+    fs::write(
+        step_dir.join("lakefile.toml"),
+        "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+    )?;
+    fs::write(
+        step_dir.join("Main.lean"),
+        "theorem verified_prop : ∀ n : Nat, n ≥ 2 → n * n ≥ n * n := by\n  intro n _\n  exact Nat.le_refl (n * n)\n",
+    )?;
+    fs::write(
+        step_dir.join("axioms-check.lean"),
+        "import Main\n#print axioms verified_prop\n",
+    )?;
+    let alpha10_ft = json!({
+        "outcome": "proof",
+        "module": "Main",
+        "declaration": "verified_prop",
+        "proposition": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
+        "claim_statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
+        "assumption_ids": []
+    });
+    fs::write(
+        step_dir.join(exactory_core::math_search::LEAN_FORMAL_TARGET_FILE_NAME),
+        serde_json::to_vec(&alpha10_ft)?,
+    )?;
+    let att_owned = att_dir.clone();
+    let vdir_owned = verifier_dir.clone();
+    let run_res: Result<(), String> = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(
+            exactory_core::math_search::verify_attack_step_in_verifier_dir(
+                &att_owned,
+                "main",
+                "step-lean",
+                exactory_core::math_search::StepVerifyKind::Lean,
+                Some(&vdir_owned),
+            ),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "verifier thread panicked".to_string())?;
+    run_res.map_err(std::io::Error::other)?;
+    let att_canon_root = fs::canonicalize(&att_dir)?.to_string_lossy().into_owned();
+    let att_res_bytes = fs::read(step_dir.join("result.json"))?;
+    let att_res_sha = exactory_core::fs_atomic::compute_sha256_hex(&att_res_bytes);
+    let att_res_doc: Value = serde_json::from_slice(&att_res_bytes)?;
+    let att_rcpt = att_res_doc["receipt_sha256"]
+        .as_str()
+        .ok_or("receipt_sha256")?
+        .to_string();
+    let att_ax = att_res_doc["axiom_check_status"]
+        .as_str()
+        .ok_or("axiom_check_status")?
+        .to_string();
+    let mut att_step_rec: Value = serde_json::from_slice(&fs::read(
+        att_dir
+            .join(".search/verified-steps")
+            .join(format!("{att_rcpt}.json")),
+    )?)?;
+    if let Some(obj) = att_step_rec.as_object_mut() {
+        obj.insert("attack_root".into(), json!(att_canon_root));
+        obj.insert("objective_id".into(), json!("obj-alpha10"));
+    }
+
     let store = ResearchStore::open(root, false)?;
+    let artifacts_a3 = store.build_artifact_store();
+    let att_claim_obj_pre = json!({
+        "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "lean-kernel",
+        "scope": {"kind": "named", "name": "alpha10_lean"}
+    });
+    let att_contract_pre = json!({
+        "root_obligation": "obligation-000001",
+        "proof_policy": "lean-kernel",
+        "original_claim": att_claim_obj_pre
+    });
+    let att_contract_dig = exactory_core::store::compute_canonical_digest(&att_contract_pre)?;
+    let att_claim_id_pre = exactory_core::math_search::compute_claim_identity(&att_claim_obj_pre)?;
+    let att_cand_pre = json!({
+        "outcome": "proof",
+        "claim_identity": att_claim_id_pre,
+        "classification": "analytical",
+        "standard": "lean-kernel",
+        "dependency_ids": [],
+        "formal_target": att_res_doc["formal_target"]
+    });
+    let att_cdig_pre = exactory_core::store::compute_canonical_digest(&att_cand_pre)?;
+    let att_pkt_obj = json!({
+        "id": "checkpoint-attested",
+        "obligation_id": "obligation-000001",
+        "kind": "proof",
+        "claim": att_claim_obj_pre,
+        "result_candidate": att_cand_pre
+    });
+    let att_ck_sha_pre = exactory_core::store::compute_canonical_digest(&att_pkt_obj)?;
+    let att_out_doc = json!({
+        "decision": "approve",
+        "objective_id": "obj-alpha10",
+        "contract_digest": att_contract_dig,
+        "target_id": "checkpoint-attested",
+        "packet_sha256": att_ck_sha_pre,
+        "checkpoint_sha256": att_ck_sha_pre,
+        "reviewer_id": "rev-alpha10",
+        "blocking_objections": [],
+        "findings": {"openness": {"outcome": "supported_open"}}
+    });
+    let att_out_ref = artifacts_a3.put_bytes(
+        exactory_core::store::encode_canonical_json(&att_out_doc)?.as_bytes(),
+        "application/json",
+    )?;
+    rev = extract_rev(&exactory_core::review::register_review_route(
+        root,
+        json!({
+            "id": "route-openai-a3",
+            "adapter": "openai_responses_v1",
+            "model": "gpt-6.3-astra",
+            "endpoint": "https://api.openai.com/v1/responses",
+            "configuration": {}
+        }),
+        rev,
+        "req-route-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::set_review_budget(
+        root,
+        Some(32),
+        "alpha10 budget",
+        rev,
+        "req-bud-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::record_route_probe(
+        root,
+        json!({
+            "id": "probe-openai-a3",
+            "route_id": "route-openai-a3",
+            "status": "completed",
+            "allowed_control": "allow-a3",
+            "evidence_control": "evid-a3",
+            "observed_text": "allow-a3 evid-a3",
+            "excluded_sources_checked": exactory_core::review::EXCLUDED_SOURCES,
+            "excluded_controls": [],
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "context_provenance": "harness_constructed_http_wire",
+                "excluded_sources": exactory_core::review::EXCLUDED_SOURCES,
+                "tool_calls_count": 0,
+                "compaction_detected": false,
+                "canary_clean": true,
+                "email_leak_clean": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        }),
+        rev,
+        "req-probe-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::create_review_assignment(
+        root,
+        json!({
+            "id": "asg-alpha10",
+            "dossier_id": "checkpoint-attested",
+            "role": "result",
+            "route_id": "route-openai-a3",
+            "reviewer_id": "rev-alpha10",
+            "author_id": "author-1",
+            "context": {
+                "objective_id": "obj-alpha10",
+                "contract_digest": att_contract_dig,
+                "target_id": "checkpoint-attested",
+                "packet_sha256": att_ck_sha_pre,
+                "checkpoint_sha256": att_ck_sha_pre,
+                "native_packet": att_pkt_obj
+            }
+        }),
+        rev,
+        "req-asg-a3",
+    )?)?;
+    rev = extract_rev(&exactory_core::review::record_review_run(
+        root,
+        json!({
+            "id": "run-alpha10",
+            "assignment_id": "asg-alpha10",
+            "route_id": "route-openai-a3",
+            "status": "completed",
+            "output": att_out_ref,
+            "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+            "context_evidence": {
+                "input_verified": true,
+                "context_provenance": "harness_constructed_http_wire",
+                "excluded_sources": exactory_core::review::EXCLUDED_SOURCES,
+                "tool_calls_count": 0,
+                "compaction_detected": false,
+                "canary_clean": true,
+                "email_leak_clean": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+            }
+        }),
+        rev,
+        "req-run-a3",
+    )?)?;
     rev = extract_rev(&store.mutate(
         "test.seed_native_attempts",
         json!({}),
         rev,
         "req-seed-native",
         |tx| {
+            let na_unatt_doc = json!({
+                "id": "na-unattested",
+                "attack_root": "/tmp/alpha10-unattested",
+                "objective_id": "obj-unattested",
+                "standing": STANDING_LOCAL_UNATTESTED_REVIEW,
+                "acceptances": [{
+                    "id": "acc-unattested",
+                    "status": "accepted",
+                    "standard": "lean-kernel",
+                    "outcome": "proof",
+                    "isolation_assurance_tier": "harness_constructed_http_wire",
+                    "independence_standing": "cross_family_attested",
+                    "axiom_check_status": "passed_zero_axioms"
+                }]
+            });
+            let na_unatt_dig = exactory_core::store::compute_canonical_digest(&na_unatt_doc)?;
+            let na_unatt_cur_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": "/tmp/alpha10-unattested",
+                "objective_id": "obj-unattested"
+            }))?;
+            tx.put_record("native_attempt", &na_unatt_dig, na_unatt_doc)?;
             tx.put_record(
-                "native_attempt",
-                "na-unattested",
+                "native_attempt_current",
+                &na_unatt_cur_key,
                 json!({
-                    "id": "na-unattested",
-                    "standing": STANDING_LOCAL_UNATTESTED_REVIEW,
-                    "acceptances": [{
-                        "id": "acc-unattested",
-                        "status": "accepted",
-                        "standard": "lean-kernel",
-                        "outcome": "proof",
-                        "isolation_assurance_tier": "harness_constructed_http_wire",
-                        "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "passed_zero_axioms"
-                    }]
+                    "attack_root": "/tmp/alpha10-unattested",
+                    "objective_id": "obj-unattested",
+                    "native_attempt_digest": na_unatt_dig,
+                    "summary_policy_version": 2
                 }),
             )?;
+            let na_dis_doc = json!({
+                "id": "na-disallowed-axiom",
+                "attack_root": "/tmp/alpha10-disallowed",
+                "objective_id": "obj-disallowed",
+                "acceptances": [{
+                    "id": "acc-disallowed",
+                    "status": "accepted",
+                    "standard": "lean-kernel",
+                    "outcome": "proof",
+                    "isolation_assurance_tier": "harness_constructed_http_wire",
+                    "independence_standing": "cross_family_attested",
+                    "axiom_check_status": "disallowed_axiom"
+                }]
+            });
+            let na_dis_dig = exactory_core::store::compute_canonical_digest(&na_dis_doc)?;
+            let na_dis_cur_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": "/tmp/alpha10-disallowed",
+                "objective_id": "obj-disallowed"
+            }))?;
+            tx.put_record("native_attempt", &na_dis_dig, na_dis_doc)?;
             tx.put_record(
-                "native_attempt",
-                "na-disallowed-axiom",
+                "native_attempt_current",
+                &na_dis_cur_key,
                 json!({
-                    "id": "na-disallowed-axiom",
-                    "acceptances": [{
-                        "id": "acc-disallowed",
-                        "status": "accepted",
-                        "standard": "lean-kernel",
-                        "outcome": "proof",
-                        "isolation_assurance_tier": "harness_constructed_http_wire",
-                        "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "disallowed_axiom"
-                    }]
+                    "attack_root": "/tmp/alpha10-disallowed",
+                    "objective_id": "obj-disallowed",
+                    "native_attempt_digest": na_dis_dig,
+                    "summary_policy_version": 2
                 }),
             )?;
-            tx.put_record(
-                "native_attempt",
-                "na-attested",
-                json!({
-                    "id": "na-attested",
-                    "acceptances": [{
-                        "id": "acc-attested",
-                        "status": "accepted",
-                        "standard": "lean-kernel",
-                        "outcome": "proof",
-                        "isolation_assurance_tier": "harness_constructed_http_wire",
-                        "independence_standing": "cross_family_attested",
-                        "axiom_check_status": "passed_standard"
+            let sv_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10",
+                "receipt_sha256": att_rcpt
+            }))?;
+            tx.put_record("native_step_verification", &sv_key, att_step_rec.clone())?;
+            let att_acc = json!({
+                "id": "acc-attested",
+                "obligation_id": "obligation-000001",
+                "checkpoint_id": "checkpoint-attested",
+                "status": "accepted",
+                "standard": "lean-kernel",
+                "classification": "analytical",
+                "outcome": "proof",
+                "witness_eligible": true,
+                "dependency_ids": [],
+                "claim": att_claim_obj_pre,
+                "claim_identity": att_claim_id_pre,
+                "checkpoint_sha256": att_ck_sha_pre,
+                "result_candidate_digest": att_cdig_pre,
+                "review_assignment_id": "asg-alpha10",
+                "acceptance_policy_version": 2,
+                "attestation_invocation_id": "run-alpha10",
+                "attestation_output_digest": att_out_ref.sha256,
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "independence_standing": "cross_family_attested",
+                "axiom_check_status": att_ax,
+                "formal_target": att_res_doc["formal_target"],
+                "formal_semantics": att_res_doc["formal_semantics"],
+                "verified_step_evidence": {
+                    "schema_version": 1,
+                    "entries": [{
+                        "step": "step-lean",
+                        "kind": "lean",
+                        "status": "pass",
+                        "exit_code": 0,
+                        "result_sha256": att_res_sha,
+                        "receipt_sha256": att_rcpt,
+                        "axiom_check_status": att_ax
                     }]
+                }
+            });
+            let mut deliv_proj = serde_json::Map::new();
+            for key in [
+                "id",
+                "checkpoint_id",
+                "obligation_id",
+                "outcome",
+                "classification",
+                "standard",
+                "status",
+                "claims_openness",
+                "evidence_digests",
+                "dependency_ids",
+                "route_id",
+                "claim_identity",
+                "checkpoint_sha256",
+                "result_candidate_digest",
+                "acceptance_policy_version",
+                "formal_target",
+                "formal_semantics",
+                "formal_correspondence_standing",
+                "formal_correspondence_attestation_digest",
+                "review_id",
+                "review_assignment_id",
+                "attestation_invocation_id",
+                "attestation_output_digest",
+            ] {
+                if let Some(val) = att_acc.get(key)
+                    && !val.is_null()
+                {
+                    deliv_proj.insert(key.to_string(), val.clone());
+                }
+            }
+            let att_deliv_dig =
+                exactory_core::store::compute_canonical_digest(&Value::Object(deliv_proj))?;
+            let att_link_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10",
+                "acceptance_id": "acc-attested"
+            }))?;
+            tx.put_record(
+                "native_acceptance_review",
+                &att_link_key,
+                json!({
+                    "attack_root": att_canon_root,
+                    "objective_id": "obj-alpha10",
+                    "acceptance_id": "acc-attested",
+                    "checkpoint_id": "checkpoint-attested",
+                    "delivered_acceptance_digest": att_deliv_dig,
+                    "review": {
+                        "assignment_id": "asg-alpha10",
+                        "invocation_id": "run-alpha10",
+                        "output_digest": att_out_ref.sha256,
+                        "reviewer_id": "rev-alpha10",
+                        "checkpoint_sha256": att_ck_sha_pre,
+                        "contract_digest": att_contract_dig,
+                        "strict_envelope": true,
+                        "acceptance_policy_version": 2,
+                        "summary_policy_version": 2
+                    }
                 }),
             )?;
-            Ok(json!({}))
+            let na_attested_doc = json!({
+                "id": "na-attested",
+                "schema_version": 1,
+                "summary_policy_version": 2,
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10",
+                "contract": att_contract_pre,
+                "state": {
+                    "proof_status": "proved",
+                    "execution_status": "resolved",
+                    "witness_mode": "strict_v2",
+                    "root_resolution_eligible": true,
+                    "root_resolution_outcome": "proof",
+                    "root_witness_kind": "direct_proof",
+                    "root_witness_acceptance_ids": ["acc-attested"],
+                    "root_witness_route_ids": []
+                },
+                "obligations": [{
+                    "id": "obligation-000001",
+                    "status": "accepted",
+                    "proof_policy": "lean-kernel",
+                    "claim": att_claim_obj_pre
+                }],
+                "routes": [],
+                "checkpoints": [{
+                    "id": "checkpoint-attested",
+                    "obligation_id": "obligation-000001",
+                    "kind": "proof",
+                    "claim": att_claim_obj_pre,
+                    "claim_identity": att_claim_id_pre,
+                    "checkpoint_sha256": att_ck_sha_pre,
+                    "result_candidate": att_cand_pre,
+                    "result_candidate_digest": att_cdig_pre
+                }],
+                "acceptances": [att_acc]
+            });
+            let na_attested_dig = exactory_core::store::compute_canonical_digest(&na_attested_doc)?;
+            let na_attested_cur_key = exactory_core::store::compute_canonical_digest(&json!({
+                "attack_root": att_canon_root,
+                "objective_id": "obj-alpha10"
+            }))?;
+            tx.put_record("native_attempt", &na_attested_dig, na_attested_doc)?;
+            tx.put_record(
+                "native_attempt_current",
+                &na_attested_cur_key,
+                json!({
+                    "attack_root": att_canon_root,
+                    "objective_id": "obj-alpha10",
+                    "native_attempt_digest": na_attested_dig,
+                    "summary_policy_version": 2
+                }),
+            )?;
+            Ok(json!({"na_attested_dig": na_attested_dig}))
         },
     )?)?;
+    let snap_a3_na = store.load_snapshot()?;
+    let find_na_key = |id_val: &str| -> Result<String, Box<dyn std::error::Error>> {
+        snap_a3_na
+            .list_kind("native_attempt")
+            .into_iter()
+            .find(|(_, v)| v.get("id").and_then(Value::as_str) == Some(id_val))
+            .map(|(k, _)| k)
+            .ok_or_else(|| format!("missing native_attempt '{id_val}'").into())
+    };
+    let na_unatt_dig = find_na_key("na-unattested")?;
+    let na_dis_dig = find_na_key("na-disallowed-axiom")?;
+    let na_attested_dig = find_na_key("na-attested")?;
     for (native_id, expected_err) in [
-        ("na-unattested", Some("disallowed standing")),
-        ("na-disallowed-axiom", Some("disallowed axiom_check_status")),
-        ("na-attested", None),
+        (na_unatt_dig.as_str(), Some("disallowed standing")),
+        (na_dis_dig.as_str(), Some("disallowed axiom_check_status")),
+        (na_attested_dig.as_str(), None),
     ] {
         let formal_claim = json!({
             "id": format!("aux-{native_id}"),
-            "statement": "For every integer n >= 2, B(n) >= n^2.",
+            "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
             "strength_class": "strong_local",
             "weakest_sufficient": {
-                "statement": "For every integer n >= 2, B(n) >= n^2.",
+                "statement": "∀ n : Nat, n ≥ 2 → n * n ≥ n * n",
                 "surplus_justification": null
             },
             "support_ref": {"kind": "result", "id": native_id},
@@ -1015,7 +1476,11 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
             json!([formal_claim]),
             json!([]),
         )?;
-        let res = preview_problem_value(root, &value_payload);
+        let res = exactory_core::problem::preview_problem_value_in_verifier_dir(
+            root,
+            &value_payload,
+            Some(&verifier_dir),
+        );
         if let Some(fragment) = expected_err {
             assert_err_contains(res, fragment, native_id)?;
         } else {
@@ -1164,10 +1629,45 @@ fn v7_strong_local_requires_weakest_sufficient_and_consistent_falsification_audi
 #[tokio::test]
 async fn v7_stage_claim_links_writes_default_sidecar_with_null_downgraded_and_sha256() -> TestResult
 {
-    let (ws, _, mut rev) = init_workspace(None)?;
+    let (ws, _out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
-    rev = record_statement(root, "stmt-1", None, None, rev)?;
+    rev = record_statement(
+        root,
+        "stmt-1",
+        None,
+        Some(default_google_authoring_provenance()),
+        rev,
+    )?;
+    let reading_support = json!({
+        "kind": "reading",
+        "reading_id": SAMPLE_READING_ID,
+        "version_id": SAMPLE_VERSION_ID,
+        "locator": "Proposition 1.2"
+    });
+    let strong_stmt = "For every integer n >= 2, the balanced sequence attains B(n) = n^2.";
+    let claim_review_ref = put_typed_claim_approval_output(
+        root,
+        &[
+            ("c-omit", strong_stmt, reading_support.clone()),
+            ("c-down", strong_stmt, reading_support.clone()),
+            ("c-gh", strong_stmt, reading_support),
+        ],
+    )?;
+    rev = record_completed_assignment(
+        root,
+        AssignmentSpec {
+            assignment_id: "asg-links-reading",
+            run_id: "run-links-reading",
+            route_id: "route-openai",
+            dossier_id: "stmt-1",
+            role: "result",
+            reviewer_id: "rev-links-reading",
+            context: json!({"reading_id": SAMPLE_READING_ID}),
+        },
+        &claim_review_ref,
+        rev,
+    )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
     let claims = json!([
         build_strong_local_claim(
@@ -2854,7 +3354,36 @@ fn v7_examples_parse_against_typed_contracts() -> TestResult {
     let (ws, out_ref, mut rev) = init_workspace_with_openai_route(None)?;
     let root = ws.path();
     rev = seed_fulltext_reading(root, rev, "req-reading")?;
-    rev = record_statement(root, "statement-1", None, None, rev)?;
+    rev = record_statement(
+        root,
+        "statement-1",
+        None,
+        Some(default_google_authoring_provenance()),
+        rev,
+    )?;
+    let ex_claim = &pv7["auxiliary_claims"][0];
+    let ex_claim_review_ref = put_typed_claim_approval_output(
+        root,
+        &[(
+            ex_claim["id"].as_str().ok_or("claim id")?,
+            ex_claim["statement"].as_str().ok_or("claim statement")?,
+            ex_claim["support_ref"].clone(),
+        )],
+    )?;
+    rev = record_completed_assignment(
+        root,
+        AssignmentSpec {
+            assignment_id: "asg-pv7-example-reading",
+            run_id: "run-pv7-example-reading",
+            route_id: "route-openai",
+            dossier_id: "statement-1",
+            role: "result",
+            reviewer_id: "rev-pv7-example-reading",
+            context: json!({"reading_id": SAMPLE_READING_ID}),
+        },
+        &ex_claim_review_ref,
+        rev,
+    )?;
     let cas_ref = put_derivation_report_cas_ref(root)?;
     let mut pv7_live = pv7.clone();
     pv7_live["auxiliary_claims"][0]["falsification_audit"]["checks"][0]["artifact_ref"] = cas_ref;

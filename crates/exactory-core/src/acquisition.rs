@@ -2483,6 +2483,7 @@ fn decode_plain_text_fulltext(
 }
 
 fn read_and_validate_fulltext_file(
+    workspace: Option<&Path>,
     path: &Path,
     expected_media_type: Option<&str>,
 ) -> CoreResult<ValidatedFulltextFile> {
@@ -2494,7 +2495,22 @@ fn read_and_validate_fulltext_file(
             "unsupported fulltext media_type '{other}'; expected 'application/pdf' or 'text/plain'"
         )));
     }
-    let raw_bytes = read_regular_file_capped(path, MAX_FULLTEXT_IMPORT_BYTES)?;
+    let raw_bytes = if let Some(ws) = workspace {
+        let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+        let (_resolved, bytes) = crate::store::read_non_sealed_regular_file_capped(
+            ws,
+            &cwd,
+            path,
+            MAX_FULLTEXT_IMPORT_BYTES,
+            "fulltext import",
+        )?;
+        bytes
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| CoreError::format_io(Path::new("."), e))?;
+        let resolved =
+            crate::store::reject_sealed_path_with_base(None, &cwd, path, "fulltext import")?;
+        read_regular_file_capped(&resolved, MAX_FULLTEXT_IMPORT_BYTES)?
+    };
     let is_pdf = raw_bytes.starts_with(b"%PDF-");
     let (media_type, utf8_text_bytes, source_encoding) = match expected_media_type {
         Some("application/pdf") => {
@@ -2548,7 +2564,7 @@ pub fn validate_fulltext_import(path: &Path, media_type: &str) -> CoreResult<Val
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let validated = read_and_validate_fulltext_file(path, Some(base_media_type.as_str()))?;
+    let validated = read_and_validate_fulltext_file(None, path, Some(base_media_type.as_str()))?;
     let mut out = json!({
         "valid": true,
         "check_only": true,
@@ -2682,7 +2698,7 @@ pub fn import_fulltext_file_with_options(
 ) -> CoreResult<Value> {
     let trimmed_id = identifier.trim();
     validate_fulltext_import_identifier(trimmed_id)?;
-    let validated = read_and_validate_fulltext_file(file_path, None)?;
+    let validated = read_and_validate_fulltext_file(Some(workspace), file_path, None)?;
     let is_pdf = validated.media_type == "application/pdf";
     let pdf_text_bytes = if is_pdf {
         if options.visual_inspection_required {

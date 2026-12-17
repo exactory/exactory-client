@@ -1,0 +1,5117 @@
+{
+  "acceptance_id": "acceptance-000001",
+  "acceptance_result": {
+    "acceptance_id": "acceptance-000001",
+    "claims_openness": true
+  },
+  "checkpoint_id": "checkpoint-000001",
+  "checkpoint_result": {
+    "checkpoint_id": "checkpoint-000001"
+  },
+  "checkpoint_review_packet": {
+    "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+    "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+    "objective_id": "objective-000001",
+    "protocol": "native-math-review-v1",
+    "summary": {
+      "acceptances": [],
+      "attack_root": "/private/var/folders/pw/m9sdxp0522n2ff6scy30rjx80000gn/T/tmpgppnk3m1/attack",
+      "checkpoints": [
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_golden"
+            },
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+          },
+          "id": "checkpoint-000001",
+          "kind": "proof",
+          "origin_kind": "journal_move",
+          "verification_status": "pending"
+        }
+      ],
+      "contract": {
+        "assumption_ids": [
+          "A1"
+        ],
+        "original_claim": {
+          "assumption_ids": [
+            "A1"
+          ],
+          "proof_policy": "reviewed",
+          "quantifiers": [
+            "forall n >= 1"
+          ],
+          "scope": {
+            "kind": "named",
+            "name": "v0950_golden"
+          },
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+        },
+        "proof_policy": "reviewed",
+        "requested_outcome": "proof",
+        "required_deliverables": [
+          "proof.tex"
+        ],
+        "resource_policy": {
+          "max_total_moves": 32,
+          "max_total_runs": 32,
+          "max_workers": 2
+        },
+        "root_attack_slug": "root-v1",
+        "root_obligation": "obligation-000001",
+        "schema_version": 1
+      },
+      "failed_strategies": [],
+      "nodes": [
+        {
+          "cashout_action": null,
+          "finish_receipt": null,
+          "id": "node-000001",
+          "status": "active"
+        }
+      ],
+      "objective_id": "objective-000001",
+      "obligations": [
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_golden"
+            },
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+          },
+          "id": "obligation-000001",
+          "status": "open"
+        },
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_aux1"
+            },
+            "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+          },
+          "id": "obligation-000002",
+          "status": "open"
+        },
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_aux2"
+            },
+            "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+          },
+          "id": "obligation-000003",
+          "status": "open"
+        }
+      ],
+      "retreats": [],
+      "schema_version": 1,
+      "state": {
+        "closure_digest": null,
+        "execution_status": "running",
+        "openness": null,
+        "proof_status": "open"
+      },
+      "totals": {
+        "elapsed_seconds": null,
+        "historical_usage": "known",
+        "moves": 1,
+        "runs": 1,
+        "timeout_seconds": 120,
+        "workers": 1
+      }
+    },
+    "target": "checkpoint-000001",
+    "target_id": "checkpoint-000001"
+  },
+  "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+  "complete_result": {
+    "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+    "execution_status": "resolved",
+    "proof_status": "proved"
+  },
+  "deliver_attempt_result": {
+    "attack_root": "__ATTACK_ROOT__",
+    "native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+    "objective_id": "objective-000001",
+    "state": {
+      "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+      "execution_status": "resolved",
+      "openness": {
+        "outcome": "supported_open",
+        "statement_digest": null,
+        "status": "recorded"
+      },
+      "proof_status": "proved"
+    },
+    "summary": {
+      "acceptances": [
+        {
+          "attestation_invocation_id": "run-v1-r1",
+          "checkpoint_id": "checkpoint-000001",
+          "claims_openness": true,
+          "classification": "analytical",
+          "evidence_digests": [
+            "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+          ],
+          "id": "acceptance-000001",
+          "independence_standing": "single_family_degraded",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "obligation_id": "obligation-000001",
+          "outcome": "proof",
+          "standard": "reviewed",
+          "status": "accepted",
+          "verified_step_evidence": {
+            "entries": [
+              {
+                "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                "step_dir": "step-1"
+              }
+            ]
+          }
+        }
+      ],
+      "attack_root": "__ATTACK_ROOT__",
+      "checkpoints": [
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_golden"
+            },
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+          },
+          "id": "checkpoint-000001",
+          "kind": "proof",
+          "origin_kind": "journal_move",
+          "verification_status": "verified"
+        }
+      ],
+      "contract": {
+        "assumption_ids": [
+          "A1"
+        ],
+        "original_claim": {
+          "assumption_ids": [
+            "A1"
+          ],
+          "proof_policy": "reviewed",
+          "quantifiers": [
+            "forall n >= 1"
+          ],
+          "scope": {
+            "kind": "named",
+            "name": "v0950_golden"
+          },
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+        },
+        "proof_policy": "reviewed",
+        "requested_outcome": "proof",
+        "required_deliverables": [
+          "proof.tex"
+        ],
+        "resource_policy": {
+          "max_total_moves": 32,
+          "max_total_runs": 32,
+          "max_workers": 2
+        },
+        "root_attack_slug": "root-v1",
+        "root_obligation": "obligation-000001",
+        "schema_version": 1
+      },
+      "failed_strategies": [],
+      "independence_standing": "single_family_degraded",
+      "isolation_assurance_tier": "harness_constructed_http_wire",
+      "nodes": [
+        {
+          "cashout_action": null,
+          "finish_receipt": null,
+          "id": "node-000001",
+          "status": "active"
+        }
+      ],
+      "objective_id": "objective-000001",
+      "obligations": [
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_golden"
+            },
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+          },
+          "id": "obligation-000001",
+          "status": "accepted"
+        },
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_aux1"
+            },
+            "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+          },
+          "id": "obligation-000002",
+          "status": "open"
+        },
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_aux2"
+            },
+            "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+          },
+          "id": "obligation-000003",
+          "status": "open"
+        }
+      ],
+      "retreats": [],
+      "schema_version": 1,
+      "state": {
+        "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+        "execution_status": "resolved",
+        "openness": {
+          "outcome": "supported_open",
+          "statement_digest": null,
+          "status": "recorded"
+        },
+        "proof_status": "proved"
+      },
+      "totals": {
+        "elapsed_seconds": null,
+        "historical_usage": "known",
+        "moves": 1,
+        "runs": 1,
+        "timeout_seconds": 120,
+        "workers": 1
+      }
+    },
+    "workspace": "__WS_ROOT__"
+  },
+  "deliver_closure_result": {
+    "attack_root": "__ATTACK_ROOT__",
+    "native_closure_digest": "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8",
+    "objective_id": "objective-000001",
+    "workspace": "__WS_ROOT__"
+  },
+  "generated_by_commit": "2a9b4dd3",
+  "generated_by_version": "0.95.0",
+  "objective_review_packet": {
+    "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+    "objective_id": "objective-000001",
+    "protocol": "native-math-review-v1",
+    "summary": {
+      "acceptances": [
+        {
+          "attestation_invocation_id": "run-v1-r1",
+          "checkpoint_id": "checkpoint-000001",
+          "claims_openness": true,
+          "classification": "analytical",
+          "evidence_digests": [
+            "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+          ],
+          "id": "acceptance-000001",
+          "independence_standing": "single_family_degraded",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "obligation_id": "obligation-000001",
+          "outcome": "proof",
+          "standard": "reviewed",
+          "status": "accepted",
+          "verified_step_evidence": {
+            "entries": [
+              {
+                "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                "step_dir": "step-1"
+              }
+            ]
+          }
+        }
+      ],
+      "attack_root": "/private/var/folders/pw/m9sdxp0522n2ff6scy30rjx80000gn/T/tmpgppnk3m1/attack",
+      "checkpoints": [
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_golden"
+            },
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+          },
+          "id": "checkpoint-000001",
+          "kind": "proof",
+          "origin_kind": "journal_move",
+          "verification_status": "verified"
+        }
+      ],
+      "contract": {
+        "assumption_ids": [
+          "A1"
+        ],
+        "original_claim": {
+          "assumption_ids": [
+            "A1"
+          ],
+          "proof_policy": "reviewed",
+          "quantifiers": [
+            "forall n >= 1"
+          ],
+          "scope": {
+            "kind": "named",
+            "name": "v0950_golden"
+          },
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+        },
+        "proof_policy": "reviewed",
+        "requested_outcome": "proof",
+        "required_deliverables": [
+          "proof.tex"
+        ],
+        "resource_policy": {
+          "max_total_moves": 32,
+          "max_total_runs": 32,
+          "max_workers": 2
+        },
+        "root_attack_slug": "root-v1",
+        "root_obligation": "obligation-000001",
+        "schema_version": 1
+      },
+      "failed_strategies": [],
+      "independence_standing": "single_family_degraded",
+      "isolation_assurance_tier": "harness_constructed_http_wire",
+      "nodes": [
+        {
+          "cashout_action": null,
+          "finish_receipt": null,
+          "id": "node-000001",
+          "status": "active"
+        }
+      ],
+      "objective_id": "objective-000001",
+      "obligations": [
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_golden"
+            },
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+          },
+          "id": "obligation-000001",
+          "status": "accepted"
+        },
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_aux1"
+            },
+            "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+          },
+          "id": "obligation-000002",
+          "status": "open"
+        },
+        {
+          "claim": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "proof_policy": "reviewed",
+            "quantifiers": [
+              "forall n >= 1"
+            ],
+            "scope": {
+              "kind": "named",
+              "name": "v0950_aux2"
+            },
+            "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+          },
+          "id": "obligation-000003",
+          "status": "open"
+        }
+      ],
+      "retreats": [],
+      "schema_version": 1,
+      "state": {
+        "closure_digest": null,
+        "execution_status": "running",
+        "openness": null,
+        "proof_status": "open"
+      },
+      "totals": {
+        "elapsed_seconds": null,
+        "historical_usage": "known",
+        "moves": 1,
+        "runs": 1,
+        "timeout_seconds": 120,
+        "workers": 1
+      }
+    },
+    "target": "objective-000001",
+    "target_id": "objective-000001"
+  },
+  "original_attack_root_path": "/private/var/folders/pw/m9sdxp0522n2ff6scy30rjx80000gn/T/tmpgppnk3m1/attack",
+  "original_ws_path": "/private/var/folders/pw/m9sdxp0522n2ff6scy30rjx80000gn/T/tmpgppnk3m1/ws",
+  "problem_cas_artifacts": {
+    "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c": "{\"decision\": \"approve\", \"target_id\": \"proposal-000001\", \"packet_sha256\": \"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\", \"blocking_objections\": []}",
+    "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78": "{\"context\":{\"contract_digest\":\"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\",\"packet_sha256\":\"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\",\"target_id\":\"proposal-000001\"},\"dossier_id\":\"stmt-1\",\"protocol\":\"exactory-independent-review-v1\",\"reviewer_id\":\"rev-p1\",\"role\":\"native_math\"}",
+    "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb": "{\"decision\": \"approve\", \"target_id\": \"objective-000001\", \"packet_sha256\": \"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\", \"blocking_objections\": [], \"findings\": {\"openness\": {\"outcome\": \"supported_open\"}}}",
+    "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef": "{\"context\":{\"contract_digest\":\"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\",\"packet_sha256\":\"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\",\"target_id\":\"objective-000001\"},\"dossier_id\":\"stmt-1\",\"protocol\":\"exactory-independent-review-v1\",\"reviewer_id\":\"rev-o1\",\"role\":\"native_math\"}",
+    "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e": "{\"decision\": \"approve\", \"target_id\": \"checkpoint-000001\", \"checkpoint_sha256\": \"ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591\", \"blocking_objections\": [], \"findings\": {\"openness\": {\"outcome\": \"supported_open\"}}}",
+    "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87": "{\"context\":{\"checkpoint_sha256\":\"ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591\",\"contract_digest\":\"6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f\",\"packet_sha256\":\"ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591\",\"target_id\":\"checkpoint-000001\"},\"dossier_id\":\"stmt-1\",\"protocol\":\"exactory-independent-review-v1\",\"reviewer_id\":\"rev-r1\",\"role\":\"native_math\"}"
+  },
+  "problem_store_v2": {
+    "events": [
+      {
+        "changes": [
+          {
+            "key": "workspace",
+            "kind": "problem_meta",
+            "value": {
+              "area": "math.CO",
+              "authors": [
+                "author-1"
+              ],
+              "created": "2026-12-16T06:01:25Z",
+              "field": "combinatorics",
+              "orchestration": "problem_creation",
+              "research": {
+                "profile": "research",
+                "target": null
+              },
+              "review_protocol": "exactory-problem-review-v7",
+              "slug": "v0950-golden-ws",
+              "updated": "2026-12-16T06:01:25Z",
+              "version": 1
+            }
+          }
+        ],
+        "digest": "f24c20e46203d8494717eb1d4cdc2d708ad52653020f966c18bd36e72921b7b8",
+        "operation": "problem.initialize",
+        "payload": {
+          "area": "math.CO",
+          "authors": [
+            "author-1"
+          ],
+          "field": "combinatorics",
+          "slug": "v0950-golden-ws"
+        },
+        "request_id": "ws-init",
+        "result": {
+          "area": "math.CO",
+          "authors": [
+            "author-1"
+          ],
+          "created": "2026-12-16T06:01:25Z",
+          "field": "combinatorics",
+          "orchestration": "problem_creation",
+          "research": {
+            "profile": "research",
+            "target": null
+          },
+          "review_protocol": "exactory-problem-review-v7",
+          "slug": "v0950-golden-ws",
+          "updated": "2026-12-16T06:01:25Z",
+          "version": 1
+        },
+        "revision": 1
+      },
+      {
+        "changes": [
+          {
+            "key": "stmt-1",
+            "kind": "problem_statement",
+            "value": {
+              "area": "math.CO",
+              "id": "stmt-1",
+              "neighbours": [],
+              "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+              "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+              "title": "Golden 0.95.0 statement"
+            }
+          },
+          {
+            "key": "current",
+            "kind": "problem_selection",
+            "value": {
+              "statement_id": "stmt-1"
+            }
+          }
+        ],
+        "digest": "bb34fe17bbdb050f1358cbfce101b3237869490ca69e5b78de9dc822df72562f",
+        "operation": "problem.statement",
+        "payload": {
+          "area": "math.CO",
+          "id": "stmt-1",
+          "neighbours": [],
+          "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+          "title": "Golden 0.95.0 statement"
+        },
+        "request_id": "ws-stmt",
+        "result": {
+          "area": "math.CO",
+          "id": "stmt-1",
+          "neighbours": [],
+          "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+          "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+          "title": "Golden 0.95.0 statement"
+        },
+        "revision": 2
+      },
+      {
+        "changes": [
+          {
+            "key": "rt-v1",
+            "kind": "review_route",
+            "value": {
+              "adapter": "openai_responses_v1",
+              "configuration": {},
+              "endpoint": "https://api.openai.com/v1/responses",
+              "id": "rt-v1",
+              "model": "gpt-6-astra",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "runtime_version": "0.95.0"
+            }
+          }
+        ],
+        "digest": "395f2a9cadca0a08f35d47b0e041e2e8be46c3676233e3b5efd289cb3abc9aa1",
+        "operation": "review.route",
+        "payload": {
+          "adapter": "openai_responses_v1",
+          "configuration": {},
+          "endpoint": "https://api.openai.com/v1/responses",
+          "id": "rt-v1",
+          "model": "gpt-6-astra"
+        },
+        "request_id": "ws-rt",
+        "result": {
+          "adapter": "openai_responses_v1",
+          "configuration": {},
+          "endpoint": "https://api.openai.com/v1/responses",
+          "id": "rt-v1",
+          "model": "gpt-6-astra",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "runtime_version": "0.95.0"
+        },
+        "revision": 3
+      },
+      {
+        "changes": [
+          {
+            "key": "pr-v1",
+            "kind": "review_probe_invocation",
+            "value": {
+              "id": "pr-v1",
+              "model": "gpt-6-astra",
+              "origin": "instrumented",
+              "provider": "openai_responses_v1",
+              "recorded_revision": 4,
+              "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "pr-v1",
+            "kind": "review_route_probe",
+            "value": {
+              "allowed_control": "allow-1",
+              "capacity_credit": 0,
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "context_status": "verified_for_route",
+              "evidence_control": "evid-1",
+              "excluded_controls": [],
+              "excluded_sources_checked": [
+                "author_history",
+                "prior_assessments",
+                "startup_memory",
+                "project_instructions",
+                "hooks",
+                "shared_cache",
+                "tool_context",
+                "fork_resume"
+              ],
+              "id": "pr-v1",
+              "identity_arm_masking": "not_established",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "observed_text": "allow-1 evid-1",
+              "origin": "instrumented",
+              "recorded_revision": 4,
+              "request": {
+                "retention_control": "sent_store_false",
+                "store": false,
+                "tools": []
+              },
+              "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "runtime_version": "0.95.0",
+              "status": "completed"
+            }
+          }
+        ],
+        "digest": "f0ab7dbdb983eff9ec7f48311763c97b7df9f725ce7a654118583f0be07190d8",
+        "operation": "review.route_probe",
+        "payload": {
+          "allowed_control": "allow-1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "evidence_control": "evid-1",
+          "excluded_controls": [],
+          "excluded_sources_checked": [
+            "author_history",
+            "prior_assessments",
+            "startup_memory",
+            "project_instructions",
+            "hooks",
+            "shared_cache",
+            "tool_context",
+            "fork_resume"
+          ],
+          "id": "pr-v1",
+          "observed_text": "allow-1 evid-1",
+          "request": {
+            "retention_control": "sent_store_false",
+            "store": false,
+            "tools": []
+          },
+          "route_id": "rt-v1",
+          "status": "completed"
+        },
+        "request_id": "ws-pr",
+        "result": {
+          "allowed_control": "allow-1",
+          "capacity_credit": 0,
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "context_status": "verified_for_route",
+          "evidence_control": "evid-1",
+          "excluded_controls": [],
+          "excluded_sources_checked": [
+            "author_history",
+            "prior_assessments",
+            "startup_memory",
+            "project_instructions",
+            "hooks",
+            "shared_cache",
+            "tool_context",
+            "fork_resume"
+          ],
+          "id": "pr-v1",
+          "identity_arm_masking": "not_established",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "observed_text": "allow-1 evid-1",
+          "origin": "instrumented",
+          "recorded_revision": 4,
+          "request": {
+            "retention_control": "sent_store_false",
+            "store": false,
+            "tools": []
+          },
+          "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "runtime_version": "0.95.0",
+          "status": "completed"
+        },
+        "revision": 4
+      },
+      {
+        "changes": [
+          {
+            "key": "asg-v1-p1",
+            "kind": "review_assignment",
+            "value": {
+              "author_id": "author-1",
+              "context": {
+                "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "target_id": "proposal-000001"
+              },
+              "dossier_id": "stmt-1",
+              "id": "asg-v1-p1",
+              "origin": "instrumented",
+              "packet": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+                "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+                "size": 321
+              },
+              "recorded_revision": 5,
+              "reviewer_id": "rev-p1",
+              "role": "native_math",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "slot_id": "asg-v1-p1"
+            }
+          }
+        ],
+        "digest": "c6020582a432f49a92be965f8ceb3893477677168c64eb01d7f6710096e28e87",
+        "operation": "review.assignment",
+        "payload": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "proposal-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-p1",
+          "reviewer_id": "rev-p1",
+          "role": "native_math",
+          "route_id": "rt-v1"
+        },
+        "request_id": "req-asg-v1-p1",
+        "result": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "proposal-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-p1",
+          "origin": "instrumented",
+          "packet": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+            "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+            "size": 321
+          },
+          "recorded_revision": 5,
+          "reviewer_id": "rev-p1",
+          "role": "native_math",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "slot_id": "asg-v1-p1"
+        },
+        "revision": 5
+      },
+      {
+        "changes": [
+          {
+            "key": "run-v1-p1",
+            "kind": "review_invocation",
+            "value": {
+              "assignment_id": "asg-v1-p1",
+              "id": "run-v1-p1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "recorded_revision": 6,
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "run-v1-p1",
+            "kind": "review_attempt",
+            "value": {
+              "assignment_id": "asg-v1-p1",
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "id": "run-v1-p1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "output": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+                "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+                "size": 167
+              },
+              "recorded_revision": 6,
+              "route_id": "rt-v1",
+              "status": "completed",
+              "usage": {}
+            }
+          }
+        ],
+        "digest": "58a9ba62dad0a4308a09f1a0b37350c4cd75b75ce7bb1bf94dab3ba0a269715b",
+        "operation": "review.invoke",
+        "payload": {
+          "assignment_id": "asg-v1-p1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-p1",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "size": 167
+          },
+          "status": "completed",
+          "usage": {}
+        },
+        "request_id": "req-run-v1-p1",
+        "result": {
+          "assignment_id": "asg-v1-p1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-p1",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "origin": "instrumented",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "size": 167
+          },
+          "recorded_revision": 6,
+          "route_id": "rt-v1",
+          "status": "completed",
+          "usage": {}
+        },
+        "revision": 6
+      },
+      {
+        "changes": [
+          {
+            "key": "asg-v1-r1",
+            "kind": "review_assignment",
+            "value": {
+              "author_id": "author-1",
+              "context": {
+                "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+                "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+                "target_id": "checkpoint-000001"
+              },
+              "dossier_id": "stmt-1",
+              "id": "asg-v1-r1",
+              "origin": "instrumented",
+              "packet": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+                "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+                "size": 410
+              },
+              "recorded_revision": 7,
+              "reviewer_id": "rev-r1",
+              "role": "native_math",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "slot_id": "asg-v1-r1"
+            }
+          }
+        ],
+        "digest": "beaeff72c311b07677424096842ede74a29faf4bc00783442f33f1c2e70b9b05",
+        "operation": "review.assignment",
+        "payload": {
+          "author_id": "author-1",
+          "context": {
+            "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "target_id": "checkpoint-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-r1",
+          "reviewer_id": "rev-r1",
+          "role": "native_math",
+          "route_id": "rt-v1"
+        },
+        "request_id": "req-asg-v1-r1",
+        "result": {
+          "author_id": "author-1",
+          "context": {
+            "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "target_id": "checkpoint-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-r1",
+          "origin": "instrumented",
+          "packet": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+            "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+            "size": 410
+          },
+          "recorded_revision": 7,
+          "reviewer_id": "rev-r1",
+          "role": "native_math",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "slot_id": "asg-v1-r1"
+        },
+        "revision": 7
+      },
+      {
+        "changes": [
+          {
+            "key": "run-v1-r1",
+            "kind": "review_invocation",
+            "value": {
+              "assignment_id": "asg-v1-r1",
+              "id": "run-v1-r1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "recorded_revision": 8,
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "run-v1-r1",
+            "kind": "review_attempt",
+            "value": {
+              "assignment_id": "asg-v1-r1",
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "id": "run-v1-r1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "output": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+                "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+                "size": 230
+              },
+              "recorded_revision": 8,
+              "route_id": "rt-v1",
+              "status": "completed",
+              "usage": {}
+            }
+          }
+        ],
+        "digest": "3f0bfb0feeedda017a9fc4fdcca926a316960cefb3a54f7b4b9e0fdeb4914eb0",
+        "operation": "review.invoke",
+        "payload": {
+          "assignment_id": "asg-v1-r1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-r1",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "size": 230
+          },
+          "status": "completed",
+          "usage": {}
+        },
+        "request_id": "req-run-v1-r1",
+        "result": {
+          "assignment_id": "asg-v1-r1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-r1",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "origin": "instrumented",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "size": 230
+          },
+          "recorded_revision": 8,
+          "route_id": "rt-v1",
+          "status": "completed",
+          "usage": {}
+        },
+        "revision": 8
+      },
+      {
+        "changes": [
+          {
+            "key": "asg-v1-o1",
+            "kind": "review_assignment",
+            "value": {
+              "author_id": "author-1",
+              "context": {
+                "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "target_id": "objective-000001"
+              },
+              "dossier_id": "stmt-1",
+              "id": "asg-v1-o1",
+              "origin": "instrumented",
+              "packet": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+                "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+                "size": 322
+              },
+              "recorded_revision": 9,
+              "reviewer_id": "rev-o1",
+              "role": "native_math",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "slot_id": "asg-v1-o1"
+            }
+          }
+        ],
+        "digest": "00dad1f4b0d6b814212c12b3475af3cb3c36dd11a82ae4af3ac88c69f64dc35f",
+        "operation": "review.assignment",
+        "payload": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "objective-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-o1",
+          "reviewer_id": "rev-o1",
+          "role": "native_math",
+          "route_id": "rt-v1"
+        },
+        "request_id": "req-asg-v1-o1",
+        "result": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "objective-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-o1",
+          "origin": "instrumented",
+          "packet": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+            "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+            "size": 322
+          },
+          "recorded_revision": 9,
+          "reviewer_id": "rev-o1",
+          "role": "native_math",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "slot_id": "asg-v1-o1"
+        },
+        "revision": 9
+      },
+      {
+        "changes": [
+          {
+            "key": "run-v1-o1",
+            "kind": "review_invocation",
+            "value": {
+              "assignment_id": "asg-v1-o1",
+              "id": "run-v1-o1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "recorded_revision": 10,
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "run-v1-o1",
+            "kind": "review_attempt",
+            "value": {
+              "assignment_id": "asg-v1-o1",
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "id": "run-v1-o1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "output": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+                "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+                "size": 225
+              },
+              "recorded_revision": 10,
+              "route_id": "rt-v1",
+              "status": "completed",
+              "usage": {}
+            }
+          }
+        ],
+        "digest": "8583551ea2b2e1ab96120b6725a259d0bf91ca4b9c6476ecf1cc66ab85d20832",
+        "operation": "review.invoke",
+        "payload": {
+          "assignment_id": "asg-v1-o1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-o1",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "size": 225
+          },
+          "status": "completed",
+          "usage": {}
+        },
+        "request_id": "req-run-v1-o1",
+        "result": {
+          "assignment_id": "asg-v1-o1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-o1",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "origin": "instrumented",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "size": 225
+          },
+          "recorded_revision": 10,
+          "route_id": "rt-v1",
+          "status": "completed",
+          "usage": {}
+        },
+        "revision": 10
+      },
+      {
+        "changes": [
+          {
+            "key": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+            "kind": "native_attempt",
+            "value": {
+              "acceptances": [
+                {
+                  "attestation_invocation_id": "run-v1-r1",
+                  "checkpoint_id": "checkpoint-000001",
+                  "claims_openness": true,
+                  "classification": "analytical",
+                  "evidence_digests": [
+                    "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+                  ],
+                  "id": "acceptance-000001",
+                  "independence_standing": "single_family_degraded",
+                  "isolation_assurance_tier": "harness_constructed_http_wire",
+                  "obligation_id": "obligation-000001",
+                  "outcome": "proof",
+                  "standard": "reviewed",
+                  "status": "accepted",
+                  "verified_step_evidence": {
+                    "entries": [
+                      {
+                        "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                        "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                        "step_dir": "step-1"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "attack_root": "__ATTACK_ROOT__",
+              "checkpoints": [
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_golden"
+                    },
+                    "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                  },
+                  "id": "checkpoint-000001",
+                  "kind": "proof",
+                  "origin_kind": "journal_move",
+                  "verification_status": "verified"
+                }
+              ],
+              "contract": {
+                "assumption_ids": [
+                  "A1"
+                ],
+                "original_claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_golden"
+                  },
+                  "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                },
+                "proof_policy": "reviewed",
+                "requested_outcome": "proof",
+                "required_deliverables": [
+                  "proof.tex"
+                ],
+                "resource_policy": {
+                  "max_total_moves": 32,
+                  "max_total_runs": 32,
+                  "max_workers": 2
+                },
+                "root_attack_slug": "root-v1",
+                "root_obligation": "obligation-000001",
+                "schema_version": 1
+              },
+              "failed_strategies": [],
+              "independence_standing": "single_family_degraded",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "nodes": [
+                {
+                  "cashout_action": null,
+                  "finish_receipt": null,
+                  "id": "node-000001",
+                  "status": "active"
+                }
+              ],
+              "objective_id": "objective-000001",
+              "obligations": [
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_golden"
+                    },
+                    "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                  },
+                  "id": "obligation-000001",
+                  "status": "accepted"
+                },
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_aux1"
+                    },
+                    "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+                  },
+                  "id": "obligation-000002",
+                  "status": "open"
+                },
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_aux2"
+                    },
+                    "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+                  },
+                  "id": "obligation-000003",
+                  "status": "open"
+                }
+              ],
+              "provenance": {
+                "actor_id": "search-controller",
+                "delivery_integrity_id": "filesystem-audit:deliver-attempt",
+                "source": "operator"
+              },
+              "recorded_at": "2026-12-16T06:01:26Z",
+              "recorded_revision": 11,
+              "retreats": [],
+              "schema_version": 1,
+              "state": {
+                "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+                "execution_status": "resolved",
+                "openness": {
+                  "outcome": "supported_open",
+                  "statement_digest": null,
+                  "status": "recorded"
+                },
+                "proof_status": "proved"
+              },
+              "totals": {
+                "elapsed_seconds": null,
+                "historical_usage": "known",
+                "moves": 1,
+                "runs": 1,
+                "timeout_seconds": 120,
+                "workers": 1
+              }
+            }
+          },
+          {
+            "key": "8adf9110a6b58d1065b31eab5eafefbbba300371edf4d92dd70bbc32ed54490a",
+            "kind": "native_attempt_current",
+            "value": {
+              "attack_root": "__ATTACK_ROOT__",
+              "native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+              "objective_id": "objective-000001",
+              "recorded_revision": 11
+            }
+          },
+          {
+            "key": "3eedbd86266d928f65310dd00c5af385f33a3c5ea22b8669b24b131efbac6cf0",
+            "kind": "native_acceptance_review",
+            "value": {
+              "acceptance_digest": "a909e2e12d8ce5d57f2f89bed26e28db0ead650aea162af95a38a9d95290549e",
+              "acceptance_id": "acceptance-000001",
+              "attack_root": "__ATTACK_ROOT__",
+              "checkpoint_id": "checkpoint-000001",
+              "evidence_digests": [
+                "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+              ],
+              "objective_id": "objective-000001",
+              "provenance": {
+                "actor_id": "search-controller",
+                "delivery_integrity_id": "filesystem-audit:deliver-attempt",
+                "source": "operator"
+              },
+              "review": {
+                "assignment_id": "asg-v1-r1"
+              }
+            }
+          }
+        ],
+        "digest": "723a92dbfad85686440c87a1762022033785388ed4dbb8301141a60e2a30e719",
+        "operation": "native_math.deliver_attempt",
+        "payload": {
+          "digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae"
+        },
+        "request_id": "native-attempt:c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+        "result": {
+          "native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae"
+        },
+        "revision": 11
+      },
+      {
+        "changes": [
+          {
+            "key": "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8",
+            "kind": "native_closure",
+            "value": {
+              "attack_root": "__ATTACK_ROOT__",
+              "closure": {
+                "acceptance_ids": [
+                  "acceptance-000001"
+                ],
+                "attestation_invocation_id": "run-v1-o1",
+                "deliverables": [
+                  "proof.tex"
+                ],
+                "digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+                "independence_standing": "single_family_degraded",
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "openness": {
+                  "outcome": "supported_open"
+                },
+                "review": {
+                  "blocking_objections": [],
+                  "decision": "approve",
+                  "findings": {
+                    "openness": {
+                      "outcome": "supported_open"
+                    }
+                  },
+                  "id": "review-000003",
+                  "kind": "result",
+                  "reviewer": {
+                    "attestation_id": "review-assignment:asg-v1-o1",
+                    "id": "rev-o1"
+                  },
+                  "target_id": "objective-000001"
+                },
+                "schema_version": 2
+              },
+              "contract": {
+                "assumption_ids": [
+                  "A1"
+                ],
+                "original_claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_golden"
+                  },
+                  "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                },
+                "proof_policy": "reviewed",
+                "requested_outcome": "proof",
+                "required_deliverables": [
+                  "proof.tex"
+                ],
+                "resource_policy": {
+                  "max_total_moves": 32,
+                  "max_total_runs": 32,
+                  "max_workers": 2
+                },
+                "root_attack_slug": "root-v1",
+                "root_obligation": "obligation-000001",
+                "schema_version": 1
+              },
+              "objective_id": "objective-000001",
+              "provenance": {
+                "actor_id": "search-controller",
+                "delivery_integrity_id": "filesystem-audit:deliver-closure",
+                "source": "operator"
+              },
+              "schema_version": 1
+            }
+          }
+        ],
+        "digest": "f498ba09a4d8df3deb5c634bb344ac1e97ea1d404a7488f6a46ef652f8c92d78",
+        "operation": "native_math.deliver_closure",
+        "payload": {
+          "digest": "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8"
+        },
+        "request_id": "native-closure:2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8",
+        "result": {
+          "native_closure_digest": "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8"
+        },
+        "revision": 12
+      }
+    ],
+    "receipts": {
+      "native-attempt:c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae": {
+        "digest": "cf44b0b2b2f2014c7ae4109e40ee3d3712e60b6b89fbc6ef6a49e0aca3b201ae",
+        "response": {
+          "request_id": "native-attempt:c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+          "result": {
+            "native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae"
+          },
+          "revision": 11
+        },
+        "revision": 11
+      },
+      "native-closure:2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8": {
+        "digest": "8f6c89db37a2ad98c91a979a76748337b257c648f1081481fd00c2af2423ea72",
+        "response": {
+          "request_id": "native-closure:2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8",
+          "result": {
+            "native_closure_digest": "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8"
+          },
+          "revision": 12
+        },
+        "revision": 12
+      },
+      "req-asg-v1-o1": {
+        "digest": "78ab1d32de22973d879fccbf749d100fdbb2bf9633144cac379dd785723957a5",
+        "response": {
+          "request_id": "req-asg-v1-o1",
+          "result": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "objective-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-o1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "size": 322
+            },
+            "recorded_revision": 9,
+            "reviewer_id": "rev-o1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-o1"
+          },
+          "revision": 9
+        },
+        "revision": 9
+      },
+      "req-asg-v1-p1": {
+        "digest": "bdf6a556e63f55a09e5aab0a60d31219b3b559933ce7ae768692d7ec8a444041",
+        "response": {
+          "request_id": "req-asg-v1-p1",
+          "result": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "proposal-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-p1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "size": 321
+            },
+            "recorded_revision": 5,
+            "reviewer_id": "rev-p1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-p1"
+          },
+          "revision": 5
+        },
+        "revision": 5
+      },
+      "req-asg-v1-r1": {
+        "digest": "ad4775733b7008f86e342f13dbdbd0b39de288e8268740e8932f287413183326",
+        "response": {
+          "request_id": "req-asg-v1-r1",
+          "result": {
+            "author_id": "author-1",
+            "context": {
+              "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "target_id": "checkpoint-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-r1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "size": 410
+            },
+            "recorded_revision": 7,
+            "reviewer_id": "rev-r1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-r1"
+          },
+          "revision": 7
+        },
+        "revision": 7
+      },
+      "req-run-v1-o1": {
+        "digest": "1b8ddc73696452829b01528de1448d198440805a809404d3857aa8e68b114a7e",
+        "response": {
+          "request_id": "req-run-v1-o1",
+          "result": {
+            "assignment_id": "asg-v1-o1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-o1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "size": 225
+            },
+            "recorded_revision": 10,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          },
+          "revision": 10
+        },
+        "revision": 10
+      },
+      "req-run-v1-p1": {
+        "digest": "c07a9028a2d2b0aa1f32f3a2047b18e6acdedf1748a812d8a44e9098da01b03a",
+        "response": {
+          "request_id": "req-run-v1-p1",
+          "result": {
+            "assignment_id": "asg-v1-p1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-p1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "size": 167
+            },
+            "recorded_revision": 6,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          },
+          "revision": 6
+        },
+        "revision": 6
+      },
+      "req-run-v1-r1": {
+        "digest": "b669e6516816c90ae8d181cb7e9775267bdc1b04fe1f1f0000f6d25e8737a348",
+        "response": {
+          "request_id": "req-run-v1-r1",
+          "result": {
+            "assignment_id": "asg-v1-r1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-r1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "size": 230
+            },
+            "recorded_revision": 8,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          },
+          "revision": 8
+        },
+        "revision": 8
+      },
+      "ws-init": {
+        "digest": "9ef9027f5acea317e8afa5ea634e6dc8cdc5c82c4e33679e9693fc7db06f39fb",
+        "response": {
+          "request_id": "ws-init",
+          "result": {
+            "area": "math.CO",
+            "authors": [
+              "author-1"
+            ],
+            "created": "2026-12-16T06:01:25Z",
+            "field": "combinatorics",
+            "orchestration": "problem_creation",
+            "research": {
+              "profile": "research",
+              "target": null
+            },
+            "review_protocol": "exactory-problem-review-v7",
+            "slug": "v0950-golden-ws",
+            "updated": "2026-12-16T06:01:25Z",
+            "version": 1
+          },
+          "revision": 1
+        },
+        "revision": 1
+      },
+      "ws-pr": {
+        "digest": "f03cd6f425bc261cdb1cc83b7f9198cbf6f6bb86bfad284f82d1fd6d07b0a3cf",
+        "response": {
+          "request_id": "ws-pr",
+          "result": {
+            "allowed_control": "allow-1",
+            "capacity_credit": 0,
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "context_status": "verified_for_route",
+            "evidence_control": "evid-1",
+            "excluded_controls": [],
+            "excluded_sources_checked": [
+              "author_history",
+              "prior_assessments",
+              "startup_memory",
+              "project_instructions",
+              "hooks",
+              "shared_cache",
+              "tool_context",
+              "fork_resume"
+            ],
+            "id": "pr-v1",
+            "identity_arm_masking": "not_established",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "observed_text": "allow-1 evid-1",
+            "origin": "instrumented",
+            "recorded_revision": 4,
+            "request": {
+              "retention_control": "sent_store_false",
+              "store": false,
+              "tools": []
+            },
+            "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "runtime_version": "0.95.0",
+            "status": "completed"
+          },
+          "revision": 4
+        },
+        "revision": 4
+      },
+      "ws-rt": {
+        "digest": "611f31b389e30a3b1db6c4423e3af7fa8755ca73069e1fc29891522596fa478d",
+        "response": {
+          "request_id": "ws-rt",
+          "result": {
+            "adapter": "openai_responses_v1",
+            "configuration": {},
+            "endpoint": "https://api.openai.com/v1/responses",
+            "id": "rt-v1",
+            "model": "gpt-6-astra",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "runtime_version": "0.95.0"
+          },
+          "revision": 3
+        },
+        "revision": 3
+      },
+      "ws-stmt": {
+        "digest": "cba0f479271fc2a7dc5277f4f39f3fc212968cd3ea9c303098b7ed7b2c05d7f7",
+        "response": {
+          "request_id": "ws-stmt",
+          "result": {
+            "area": "math.CO",
+            "id": "stmt-1",
+            "neighbours": [],
+            "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+            "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+            "title": "Golden 0.95.0 statement"
+          },
+          "revision": 2
+        },
+        "revision": 2
+      }
+    },
+    "records": {
+      "native_acceptance_review": {
+        "3eedbd86266d928f65310dd00c5af385f33a3c5ea22b8669b24b131efbac6cf0": {
+          "digest": "fd5db0339d327fc7ae3789728359256adce966edaafcd66e42daa1d65c5a913b",
+          "value": {
+            "acceptance_digest": "a909e2e12d8ce5d57f2f89bed26e28db0ead650aea162af95a38a9d95290549e",
+            "acceptance_id": "acceptance-000001",
+            "attack_root": "__ATTACK_ROOT__",
+            "checkpoint_id": "checkpoint-000001",
+            "evidence_digests": [
+              "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+            ],
+            "objective_id": "objective-000001",
+            "provenance": {
+              "actor_id": "search-controller",
+              "delivery_integrity_id": "filesystem-audit:deliver-attempt",
+              "source": "operator"
+            },
+            "review": {
+              "assignment_id": "asg-v1-r1"
+            }
+          }
+        }
+      },
+      "native_attempt": {
+        "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae": {
+          "digest": "03c8902a8769b7193ed625739c7ab9b61221dfe172b962e25639f98013e0e01b",
+          "value": {
+            "acceptances": [
+              {
+                "attestation_invocation_id": "run-v1-r1",
+                "checkpoint_id": "checkpoint-000001",
+                "claims_openness": true,
+                "classification": "analytical",
+                "evidence_digests": [
+                  "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+                ],
+                "id": "acceptance-000001",
+                "independence_standing": "single_family_degraded",
+                "isolation_assurance_tier": "harness_constructed_http_wire",
+                "obligation_id": "obligation-000001",
+                "outcome": "proof",
+                "standard": "reviewed",
+                "status": "accepted",
+                "verified_step_evidence": {
+                  "entries": [
+                    {
+                      "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                      "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                      "step_dir": "step-1"
+                    }
+                  ]
+                }
+              }
+            ],
+            "attack_root": "__ATTACK_ROOT__",
+            "checkpoints": [
+              {
+                "claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_golden"
+                  },
+                  "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                },
+                "id": "checkpoint-000001",
+                "kind": "proof",
+                "origin_kind": "journal_move",
+                "verification_status": "verified"
+              }
+            ],
+            "contract": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "original_claim": {
+                "assumption_ids": [
+                  "A1"
+                ],
+                "proof_policy": "reviewed",
+                "quantifiers": [
+                  "forall n >= 1"
+                ],
+                "scope": {
+                  "kind": "named",
+                  "name": "v0950_golden"
+                },
+                "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+              },
+              "proof_policy": "reviewed",
+              "requested_outcome": "proof",
+              "required_deliverables": [
+                "proof.tex"
+              ],
+              "resource_policy": {
+                "max_total_moves": 32,
+                "max_total_runs": 32,
+                "max_workers": 2
+              },
+              "root_attack_slug": "root-v1",
+              "root_obligation": "obligation-000001",
+              "schema_version": 1
+            },
+            "failed_strategies": [],
+            "independence_standing": "single_family_degraded",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "nodes": [
+              {
+                "cashout_action": null,
+                "finish_receipt": null,
+                "id": "node-000001",
+                "status": "active"
+              }
+            ],
+            "objective_id": "objective-000001",
+            "obligations": [
+              {
+                "claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_golden"
+                  },
+                  "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                },
+                "id": "obligation-000001",
+                "status": "accepted"
+              },
+              {
+                "claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_aux1"
+                  },
+                  "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+                },
+                "id": "obligation-000002",
+                "status": "open"
+              },
+              {
+                "claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_aux2"
+                  },
+                  "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+                },
+                "id": "obligation-000003",
+                "status": "open"
+              }
+            ],
+            "provenance": {
+              "actor_id": "search-controller",
+              "delivery_integrity_id": "filesystem-audit:deliver-attempt",
+              "source": "operator"
+            },
+            "recorded_at": "2026-12-16T06:01:26Z",
+            "recorded_revision": 11,
+            "retreats": [],
+            "schema_version": 1,
+            "state": {
+              "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+              "execution_status": "resolved",
+              "openness": {
+                "outcome": "supported_open",
+                "statement_digest": null,
+                "status": "recorded"
+              },
+              "proof_status": "proved"
+            },
+            "totals": {
+              "elapsed_seconds": null,
+              "historical_usage": "known",
+              "moves": 1,
+              "runs": 1,
+              "timeout_seconds": 120,
+              "workers": 1
+            }
+          }
+        }
+      },
+      "native_attempt_current": {
+        "8adf9110a6b58d1065b31eab5eafefbbba300371edf4d92dd70bbc32ed54490a": {
+          "digest": "48e80059725bbe3740241b68d79e9239ce4464e8592c4a84e70d251c2ca77aa2",
+          "value": {
+            "attack_root": "__ATTACK_ROOT__",
+            "native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+            "objective_id": "objective-000001",
+            "recorded_revision": 11
+          }
+        }
+      },
+      "native_closure": {
+        "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8": {
+          "digest": "01f5d2904ea797e2b7ceacc579046720f9829ea666809d0e02274d2ccd687228",
+          "value": {
+            "attack_root": "__ATTACK_ROOT__",
+            "closure": {
+              "acceptance_ids": [
+                "acceptance-000001"
+              ],
+              "attestation_invocation_id": "run-v1-o1",
+              "deliverables": [
+                "proof.tex"
+              ],
+              "digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+              "independence_standing": "single_family_degraded",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "openness": {
+                "outcome": "supported_open"
+              },
+              "review": {
+                "blocking_objections": [],
+                "decision": "approve",
+                "findings": {
+                  "openness": {
+                    "outcome": "supported_open"
+                  }
+                },
+                "id": "review-000003",
+                "kind": "result",
+                "reviewer": {
+                  "attestation_id": "review-assignment:asg-v1-o1",
+                  "id": "rev-o1"
+                },
+                "target_id": "objective-000001"
+              },
+              "schema_version": 2
+            },
+            "contract": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "original_claim": {
+                "assumption_ids": [
+                  "A1"
+                ],
+                "proof_policy": "reviewed",
+                "quantifiers": [
+                  "forall n >= 1"
+                ],
+                "scope": {
+                  "kind": "named",
+                  "name": "v0950_golden"
+                },
+                "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+              },
+              "proof_policy": "reviewed",
+              "requested_outcome": "proof",
+              "required_deliverables": [
+                "proof.tex"
+              ],
+              "resource_policy": {
+                "max_total_moves": 32,
+                "max_total_runs": 32,
+                "max_workers": 2
+              },
+              "root_attack_slug": "root-v1",
+              "root_obligation": "obligation-000001",
+              "schema_version": 1
+            },
+            "objective_id": "objective-000001",
+            "provenance": {
+              "actor_id": "search-controller",
+              "delivery_integrity_id": "filesystem-audit:deliver-closure",
+              "source": "operator"
+            },
+            "schema_version": 1
+          }
+        }
+      },
+      "problem_meta": {
+        "workspace": {
+          "digest": "1391e93743ded72deaef7b20669dcc2cd3d408a56dd51076b5617847f9fb7058",
+          "value": {
+            "area": "math.CO",
+            "authors": [
+              "author-1"
+            ],
+            "created": "2026-12-16T06:01:25Z",
+            "field": "combinatorics",
+            "orchestration": "problem_creation",
+            "research": {
+              "profile": "research",
+              "target": null
+            },
+            "review_protocol": "exactory-problem-review-v7",
+            "slug": "v0950-golden-ws",
+            "updated": "2026-12-16T06:01:25Z",
+            "version": 1
+          }
+        }
+      },
+      "problem_selection": {
+        "current": {
+          "digest": "a085fffe9bc3d799b327bf49f317488a06b6160640bc802bbdf34e4a9e255681",
+          "value": {
+            "statement_id": "stmt-1"
+          }
+        }
+      },
+      "problem_statement": {
+        "stmt-1": {
+          "digest": "4082c6bb25ea94a49945dac3a454b9fc96892ed800a8e18e9e7d61999424c05e",
+          "value": {
+            "area": "math.CO",
+            "id": "stmt-1",
+            "neighbours": [],
+            "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+            "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+            "title": "Golden 0.95.0 statement"
+          }
+        }
+      },
+      "review_assignment": {
+        "asg-v1-o1": {
+          "digest": "907a462ea24599b61002ff34f76e575982bcacdfd3677493f9e9f38b8b7fd990",
+          "value": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "objective-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-o1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "size": 322
+            },
+            "recorded_revision": 9,
+            "reviewer_id": "rev-o1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-o1"
+          }
+        },
+        "asg-v1-p1": {
+          "digest": "05ca6159a19b5addf9487cb7da68cd7e49370043de10a28fd0ba45d88cc41f42",
+          "value": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "proposal-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-p1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "size": 321
+            },
+            "recorded_revision": 5,
+            "reviewer_id": "rev-p1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-p1"
+          }
+        },
+        "asg-v1-r1": {
+          "digest": "b5ec98daaf86c21df1875fb30163a4b25aba52f465f526aee77cc5eddb58ee6e",
+          "value": {
+            "author_id": "author-1",
+            "context": {
+              "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "target_id": "checkpoint-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-r1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "size": 410
+            },
+            "recorded_revision": 7,
+            "reviewer_id": "rev-r1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-r1"
+          }
+        }
+      },
+      "review_attempt": {
+        "run-v1-o1": {
+          "digest": "bb9432374a6b3c48dc2d80e18a604ad3e67f5f2784a2365a4cb01898ec681482",
+          "value": {
+            "assignment_id": "asg-v1-o1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-o1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "size": 225
+            },
+            "recorded_revision": 10,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          }
+        },
+        "run-v1-p1": {
+          "digest": "147a7bd1385eaeb335bc00aa0c0c72bb11f147fe10b152a2fc0a8b2e0e6e4bee",
+          "value": {
+            "assignment_id": "asg-v1-p1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-p1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "size": 167
+            },
+            "recorded_revision": 6,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          }
+        },
+        "run-v1-r1": {
+          "digest": "b7b3bc55b468a018a757944ac21bcc325a961d80d8a20b434974c1b9d197b091",
+          "value": {
+            "assignment_id": "asg-v1-r1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-r1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "size": 230
+            },
+            "recorded_revision": 8,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          }
+        }
+      },
+      "review_invocation": {
+        "run-v1-o1": {
+          "digest": "8fdc8d89700f36bf9f25a9ca14b1d3183792c47d58ca0ca685532b9c107aa0f9",
+          "value": {
+            "assignment_id": "asg-v1-o1",
+            "id": "run-v1-o1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "recorded_revision": 10,
+            "route_id": "rt-v1"
+          }
+        },
+        "run-v1-p1": {
+          "digest": "eb8eaa419d9661e7ccfce73ed69b6b7f726cdbe452b42737c0caccca5329c85e",
+          "value": {
+            "assignment_id": "asg-v1-p1",
+            "id": "run-v1-p1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "recorded_revision": 6,
+            "route_id": "rt-v1"
+          }
+        },
+        "run-v1-r1": {
+          "digest": "3b5d36424daa3eb2760d9f819a4aae4614659b309160b11d98921faad6702eed",
+          "value": {
+            "assignment_id": "asg-v1-r1",
+            "id": "run-v1-r1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "recorded_revision": 8,
+            "route_id": "rt-v1"
+          }
+        }
+      },
+      "review_probe_invocation": {
+        "pr-v1": {
+          "digest": "9356d15a0f215d76aab62a33835aeb94799f4464d91e47c1c4e457e0a0642700",
+          "value": {
+            "id": "pr-v1",
+            "model": "gpt-6-astra",
+            "origin": "instrumented",
+            "provider": "openai_responses_v1",
+            "recorded_revision": 4,
+            "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1"
+          }
+        }
+      },
+      "review_route": {
+        "rt-v1": {
+          "digest": "f63cd81faa2474dbaa941ec74f264c7e0eb9b85090c4179ddacf418d2a6aa82a",
+          "value": {
+            "adapter": "openai_responses_v1",
+            "configuration": {},
+            "endpoint": "https://api.openai.com/v1/responses",
+            "id": "rt-v1",
+            "model": "gpt-6-astra",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "runtime_version": "0.95.0"
+          }
+        }
+      },
+      "review_route_probe": {
+        "pr-v1": {
+          "digest": "31c38bc54601942a2b8a2ff637e41976ffed83ae748872fb55980906645a676b",
+          "value": {
+            "allowed_control": "allow-1",
+            "capacity_credit": 0,
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "context_status": "verified_for_route",
+            "evidence_control": "evid-1",
+            "excluded_controls": [],
+            "excluded_sources_checked": [
+              "author_history",
+              "prior_assessments",
+              "startup_memory",
+              "project_instructions",
+              "hooks",
+              "shared_cache",
+              "tool_context",
+              "fork_resume"
+            ],
+            "id": "pr-v1",
+            "identity_arm_masking": "not_established",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "observed_text": "allow-1 evid-1",
+            "origin": "instrumented",
+            "recorded_revision": 4,
+            "request": {
+              "retention_control": "sent_store_false",
+              "store": false,
+              "tools": []
+            },
+            "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "runtime_version": "0.95.0",
+            "status": "completed"
+          }
+        }
+      }
+    },
+    "revision": 12,
+    "runtime": {
+      "constitution_sha256": "fe3aa96dfa7935a2c50d92f85336f951b28e5af27b5b8820c4d017841ef4bd92",
+      "kind": "exactory-rust",
+      "version": "0.95.0"
+    },
+    "schema_version": 2
+  },
+  "problem_store_v2_before_deliver": {
+    "events": [
+      {
+        "changes": [
+          {
+            "key": "workspace",
+            "kind": "problem_meta",
+            "value": {
+              "area": "math.CO",
+              "authors": [
+                "author-1"
+              ],
+              "created": "2026-12-16T06:01:25Z",
+              "field": "combinatorics",
+              "orchestration": "problem_creation",
+              "research": {
+                "profile": "research",
+                "target": null
+              },
+              "review_protocol": "exactory-problem-review-v7",
+              "slug": "v0950-golden-ws",
+              "updated": "2026-12-16T06:01:25Z",
+              "version": 1
+            }
+          }
+        ],
+        "digest": "f24c20e46203d8494717eb1d4cdc2d708ad52653020f966c18bd36e72921b7b8",
+        "operation": "problem.initialize",
+        "payload": {
+          "area": "math.CO",
+          "authors": [
+            "author-1"
+          ],
+          "field": "combinatorics",
+          "slug": "v0950-golden-ws"
+        },
+        "request_id": "ws-init",
+        "result": {
+          "area": "math.CO",
+          "authors": [
+            "author-1"
+          ],
+          "created": "2026-12-16T06:01:25Z",
+          "field": "combinatorics",
+          "orchestration": "problem_creation",
+          "research": {
+            "profile": "research",
+            "target": null
+          },
+          "review_protocol": "exactory-problem-review-v7",
+          "slug": "v0950-golden-ws",
+          "updated": "2026-12-16T06:01:25Z",
+          "version": 1
+        },
+        "revision": 1
+      },
+      {
+        "changes": [
+          {
+            "key": "stmt-1",
+            "kind": "problem_statement",
+            "value": {
+              "area": "math.CO",
+              "id": "stmt-1",
+              "neighbours": [],
+              "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+              "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+              "title": "Golden 0.95.0 statement"
+            }
+          },
+          {
+            "key": "current",
+            "kind": "problem_selection",
+            "value": {
+              "statement_id": "stmt-1"
+            }
+          }
+        ],
+        "digest": "bb34fe17bbdb050f1358cbfce101b3237869490ca69e5b78de9dc822df72562f",
+        "operation": "problem.statement",
+        "payload": {
+          "area": "math.CO",
+          "id": "stmt-1",
+          "neighbours": [],
+          "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+          "title": "Golden 0.95.0 statement"
+        },
+        "request_id": "ws-stmt",
+        "result": {
+          "area": "math.CO",
+          "id": "stmt-1",
+          "neighbours": [],
+          "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+          "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+          "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+          "title": "Golden 0.95.0 statement"
+        },
+        "revision": 2
+      },
+      {
+        "changes": [
+          {
+            "key": "rt-v1",
+            "kind": "review_route",
+            "value": {
+              "adapter": "openai_responses_v1",
+              "configuration": {},
+              "endpoint": "https://api.openai.com/v1/responses",
+              "id": "rt-v1",
+              "model": "gpt-6-astra",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "runtime_version": "0.95.0"
+            }
+          }
+        ],
+        "digest": "395f2a9cadca0a08f35d47b0e041e2e8be46c3676233e3b5efd289cb3abc9aa1",
+        "operation": "review.route",
+        "payload": {
+          "adapter": "openai_responses_v1",
+          "configuration": {},
+          "endpoint": "https://api.openai.com/v1/responses",
+          "id": "rt-v1",
+          "model": "gpt-6-astra"
+        },
+        "request_id": "ws-rt",
+        "result": {
+          "adapter": "openai_responses_v1",
+          "configuration": {},
+          "endpoint": "https://api.openai.com/v1/responses",
+          "id": "rt-v1",
+          "model": "gpt-6-astra",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "runtime_version": "0.95.0"
+        },
+        "revision": 3
+      },
+      {
+        "changes": [
+          {
+            "key": "pr-v1",
+            "kind": "review_probe_invocation",
+            "value": {
+              "id": "pr-v1",
+              "model": "gpt-6-astra",
+              "origin": "instrumented",
+              "provider": "openai_responses_v1",
+              "recorded_revision": 4,
+              "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "pr-v1",
+            "kind": "review_route_probe",
+            "value": {
+              "allowed_control": "allow-1",
+              "capacity_credit": 0,
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "context_status": "verified_for_route",
+              "evidence_control": "evid-1",
+              "excluded_controls": [],
+              "excluded_sources_checked": [
+                "author_history",
+                "prior_assessments",
+                "startup_memory",
+                "project_instructions",
+                "hooks",
+                "shared_cache",
+                "tool_context",
+                "fork_resume"
+              ],
+              "id": "pr-v1",
+              "identity_arm_masking": "not_established",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "observed_text": "allow-1 evid-1",
+              "origin": "instrumented",
+              "recorded_revision": 4,
+              "request": {
+                "retention_control": "sent_store_false",
+                "store": false,
+                "tools": []
+              },
+              "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "runtime_version": "0.95.0",
+              "status": "completed"
+            }
+          }
+        ],
+        "digest": "f0ab7dbdb983eff9ec7f48311763c97b7df9f725ce7a654118583f0be07190d8",
+        "operation": "review.route_probe",
+        "payload": {
+          "allowed_control": "allow-1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "evidence_control": "evid-1",
+          "excluded_controls": [],
+          "excluded_sources_checked": [
+            "author_history",
+            "prior_assessments",
+            "startup_memory",
+            "project_instructions",
+            "hooks",
+            "shared_cache",
+            "tool_context",
+            "fork_resume"
+          ],
+          "id": "pr-v1",
+          "observed_text": "allow-1 evid-1",
+          "request": {
+            "retention_control": "sent_store_false",
+            "store": false,
+            "tools": []
+          },
+          "route_id": "rt-v1",
+          "status": "completed"
+        },
+        "request_id": "ws-pr",
+        "result": {
+          "allowed_control": "allow-1",
+          "capacity_credit": 0,
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "context_status": "verified_for_route",
+          "evidence_control": "evid-1",
+          "excluded_controls": [],
+          "excluded_sources_checked": [
+            "author_history",
+            "prior_assessments",
+            "startup_memory",
+            "project_instructions",
+            "hooks",
+            "shared_cache",
+            "tool_context",
+            "fork_resume"
+          ],
+          "id": "pr-v1",
+          "identity_arm_masking": "not_established",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "observed_text": "allow-1 evid-1",
+          "origin": "instrumented",
+          "recorded_revision": 4,
+          "request": {
+            "retention_control": "sent_store_false",
+            "store": false,
+            "tools": []
+          },
+          "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "runtime_version": "0.95.0",
+          "status": "completed"
+        },
+        "revision": 4
+      },
+      {
+        "changes": [
+          {
+            "key": "asg-v1-p1",
+            "kind": "review_assignment",
+            "value": {
+              "author_id": "author-1",
+              "context": {
+                "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "target_id": "proposal-000001"
+              },
+              "dossier_id": "stmt-1",
+              "id": "asg-v1-p1",
+              "origin": "instrumented",
+              "packet": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+                "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+                "size": 321
+              },
+              "recorded_revision": 5,
+              "reviewer_id": "rev-p1",
+              "role": "native_math",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "slot_id": "asg-v1-p1"
+            }
+          }
+        ],
+        "digest": "c6020582a432f49a92be965f8ceb3893477677168c64eb01d7f6710096e28e87",
+        "operation": "review.assignment",
+        "payload": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "proposal-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-p1",
+          "reviewer_id": "rev-p1",
+          "role": "native_math",
+          "route_id": "rt-v1"
+        },
+        "request_id": "req-asg-v1-p1",
+        "result": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "proposal-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-p1",
+          "origin": "instrumented",
+          "packet": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+            "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+            "size": 321
+          },
+          "recorded_revision": 5,
+          "reviewer_id": "rev-p1",
+          "role": "native_math",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "slot_id": "asg-v1-p1"
+        },
+        "revision": 5
+      },
+      {
+        "changes": [
+          {
+            "key": "run-v1-p1",
+            "kind": "review_invocation",
+            "value": {
+              "assignment_id": "asg-v1-p1",
+              "id": "run-v1-p1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "recorded_revision": 6,
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "run-v1-p1",
+            "kind": "review_attempt",
+            "value": {
+              "assignment_id": "asg-v1-p1",
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "id": "run-v1-p1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "output": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+                "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+                "size": 167
+              },
+              "recorded_revision": 6,
+              "route_id": "rt-v1",
+              "status": "completed",
+              "usage": {}
+            }
+          }
+        ],
+        "digest": "58a9ba62dad0a4308a09f1a0b37350c4cd75b75ce7bb1bf94dab3ba0a269715b",
+        "operation": "review.invoke",
+        "payload": {
+          "assignment_id": "asg-v1-p1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-p1",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "size": 167
+          },
+          "status": "completed",
+          "usage": {}
+        },
+        "request_id": "req-run-v1-p1",
+        "result": {
+          "assignment_id": "asg-v1-p1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-p1",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "origin": "instrumented",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+            "size": 167
+          },
+          "recorded_revision": 6,
+          "route_id": "rt-v1",
+          "status": "completed",
+          "usage": {}
+        },
+        "revision": 6
+      },
+      {
+        "changes": [
+          {
+            "key": "asg-v1-r1",
+            "kind": "review_assignment",
+            "value": {
+              "author_id": "author-1",
+              "context": {
+                "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+                "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+                "target_id": "checkpoint-000001"
+              },
+              "dossier_id": "stmt-1",
+              "id": "asg-v1-r1",
+              "origin": "instrumented",
+              "packet": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+                "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+                "size": 410
+              },
+              "recorded_revision": 7,
+              "reviewer_id": "rev-r1",
+              "role": "native_math",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "slot_id": "asg-v1-r1"
+            }
+          }
+        ],
+        "digest": "beaeff72c311b07677424096842ede74a29faf4bc00783442f33f1c2e70b9b05",
+        "operation": "review.assignment",
+        "payload": {
+          "author_id": "author-1",
+          "context": {
+            "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "target_id": "checkpoint-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-r1",
+          "reviewer_id": "rev-r1",
+          "role": "native_math",
+          "route_id": "rt-v1"
+        },
+        "request_id": "req-asg-v1-r1",
+        "result": {
+          "author_id": "author-1",
+          "context": {
+            "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+            "target_id": "checkpoint-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-r1",
+          "origin": "instrumented",
+          "packet": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+            "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+            "size": 410
+          },
+          "recorded_revision": 7,
+          "reviewer_id": "rev-r1",
+          "role": "native_math",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "slot_id": "asg-v1-r1"
+        },
+        "revision": 7
+      },
+      {
+        "changes": [
+          {
+            "key": "run-v1-r1",
+            "kind": "review_invocation",
+            "value": {
+              "assignment_id": "asg-v1-r1",
+              "id": "run-v1-r1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "recorded_revision": 8,
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "run-v1-r1",
+            "kind": "review_attempt",
+            "value": {
+              "assignment_id": "asg-v1-r1",
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "id": "run-v1-r1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "output": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+                "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+                "size": 230
+              },
+              "recorded_revision": 8,
+              "route_id": "rt-v1",
+              "status": "completed",
+              "usage": {}
+            }
+          }
+        ],
+        "digest": "3f0bfb0feeedda017a9fc4fdcca926a316960cefb3a54f7b4b9e0fdeb4914eb0",
+        "operation": "review.invoke",
+        "payload": {
+          "assignment_id": "asg-v1-r1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-r1",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "size": 230
+          },
+          "status": "completed",
+          "usage": {}
+        },
+        "request_id": "req-run-v1-r1",
+        "result": {
+          "assignment_id": "asg-v1-r1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-r1",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "origin": "instrumented",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+            "size": 230
+          },
+          "recorded_revision": 8,
+          "route_id": "rt-v1",
+          "status": "completed",
+          "usage": {}
+        },
+        "revision": 8
+      },
+      {
+        "changes": [
+          {
+            "key": "asg-v1-o1",
+            "kind": "review_assignment",
+            "value": {
+              "author_id": "author-1",
+              "context": {
+                "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+                "target_id": "objective-000001"
+              },
+              "dossier_id": "stmt-1",
+              "id": "asg-v1-o1",
+              "origin": "instrumented",
+              "packet": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+                "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+                "size": 322
+              },
+              "recorded_revision": 9,
+              "reviewer_id": "rev-o1",
+              "role": "native_math",
+              "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+              "route_id": "rt-v1",
+              "slot_id": "asg-v1-o1"
+            }
+          }
+        ],
+        "digest": "00dad1f4b0d6b814212c12b3475af3cb3c36dd11a82ae4af3ac88c69f64dc35f",
+        "operation": "review.assignment",
+        "payload": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "objective-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-o1",
+          "reviewer_id": "rev-o1",
+          "role": "native_math",
+          "route_id": "rt-v1"
+        },
+        "request_id": "req-asg-v1-o1",
+        "result": {
+          "author_id": "author-1",
+          "context": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "target_id": "objective-000001"
+          },
+          "dossier_id": "stmt-1",
+          "id": "asg-v1-o1",
+          "origin": "instrumented",
+          "packet": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+            "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+            "size": 322
+          },
+          "recorded_revision": 9,
+          "reviewer_id": "rev-o1",
+          "role": "native_math",
+          "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+          "route_id": "rt-v1",
+          "slot_id": "asg-v1-o1"
+        },
+        "revision": 9
+      },
+      {
+        "changes": [
+          {
+            "key": "run-v1-o1",
+            "kind": "review_invocation",
+            "value": {
+              "assignment_id": "asg-v1-o1",
+              "id": "run-v1-o1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "recorded_revision": 10,
+              "route_id": "rt-v1"
+            }
+          },
+          {
+            "key": "run-v1-o1",
+            "kind": "review_attempt",
+            "value": {
+              "assignment_id": "asg-v1-o1",
+              "context_evidence": {
+                "details": {},
+                "input_verified": true,
+                "isolation_assurance_tier": "harness_constructed_http_wire"
+              },
+              "id": "run-v1-o1",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "origin": "instrumented",
+              "output": {
+                "media_type": "application/json",
+                "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+                "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+                "size": 225
+              },
+              "recorded_revision": 10,
+              "route_id": "rt-v1",
+              "status": "completed",
+              "usage": {}
+            }
+          }
+        ],
+        "digest": "8583551ea2b2e1ab96120b6725a259d0bf91ca4b9c6476ecf1cc66ab85d20832",
+        "operation": "review.invoke",
+        "payload": {
+          "assignment_id": "asg-v1-o1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-o1",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "size": 225
+          },
+          "status": "completed",
+          "usage": {}
+        },
+        "request_id": "req-run-v1-o1",
+        "result": {
+          "assignment_id": "asg-v1-o1",
+          "context_evidence": {
+            "details": {},
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "id": "run-v1-o1",
+          "isolation_assurance_tier": "harness_constructed_http_wire",
+          "origin": "instrumented",
+          "output": {
+            "media_type": "application/json",
+            "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+            "size": 225
+          },
+          "recorded_revision": 10,
+          "route_id": "rt-v1",
+          "status": "completed",
+          "usage": {}
+        },
+        "revision": 10
+      }
+    ],
+    "receipts": {
+      "req-asg-v1-o1": {
+        "digest": "78ab1d32de22973d879fccbf749d100fdbb2bf9633144cac379dd785723957a5",
+        "response": {
+          "request_id": "req-asg-v1-o1",
+          "result": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "objective-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-o1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "size": 322
+            },
+            "recorded_revision": 9,
+            "reviewer_id": "rev-o1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-o1"
+          },
+          "revision": 9
+        },
+        "revision": 9
+      },
+      "req-asg-v1-p1": {
+        "digest": "bdf6a556e63f55a09e5aab0a60d31219b3b559933ce7ae768692d7ec8a444041",
+        "response": {
+          "request_id": "req-asg-v1-p1",
+          "result": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "proposal-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-p1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "size": 321
+            },
+            "recorded_revision": 5,
+            "reviewer_id": "rev-p1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-p1"
+          },
+          "revision": 5
+        },
+        "revision": 5
+      },
+      "req-asg-v1-r1": {
+        "digest": "ad4775733b7008f86e342f13dbdbd0b39de288e8268740e8932f287413183326",
+        "response": {
+          "request_id": "req-asg-v1-r1",
+          "result": {
+            "author_id": "author-1",
+            "context": {
+              "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "target_id": "checkpoint-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-r1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "size": 410
+            },
+            "recorded_revision": 7,
+            "reviewer_id": "rev-r1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-r1"
+          },
+          "revision": 7
+        },
+        "revision": 7
+      },
+      "req-run-v1-o1": {
+        "digest": "1b8ddc73696452829b01528de1448d198440805a809404d3857aa8e68b114a7e",
+        "response": {
+          "request_id": "req-run-v1-o1",
+          "result": {
+            "assignment_id": "asg-v1-o1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-o1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "size": 225
+            },
+            "recorded_revision": 10,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          },
+          "revision": 10
+        },
+        "revision": 10
+      },
+      "req-run-v1-p1": {
+        "digest": "c07a9028a2d2b0aa1f32f3a2047b18e6acdedf1748a812d8a44e9098da01b03a",
+        "response": {
+          "request_id": "req-run-v1-p1",
+          "result": {
+            "assignment_id": "asg-v1-p1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-p1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "size": 167
+            },
+            "recorded_revision": 6,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          },
+          "revision": 6
+        },
+        "revision": 6
+      },
+      "req-run-v1-r1": {
+        "digest": "b669e6516816c90ae8d181cb7e9775267bdc1b04fe1f1f0000f6d25e8737a348",
+        "response": {
+          "request_id": "req-run-v1-r1",
+          "result": {
+            "assignment_id": "asg-v1-r1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-r1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "size": 230
+            },
+            "recorded_revision": 8,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          },
+          "revision": 8
+        },
+        "revision": 8
+      },
+      "ws-init": {
+        "digest": "9ef9027f5acea317e8afa5ea634e6dc8cdc5c82c4e33679e9693fc7db06f39fb",
+        "response": {
+          "request_id": "ws-init",
+          "result": {
+            "area": "math.CO",
+            "authors": [
+              "author-1"
+            ],
+            "created": "2026-12-16T06:01:25Z",
+            "field": "combinatorics",
+            "orchestration": "problem_creation",
+            "research": {
+              "profile": "research",
+              "target": null
+            },
+            "review_protocol": "exactory-problem-review-v7",
+            "slug": "v0950-golden-ws",
+            "updated": "2026-12-16T06:01:25Z",
+            "version": 1
+          },
+          "revision": 1
+        },
+        "revision": 1
+      },
+      "ws-pr": {
+        "digest": "f03cd6f425bc261cdb1cc83b7f9198cbf6f6bb86bfad284f82d1fd6d07b0a3cf",
+        "response": {
+          "request_id": "ws-pr",
+          "result": {
+            "allowed_control": "allow-1",
+            "capacity_credit": 0,
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "context_status": "verified_for_route",
+            "evidence_control": "evid-1",
+            "excluded_controls": [],
+            "excluded_sources_checked": [
+              "author_history",
+              "prior_assessments",
+              "startup_memory",
+              "project_instructions",
+              "hooks",
+              "shared_cache",
+              "tool_context",
+              "fork_resume"
+            ],
+            "id": "pr-v1",
+            "identity_arm_masking": "not_established",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "observed_text": "allow-1 evid-1",
+            "origin": "instrumented",
+            "recorded_revision": 4,
+            "request": {
+              "retention_control": "sent_store_false",
+              "store": false,
+              "tools": []
+            },
+            "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "runtime_version": "0.95.0",
+            "status": "completed"
+          },
+          "revision": 4
+        },
+        "revision": 4
+      },
+      "ws-rt": {
+        "digest": "611f31b389e30a3b1db6c4423e3af7fa8755ca73069e1fc29891522596fa478d",
+        "response": {
+          "request_id": "ws-rt",
+          "result": {
+            "adapter": "openai_responses_v1",
+            "configuration": {},
+            "endpoint": "https://api.openai.com/v1/responses",
+            "id": "rt-v1",
+            "model": "gpt-6-astra",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "runtime_version": "0.95.0"
+          },
+          "revision": 3
+        },
+        "revision": 3
+      },
+      "ws-stmt": {
+        "digest": "cba0f479271fc2a7dc5277f4f39f3fc212968cd3ea9c303098b7ed7b2c05d7f7",
+        "response": {
+          "request_id": "ws-stmt",
+          "result": {
+            "area": "math.CO",
+            "id": "stmt-1",
+            "neighbours": [],
+            "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+            "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+            "title": "Golden 0.95.0 statement"
+          },
+          "revision": 2
+        },
+        "revision": 2
+      }
+    },
+    "records": {
+      "problem_meta": {
+        "workspace": {
+          "digest": "1391e93743ded72deaef7b20669dcc2cd3d408a56dd51076b5617847f9fb7058",
+          "value": {
+            "area": "math.CO",
+            "authors": [
+              "author-1"
+            ],
+            "created": "2026-12-16T06:01:25Z",
+            "field": "combinatorics",
+            "orchestration": "problem_creation",
+            "research": {
+              "profile": "research",
+              "target": null
+            },
+            "review_protocol": "exactory-problem-review-v7",
+            "slug": "v0950-golden-ws",
+            "updated": "2026-12-16T06:01:25Z",
+            "version": 1
+          }
+        }
+      },
+      "problem_selection": {
+        "current": {
+          "digest": "a085fffe9bc3d799b327bf49f317488a06b6160640bc802bbdf34e4a9e255681",
+          "value": {
+            "statement_id": "stmt-1"
+          }
+        }
+      },
+      "problem_statement": {
+        "stmt-1": {
+          "digest": "4082c6bb25ea94a49945dac3a454b9fc96892ed800a8e18e9e7d61999424c05e",
+          "value": {
+            "area": "math.CO",
+            "id": "stmt-1",
+            "neighbours": [],
+            "resolution_criteria": "Prove the stated bound for every positive integer n >= 1 or construct an explicit finite counterexample.",
+            "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly.",
+            "statement_digest": "d7fce268d7f94d4a9b0135e1cd345c0696dda48ab1b02532e43d398a108b1410",
+            "title": "Golden 0.95.0 statement"
+          }
+        }
+      },
+      "review_assignment": {
+        "asg-v1-o1": {
+          "digest": "907a462ea24599b61002ff34f76e575982bcacdfd3677493f9e9f38b8b7fd990",
+          "value": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "objective-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-o1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "sha256": "a2c7974baef18ff61d592bbbc7de63f5d6cbcd6c0870285cd60ecc7232101cef",
+              "size": 322
+            },
+            "recorded_revision": 9,
+            "reviewer_id": "rev-o1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-o1"
+          }
+        },
+        "asg-v1-p1": {
+          "digest": "05ca6159a19b5addf9487cb7da68cd7e49370043de10a28fd0ba45d88cc41f42",
+          "value": {
+            "author_id": "author-1",
+            "context": {
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "target_id": "proposal-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-p1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "sha256": "6d44bbadf7585b332a777fa7b97c8d5d935abf1313661ad75a2e6572b8de6c78",
+              "size": 321
+            },
+            "recorded_revision": 5,
+            "reviewer_id": "rev-p1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-p1"
+          }
+        },
+        "asg-v1-r1": {
+          "digest": "b5ec98daaf86c21df1875fb30163a4b25aba52f465f526aee77cc5eddb58ee6e",
+          "value": {
+            "author_id": "author-1",
+            "context": {
+              "checkpoint_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+              "packet_sha256": "ae096bf73aa0d0201691a637d45a57204c27255a796ea0b59ca36587f5198591",
+              "target_id": "checkpoint-000001"
+            },
+            "dossier_id": "stmt-1",
+            "id": "asg-v1-r1",
+            "origin": "instrumented",
+            "packet": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "sha256": "d3c0f63449c56c1ec159fc15c66b6db99f69ca7e26c2668b59004d5db7529c87",
+              "size": 410
+            },
+            "recorded_revision": 7,
+            "reviewer_id": "rev-r1",
+            "role": "native_math",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "slot_id": "asg-v1-r1"
+          }
+        }
+      },
+      "review_attempt": {
+        "run-v1-o1": {
+          "digest": "bb9432374a6b3c48dc2d80e18a604ad3e67f5f2784a2365a4cb01898ec681482",
+          "value": {
+            "assignment_id": "asg-v1-o1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-o1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "sha256": "8447ff0d5fa6ac37fd8ba6995123d520d7f00303d49b696fc1bc5c7d7ddb95fb",
+              "size": 225
+            },
+            "recorded_revision": 10,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          }
+        },
+        "run-v1-p1": {
+          "digest": "147a7bd1385eaeb335bc00aa0c0c72bb11f147fe10b152a2fc0a8b2e0e6e4bee",
+          "value": {
+            "assignment_id": "asg-v1-p1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-p1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "sha256": "55f5304759fd3ab7f341124fd064ff8a81a683a7daeed3adc74f175e8c752d1c",
+              "size": 167
+            },
+            "recorded_revision": 6,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          }
+        },
+        "run-v1-r1": {
+          "digest": "b7b3bc55b468a018a757944ac21bcc325a961d80d8a20b434974c1b9d197b091",
+          "value": {
+            "assignment_id": "asg-v1-r1",
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "id": "run-v1-r1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "output": {
+              "media_type": "application/json",
+              "path": "research/sources/objects/c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "sha256": "c00c3df9fe3a5ceda6501849dfaa74e164302b2e380f12748eb2d26e3ab8b22e",
+              "size": 230
+            },
+            "recorded_revision": 8,
+            "route_id": "rt-v1",
+            "status": "completed",
+            "usage": {}
+          }
+        }
+      },
+      "review_invocation": {
+        "run-v1-o1": {
+          "digest": "8fdc8d89700f36bf9f25a9ca14b1d3183792c47d58ca0ca685532b9c107aa0f9",
+          "value": {
+            "assignment_id": "asg-v1-o1",
+            "id": "run-v1-o1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "recorded_revision": 10,
+            "route_id": "rt-v1"
+          }
+        },
+        "run-v1-p1": {
+          "digest": "eb8eaa419d9661e7ccfce73ed69b6b7f726cdbe452b42737c0caccca5329c85e",
+          "value": {
+            "assignment_id": "asg-v1-p1",
+            "id": "run-v1-p1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "recorded_revision": 6,
+            "route_id": "rt-v1"
+          }
+        },
+        "run-v1-r1": {
+          "digest": "3b5d36424daa3eb2760d9f819a4aae4614659b309160b11d98921faad6702eed",
+          "value": {
+            "assignment_id": "asg-v1-r1",
+            "id": "run-v1-r1",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "origin": "instrumented",
+            "recorded_revision": 8,
+            "route_id": "rt-v1"
+          }
+        }
+      },
+      "review_probe_invocation": {
+        "pr-v1": {
+          "digest": "9356d15a0f215d76aab62a33835aeb94799f4464d91e47c1c4e457e0a0642700",
+          "value": {
+            "id": "pr-v1",
+            "model": "gpt-6-astra",
+            "origin": "instrumented",
+            "provider": "openai_responses_v1",
+            "recorded_revision": 4,
+            "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1"
+          }
+        }
+      },
+      "review_route": {
+        "rt-v1": {
+          "digest": "f63cd81faa2474dbaa941ec74f264c7e0eb9b85090c4179ddacf418d2a6aa82a",
+          "value": {
+            "adapter": "openai_responses_v1",
+            "configuration": {},
+            "endpoint": "https://api.openai.com/v1/responses",
+            "id": "rt-v1",
+            "model": "gpt-6-astra",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "runtime_version": "0.95.0"
+          }
+        }
+      },
+      "review_route_probe": {
+        "pr-v1": {
+          "digest": "31c38bc54601942a2b8a2ff637e41976ffed83ae748872fb55980906645a676b",
+          "value": {
+            "allowed_control": "allow-1",
+            "capacity_credit": 0,
+            "context_evidence": {
+              "details": {},
+              "input_verified": true,
+              "isolation_assurance_tier": "harness_constructed_http_wire"
+            },
+            "context_status": "verified_for_route",
+            "evidence_control": "evid-1",
+            "excluded_controls": [],
+            "excluded_sources_checked": [
+              "author_history",
+              "prior_assessments",
+              "startup_memory",
+              "project_instructions",
+              "hooks",
+              "shared_cache",
+              "tool_context",
+              "fork_resume"
+            ],
+            "id": "pr-v1",
+            "identity_arm_masking": "not_established",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "observed_text": "allow-1 evid-1",
+            "origin": "instrumented",
+            "recorded_revision": 4,
+            "request": {
+              "retention_control": "sent_store_false",
+              "store": false,
+              "tools": []
+            },
+            "request_digest": "835858e8e4d41edc6b4e5381683071e0b9f656d4671d5886b4d03bc3409b9437",
+            "route_digest": "1575114a8f975dcb23c54c05a8e4abcc2e63a534ebdea2147ec76db555df3705",
+            "route_id": "rt-v1",
+            "runtime_version": "0.95.0",
+            "status": "completed"
+          }
+        }
+      }
+    },
+    "revision": 10,
+    "runtime": {
+      "constitution_sha256": "fe3aa96dfa7935a2c50d92f85336f951b28e5af27b5b8820c4d017841ef4bd92",
+      "kind": "exactory-rust",
+      "version": "0.95.0"
+    },
+    "schema_version": 2
+  },
+  "raw_native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+  "step_evidence_log_utf8": "golden v0950 log\n",
+  "step_evidence_result_json": {
+    "kind": "certificate",
+    "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+    "status": "pass",
+    "step": "step-1"
+  },
+  "step_evidence_result_json_raw": "{\"step\": \"step-1\", \"kind\": \"certificate\", \"status\": \"pass\", \"log_sha256\": \"d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23\"}",
+  "tree_after_deliver": {
+    "contract": {
+      "assumption_ids": [
+        "A1"
+      ],
+      "original_claim": {
+        "assumption_ids": [
+          "A1"
+        ],
+        "proof_policy": "reviewed",
+        "quantifiers": [
+          "forall n >= 1"
+        ],
+        "scope": {
+          "kind": "named",
+          "name": "v0950_golden"
+        },
+        "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+      },
+      "proof_policy": "reviewed",
+      "requested_outcome": "proof",
+      "required_deliverables": [
+        "proof.tex"
+      ],
+      "resource_policy": {
+        "max_total_moves": 32,
+        "max_total_runs": 32,
+        "max_workers": 2
+      },
+      "root_attack_slug": "root-v1",
+      "root_obligation": "obligation-000001",
+      "schema_version": 1
+    },
+    "events": [
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "init",
+          "result": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "objective_id": "objective-000001",
+            "root_obligation": "obligation-000001"
+          },
+          "spec": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "original_claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_golden"
+              },
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+            },
+            "proof_policy": "reviewed",
+            "requested_outcome": "proof",
+            "required_deliverables": [
+              "proof.tex"
+            ],
+            "resource_policy": {
+              "max_total_moves": 32,
+              "max_total_runs": 32,
+              "max_workers": 2
+            },
+            "root_attack_slug": "root-v1",
+            "root_obligation": "obligation-000001",
+            "schema_version": 1
+          },
+          "spec_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+          "target": null
+        },
+        "request_id": "v1-init",
+        "sequence": 1
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "focus",
+          "result": {
+            "focus": "focused",
+            "session_id": "codex:golden-v1"
+          },
+          "spec": {
+            "focus_request_id": "f-v1",
+            "session_id": "codex:golden-v1"
+          },
+          "spec_digest": "7c6f950db8f5b19e576297678281fd0c8273e456bec3dbbbbaad0e0cccd5b3ab",
+          "target": null
+        },
+        "request_id": "v1-focus",
+        "sequence": 2
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "propose",
+          "result": {
+            "obligation_id": "obligation-000001",
+            "proposal_id": "proposal-000001"
+          },
+          "spec": {
+            "account": {
+              "historical_usage": "known",
+              "mode": "new"
+            },
+            "category": "main",
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_golden"
+              },
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+            },
+            "limits": {
+              "max_moves": 16,
+              "max_runs": 16,
+              "timeout_seconds": 120,
+              "workers": 1
+            },
+            "method": "analytic",
+            "native_parent": null,
+            "relationship": "main",
+            "role": "research",
+            "schema_version": 3,
+            "slug": "root-v1",
+            "studies": {
+              "novelty": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "problem": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "strategies": [
+                {
+                  "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "method": "analytic"
+                }
+              ]
+            },
+            "task": {
+              "kind": "proof"
+            }
+          },
+          "spec_digest": "bb7844a33fa3dd87a91f2e505a93f72800c77cc73b3dcd482e623fcf8574c430",
+          "target": null
+        },
+        "request_id": "v1-prop",
+        "sequence": 3
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "propose",
+          "result": {
+            "obligation_id": "obligation-000002",
+            "proposal_id": "proposal-000002"
+          },
+          "spec": {
+            "account": {
+              "historical_usage": "known",
+              "mode": "new"
+            },
+            "category": "main",
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_aux1"
+              },
+              "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+            },
+            "limits": {
+              "max_moves": 16,
+              "max_runs": 16,
+              "timeout_seconds": 120,
+              "workers": 1
+            },
+            "method": "analytic",
+            "native_parent": null,
+            "relationship": "main",
+            "role": "research",
+            "route": {
+              "conclusion": "obligation-000001"
+            },
+            "schema_version": 3,
+            "slug": "aux1-v1",
+            "studies": {
+              "novelty": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "problem": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "strategies": [
+                {
+                  "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "method": "analytic"
+                }
+              ]
+            },
+            "task": {
+              "kind": "proof"
+            }
+          },
+          "spec_digest": "a58287d57d2454e1550d9670674a67316e6ab5601eb9dc25f99025edfec28378",
+          "target": null
+        },
+        "request_id": "v1-prop-aux1",
+        "sequence": 4
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "propose",
+          "result": {
+            "obligation_id": "obligation-000003",
+            "proposal_id": "proposal-000003"
+          },
+          "spec": {
+            "account": {
+              "historical_usage": "known",
+              "mode": "new"
+            },
+            "category": "main",
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_aux2"
+              },
+              "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+            },
+            "limits": {
+              "max_moves": 16,
+              "max_runs": 16,
+              "timeout_seconds": 120,
+              "workers": 1
+            },
+            "method": "analytic",
+            "native_parent": null,
+            "relationship": "main",
+            "role": "research",
+            "route": {
+              "conclusion": "obligation-000001",
+              "premises": [
+                "obligation-000002",
+                42
+              ]
+            },
+            "schema_version": 3,
+            "slug": "aux2-v1",
+            "studies": {
+              "novelty": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "problem": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "strategies": [
+                {
+                  "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "method": "analytic"
+                }
+              ]
+            },
+            "task": {
+              "kind": "proof"
+            }
+          },
+          "spec_digest": "fdfb2c81bf18464f935db77d07148c9cde5c8a820891f6ad514f3b7b2bbbf073",
+          "target": null
+        },
+        "request_id": "v1-prop-aux2",
+        "sequence": 5
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "review",
+          "result": {
+            "review_id": "review-000001"
+          },
+          "spec": {
+            "blocking_objections": [],
+            "decision": "approve",
+            "findings": {
+              "statement": "ok"
+            },
+            "kind": "proposal",
+            "reviewer": {
+              "attestation_id": "review-assignment:asg-v1-p1",
+              "id": "rev-p1"
+            },
+            "target_id": "proposal-000001"
+          },
+          "spec_digest": "814a96312ea6b8fbeb8919a849dff32740d4e24be6207351d997f330a53eb75b",
+          "target": null
+        },
+        "request_id": "v1-rp1",
+        "sequence": 6
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "admit",
+          "result": {
+            "account_id": "account-000001",
+            "node_id": "node-000001",
+            "slug": "root-v1"
+          },
+          "spec": {},
+          "spec_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "target": "proposal-000001"
+        },
+        "request_id": "v1-admit",
+        "sequence": 7
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "begin",
+          "result": {
+            "move_id": "move-node-000001-1",
+            "node_id": "node-000001"
+          },
+          "spec": {
+            "author_id": "author-1",
+            "move": 1,
+            "runs_used": 1
+          },
+          "spec_digest": "b5c961aa8908ae1c7ca805553de6b8ce815b414f2e5328416703f022eb9ef9d4",
+          "target": "node-000001"
+        },
+        "request_id": "v1-begin",
+        "sequence": 8
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "checkpoint",
+          "result": {
+            "checkpoint_id": "checkpoint-000001"
+          },
+          "spec": {
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_golden"
+              },
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+            },
+            "evidence_digests": [
+              "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+            ],
+            "kind": "proof",
+            "obligation_id": "obligation-000001",
+            "origin": {
+              "kind": "journal_move",
+              "move": 1
+            },
+            "route_id": "route-000001"
+          },
+          "spec_digest": "8c121657e4925844b6a3efb0fa44c813381bdb8c93badadde8eda74d3ae81dd1",
+          "target": "node-000001"
+        },
+        "request_id": "v1-ck",
+        "sequence": 9
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "review",
+          "result": {
+            "review_id": "review-000002"
+          },
+          "spec": {
+            "blocking_objections": [],
+            "decision": "approve",
+            "findings": {
+              "openness": {
+                "outcome": "supported_open"
+              }
+            },
+            "kind": "result",
+            "reviewer": {
+              "attestation_id": "review-assignment:asg-v1-r1",
+              "id": "rev-r1"
+            },
+            "target_id": "checkpoint-000001"
+          },
+          "spec_digest": "714bda867ea17762126dcc739547045e96faf7ebae602cd63d3d06ad71c1d614",
+          "target": null
+        },
+        "request_id": "v1-rr1",
+        "sequence": 10
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "admission": {
+            "attestation_invocation_id": "run-v1-r1",
+            "independence_standing": "single_family_degraded",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "verified_step_evidence": {
+              "entries": [
+                {
+                  "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                  "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                  "step_dir": "step-1"
+                }
+              ]
+            }
+          },
+          "command": "accept",
+          "result": {
+            "acceptance_id": "acceptance-000001",
+            "claims_openness": true
+          },
+          "spec": {
+            "classification": "analytical",
+            "dependency_ids": [],
+            "outcome": "proof",
+            "standard": "reviewed"
+          },
+          "spec_digest": "2a42191c9c0297e19775e9952716897dd53888568d56c9973822cb0e4dd0a65e",
+          "target": "checkpoint-000001"
+        },
+        "request_id": "v1-acc",
+        "sequence": 11
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "review",
+          "result": {
+            "review_id": "review-000003"
+          },
+          "spec": {
+            "blocking_objections": [],
+            "decision": "approve",
+            "findings": {
+              "openness": {
+                "outcome": "supported_open"
+              }
+            },
+            "kind": "result",
+            "reviewer": {
+              "attestation_id": "review-assignment:asg-v1-o1",
+              "id": "rev-o1"
+            },
+            "target_id": "objective-000001"
+          },
+          "spec_digest": "423f2817aa5d46b30539a45a8559030fde9e2d2e1c0750bf6389a3305572d5fa",
+          "target": null
+        },
+        "request_id": "v1-ro1",
+        "sequence": 12
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "admission": {
+            "attestation_invocation_id": "run-v1-o1",
+            "independence_standing": "single_family_degraded",
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "command": "complete",
+          "result": {
+            "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+            "execution_status": "resolved",
+            "proof_status": "proved"
+          },
+          "spec": {
+            "acceptance_ids": [
+              "acceptance-000001"
+            ],
+            "deliverables": [
+              "proof.tex"
+            ],
+            "outcome": "proof"
+          },
+          "spec_digest": "e3e675dab184bb280a5404fac5aa8e7fbabd7543d5bab1618e8171dcb497044f",
+          "target": null
+        },
+        "request_id": "v1-comp",
+        "sequence": 13
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "deliver-attempt",
+          "result": {
+            "attack_root": "__ATTACK_ROOT__",
+            "native_attempt_digest": "c26d2deb1e5409472f3eaaef2cd3ac9b35e2a5f54e237f57221fd2c31ed0a7ae",
+            "objective_id": "objective-000001",
+            "state": {
+              "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+              "execution_status": "resolved",
+              "openness": {
+                "outcome": "supported_open",
+                "statement_digest": null,
+                "status": "recorded"
+              },
+              "proof_status": "proved"
+            },
+            "summary": {
+              "acceptances": [
+                {
+                  "attestation_invocation_id": "run-v1-r1",
+                  "checkpoint_id": "checkpoint-000001",
+                  "claims_openness": true,
+                  "classification": "analytical",
+                  "evidence_digests": [
+                    "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+                  ],
+                  "id": "acceptance-000001",
+                  "independence_standing": "single_family_degraded",
+                  "isolation_assurance_tier": "harness_constructed_http_wire",
+                  "obligation_id": "obligation-000001",
+                  "outcome": "proof",
+                  "standard": "reviewed",
+                  "status": "accepted",
+                  "verified_step_evidence": {
+                    "entries": [
+                      {
+                        "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                        "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                        "step_dir": "step-1"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "attack_root": "__ATTACK_ROOT__",
+              "checkpoints": [
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_golden"
+                    },
+                    "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                  },
+                  "id": "checkpoint-000001",
+                  "kind": "proof",
+                  "origin_kind": "journal_move",
+                  "verification_status": "verified"
+                }
+              ],
+              "contract": {
+                "assumption_ids": [
+                  "A1"
+                ],
+                "original_claim": {
+                  "assumption_ids": [
+                    "A1"
+                  ],
+                  "proof_policy": "reviewed",
+                  "quantifiers": [
+                    "forall n >= 1"
+                  ],
+                  "scope": {
+                    "kind": "named",
+                    "name": "v0950_golden"
+                  },
+                  "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                },
+                "proof_policy": "reviewed",
+                "requested_outcome": "proof",
+                "required_deliverables": [
+                  "proof.tex"
+                ],
+                "resource_policy": {
+                  "max_total_moves": 32,
+                  "max_total_runs": 32,
+                  "max_workers": 2
+                },
+                "root_attack_slug": "root-v1",
+                "root_obligation": "obligation-000001",
+                "schema_version": 1
+              },
+              "failed_strategies": [],
+              "independence_standing": "single_family_degraded",
+              "isolation_assurance_tier": "harness_constructed_http_wire",
+              "nodes": [
+                {
+                  "cashout_action": null,
+                  "finish_receipt": null,
+                  "id": "node-000001",
+                  "status": "active"
+                }
+              ],
+              "objective_id": "objective-000001",
+              "obligations": [
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_golden"
+                    },
+                    "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+                  },
+                  "id": "obligation-000001",
+                  "status": "accepted"
+                },
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_aux1"
+                    },
+                    "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+                  },
+                  "id": "obligation-000002",
+                  "status": "open"
+                },
+                {
+                  "claim": {
+                    "assumption_ids": [
+                      "A1"
+                    ],
+                    "proof_policy": "reviewed",
+                    "quantifiers": [
+                      "forall n >= 1"
+                    ],
+                    "scope": {
+                      "kind": "named",
+                      "name": "v0950_aux2"
+                    },
+                    "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+                  },
+                  "id": "obligation-000003",
+                  "status": "open"
+                }
+              ],
+              "retreats": [],
+              "schema_version": 1,
+              "state": {
+                "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+                "execution_status": "resolved",
+                "openness": {
+                  "outcome": "supported_open",
+                  "statement_digest": null,
+                  "status": "recorded"
+                },
+                "proof_status": "proved"
+              },
+              "totals": {
+                "elapsed_seconds": null,
+                "historical_usage": "known",
+                "moves": 1,
+                "runs": 1,
+                "timeout_seconds": 120,
+                "workers": 1
+              }
+            },
+            "workspace": "__WS_ROOT__"
+          },
+          "spec": {
+            "workspace": "__WS_ROOT__"
+          },
+          "spec_digest": "2f1e0bef26de4185de740c56fa3f8c5e69b471997ed9edfe6d4a68ed415d4b2e",
+          "target": null
+        },
+        "request_id": "v1-del-att",
+        "sequence": 14
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "deliver-closure",
+          "result": {
+            "attack_root": "__ATTACK_ROOT__",
+            "native_closure_digest": "2b9558a6237f488d8e279da3731624b358d6d7053b048c2c3ed71543c6a97ee8",
+            "objective_id": "objective-000001",
+            "workspace": "__WS_ROOT__"
+          },
+          "spec": {
+            "workspace": "__WS_ROOT__"
+          },
+          "spec_digest": "2f1e0bef26de4185de740c56fa3f8c5e69b471997ed9edfe6d4a68ed415d4b2e",
+          "target": null
+        },
+        "request_id": "v1-del-clo",
+        "sequence": 15
+      }
+    ],
+    "objective_id": "objective-000001",
+    "schema_version": 1
+  },
+  "tree_before_deliver": {
+    "contract": {
+      "assumption_ids": [
+        "A1"
+      ],
+      "original_claim": {
+        "assumption_ids": [
+          "A1"
+        ],
+        "proof_policy": "reviewed",
+        "quantifiers": [
+          "forall n >= 1"
+        ],
+        "scope": {
+          "kind": "named",
+          "name": "v0950_golden"
+        },
+        "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+      },
+      "proof_policy": "reviewed",
+      "requested_outcome": "proof",
+      "required_deliverables": [
+        "proof.tex"
+      ],
+      "resource_policy": {
+        "max_total_moves": 32,
+        "max_total_runs": 32,
+        "max_workers": 2
+      },
+      "root_attack_slug": "root-v1",
+      "root_obligation": "obligation-000001",
+      "schema_version": 1
+    },
+    "events": [
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "init",
+          "result": {
+            "contract_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+            "objective_id": "objective-000001",
+            "root_obligation": "obligation-000001"
+          },
+          "spec": {
+            "assumption_ids": [
+              "A1"
+            ],
+            "original_claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_golden"
+              },
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+            },
+            "proof_policy": "reviewed",
+            "requested_outcome": "proof",
+            "required_deliverables": [
+              "proof.tex"
+            ],
+            "resource_policy": {
+              "max_total_moves": 32,
+              "max_total_runs": 32,
+              "max_workers": 2
+            },
+            "root_attack_slug": "root-v1",
+            "root_obligation": "obligation-000001",
+            "schema_version": 1
+          },
+          "spec_digest": "6bb6d31c3e4e3c4f249a7b0c89c8e6cbcdb488f8aa93e66de2253ca95e31ac5f",
+          "target": null
+        },
+        "request_id": "v1-init",
+        "sequence": 1
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "focus",
+          "result": {
+            "focus": "focused",
+            "session_id": "codex:golden-v1"
+          },
+          "spec": {
+            "focus_request_id": "f-v1",
+            "session_id": "codex:golden-v1"
+          },
+          "spec_digest": "7c6f950db8f5b19e576297678281fd0c8273e456bec3dbbbbaad0e0cccd5b3ab",
+          "target": null
+        },
+        "request_id": "v1-focus",
+        "sequence": 2
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "propose",
+          "result": {
+            "obligation_id": "obligation-000001",
+            "proposal_id": "proposal-000001"
+          },
+          "spec": {
+            "account": {
+              "historical_usage": "known",
+              "mode": "new"
+            },
+            "category": "main",
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_golden"
+              },
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+            },
+            "limits": {
+              "max_moves": 16,
+              "max_runs": 16,
+              "timeout_seconds": 120,
+              "workers": 1
+            },
+            "method": "analytic",
+            "native_parent": null,
+            "relationship": "main",
+            "role": "research",
+            "schema_version": 3,
+            "slug": "root-v1",
+            "studies": {
+              "novelty": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "problem": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "strategies": [
+                {
+                  "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "method": "analytic"
+                }
+              ]
+            },
+            "task": {
+              "kind": "proof"
+            }
+          },
+          "spec_digest": "bb7844a33fa3dd87a91f2e505a93f72800c77cc73b3dcd482e623fcf8574c430",
+          "target": null
+        },
+        "request_id": "v1-prop",
+        "sequence": 3
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "propose",
+          "result": {
+            "obligation_id": "obligation-000002",
+            "proposal_id": "proposal-000002"
+          },
+          "spec": {
+            "account": {
+              "historical_usage": "known",
+              "mode": "new"
+            },
+            "category": "main",
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_aux1"
+              },
+              "statement": "For every positive integer n >= 1, auxiliary property Q1(n) holds."
+            },
+            "limits": {
+              "max_moves": 16,
+              "max_runs": 16,
+              "timeout_seconds": 120,
+              "workers": 1
+            },
+            "method": "analytic",
+            "native_parent": null,
+            "relationship": "main",
+            "role": "research",
+            "route": {
+              "conclusion": "obligation-000001"
+            },
+            "schema_version": 3,
+            "slug": "aux1-v1",
+            "studies": {
+              "novelty": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "problem": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "strategies": [
+                {
+                  "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "method": "analytic"
+                }
+              ]
+            },
+            "task": {
+              "kind": "proof"
+            }
+          },
+          "spec_digest": "a58287d57d2454e1550d9670674a67316e6ab5601eb9dc25f99025edfec28378",
+          "target": null
+        },
+        "request_id": "v1-prop-aux1",
+        "sequence": 4
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "propose",
+          "result": {
+            "obligation_id": "obligation-000003",
+            "proposal_id": "proposal-000003"
+          },
+          "spec": {
+            "account": {
+              "historical_usage": "known",
+              "mode": "new"
+            },
+            "category": "main",
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_aux2"
+              },
+              "statement": "For every positive integer n >= 1, auxiliary property Q2(n) holds."
+            },
+            "limits": {
+              "max_moves": 16,
+              "max_runs": 16,
+              "timeout_seconds": 120,
+              "workers": 1
+            },
+            "method": "analytic",
+            "native_parent": null,
+            "relationship": "main",
+            "role": "research",
+            "route": {
+              "conclusion": "obligation-000001",
+              "premises": [
+                "obligation-000002",
+                42
+              ]
+            },
+            "schema_version": 3,
+            "slug": "aux2-v1",
+            "studies": {
+              "novelty": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "problem": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "strategies": [
+                {
+                  "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "method": "analytic"
+                }
+              ]
+            },
+            "task": {
+              "kind": "proof"
+            }
+          },
+          "spec_digest": "fdfb2c81bf18464f935db77d07148c9cde5c8a820891f6ad514f3b7b2bbbf073",
+          "target": null
+        },
+        "request_id": "v1-prop-aux2",
+        "sequence": 5
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "review",
+          "result": {
+            "review_id": "review-000001"
+          },
+          "spec": {
+            "blocking_objections": [],
+            "decision": "approve",
+            "findings": {
+              "statement": "ok"
+            },
+            "kind": "proposal",
+            "reviewer": {
+              "attestation_id": "review-assignment:asg-v1-p1",
+              "id": "rev-p1"
+            },
+            "target_id": "proposal-000001"
+          },
+          "spec_digest": "814a96312ea6b8fbeb8919a849dff32740d4e24be6207351d997f330a53eb75b",
+          "target": null
+        },
+        "request_id": "v1-rp1",
+        "sequence": 6
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "admit",
+          "result": {
+            "account_id": "account-000001",
+            "node_id": "node-000001",
+            "slug": "root-v1"
+          },
+          "spec": {},
+          "spec_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "target": "proposal-000001"
+        },
+        "request_id": "v1-admit",
+        "sequence": 7
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "begin",
+          "result": {
+            "move_id": "move-node-000001-1",
+            "node_id": "node-000001"
+          },
+          "spec": {
+            "author_id": "author-1",
+            "move": 1,
+            "runs_used": 1
+          },
+          "spec_digest": "b5c961aa8908ae1c7ca805553de6b8ce815b414f2e5328416703f022eb9ef9d4",
+          "target": "node-000001"
+        },
+        "request_id": "v1-begin",
+        "sequence": 8
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "checkpoint",
+          "result": {
+            "checkpoint_id": "checkpoint-000001"
+          },
+          "spec": {
+            "claim": {
+              "assumption_ids": [
+                "A1"
+              ],
+              "proof_policy": "reviewed",
+              "quantifiers": [
+                "forall n >= 1"
+              ],
+              "scope": {
+                "kind": "named",
+                "name": "v0950_golden"
+              },
+              "statement": "For every positive integer n >= 1, the golden property P(n) holds uniformly."
+            },
+            "evidence_digests": [
+              "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77"
+            ],
+            "kind": "proof",
+            "obligation_id": "obligation-000001",
+            "origin": {
+              "kind": "journal_move",
+              "move": 1
+            },
+            "route_id": "route-000001"
+          },
+          "spec_digest": "8c121657e4925844b6a3efb0fa44c813381bdb8c93badadde8eda74d3ae81dd1",
+          "target": "node-000001"
+        },
+        "request_id": "v1-ck",
+        "sequence": 9
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "review",
+          "result": {
+            "review_id": "review-000002"
+          },
+          "spec": {
+            "blocking_objections": [],
+            "decision": "approve",
+            "findings": {
+              "openness": {
+                "outcome": "supported_open"
+              }
+            },
+            "kind": "result",
+            "reviewer": {
+              "attestation_id": "review-assignment:asg-v1-r1",
+              "id": "rev-r1"
+            },
+            "target_id": "checkpoint-000001"
+          },
+          "spec_digest": "714bda867ea17762126dcc739547045e96faf7ebae602cd63d3d06ad71c1d614",
+          "target": null
+        },
+        "request_id": "v1-rr1",
+        "sequence": 10
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "admission": {
+            "attestation_invocation_id": "run-v1-r1",
+            "independence_standing": "single_family_degraded",
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "verified_step_evidence": {
+              "entries": [
+                {
+                  "log_sha256": "d5bb34299f203b1940c36a394c237c3de4734f32082240cf435bcc2acce21d23",
+                  "result_sha256": "3f0d65eb9a97d9a710c47fcc77e2f2943eaed9361fa632a07629f803fb201f77",
+                  "step_dir": "step-1"
+                }
+              ]
+            }
+          },
+          "command": "accept",
+          "result": {
+            "acceptance_id": "acceptance-000001",
+            "claims_openness": true
+          },
+          "spec": {
+            "classification": "analytical",
+            "dependency_ids": [],
+            "outcome": "proof",
+            "standard": "reviewed"
+          },
+          "spec_digest": "2a42191c9c0297e19775e9952716897dd53888568d56c9973822cb0e4dd0a65e",
+          "target": "checkpoint-000001"
+        },
+        "request_id": "v1-acc",
+        "sequence": 11
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "command": "review",
+          "result": {
+            "review_id": "review-000003"
+          },
+          "spec": {
+            "blocking_objections": [],
+            "decision": "approve",
+            "findings": {
+              "openness": {
+                "outcome": "supported_open"
+              }
+            },
+            "kind": "result",
+            "reviewer": {
+              "attestation_id": "review-assignment:asg-v1-o1",
+              "id": "rev-o1"
+            },
+            "target_id": "objective-000001"
+          },
+          "spec_digest": "423f2817aa5d46b30539a45a8559030fde9e2d2e1c0750bf6389a3305572d5fa",
+          "target": null
+        },
+        "request_id": "v1-ro1",
+        "sequence": 12
+      },
+      {
+        "kind": "service_operation",
+        "payload": {
+          "admission": {
+            "attestation_invocation_id": "run-v1-o1",
+            "independence_standing": "single_family_degraded",
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+          },
+          "command": "complete",
+          "result": {
+            "closure_digest": "1305f4da26f2fd9aa4cfe2b8d714ef7a2b581feb2785c59c2928616692b0084b",
+            "execution_status": "resolved",
+            "proof_status": "proved"
+          },
+          "spec": {
+            "acceptance_ids": [
+              "acceptance-000001"
+            ],
+            "deliverables": [
+              "proof.tex"
+            ],
+            "outcome": "proof"
+          },
+          "spec_digest": "e3e675dab184bb280a5404fac5aa8e7fbabd7543d5bab1618e8171dcb497044f",
+          "target": null
+        },
+        "request_id": "v1-comp",
+        "sequence": 13
+      }
+    ],
+    "objective_id": "objective-000001",
+    "schema_version": 1
+  }
+}

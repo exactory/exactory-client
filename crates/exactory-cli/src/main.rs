@@ -19,20 +19,20 @@ use exactory_core::error::{CoreError, CoreResult, EXIT_CODE_ERROR, EXIT_CODE_OK}
 use exactory_core::plugin::{execute_plugin_hook, format_stdin_read_error, generate_plugin_files};
 use exactory_core::settings::{UpdateMode, load_app_config};
 use exactory_core::update::{
-    DEFAULT_ERROR_COOLDOWN_SECS, FOREGROUND_LOCK_POLL_MS, FOREGROUND_LOCK_WAIT_MS,
-    PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, UPDATE_MODE_ENV_NAME,
-    UPDATE_REEXEC_ENV_NAME, UpdateEndpoints, UpdateRuntimeOptions, acquire_update_lock_with_wait,
-    canonicalize_or_owned, install_release_version, is_process_auto_update_eligible,
-    is_regular_executable_file, is_version_strictly_newer, load_update_state,
-    read_plugin_manifest_version, resolve_current_unix, resolve_effective_update_mode,
-    resolve_plugin_native_path, sanitize_error_for_state, save_update_state,
-    try_acquire_update_lock,
+    PLUGIN_ARCHIVE_TIMEOUT_SECS, PLUGIN_CHECKSUM_TIMEOUT_SECS, PluginStartupSyncOptions,
+    PluginStartupSyncOutcome, UPDATE_MODE_ENV_NAME, UPDATE_REEXEC_ENV_NAME, UpdateEndpoints,
+    canonicalize_or_owned, is_process_auto_update_eligible, is_version_strictly_newer,
+    load_update_state, resolve_current_unix, resolve_effective_update_mode,
+    run_plugin_startup_sync,
 };
 use exactory_core::{CLI_VERSION_STR, DEFAULT_API_BASE_URL};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{Cli, Command, ConfigCommand, MathCommand, PluginCommand};
+use crate::cli::{
+    AgentConfigCommand, AgentRouteCommand, Cli, Command, ConfigCommand, KeysCommand, MathCommand,
+    PluginCommand, SkillsCommand, ZenodoCommand,
+};
 use crate::dispatch::{RuntimeContext, dispatch_command};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -55,8 +55,11 @@ const RELOCATED_PROBLEM_SUBCOMMANDS: &[&str] = &[
     "attempt",
     "candidate",
     "candidate-transfer",
+    "citation-metadata",
     "decision",
     "export",
+    "form-outcome",
+    "forming",
     "init",
     "objections-carry",
     "openness",
@@ -68,6 +71,7 @@ const RELOCATED_PROBLEM_SUBCOMMANDS: &[&str] = &[
     "report",
     "search-step",
     "slate",
+    "stage-claim-links",
     "statement",
     "value",
 ];
@@ -421,8 +425,14 @@ async fn run_cli(parsed: Cli, startup_exe: Option<PathBuf>) -> Result<i32> {
         let env_update_mode = std::env::var(UPDATE_MODE_ENV_NAME).ok();
         let (effective_mode, warning) =
             resolve_effective_update_mode(config_mode, env_update_mode.as_deref());
+        let is_machine_readable = is_machine_readable_command(&parsed.command);
+        let quiet_diagnostics = is_quiet_background_diagnostics(
+            &parsed.command,
+            parsed.verbose,
+            std::io::stderr().is_terminal(),
+        );
         if let Some(msg) = warning {
-            eprintln!("{msg}");
+            emit_background_notice(quiet_diagnostics, &msg);
         }
         ctx.effective_update_mode = effective_mode;
 
@@ -440,14 +450,25 @@ async fn run_cli(parsed: Cli, startup_exe: Option<PathBuf>) -> Result<i32> {
                 ctx.current_exe.as_deref(),
             ) {
                 if std::env::var_os(UPDATE_REEXEC_ENV_NAME).is_none() {
-                    maybe_sync_plugin_binary(state_dir, current_exe, plugin_root, effective_mode)
-                        .await;
+                    maybe_sync_plugin_binary(
+                        state_dir,
+                        current_exe,
+                        plugin_root,
+                        effective_mode,
+                        quiet_diagnostics,
+                        is_machine_readable,
+                    )
+                    .await;
                 }
             } else {
                 let is_interactive_chat = matches!(parsed.command, Some(Command::Chat { .. }))
                     || (parsed.command.is_none() && std::io::stdin().is_terminal());
                 if !is_interactive_chat {
-                    maybe_trigger_standalone_background_update(&ctx, effective_mode);
+                    maybe_trigger_standalone_background_update(
+                        &ctx,
+                        effective_mode,
+                        quiet_diagnostics,
+                    );
                 }
             }
         }
@@ -456,177 +477,158 @@ async fn run_cli(parsed: Cli, startup_exe: Option<PathBuf>) -> Result<i32> {
     Ok(dispatch_command(&ctx, parsed.command).await?)
 }
 
-fn format_plugin_mismatch_notice(manifest_version: &str) -> String {
-    format!(
-        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (run \"exactory update --plugin-bin --version {manifest_version}\")"
+fn is_machine_readable_command(command: &Option<Command>) -> bool {
+    matches!(
+        command,
+        Some(
+            Command::Research { .. }
+                | Command::Review { .. }
+                | Command::Problem { .. }
+                | Command::Math { .. }
+                | Command::Doctor { .. }
+                | Command::Lab { .. }
+                | Command::Cohort { .. }
+                | Command::Derive { .. }
+                | Command::Check { .. }
+                | Command::Draft { .. }
+                | Command::GateCheck { .. }
+                | Command::Whoami
+                | Command::Me
+                | Command::Status { .. }
+                | Command::Tasks(_)
+                | Command::Task { .. }
+                | Command::Paper { .. }
+                | Command::Challenges(_)
+                | Command::Challenge { .. }
+                | Command::Problems(_)
+                | Command::ProblemHistory { .. }
+                | Command::Proofs { .. }
+                | Command::Proof { .. }
+                | Command::LeanChecks { .. }
+                | Command::LeanCheck { .. }
+                | Command::Discussion { .. }
+                | Command::DiscussionPost { .. }
+                | Command::Connect { json: true, .. }
+                | Command::Keys {
+                    action: KeysCommand::List { json: true }
+                }
+                | Command::Skills {
+                    action: SkillsCommand::List { json: true }
+                }
+                | Command::Zenodo {
+                    action: ZenodoCommand::Show { json: true }
+                        | ZenodoCommand::Verify { json: true, .. }
+                }
+                | Command::Config {
+                    action: ConfigCommand::Show
+                        | ConfigCommand::Path
+                        | ConfigCommand::Agent {
+                            action: AgentConfigCommand::List { json: true }
+                                | AgentConfigCommand::Show { .. }
+                                | AgentConfigCommand::Route {
+                                    action: AgentRouteCommand::List { json: true, .. }
+                                }
+                        }
+                }
+        )
     )
 }
 
+fn is_quiet_background_diagnostics(
+    command: &Option<Command>,
+    is_verbose: bool,
+    is_stderr_tty: bool,
+) -> bool {
+    !is_verbose && (!is_stderr_tty || is_machine_readable_command(command))
+}
+
+fn emit_background_notice(quiet_diagnostics: bool, message: &str) {
+    if quiet_diagnostics {
+        debug!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
+}
+
 #[cfg(unix)]
-fn reexec_updated_binary(binary_path: &Path) {
+fn reexec_updated_binary(binary_path: &Path, quiet_diagnostics: bool) {
     let err = std::process::Command::new(binary_path)
         .args(std::env::args_os().skip(1))
         .env(UPDATE_REEXEC_ENV_NAME, "1")
         .exec();
-    eprintln!(
-        "warning: updated plugin binary at {} but failed to re-execute it: {err}",
-        binary_path.display()
+    emit_background_notice(
+        quiet_diagnostics,
+        &format!(
+            "warning: updated plugin binary at {} but failed to re-execute it: {err}",
+            binary_path.display()
+        ),
     );
 }
 
 #[cfg(not(unix))]
-fn reexec_updated_binary(_binary_path: &Path) {}
+fn reexec_updated_binary(_binary_path: &Path, _quiet_diagnostics: bool) {}
 
 async fn maybe_sync_plugin_binary(
     state_dir: &Path,
     current_exe: &Path,
     plugin_root: &Path,
     effective_mode: UpdateMode,
+    quiet_diagnostics: bool,
+    is_machine_readable: bool,
 ) {
-    let manifest_version = match read_plugin_manifest_version(plugin_root) {
-        Ok(version) => version,
-        Err(err) => {
-            debug!(error = %err, "skipping plugin version sync after manifest read error");
-            return;
-        }
-    };
-    if manifest_version == CLI_VERSION_STR {
-        return;
-    }
-    let native_path = match resolve_plugin_native_path(plugin_root) {
-        Ok(path) => path,
-        Err(err) => {
-            debug!(error = %err, "skipping plugin version sync after plugin root resolution error");
-            return;
-        }
-    };
     let path_env = std::env::var_os("PATH");
     let endpoints = UpdateEndpoints::production();
-    let now_unix = resolve_current_unix();
-    let opts = UpdateRuntimeOptions {
+    let opts = PluginStartupSyncOptions {
         state_dir,
         current_version: CLI_VERSION_STR,
         current_exe,
-        plugin_root: Some(plugin_root),
+        plugin_root,
         path_env: path_env.as_deref(),
         effective_mode,
         endpoints: &endpoints,
-        now_unix,
+        now_unix: resolve_current_unix(),
+        quiet_diagnostics,
+        is_machine_readable,
+        is_stdin_tty: std::io::stdin().is_terminal(),
+        is_stderr_tty: std::io::stderr().is_terminal(),
+        checksum_timeout: Duration::from_secs(PLUGIN_CHECKSUM_TIMEOUT_SECS),
+        archive_timeout: Duration::from_secs(PLUGIN_ARCHIVE_TIMEOUT_SECS),
     };
-
-    match effective_mode {
-        UpdateMode::Off => {}
-        UpdateMode::Ask => {
-            let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-            if !can_prompt {
-                eprintln!("{}", format_plugin_mismatch_notice(&manifest_version));
-                return;
-            }
-            let prompt = format!(
-                "Plugin expects exactory v{manifest_version} (running v{CLI_VERSION_STR}). Install to plugin bin?"
-            );
-            if !matches!(prompt_update_confirmation(&prompt, true), Ok(true)) {
-                eprintln!("{}", format_plugin_mismatch_notice(&manifest_version));
-                return;
-            }
-            let lock = acquire_update_lock_with_wait(
-                state_dir,
-                Duration::from_millis(FOREGROUND_LOCK_WAIT_MS),
-                Duration::from_millis(FOREGROUND_LOCK_POLL_MS),
-            )
-            .await;
-            let Ok(_guard) = lock else {
-                eprintln!("{}", format_plugin_mismatch_notice(&manifest_version));
-                return;
-            };
-            match install_release_version(
-                &opts,
-                &native_path,
-                &manifest_version,
-                Duration::from_secs(PLUGIN_CHECKSUM_TIMEOUT_SECS),
-                Duration::from_secs(PLUGIN_ARCHIVE_TIMEOUT_SECS),
-            )
-            .await
-            {
-                Ok(_) => reexec_updated_binary(&native_path),
-                Err(err) => {
-                    eprintln!(
-                        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (sync failed: {})",
-                        sanitize_error_for_state(&err)
-                    );
-                }
-            }
+    match run_plugin_startup_sync(&opts, |prompt| {
+        matches!(prompt_update_confirmation(prompt, true), Ok(true))
+    })
+    .await
+    {
+        PluginStartupSyncOutcome::Installed { native_path, .. } => {
+            reexec_updated_binary(&native_path, quiet_diagnostics);
         }
-        UpdateMode::Auto => {
-            if load_update_state(state_dir).is_plugin_target_in_cooldown(
-                plugin_root,
-                &manifest_version,
-                now_unix,
-            ) {
-                return;
-            }
-            let _guard = match try_acquire_update_lock(state_dir) {
-                Ok(Some(guard)) => guard,
-                Ok(None) => {
-                    eprintln!(
-                        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (another update is in progress)"
-                    );
-                    return;
-                }
-                Err(err) => {
-                    let sanitized = sanitize_error_for_state(&err);
-                    debug!(error = %err, "failed acquiring update lock for plugin sync");
-                    eprintln!(
-                        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (auto-sync skipped: {sanitized})"
-                    );
-                    return;
-                }
-            };
-            let state = load_update_state(state_dir);
-            if state.is_plugin_target_in_cooldown(plugin_root, &manifest_version, now_unix) {
-                return;
-            }
-            if native_path != current_exe
-                && is_regular_executable_file(&native_path)
-                && state
-                    .find_target_record(&native_path)
-                    .and_then(|r| r.last_installed_version.as_deref())
-                    == Some(manifest_version.as_str())
-            {
-                reexec_updated_binary(&native_path);
-                return;
-            }
-            match install_release_version(
-                &opts,
-                &native_path,
-                &manifest_version,
-                Duration::from_secs(PLUGIN_CHECKSUM_TIMEOUT_SECS),
-                Duration::from_secs(PLUGIN_ARCHIVE_TIMEOUT_SECS),
-            )
-            .await
-            {
-                Ok(_) => reexec_updated_binary(&native_path),
-                Err(err) => {
-                    let sanitized = sanitize_error_for_state(&err);
-                    let mut failed_state = load_update_state(state_dir);
-                    failed_state.last_error = Some(sanitized.clone());
-                    failed_state.record_plugin_target_failure(
-                        plugin_root,
-                        &manifest_version,
-                        now_unix.saturating_add(DEFAULT_ERROR_COOLDOWN_SECS),
-                        now_unix,
-                    );
-                    let _ = save_update_state(state_dir, &failed_state, now_unix);
-                    eprintln!(
-                        "exactory plugin expects v{manifest_version}, running v{CLI_VERSION_STR} (auto-sync skipped: {sanitized})"
-                    );
-                }
-            }
+        PluginStartupSyncOutcome::TargetAlreadyCurrentOrNewer {
+            native_path,
+            should_reexec: true,
+            ..
+        } => {
+            reexec_updated_binary(&native_path, quiet_diagnostics);
         }
+        PluginStartupSyncOutcome::SkippedPrompt { notice }
+        | PluginStartupSyncOutcome::LockContended { notice }
+        | PluginStartupSyncOutcome::Failed { notice, .. } => {
+            emit_background_notice(quiet_diagnostics, &notice);
+        }
+        PluginStartupSyncOutcome::SkippedDisabled
+        | PluginStartupSyncOutcome::UpToDate
+        | PluginStartupSyncOutcome::CooldownActive
+        | PluginStartupSyncOutcome::TargetAlreadyCurrentOrNewer {
+            should_reexec: false,
+            ..
+        } => {}
     }
 }
 
-fn maybe_trigger_standalone_background_update(ctx: &RuntimeContext, effective_mode: UpdateMode) {
+fn maybe_trigger_standalone_background_update(
+    ctx: &RuntimeContext,
+    effective_mode: UpdateMode,
+    quiet_diagnostics: bool,
+) {
     let (Some(state_dir), Some(current_exe)) =
         (ctx.state_dir.as_deref(), ctx.current_exe.as_deref())
     else {
@@ -638,8 +640,11 @@ fn maybe_trigger_standalone_background_update(ctx: &RuntimeContext, effective_mo
     if effective_mode == UpdateMode::Ask
         && let Some(latest) = state.find_cached_track_update(&endpoints, CLI_VERSION_STR)
     {
-        eprintln!(
-            "exactory update available: v{CLI_VERSION_STR} -> v{latest} (run \"exactory update\")"
+        emit_background_notice(
+            quiet_diagnostics,
+            &format!(
+                "exactory update available: v{CLI_VERSION_STR} -> v{latest} (run \"exactory update\")"
+            ),
         );
     }
     let Ok(track_url) = endpoints.resolve_track_metadata_url(CLI_VERSION_STR) else {
@@ -729,5 +734,51 @@ mod tests {
                 "a1",
             ]
         );
+    }
+
+    #[test]
+    fn rewrites_problem_relocated_and_keeps_research_vs_review_budget_distinct() {
+        let meta = rewrite_multicall_args(
+            vec![
+                "exactory".into(),
+                "problem-citation-metadata".into(),
+                "--help".into(),
+            ],
+            Some("exactory-research"),
+        );
+        assert_eq!(
+            meta,
+            vec!["exactory", "problem", "citation-metadata", "--help"]
+        );
+
+        let form = rewrite_multicall_args(
+            vec!["exactory".into(), "problem-forming".into(), "--help".into()],
+            Some("exactory-research"),
+        );
+        assert_eq!(form, vec!["exactory", "problem", "forming", "--help"]);
+
+        let res_budget = rewrite_multicall_args(
+            vec!["exactory".into(), "budget".into(), "--help".into()],
+            Some("exactory-research"),
+        );
+        assert_eq!(res_budget, vec!["exactory", "research", "budget", "--help"]);
+
+        let rev_budget = rewrite_multicall_args(
+            vec!["exactory".into(), "review-budget".into(), "--help".into()],
+            Some("exactory-research"),
+        );
+        assert_eq!(rev_budget, vec!["exactory", "review", "budget", "--help"]);
+    }
+
+    #[test]
+    fn suppresses_background_diagnostics_on_non_tty_or_json_commands_unless_verbose() {
+        let status_cmd = Cli::parse_from(["exactory", "research", "status"]).command;
+        assert!(is_quiet_background_diagnostics(&status_cmd, false, true));
+        assert!(is_quiet_background_diagnostics(&status_cmd, false, false));
+        assert!(!is_quiet_background_diagnostics(&status_cmd, true, false));
+
+        let setup_cmd = Cli::parse_from(["exactory", "setup"]).command;
+        assert!(!is_quiet_background_diagnostics(&setup_cmd, false, true));
+        assert!(is_quiet_background_diagnostics(&setup_cmd, false, false));
     }
 }

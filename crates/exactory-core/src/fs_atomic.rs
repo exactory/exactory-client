@@ -53,6 +53,73 @@ pub fn open_verified_regular_file(path: &Path) -> CoreResult<File> {
     Ok(file)
 }
 
+pub fn read_confined_regular_file(root: &Path, rel: &str) -> CoreResult<Option<Vec<u8>>> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(CoreError::Validation(format!(
+            "invalid confined relative path: '{rel}'"
+        )));
+    }
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::format_io(root, err)),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "confined root must be a real directory: {}",
+            root.display()
+        )));
+    }
+    let canon_root = fs::canonicalize(root).map_err(|e| CoreError::format_io(root, e))?;
+    let mut cur = root.to_path_buf();
+    let segments: Vec<&str> = rel.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(CoreError::Validation(format!(
+                "invalid confined relative path segment in '{rel}'"
+            )));
+        }
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::format_io(&cur, err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Validation(format!(
+                "output_seal_symlink: refusing symlink component '{}' in '{}'",
+                cur.display(),
+                rel
+            )));
+        }
+        let is_last = idx + 1 == segments.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(CoreError::Validation(format!(
+                    "refusing non-regular file at confined path '{rel}'"
+                )));
+            }
+        } else if !meta.is_dir() {
+            return Err(CoreError::Validation(format!(
+                "refusing non-directory intermediate path '{}' in '{rel}'",
+                cur.display()
+            )));
+        }
+    }
+    let canon_target = fs::canonicalize(&cur).map_err(|e| CoreError::format_io(&cur, e))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(CoreError::Validation(format!(
+            "confined path '{rel}' escapes root '{}'",
+            root.display()
+        )));
+    }
+    let mut file = open_verified_regular_file(&cur)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| CoreError::format_io(&cur, e))?;
+    Ok(Some(buf))
+}
+
 pub fn compute_file_hashes(path: &Path) -> CoreResult<FileHashes> {
     let mut file = open_verified_regular_file(path)?;
     let mut sha_hasher = Sha256::new();
@@ -106,7 +173,20 @@ pub fn ensure_private_dir(path: &Path) -> CoreResult<()> {
             {
                 refuse_symlink_dir(parent)?;
             }
-            fs::create_dir(path).map_err(|e| CoreError::format_io(path, e))?;
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta =
+                        fs::symlink_metadata(path).map_err(|e| CoreError::format_io(path, e))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(CoreError::Validation(format!(
+                            "refusing non-directory or symlink path: {}",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(err) => return Err(CoreError::format_io(path, err)),
+            }
         }
         Err(err) => return Err(CoreError::format_io(path, err)),
     }

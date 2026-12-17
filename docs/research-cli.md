@@ -3627,7 +3627,7 @@ The recurring types are:
 | JSON locator | `{ "kind": "json", "pointer": string, "value": any JSON value }`, naming an exact value in the saved JSON. |
 | Objective | `{ "kind": "objective", "id": string, "statement": string, "title"?: string, "category"?: string }`, preserving the complete original research objective. `title` is the working title of the paper and `category` its arXiv category. Each is optional nonblank text (`invalid_target` otherwise). Entering `write` records the draft workspace from them when no draft record and no `.exactory/draft.json` entry exist (see "Milestone transitions and preparation presets"). Give them when the objective is committed: added to a committed objective, they are a change of it, which `target` refuses with `objective_locked`. |
 | Verification target | `{ "kind": "work", "id": string, "source_id": string or null, "sha256": string or null }`. The two nullable fields are both null during incomplete preparation or both identify the available original main body. |
-| Result evidence | `{ "kind": "result", "execution_id": string, "output_id": string, "artifact": ArtifactRef, "locator": Locator }`. The artifact must equal the output descriptor that the execution recorded (`result_evidence_mismatch` otherwise), and the stored bytes must match its hash and size. `exactory-lab run` and `reconcile-run` print these values for a managed run: `execution_id` is their `execution_id`, and `output_id` and `artifact` are the `id` and the `artifact` of one entry of their `outputs` (see "Actual execution"). The locator is a span, text or JSON locator into a text or JSON output, an artifact locator, or a result PDF locator. |
+| Result evidence | `{ "kind": "result", "execution_id": string, "output_id": string, "artifact": ArtifactRef, "locator": Locator }`. The artifact must equal the output descriptor that the execution recorded (`result_evidence_mismatch` otherwise), and the stored bytes must match its hash and size. For a managed run, `execution_id` and the `outputs` map (keyed by each declared output's `id`, or `path` when `id` is omitted, carrying the canonical `ArtifactRef` alongside `declared_path` and optional `requirement_id`) are stored on the committed `execution` record in the workspace store (`reconcile-run` also returns `execution_id`, `summary`, and `terminal` inside `result`, while `exactory-lab run` prints the observation summary with `missing_outputs`; see "Actual execution"). The locator is a span, text or JSON locator into a text or JSON output, an artifact locator, or a result PDF locator. |
 | Artifact locator | `{ "kind": "artifact" }`, with no other field, in result evidence only. It cites a whole output of any media type, for example a PNG, SVG or PDF file. It cannot cite a source. A reviewer packet delivers the cited output under the media type that `bind-run` declared for it: as text when its bytes are UTF-8; as a native file or image input on the `openai_responses_v1` route when it is a PDF or an image; and otherwise, on that route, as an evidence entry with `delivery: "inline-result-bytes"`, the exact bytes in base64 inside the JSON packet. The harness checks that the request carried those exact bytes; the entry is no native attachment, and what the reviewer reports about such bytes rests on the reviewer's own decoding. The text-only routes (`claude_cli_v1`, `codex_cli_v1` and `codex_cli_framed_v1`) omit the bytes of a PDF, an image and such an output, with `encoding: "omitted"`, `delivery: "bytes-omitted-on-text-route"` and a note that says so. An artifact that is not UTF-8 text, a PDF, an image or a recorded result output is refused with `review_evidence_unreadable`. |
 | Result PDF locator | `{ "kind": "pdf", "page_index": integer, "printed_page": string or null, "region": [x, y, width, height] }` in result evidence. The output must be `application/pdf` and start with the PDF signature. The page count comes from `pdfinfo` on the output bytes, with a 30-second deadline and a 64 KiB output limit, and `pdfinfo` must print exactly one positive `Pages:` line. A missing `pdfinfo`, a failed run or another page count is `invalid_locator`. `page_index` counts from zero and lies inside the output; the region is normalized to the page, as for a source PDF locator. A source PDF locator still needs the acquired original and its page map. |
 | Source evidence | `{ "kind": "source", "link": Link }`. Consequential synthesis, development and round evidence requires the applicable full reading. |
@@ -3764,7 +3764,7 @@ File paths in a payload. These fields name a file or a directory of the workspac
 | `cycle` | `id`, `author`, `objective`, `scope`, `hypothesis`, `question`, `strategy`, `predecessor`, `inheritance`, `reopening`, `distinguishing_test`, `expected_outcomes`, `failure_signals`, `evidence_requirements`, `literature`, `resource_limits` | The full nested example includes a first cycle. Successors retain checkpoint lineage and account limits. Optional `prior_knowledge`, `{program, program_path, probe_ids, account}`, discloses the runs of the plan's program that probes recorded before the plan (see "Planning a successor"). In a problem record, optional `test_declaration`, `{alternative, excluded_outcome, prior_knowledge, search_id}`, declares the run as a test of the current statement before the execution ([The test declaration of a plan](#the-test-declaration-of-a-plan)). The `prior_knowledge` of the declaration is a field of the declaration, and it is another thing than the `prior_knowledge` of the plan. |
 | `admit` | `id`, `cycle_id`, `plan_digest`, `command`, `reserved_units` | Command has `argv`, `program`, `inputs`, `versions`, `seed`, `seed_reason`. This reserves resources; it does not launch. Optional `format_only_of` names the id of a completed, assessed, managed execution of the same plan and declares that the new run changes only the format of its outputs (see "Actual execution"). The program must be the program that the plan's `prior_knowledge` froze (`preplan_program_mismatch`), and a plan without that account cannot admit a program that a disclosed probe ran before the plan was recorded (`preplan_probe_missing`; see "Planning a successor"). |
 | `bind-run` | `admission_id`, `script`, `backend`, `timeout_seconds`, `inputs`, `outputs`, `usage_unit` | Backend is `local` or `colab`; usage is planned `execution` or `wall_seconds`. Inputs map each admitted artifact to a relative path. |
-| `reconcile-run` | `admission_id` | Optional `resolution`, `reason`: `interrupted` for a confirmed dead local owner, or `not_released` for a Colab claim with no durable release. Unknown released remote work remains pending. The result is the run summary, as before, with `execution_id` and `outputs` of the execution that the store records for the admission after the command, or null for both when it records none (see "Actual execution"). The receipt of the request holds the summary alone. Some runs that an earlier release claimed or admitted fail with `invalid_input` (see "Actual execution"). Their metric or seed exceeds the store bounds in a new record or result. |
+| `reconcile-run` | `admission_id` | Optional `reason`, `confirm_terminated`, `termination_evidence`. Reconciles an interrupted local execution claim after verifying process ownership and terminal evidence. Returns the store mutation receipt JSON (`{revision, request_id, result}`), where `result` reports `status` (`recovered_terminal`, `recovery_required`, `reconciled`, or `already_observed`) together with the recovered `execution_id`, `summary`, `evidence_standing`, `authenticated_completion`, or updated `prelaunch` record. Preview mode (`--check`) returns `{valid, check_only, operation, preview}` without modifying the store or disk. |
 | `result` | `id`, `cycle_id`, `origin`, `command`, `status`, `exit_code`, `usage`, `outputs`, `notes` | Public JSON permits imported history only. Its exact `origin.original`, `reason`, and `deduction` fields are shown in the example. Managed outcomes come from run/reconcile. |
 | `assess` | `id`, `cycle_id`, `author`, `scope`, `execution_ids`, `result`, `validity_checks`, `outcomes`, `failures`, `findings`, `assumptions`, `remaining_obligations`, `objective_status`, `disposition`, `development` | Full nested example includes outcome judgments, distinct validity checks, and development/branch assessments. Optional `inheritance_refresh` explicitly binds current reassessments of the same ancestors without changing the prospective plan. A validity check with `status: passed` cites a completed output of a planned `validation` requirement; otherwise `assess` records nothing and fails with `validity_evidence_missing`, whose `check_ids` list every such check. A `failed` or `unresolved` check is recorded with the `validity_unresolved` obligation. |
 | `checkpoint` | `id`, `cycle_id`, `assessment_id`, `reason`, `next_hypothesis`, `select_for_readiness` | An unassessed unresolved checkpoint may have null assessment; it supplies no validated-result credit. |
@@ -3968,7 +3968,7 @@ old stores keep their report shape. Summary plan IDs are truncated to 64 charact
 nonpositive values or case relationships produce `invalid_input`; immutable ID,
 revision and request conflicts use the normal mutation errors.
 
-## Exploratory computation (`probe-intent`, `probe`)
+## Exploratory computation (`probe`)
 
 Run a local computation at any stage, including before a target or cycle exists:
 
@@ -3977,46 +3977,62 @@ exactory-lab probe --id finite-check-1 --question "Does the finite example fit?"
   --script check.py --input data.json --output-dir results --timeout 30
 ```
 
-The launcher pins the script and repeated `--input` files, records a managed
-intent, and reserves the timeout against the experiment wall-time budget before
-launch. It requires an initialized configuration, with no target, stage or
-readiness check. It runs in the nearest workspace that holds a research store:
-a study, or a problem record of `problem-init`, which has no `study.json`. The
-intent payload is:
+The launcher validates the probe options, stages read-only copies of the script
+and repeated `--input` files, commits `probe_intent` and `probe_launch` before
+spawning the child process, runs the program under the configured timeout and
+stream limit, and commits `probe_artifact` and `probe` after execution. It
+requires an initialized workspace store, with no target, stage or readiness
+check. It runs in the nearest workspace that holds a research store: a study, or
+a problem record of `problem-init`, which has no `study.json`. `exactory-lab
+probe` manages the `probe_intent`, `probe_launch`, `probe_artifact`, and `probe`
+records directly.
+
+The `probe_intent` record persisted before launch has the shape:
 
 ```text
-{id, question, interpreter, program, inputs, timeout_seconds}
+{id, run_key, probe_id, question, cycle_id, program_path, outputs_unread, request_identity}
 ```
 
-Question and interpreter are nonempty text; program is a pinned artifact
-descriptor and inputs is an array of them. `timeout_seconds` is finite and
-positive. A different payload under an existing ID is refused. Record one with
-`exactory-research probe-intent --file intent.json --expected-revision REV
---request-id probe-intent:ID`.
-
-A probe can also disclose a run of a program that a later plan admits. Give
-`exactory-lab probe` the options `--cycle-id ID` and `--program-path PATH`
-together (`invalid_input` with only one of them). `ID` is the id of the future
-`cycle`, and `PATH` is the stable workspace-relative path of the program across
-its versions. The launcher then adds `program_run` to the intent:
+The `probe_launch` record persisted in the same transaction has the shape:
 
 ```text
-{cycle_id, program_path, read_outputs}
+{id, run_key, probe_id, config_sha256, run_dir, outputs_unread, sealed_run_dir, request_identity}
 ```
 
-`read_outputs` lists the run-relative paths of the outputs that you read:
-`work/FILE` for a file under the run's working directory, `stdout` or `stderr`.
-Repeat `--read-output PATH` for each of them. Without a read path the run is a
-completion check: every output and both streams are stored sealed under
-`research/sources/sealed/`, and the outcome records `outputs_unread: true`. A
-sealed object keeps its bytes and its hash, but no ordinary read returns it. A
-reading, a source passage, a result reference, an import or a pin of a sealed
-object fails with `artifact_sealed`, and review packets and native exports carry
-its hash, size and media type without the bytes. With at least one read path
-nothing is sealed, and `read_outputs` names each declared path that the run
-produced, with its hash. A disclosure whose cycle already has a plan is refused
-with `preplan_cycle_frozen`. An existing intent cannot gain this context: a
-different payload under its ID is refused.
+Question is nonempty text, `timeout_seconds` is finite and positive, and
+`request_identity` records the normalized invocation parameters (`id`,
+`question`, `observation`, `output_dir`, `timeout_seconds`,
+`stream_limit_bytes`, `interpreter`, `cycle_id`, `program_path`,
+`read_outputs`, `script_original_path`, `script_name`, `script_sha256`, and
+ordered `inputs` with `original_path`, `staged_name`, and `sha256`).
+
+A probe can also disclose a preplan run of a program that a later cycle plan may
+admit. Give `exactory-lab probe` the options `--cycle-id ID` and
+`--program-path PATH` together (`invalid_input` with only one of them). `ID` is
+the id of the future `cycle`, and `PATH` is the canonical workspace-relative
+path of the program (`unsafe_path` otherwise). Repeat `--read-output PATH` for
+each run-relative output path that you read (`work/FILE`, `stdout`, or
+`stderr`). Without a read path the run is a completion check: the harness
+creates a read-only `.sealed` marker inside the run directory and records
+`outputs_unread: true` and `sealed_run_dir: true` on `probe_launch` before
+launching the child process, stores every captured output and both streams
+sealed under `research/sources/sealed/`, removes unsealed run-directory copies
+after sealing, and records `outputs_unread: true` and `sealed_run_dir: true` on
+the committed `probe` record (and `sealed: true` on `probe_artifact`). Because
+`.sealed` and `sealed_run_dir: true` are written before launch, even an
+interrupted or failed completion-only run remains protected against ordinary
+ingestion. A sealed object or any path inside a sealed probe run directory keeps
+its hash, but no ordinary read, artifact pin, import, deposit input, or CLI
+`--file` load returns it (`artifact_sealed`), and review packets and native
+exports carry only hash, size and media type without bytes. With at least one
+read path nothing is sealed, every declared path must be produced by the run
+(`probe_read_output_missing` otherwise, after writing `terminal.json` and
+committing a durable failed `probe.record`), and `read_outputs` on the committed
+`probe` record lists each declared path with its hash (`requested_read_outputs`
+and `missing_read_outputs` record the declared and absent paths). A disclosure
+whose cycle already has a plan (including plans linked only via `admissions`) is
+refused with `preplan_cycle_frozen` both before staging and inside the
+serialized `probe.launch` transaction.
 
 ```sh
 exactory-lab probe --id completion-check-1 --question "Does the program run to completion?" \
@@ -4029,126 +4045,86 @@ relative to the current directory, and `--program-path` is recorded as given: a
 canonical workspace-relative path (`unsafe_path` otherwise) that the harness does
 not compare with the script.
 
-The script receives `[current_python, copied_script, copied_input, ...]`, with
-closed stdin and a fresh cwd under `research/probes/ID/`. `--output-dir` is
-relative to that cwd and defaults to `.`. Every new or modified file there is
-pinned, including modified copies of original inputs; the intent retains their
-original bytes. Outputs, stdout and stderr retain exploratory provenance through
-later result imports. They supply no managed prospective execution credit.
-Unrelated imported history keeps its existing standing. A separate, actually
-observed admitted execution may validate the same result independently.
+The script receives `[interpreter, copied_script, copied_input, ...]`, with
+closed stdin and a fresh working directory `work/` inside
+`research/probes/ID/<run-tag>/`. `--output-dir` is relative to that `work/`
+directory and defaults to `.`. Every new or modified file there is stored as an
+artifact, including modified copies of original inputs; staged copies under
+`program/` and `inputs/` are read-only. Outputs, stdout and stderr retain
+exploratory provenance through later result imports. They supply no managed
+prospective execution credit. Unrelated imported history keeps its existing
+standing. A separate, actually observed admitted execution may validate the same
+result independently.
 
-The outcome payload is:
-
-```text
-{id, command, outputs, stdout, stderr, exit_status, elapsed_seconds, observation}
-```
-
-An outcome whose capture failed also holds `capture_failure`. Command and
-observation are required text. Outputs is an array of pinned
-descriptors; stdout and stderr are pinned descriptors. Elapsed seconds is finite
-and nonnegative. Exit status is an integer code, `timed_out`, `failed`,
-`output_bound` or `interrupted`. Nonzero exits, timeout cleanup, launch failures
-and output-bound outcomes retain actual usage. Recording the outcome charges it
-even if the actual cost exhausts the budget, and releases the intent's hold.
-`--observation TEXT` overrides the factual default. Manual recording uses
-`exactory-research probe --file outcome.json --expected-revision REV
---request-id probe:ID`; a locally claimed launch must retain its terminal evidence.
-
-A disclosed run adds `program_run` to the outcome:
+The committed `probe` record has the shape:
 
 ```text
-{started_at, ended_at, outputs, read_outputs, outputs_unread}
+{id, run_key, run_dir, question, observation, cycle_id, program_path, status,
+ exit_code, read_outputs, requested_read_outputs, missing_read_outputs,
+ outputs_unread, sealed_run_dir, exit_status, duration_s, stdout, stderr,
+ outputs, capture_failure, diagnostics, diagnostic, terminal_error,
+ request_identity}
 ```
 
-The worker observes `started_at` and `ended_at` as UTC timestamps. `outputs`
-names every captured file and both streams as `{path, sha256}` pairs, in the
-order of the outcome's `outputs` followed by `stdout` and `stderr`.
-`read_outputs` is the subset that the intent declared read, and `outputs_unread`
-is true exactly when the intent declared no read path. A recorded outcome must
-keep the intent's context: `invalid_input` for a missing context, a changed
-hash, a changed read policy, a repeated path, or a completed run without both
-times. Recovery of an interrupted run keeps the times it observed and records a
-missing time as `null`; it never invents an execution time. The readiness export
-lists each disclosed run beside the admissions of its plan (see "Review,
-publication, and verification").
+`probe_artifact` records `{id, run_key, probe_id, run_dir, sealed, artifacts}`.
+`status` is `completed`, `failed`, `timed_out`, or `partial`. `exit_code` is the
+integer exit status or `null`. `exit_status` is an integer code, `timed_out`,
+`failed`, or `output_bound`. `duration_s` is finite and nonnegative. `stdout`,
+`stderr`, and `outputs` hold pinned artifact descriptors (or `null` / partial
+entries if storage failed, alongside `capture_failure`, `diagnostics`,
+`diagnostic`, and `terminal_error`). `--observation TEXT` records caller-supplied
+observation text and defaults to an empty string (`""`).
 
-A worker retains exclusive ownership independently of its launcher. The frozen
-`supervision.json` records worker and program identities, the process group and
-deadline. If the worker disappears, an independent watchdog process enforces
-that deadline even when nobody retries. It writes `supervisor-timeout.json`,
-terminates the original program group, verifies that the group has no running
-members, and writes `supervisor-terminal.json`. These files retain the frozen
-configuration and process identities and measured elapsed time. A later retry
-uses the terminal evidence to capture outputs, record the outcome, reconcile
-actual usage and release the reservation after verifying termination.
+Each invocation acquires an exclusive per-probe lock under
+`.exactory/probe-locks/ID.lock`, checks existing terminal `probe` records and
+non-terminal `probe_launch` records before reading live script files or staging
+directories, and executes fresh runs inside an isolated run directory under
+`research/probes/ID/run-<nanos>-<pid>` in its own Unix process group under the
+configured timeout and stream limit. Before reading outputs, the launcher
+verifies directory confinement, pins directory device/inode identity across
+child execution, and reads captured outputs once through confined `O_NOFOLLOW`
+descriptors. Repeating a terminal `--id` with matching `request_identity`
+(parameters, interpreter, stream limit, and inputs) replays the committed
+outcome record without re-running the program (permitting replay after the
+original script or input file was deleted only when the exact normalized path
+and filename match); changing any parameter, stream limit, filename, path, or
+input digest under an existing `--id` fails with `request_id_conflict`, and
+retrying an interrupted `--id` whose `probe_launch` has no terminal outcome
+fails with `probe_interrupted_recovery_required`. Use a new `--id` for a new
+execution. Completion-only preplan probes (`--cycle-id` without `--read-output`)
+record `sealed_run_dir: true` in the store before launch alongside a `0o400`
+`.sealed` marker so the run directory remains sealed against ingestion even if
+`.sealed` is removed externally.
 
-A retry
-during a live run prints `{"id":"ID","status":"pending","state":"running"}`
-and changes neither the revision nor the reservation. A terminal ID prints its
-original receipt, even if the newly supplied script path no longer exists; it
-never executes again. An intent without an outcome is reconciled only after its
-owner lock is free and the original computation has stopped, or checked terminal
-evidence and process-group checks establish completion. Complete
-files recover the original result; otherwise the outcome is `interrupted`.
-Partial artifacts remain pinned. Last measured elapsed time is charged and any
-unmeasured remainder is explicitly counted as unknown resource usage. Absence of
-an outcome alone never releases a hold. Use a new ID for a new execution.
+Each captured stream is bounded at 32 MiB by default (`stream_limit_bytes`).
+Exceeding that bound terminates the process group and records `status: "partial"`
+and `exit_status: "output_bound"`; the bounded prefix is pinned, the raw file
+remains, and its full SHA identity retains exploratory provenance. Any
+post-launch failure (spawn error, pumped log integrity mismatch
+`execution_log_tampered`, replaced or symlinked output directory
+`unsafe_probe_output_directory`, unreadable output, artifact storage failure, or
+missing declared `read_outputs` path `probe_read_output_missing`) passes through
+one unified post-launch finalization path. That path writes `terminal.json` when
+the run directory remains confined, commits a durable failed `probe.record`
+whenever the store remains writable (recording `exit_status: "failed"` or
+`"output_bound"`, a `capture_failure` diagnostic string when capture or storage
+fails, `diagnostics`, `missing_read_outputs`, and any safely stored artifacts
+without fabricating `ArtifactRef` values on storage failure), and then returns
+the corresponding error so callers cannot treat an incomplete or unsafe probe
+capture as successful.
 
-The launcher and the worker write the records of a probe while other commands
-write to the same store. Each of these writes depends on the records that it
-reads, and not on the revision of the store. Every write reads records of the
-probe itself. The intent also reads `configuration/research`, the
-experiment account and budget, every other intent and whether it has an
-outcome, and the cycle plan of a disclosed run. The outcome also reads
-`configuration/research` and the experiment account and budget. A commit of
-another command that changes one of these records refuses the write, and the
-write is then prepared again: for example, the intent or the outcome of another
-probe, or a change of the budget. A commit that changes none of them does not
-refuse it. A busy store is waited for, for at most 600 seconds for each record
-that the probe writes. When the worker still cannot write a record after that
-time, it ends, and the launcher writes the records of the capture itself, with
-the same wait. When the launcher still cannot write a record after that time,
-`exactory-lab probe` is refused with `store_busy`, and `details.cause` holds
-the last refusal. The message says what was recorded and what the same command
-with the same `--id` does next:
+The launcher prints JSON receipts for normal outcomes (including timed-out or
+non-zero program exits without capture or disclosure failures) and returns an
+error after durable failure accounting when a capture, integrity, storage, or
+`read_outputs` disclosure check fails. Its managed request IDs are
+`probe-launch:ID` and `probe:ID`.
 
-- The intent was not recorded. Nothing was recorded, and the program did not
-  run. The same command records the intent and runs the program.
-- The launch was not recorded. The intent is recorded and keeps its
-  reservation, and the program did not run. The same command does not run the
-  program: it records the probe as `interrupted`, without outputs, and ends the
-  reservation. After that, run the program under a new `--id`.
-- A later record was not written. The probe has no outcome and keeps its
-  reservation. If its program has run, the files of the run are kept. The same
-  command records the outcome from the kept files and does not run the program
-  again.
-
-Each captured stream is bounded at 32 MiB. Exceeding that bound terminates the
-process group and records `output_bound`; the bounded prefix is pinned, the raw
-file remains, and its full SHA identity retains exploratory provenance. An
-output that the worker cannot read safely gives a charged failed capture: a
-link, a path that leaves the output directory, or a file that cannot be read. No
-unsafe artifact is admitted. The outcome then has `exit_status: "failed"`, or
-`"output_bound"` when a stream exceeded 32 MiB, and the member
-`capture_failure: {code, program_exit_status}`. `code` names the cause, and
-`program_exit_status` is the exit status of the program. When the store or the
-artifact store refuses a write of a capture, the capture ends without an
-outcome.
-The launcher prints JSON receipts successfully for recorded failures and timeouts.
-Its managed request IDs are `probe-intent:ID`, `probe-launch:ID` and `probe:ID`.
-
-Errors include `configuration_missing`, `resource_budget_exhausted` before launch,
-`probe_intent_missing` for an outcome without an intent, `invalid_input`,
-`artifact_missing`, `artifact_corrupt`, `artifact_sealed`, `unsafe_path`,
-`preplan_cycle_frozen`, `store_busy` (see above), and normal
-immutable/revision/request conflicts. `probe_io` is an operating-system error of
-the launcher or of a capture. It records no outcome. Once the cause is gone, the
-same command with the same `--id` acts as it does after `store_busy`: it runs
-the program if the intent was not recorded, it records the probe as
-`interrupted` if the launch was not recorded, and otherwise it records the
-outcome from the kept files. Status adds `probes: {count, elapsed_seconds}` when
-probe history exists. Probes alone never form a result candidate.
+Errors include `invalid_input`, `artifact_missing`, `artifact_corrupt`,
+`artifact_sealed`, `unsafe_path`, `unsafe_probe_output_directory`,
+`execution_log_tampered`, `probe_read_output_missing`,
+`probe_interrupted_recovery_required`, `preplan_cycle_frozen`, `store_busy`, and
+`request_id_conflict`. Status adds `probes: {count, elapsed_seconds}` when probe
+history exists. Probes alone never form a result candidate.
 
 ## Search depth, coverage and provisional questions (`search`)
 
@@ -4484,7 +4460,7 @@ exactory-lab run code/program.py --admission run-1 --backend local --timeout 30 
   --expected-revision 42 --request-id actual-run-001
 ```
 
-Backend, timeout, and seed must match the binding and admission. A null seed needs its declared reason; a seed is passed as `EXACTORY_LAB_SEED`. The run's metric comes from the first of three sources that gives one. A line or file gives a metric only when its JSON is finite and within two bounds. It nests at most 32 levels, the same depth as a command input (see "Inputs and receipts"). It holds no integer of more than 4300 digits, so that every supported Python reads the metric back from the store. The first source is the last stdout line that gives a metric and has a `metric` key. The second is the conventional fallback file `results/SCRIPT_STEM.json` inside the private working directory. The third is the first declared `application/json` or `+json` output of a `validation` requirement, which the run configuration records as `metric_output`. The process runs in a private copy of the pinned script and inputs. The launcher claims the admission once and rechecks current preparation before releasing its token. Before publishing its terminal outcome, the worker seals the presence or absence, SHA-256, and size of every declared output, both streams, and the fallback metric file. Reconciliation rejects changed, removed, or newly inserted bytes and saves the complete sealed inventory as immutable artifacts. Current author readiness checks the saved result, log, and metric against that original seal. `result.json` and `log.txt` under `intermediate/lab/runs/<admission id>/` are generated views of the summary and the log (see "Final and intermediate outputs"). `exactory-lab run` prints the run summary of the observation, unchanged (`admission_id`, `cycle_id`, `node`, `ok`, `is_buggy`, `returncode`, `timed_out`, `duration_s`, `metric`, `seed`, `log`, `stderr_tail`, `backend`, `program_sha256`, `timeout_seconds` and `scientific_validation`), and beside it `execution_id` and `outputs` of the execution that the store records for the admission after the launch: the id of that record, and its `outputs` list unchanged, one entry `{id, requirement_id, artifact}` for each declared output that the run produced, where `artifact` is the output descriptor that the execution recorded. Both are null when the store holds no execution for the admission after the command. `reconcile-run` returns the same object. The two fields are printed only: the stored receipt, the run's `summary.json` under `research/runs/` and `intermediate/lab/runs/<admission id>/result.json` hold the summary alone. A retry of `exactory-lab run` or `reconcile-run` with the original request ID prints the same values, because the execution record is immutable. A launch whose recording fails prints `{"error": ...}` on stderr and nothing on stdout, as before. To find the execution, both commands read the store once more after the command; the time of that read grows with the store.
+Backend, timeout, and seed must match the binding and admission. A null seed needs its declared reason; a seed is passed as `EXACTORY_LAB_SEED`. The run's metric comes from three sources, subject to two JSON bounds. A line or file gives a metric only when its JSON is finite, nests at most 32 levels (the same depth as a command input; see "Inputs and receipts"), and holds no integer of more than 4300 digits so every supported Python reads the metric back from the store. For current v2 runs, when `metric_output` is configured (for example the first declared `application/json` or `+json` output of a `validation` requirement), the harness reads the metric exclusively from that declared `metric_output` file. When `metric_output` is omitted, the harness uses the last stdout JSON line with a finite numeric `metric`, falling back to `results/SCRIPT_STEM.json` inside the private working directory. Historical 0.95.0 recovery preserves the original 0.95.0 precedence (last stdout JSON line, then `results/SCRIPT_STEM.json`, then `metric_output`) and marks unanchored historical recoveries as `unverified_historical_recovery`. The process runs in a private copy of the pinned script and inputs. The launcher claims the admission once and rechecks current preparation before releasing its token. Before publishing its terminal outcome, the worker seals the presence or absence, SHA-256, and size of every declared output, both streams, and the fallback metric file. Reconciliation rejects changed, removed, or newly inserted bytes and saves the complete sealed inventory as immutable artifacts. Current author readiness checks the saved result, log, and metric against that original seal. `result.json` and `log.txt` under `intermediate/lab/runs/<admission id>/` are generated views of the summary and the log (see "Final and intermediate outputs"). `exactory-lab run` prints the observation summary JSON object directly (`admission_id`, `cycle_id`, `node`, `run_id`, `generation_id`, `ok`, `is_buggy`, `returncode`, `timed_out`, `duration_s`, `metric`, `missing_outputs`, `seed`, `log`, `log_artifact`, `stderr_tail`, `backend`, `program_sha256`, `timeout_seconds`, `scientific_validation`, and `status`), exiting zero when `ok` is true and non-zero otherwise. The `execution_id` and the full verified `outputs` map are stored on the committed `execution` record (and sealed in `terminal.json`), rather than printed in the observation summary. `exactory-research reconcile-run` returns the store mutation receipt JSON (`{revision, request_id, result}`), where `result` holds the reconciliation outcome (`status`, `execution_id`, `summary`, `terminal`, `evidence_standing`, `authenticated_completion`, or `prelaunch`). A retry of `exactory-lab run` with the original request ID replays the committed observation summary without re-executing the admission. A launch whose recording fails prints `{"error": ...}` on stderr and nothing on stdout.
 
 The metric bound does not apply to a run that exactory-client 0.47.0 or earlier claimed, so a metric that such a run recorded stays valid. The store bounds in "Inputs and receipts" still apply to each new record and result that holds such a metric. If the interpreter reads the metric, these operations fail with `invalid_input`:
 
@@ -4523,11 +4499,9 @@ Known wall time is recorded for successful, failed, partial, and timed-out proce
 
 Older terminal records without a worker output seal cannot establish a new managed observation or current readiness. Already recorded historical receipts still replay. An explicit dead-owner recovery may retain partial bytes with a recovery seal, which is not a worker completion seal and supplies no completed-result authority. Do not create a replacement seal for old bytes whose original producer binding is unavailable.
 
-For Colab, set `EXACTORY_LAB_COLAB_DIR` to an existing shared folder on both hosts, bind `backend: "colab"`, and declare the actual remote Python version in `command.versions.python`. Run the installed `exactory-lab colab-serve` on the remote host. The client needs the same admitted logical script path, but the remote runner maps it to its private working directory and records the actual executable path and SHA-256. A runner started with a symbolic link, such as a venv's `bin/python3`, starts each program with that link. The program then has the venv's packages, and the runner records the file behind the link as `resolved_path`.
+In the standalone Rust CLI (`0.95.1`), `exactory-lab run` executes local runs only (`--backend local`). New non-local launches are refused with `unsupported_local_backend`, while retries of already committed historical non-local receipts continue to replay their stored summary. Remote Colab worker polling runs via `exactory-lab colab-serve` (`--dir` or `EXACTORY_LAB_COLAB_DIR`, with `--once` or `--poll`).
 
-Protocol 2 writes immutable job bytes and `READY`, records a runner's unique nonce and runtime, then commits a client release and `GO` only after current local preparation passes. A saved release does not authorize emitting a missing GO after preparation changes; that side effect needs a fresh current check. An already started or completed original job is collected without recreating a missing signal. Only the released nonce may start once. The producer validates its seal before publishing result files. Collection checks transport identities and per-file hashes while copying; reconciliation then validates the complete seal before recording the outcome. Both client and runner need the seal-aware execution implementation; older unsealed terminal bytes remain pending. Old jobs without protocol 2 cannot execute. A dead heartbeat or transport wait timeout leaves the run pending; it is not evidence that remote execution failed. A runner crash or mirror conflict after a durable release can require external inspection. No retry silently creates another job or refunds its reservation.
-
-The launcher writes the record that releases a Colab job as "Inputs and receipts" describes. The record depends on the records that the check of the admission read. The signal `GO` follows the commit of the record at once. When the record is still refused after the wait, `exactory-lab run` is refused with `store_busy`. The runner then started no program, and the admission keeps its claim. The details of the refusal hold `admission_id`, `request_id` and `job_id`. The same command with the same request ID, or `reconcile-run` for the admission, then records the release and signals the runner. Until the runner finishes the program, that command is refused with `execution_recovery_required`. After that, the same command records the run. A saved release without its signal gets its fresh check on a read during which the store takes no commit of another command.
+Protocol 2 Colab jobs write immutable `job.json` and `READY` digests with non-empty `admission_id`, publish `claims/{nonce}.json` before atomically publishing a fully written and synced `PROCESSED` marker bound to the verified `job_sha256` and unique `worker_nonce`, and require a matching `GO-{nonce}` release before reserving `_work/{job_id}/{nonce}` exclusively and atomically publishing `STARTED-{nonce}`. The worker inspects unclaimed `claims/` directories and validates existing `PROCESSED`, `claims/{nonce}.json`, and `STARTED-{nonce}` identities explicitly (classifying truncated, mismatched, corrupt, or orphaned markers as `operator_recovery_required` in `skipped_errors` and reporting consistent `active_reservations` independently of lexicographic job order), verifies `config.script` appears exactly once in `config.files`, rejects sealed artifact paths and staging/output collisions, seals all declared outputs and streams before publishing `manifest.json` and `DONE`, and refuses stale worker claims whose `job_sha256` does not match the current job digest.
 
 ## Planning a successor
 
@@ -7404,21 +7378,34 @@ as citations and exported with the problem, even when no value paragraph or
 openness finding cites them.
 
 `outcomes` is `{resolved, footholds, unresolved, obstructions}`. `resolved` is
-boolean; an `invalidated` native proof status is unresolved. Otherwise a solver attempt is resolved when `state.proof_status` is `proved` or
-`disproved`, the root obligation (`contract.root_obligation`) has status
-`accepted`, or an accepted root acceptance has outcome `proof` or `counterexample`.
-This includes accepted root support delivered before closure while proof status
-is still `open`. A different `resolved` flag gives `problem_attempt_outcome_mismatch`.
-A root reduction remains eligible foothold and result evidence.
+boolean; an `invalidated` native proof status or a conflicted root obligation is
+always unresolved. Otherwise, when a v2 delivery includes the authoritative
+`state.root_resolution_eligible` boolean (recomputed from the full policy-valid,
+conflict-free dependency DAG), the harness uses that boolean directly as the
+resolution result rather than consulting `state.proof_status`. Contradictory
+root acceptances (for example both `proof` and `counterexample` on the root) or
+dependency cycles prevent `root_resolution_eligible` from becoming `true` and
+also mark affected acceptances `witness_eligible: false`. For historical v1
+deliveries that omit `state.root_resolution_eligible`, the harness falls back to
+inferring resolution when `state.proof_status` is `proved` or `disproved`, the
+root obligation (`contract.root_obligation`) has status `accepted`, or an
+accepted root acceptance has outcome `proof` or `counterexample`, while still
+rejecting conflicting root proofs and counterexamples. A different `resolved`
+flag gives `problem_attempt_outcome_mismatch`. A root reduction remains eligible
+foothold and result evidence.
 `footholds` is an array of `{claim, evidence}`,
 `unresolved` of `{description}`, and `obstructions` of `{claim, scope, evidence}`.
 These arrays may be empty; their text fields are nonempty. Evidence is either
 `{kind: "acceptance", acceptance_id}` for the solver binding or
 `{kind: "reading", version_id, reading_id}` for a reading in the literature
-binding. Solver footholds require accepted `proof` or `reduction` acceptances;
+binding. Solver footholds require accepted `proof` or `reduction` acceptances
+that pass transitive dependency eligibility (`witness_eligible: true` in v2
+deliveries, plus no missing, non-accepted, or conflicting dependency chain);
 obstructions require accepted `obstruction` or `counterexample` acceptances on an
-obligation other than `contract.root_obligation`. Invalid support returns
-`problem_attempt_evidence_missing`, naming the acceptance or reading ids.
+obligation other than `contract.root_obligation` meeting the same eligibility
+rules. Missing or malformed evidence entries return `outcomes_invalid`; ineligible
+or missing support returns `problem_attempt_evidence_missing`, naming the
+acceptance or reading ids.
 An unresolved inventory describes unfinished work and supplies no obstruction
 or difficulty claim.
 

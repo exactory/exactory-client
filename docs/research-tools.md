@@ -27,7 +27,7 @@ with actual evidence before recording a call.
 | Read | Exact works and versions, abstract or full-text depth, required units and supplements; acquisition and reading allowance. State the number of abstract-only and full readings. | `acquire`, `fulltext`, `fulltext-start`, `fulltext-resume`, `fulltext-status`, `visual`, `bundle`, `read`, `read-batch`, `require-fulltext`, `availability`, `defer-source`, `resume-source`. | Original bytes and extraction provenance, `source_bundle` unit and bibliography inventories, `reading` inspections and notes, `fulltext_requirement` dependencies, availability and source-deferral history. A capture establishes acquisition; a reading establishes only its inspected coverage. An unavailable unit remains a gap. |
 | Expand | Exact roots, references or citing works, number of levels and reading depth at each level; request, byte and reading allowance. | `roots`, `expand`, `acquire`, `import-response`, `search`, and the reading commands. | `literature_scope` selects exact roots and collections. Captured bibliography occurrences and provider responses preserve the source network and identity conflicts. `expand` acquires an unresolved identifier. The caller repeats expansion for the stated levels and records citing-work captures through search. Direction and levels are caller instructions, not additional `expand` flags. |
 | Ideate | Question, candidate count, credible alternatives, evidence, distinguishing tests, failure signals and resource demand. In a problem record: the question of the call with its places, the move, the inputs, and the amounts of forms, nearest alternatives, expected relations and compared pairs. For an import: the source record, its revision and the candidates that are taken up. | In a study: `intent`, `strategy`, `research-lead`, `work-item`. In a problem record: `forming`, `form-outcome`, `forming-import`. | `research_intent`, `strategy_dossier`, `research_lead` and `research_work_item` retain proposed questions, comparisons, provenance, dispositions, actual execution status and dependencies. Candidate count is the caller's requested depth. Committing a direction uses the orchestration's decision gate. `forming_call` retains the question, the move, the inputs, the amounts as the performer reports them, every form that the call produced, the probes that it used, the stopping reason, the performer and the measured usage. `form_outcome` retains how one form, one expected relation or one planned check ended, with its evidence. `problem_forming_import` retains a verified snapshot of the forming history of another problem record, and lists each record of it with its origin, its original id, its date and its standing. See [Forming calls and outcomes](#forming-calls-and-outcomes). |
-| Probe | Exact question, Python program, pinned inputs, timeout and experiment allowance; for a run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`, `probe-intent`, `probe`. | `probe_intent` pins the program and inputs and reserves time; `probe_launch` retains the frozen local launch; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A disclosed run adds `program_run` to the intent and the outcome; without a read output its files and streams are sealed unread. See the two-phase contract below. |
+| Probe | Exact question, script, pinned inputs, timeout, optional observation text; for a preplan run of a program that a plan will admit, the future cycle id, the program's stable path and the outputs read. | `exactory-lab probe`. | `probe_intent` pins the program, inputs, and request identity; `probe_launch` retains the frozen local launch; `probe_artifact` pins captured artifacts; the `probe` outcome retains outputs, streams, exit status, elapsed time and observation with exploratory provenance. A preplan probe adds `cycle_id`, `program_path`, and `read_outputs`; without a read output its files and streams are sealed unread. See the probe contract below. |
 | Run | Current admitted prospective plan, pinned program and inputs, exact runtime, outputs, validation and resource reservation. In a problem record, optionally the test declaration of the plan: the alternative with the outcome that it excludes, the account of prior knowledge and the search for the outcome in print. | `cycle`, `admit`, `bind-run`, `exactory-lab run`, `reconcile-run`, `assess`, `checkpoint`. | `cycle_plan`, `execution_admission`, binding and execution observations, `cycle_assessment` and checkpoints preserve authority, original outcomes, sealed outputs, actual usage, validity, scope, failures and next questions. Acceptance of a result uses the orchestration's gate. A plan with a test declaration keeps the declaration, frozen before the execution. See [Run](#run). |
 | Synthesis notes | Exact supporting sources, field and applicability, claim scope, rationale, innovation cases and context; reading and analysis allowance. Innovation calls state candidate and case counts. | `standards`, `rationale`, `innovation`, `context`. | Selected immutable `synthesis` sections bind their own evidence and assessments. Innovation retains the effective candidate and case amounts. Notes inform claims; the direction gate checks the standards it needs. |
 | Challenges ahead | Ultimate and nearer goals, advance criteria, exact full-read evidence and reason for a changed direction; source and analysis allowance. | `grand-challenge`. | `grand_challenge` and its current selection retain goals, criteria and evidence for the study. This study record is distinct from a challenge posted on exactory. It belongs to ai-science's direction minimum. |
@@ -45,51 +45,82 @@ judge whether that work is sufficient for a claim.
 ## Probe
 
 A probe can answer a quick computational question before target commitment or
-during any later stage. Configuration is required before launch; the target and
-cycle may still be absent. The launcher pins the exact program and input bytes,
-records `probe-intent` and reserves the timeout against the `experiment` purpose
-before running the program.
+during any later stage. An initialized workspace store is required before
+launch; the target and cycle may still be absent. The launcher stages read-only
+copies of the program and input bytes, records `probe_intent` and `probe_launch`
+before spawning the child process, runs the program under the configured timeout
+and stream limit, and commits `probe_artifact` and `probe` on completion.
 
 ```sh
 exactory-lab probe --id finite-example-001 --question "Does this finite example satisfy the proposed bound?" \
-  --script experiment/check.py --input experiment/data.json --output-dir results --timeout 30
+  --script experiment/check.py --input experiment/data.json --output-dir results --timeout 30 \
+  --observation "The checked example satisfied the bound."
 ```
 
-Repeat `--input` for further files. The launcher uses the current Python
-interpreter, supplies the copied input paths as script arguments, runs in a fresh
-directory under `research/probes/ID/` with stdin closed, and enforces the timeout.
-The output directory is relative to that working directory. It pins output files,
-stdout and stderr, retaining the actual outcome and usage for nonzero exits,
-timeouts, failures and output-bound outcomes. Each captured stream is bounded to
-32 MiB. Exit status is an integer or `timed_out`, `failed`, `output_bound`
-or `interrupted`. The outcome charges actual elapsed time and releases the
-reservation. The CLI reference gives the
-[launcher and outcome contract](research-cli.md#exploratory-computation-probe-intent-probe).
+Repeat `--input` for further files. The launcher resolves the script
+interpreter, supplies the copied input paths as script arguments, runs in a
+fresh `work/` directory under `research/probes/ID/<run-tag>/` with stdin closed,
+and enforces the timeout. The output directory is relative to that `work/`
+directory. It pins output files, stdout and stderr, retaining the actual outcome
+and duration for nonzero exits, timeouts, failures and output-bound outcomes.
+Each captured stream is bounded to 32 MiB by default. `status` is `completed`,
+`failed`, `timed_out`, or `partial`, and `exit_status` is an integer exit code
+or `timed_out`, `failed`, or `output_bound`. The CLI reference gives the
+[launcher and outcome contract](research-cli.md#exploratory-computation-probe).
 
-The two managed operation payloads are:
+The `probe_intent` and `probe` records persisted by `exactory-lab probe` have
+the following shapes:
 
 ```json
 {
   "id": "finite-example-001",
+  "run_key": "finite-example-001:run-1700000000-1234",
+  "probe_id": "finite-example-001",
   "question": "Does this finite example satisfy the proposed bound?",
-  "interpreter": "/absolute/path/to/python3",
-  "program": {
-    "path": "research/sources/objects/PROGRAM_SHA256",
-    "sha256": "PROGRAM_SHA256", "size": 123, "media_type": "text/x-python"
-  },
-  "inputs": [{
-    "path": "research/sources/objects/INPUT_SHA256",
-    "sha256": "INPUT_SHA256", "size": 45, "media_type": "application/json"
-  }],
-  "timeout_seconds": 30
+  "cycle_id": null,
+  "program_path": null,
+  "outputs_unread": false,
+  "request_identity": {
+    "id": "finite-example-001",
+    "question": "Does this finite example satisfy the proposed bound?",
+    "observation": "The checked example satisfied the bound.",
+    "output_dir": "results",
+    "timeout_seconds": 30.0,
+    "stream_limit_bytes": 33554432,
+    "interpreter": "python3",
+    "cycle_id": null,
+    "program_path": null,
+    "read_outputs": [],
+    "script_original_path": "experiment/check.py",
+    "script_name": "check.py",
+    "script_sha256": "PROGRAM_SHA256",
+    "inputs": [{
+      "original_path": "experiment/data.json",
+      "staged_name": "data.json",
+      "sha256": "INPUT_SHA256"
+    }]
+  }
 }
 ```
 
 ```json
 {
   "id": "finite-example-001",
-  "command": "/absolute/path/to/python3 program/check.py inputs/0/data.json",
-  "outputs": [],
+  "run_key": "finite-example-001:run-1700000000-1234",
+  "run_dir": "research/probes/finite-example-001/run-1700000000-1234",
+  "question": "Does this finite example satisfy the proposed bound?",
+  "observation": "The checked example satisfied the bound.",
+  "cycle_id": null,
+  "program_path": null,
+  "status": "completed",
+  "exit_code": 0,
+  "read_outputs": [],
+  "requested_read_outputs": [],
+  "missing_read_outputs": [],
+  "outputs_unread": false,
+  "sealed_run_dir": false,
+  "exit_status": 0,
+  "duration_s": 0.2,
   "stdout": {
     "path": "research/sources/objects/STDOUT_SHA256",
     "sha256": "STDOUT_SHA256", "size": 20, "media_type": "text/plain"
@@ -98,63 +129,69 @@ The two managed operation payloads are:
     "path": "research/sources/objects/STDERR_SHA256",
     "sha256": "STDERR_SHA256", "size": 0, "media_type": "text/plain"
   },
-  "exit_status": 0,
-  "elapsed_seconds": 0.2,
-  "observation": "The checked example satisfied the bound."
+  "outputs": [],
+  "capture_failure": null,
+  "diagnostics": [],
+  "diagnostic": null,
+  "terminal_error": null,
+  "request_identity": {
+    "id": "finite-example-001",
+    "question": "Does this finite example satisfy the proposed bound?",
+    "observation": "The checked example satisfied the bound.",
+    "output_dir": "results",
+    "timeout_seconds": 30.0,
+    "stream_limit_bytes": 33554432,
+    "interpreter": "python3",
+    "cycle_id": null,
+    "program_path": null,
+    "read_outputs": [],
+    "script_original_path": "experiment/check.py",
+    "script_name": "check.py",
+    "script_sha256": "PROGRAM_SHA256",
+    "inputs": [{
+      "original_path": "experiment/data.json",
+      "staged_name": "data.json",
+      "sha256": "INPUT_SHA256"
+    }]
+  }
 }
 ```
 
-The descriptors above illustrate the shape. Use held artifacts and their actual
-hashes and sizes. `outputs` lists the output artifact descriptors. Save the first
-payload as `probe-intent.json` and the observed second payload as `probe.json`.
-The launcher normally performs these mutations; the managed interfaces are:
+The launcher commits `probe_intent`, `probe_launch`, `probe_artifact`, and
+`probe` records directly, and retains `config.json` and `terminal.json` under
+`research/probes/ID/<run-tag>/`. `exactory-lab probe --check` is refused with
+`check_unsupported` before the launcher reads anything, because the launcher
+runs a program. A check of `artifact` on a probe path is refused with
+`check_unsupported`, because that pin commits in two steps.
 
-```sh
-exactory-research probe-intent --file probe-intent.json --expected-revision REVISION --request-id intent-finite-example-001
-exactory-research probe --file probe.json --expected-revision REVISION --request-id outcome-finite-example-001
-```
+Each `exactory-lab probe` run acquires a per-probe exclusive lock, writes its
+artifacts inside an isolated per-run directory, enforces the timeout and stream
+limit directly, and records `terminal.json` before committing the `probe`
+record. An interrupted run retains its `probe_launch` record and fails replay
+with `probe_interrupted_recovery_required` until reconciled.
 
-Both accept `--check`, which reports the first refusal of the payload, for
-example `probe_intent_missing` for an outcome without an intent, and reserves and
-charges nothing. `exactory-lab probe --check` is refused with `check_unsupported`
-before the launcher reads anything, because the launcher runs a program. A check
-of `artifact` on a probe path is refused with `check_unsupported`, because that
-pin commits in two steps.
+A probe can also disclose a preplan run for a future cycle. Add `--cycle-id ID`
+and `--program-path PATH` to the command, and `--read-output PATH` for each
+output that you read (`work/FILE`, `stdout` or `stderr`). The launcher refuses
+disclosures for any cycle that already has a `cycle_plan` or admission-linked
+plan (`preplan_cycle_frozen`) both before staging and inside the serialized
+`probe.launch` transaction. A disclosed run with no `--read-output` path is a
+completion check: before launch it writes a `0o400` `.sealed` marker and records
+`outputs_unread: true` and `sealed_run_dir: true`, stores its outputs and
+streams sealed under `research/sources/sealed/`, removes unsealed copies from
+the run directory, and refuses ordinary reads, imports, and pins with
+`artifact_sealed`. A disclosed run with one or more `--read-output` paths must
+produce every declared path (`probe_read_output_missing` otherwise) and records
+each declared path and hash in `read_outputs`. The CLI reference gives the
+[fields and refusals](research-cli.md#exploratory-computation-probe).
 
-The launcher persists `supervision.json` with the worker and program start
-identities, process group and frozen deadline. An independent watchdog enforces
-that deadline after worker loss even without another CLI invocation. It writes
-`supervisor-timeout.json` before terminating the program group and
-`supervisor-terminal.json` after verifying termination. A later retry reconciles
-the outcome and budget using those receipts; the watchdog's terminal file alone
-does not release the reservation.
-
-A probe can disclose a run of the program that a later plan admits, so that the
-plan accounts for what was known before it. Add `--cycle-id ID` and
-`--program-path PATH` to the command, and `--read-output PATH` for each output
-that you read (`work/FILE`, `stdout` or `stderr`). The intent then carries
-`program_run: {cycle_id, program_path, read_outputs}` and the outcome
-`program_run: {started_at, ended_at, outputs, read_outputs, outputs_unread}`.
-A run with no read path is a completion check: its outputs and streams are
-stored sealed, their hashes are recorded, and their bytes are not read, cited or
-delivered. The plan's `prior_knowledge` names every disclosed run that carries
-the plan's cycle id, and every disclosed run whose program path or program bytes
-`prior_knowledge` names, whether the run's outputs were read or sealed. A run
-left out refuses the plan with `preplan_probe_missing`. With `prior_knowledge`,
-`admit` requires the program that the plan froze. Without it, `admit` refuses a
-program that a disclosed probe ran before the plan was recorded. The CLI
-reference gives the
-[fields and refusals](research-cli.md#exploratory-computation-probe-intent-probe).
-
-Resolve duplicate IDs before launch. A repeated ID returns its recorded outcome
-without executing again; a changed intent under that ID is refused. Launch
-ownership is persisted and exclusive. A retry observing a live owner returns
-`pending` and retains the reservation. Reconcile an intent without an outcome
-only after owner loss or checked terminal evidence and verification that the
-original process group has stopped, using retained output files or recording
-`interrupted`. Absence of an outcome alone
-leaves the reservation held. Reconciliation charges measured usage once and
-records any unmeasured remainder as unknown usage.
+Duplicate IDs are checked under the exclusive per-probe lock before staging or
+launch. Repeating a terminal `--id` with matching `request_identity` returns its
+committed `probe` record without executing again; changing any parameter,
+interpreter, stream limit, path, filename, or input digest under an existing ID
+is refused with `request_id_conflict`. Retrying an interrupted `--id` whose
+`probe_launch` has no terminal `probe` record fails with
+`probe_interrupted_recovery_required`. Use a new `--id` for a new execution.
 
 `status` reports `probes: {count, elapsed_seconds}` when intent or outcome
 history exists. A dossier cites the recorded probe with

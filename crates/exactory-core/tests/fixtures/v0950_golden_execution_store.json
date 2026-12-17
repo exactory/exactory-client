@@ -1,0 +1,968 @@
+{
+  "generated_by_commit": "2a9b4dd3",
+  "generated_by_version": "0.95.0",
+  "fixture_provenance": {
+    "adm-v0950-done": "authentic_0950_committed_run_consistent_with_script",
+    "adm-v0950-term": "synthetic_unanchored_inconsistent_terminal_negative_standing_control",
+    "adm-v0950-unowned": "synthetic_0950_interrupted_without_terminal_or_pid"
+  },
+  "script_rel": "run.py",
+  "script_utf8": "import json\nprint(json.dumps({'metric': 42.5}))\n",
+  "completed_admission_id": "adm-v0950-done",
+  "completed_request_id": "req-v0950-done",
+  "completed_run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+  "interrupted_terminal_admission_id": "adm-v0950-term",
+  "interrupted_terminal_run_id": "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365",
+  "interrupted_unowned_admission_id": "adm-v0950-unowned",
+  "interrupted_unowned_run_id": "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3",
+  "store_v2": {
+    "schema_version": 2,
+    "revision": 9,
+    "runtime": {
+      "kind": "exactory-rust",
+      "version": "0.95.0",
+      "constitution_sha256": "fe3aa96dfa7935a2c50d92f85336f951b28e5af27b5b8820c4d017841ef4bd92"
+    },
+    "records": {
+      "study_meta": {
+        "workspace": {
+          "value": {
+            "slug": "v0950-exec-golden",
+            "version": 1,
+            "research": {
+              "profile": "research",
+              "target": null
+            }
+          },
+          "digest": "0a0f01ce96d6954965437830050a1478c7dc66e94dd3a38a44f9ed22e714122a"
+        }
+      },
+      "cycle": {
+        "cyc-1": {
+          "value": {
+            "id": "cyc-1",
+            "hypothesis": "H-0950"
+          },
+          "digest": "2dccd1e27b2f31ba9aac78a4038ea9c63ad654e2daef3d274273fd5c6e70a9d4"
+        }
+      },
+      "execution_admission": {
+        "adm-v0950-done": {
+          "value": {
+            "id": "adm-v0950-done",
+            "admission_id": "adm-v0950-done",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659"
+          },
+          "digest": "1d4e0a98fbaac41d1d49a026e56be7307208c9926481249f87b313f442e983c6"
+        },
+        "adm-v0950-term": {
+          "value": {
+            "id": "adm-v0950-term",
+            "admission_id": "adm-v0950-term",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1"
+          },
+          "digest": "bbb42c3c409d4ea875e7d6b2c41e4bceb28d857b4a20f5d1a772617ecfb534d3"
+        },
+        "adm-v0950-unowned": {
+          "value": {
+            "id": "adm-v0950-unowned",
+            "admission_id": "adm-v0950-unowned",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed"
+          },
+          "digest": "e342bed067b76110eeeb175afc439daf2eb0b667c77880719c4849a87bdd3df9"
+        }
+      },
+      "execution_binding": {
+        "adm-v0950-done": {
+          "value": {
+            "admission_id": "adm-v0950-done",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "timeout_seconds": 30.0,
+            "seed": 7,
+            "inputs": [],
+            "declared_outputs": [],
+            "metric_output": null,
+            "interpreter": "python3",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "id": "adm-v0950-done",
+            "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659"
+          },
+          "digest": "4752693a6ec7110ff3e9e0ade07cd06b804101ee221ecc7c8ddf6493d3371730"
+        },
+        "adm-v0950-term": {
+          "value": {
+            "admission_id": "adm-v0950-term",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "timeout_seconds": 30.0,
+            "seed": 11,
+            "inputs": [],
+            "declared_outputs": [
+              "results/out.txt"
+            ],
+            "metric_output": null,
+            "interpreter": "python3",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "id": "adm-v0950-term",
+            "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1"
+          },
+          "digest": "91638598b5ac28126eae0518ba8105b6cb572bb27bb06c1d863ed81dcd503eb9"
+        },
+        "adm-v0950-unowned": {
+          "value": {
+            "admission_id": "adm-v0950-unowned",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "timeout_seconds": 30.0,
+            "seed": 13,
+            "inputs": [],
+            "declared_outputs": [],
+            "metric_output": null,
+            "interpreter": "python3",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "id": "adm-v0950-unowned",
+            "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed"
+          },
+          "digest": "730a94171c3203c6522450bd88c075e99e27b3f2000f69c5d62850c55d8c322b"
+        }
+      },
+      "execution_prelaunch": {
+        "adm-v0950-done": {
+          "value": {
+            "id": "adm-v0950-done",
+            "admission_id": "adm-v0950-done",
+            "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+            "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+            "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "backend": "local"
+          },
+          "digest": "cfded7325a2074944e8bdff6d4847a070249d25ec629235eb61085e68df15cb9"
+        },
+        "adm-v0950-term": {
+          "value": {
+            "id": "adm-v0950-term",
+            "admission_id": "adm-v0950-term",
+            "run_id": "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365",
+            "config_sha256": "30cba0e21770e489e7ec10987e5862b46e0cc11b4dc774dd9e3e3599a7b2847d",
+            "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "backend": "local"
+          },
+          "digest": "f2b116c304f459195e8d864c1bcd21c371982f68b421ac4a3b9efa83c424b73b"
+        },
+        "adm-v0950-unowned": {
+          "value": {
+            "id": "adm-v0950-unowned",
+            "admission_id": "adm-v0950-unowned",
+            "run_id": "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3",
+            "config_sha256": "4817db3abec1d03095cbbe0fa6ff48f0ef1c5d7da5404936e489ff0ba6320b79",
+            "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "backend": "local"
+          },
+          "digest": "34ae54548e3909cfe26d6db7a5bdd59b52d9f158ebd0facc0c798fcd8f28d815"
+        }
+      },
+      "execution": {
+        "launched-928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c": {
+          "value": {
+            "id": "launched-928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+            "admission_id": "adm-v0950-done",
+            "cycle_id": "cyc-1",
+            "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+            "status": "completed",
+            "terminal": {
+              "status": "completed",
+              "exit_code": 0,
+              "duration_s": 0.125,
+              "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+              "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+              "actual_argv": [
+                "python3",
+                "run.py"
+              ],
+              "runtime": {
+                "kind": "exactory-rust",
+                "version": "0.95.0"
+              },
+              "backend": "local",
+              "output_seal": {
+                "schema_version": 1,
+                "origin": "worker",
+                "files": [
+                  {
+                    "path": "stderr",
+                    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "size": 0
+                  },
+                  {
+                    "path": "stdout",
+                    "sha256": "7a696a565dff501c4a49d55616b6c967c52a9961625b52b9b2abb06771f5e3de",
+                    "size": 17
+                  }
+                ]
+              }
+            },
+            "log_artifact": {
+              "sha256": "f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+              "path": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+              "size": 56,
+              "media_type": "text/plain"
+            }
+          },
+          "digest": "0ee679e80339e06a1a539b2e8a7dde82ba303671f0e3014a706b8a9ee71673c5"
+        }
+      },
+      "execution_observation": {
+        "adm-v0950-done": {
+          "value": {
+            "id": "adm-v0950-done",
+            "admission_id": "adm-v0950-done",
+            "execution_id": "launched-928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+            "summary": {
+              "admission_id": "adm-v0950-done",
+              "cycle_id": "cyc-1",
+              "node": "run",
+              "ok": true,
+              "is_buggy": false,
+              "returncode": 0,
+              "timed_out": false,
+              "duration_s": 0.125,
+              "metric": 42.5,
+              "seed": 7,
+              "log": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+              "log_artifact": {
+                "sha256": "f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                "path": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                "size": 56,
+                "media_type": "text/plain"
+              },
+              "stderr_tail": "",
+              "backend": "local",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "timeout_seconds": 30.0,
+              "scientific_validation": false,
+              "status": "completed"
+            }
+          },
+          "digest": "9d833ce62d6b728f47c9f2bc0348d3c5c996d48f4939a3fcd172aa8542d21559"
+        }
+      }
+    },
+    "events": [
+      {
+        "revision": 1,
+        "request_id": "init-0950",
+        "operation": "study.initialize",
+        "payload": {
+          "slug": "v0950-exec-golden",
+          "profile": "research"
+        },
+        "changes": [
+          {
+            "kind": "study_meta",
+            "key": "workspace",
+            "value": {
+              "slug": "v0950-exec-golden",
+              "version": 1,
+              "research": {
+                "profile": "research",
+                "target": null
+              }
+            }
+          }
+        ],
+        "result": {
+          "slug": "v0950-exec-golden"
+        },
+        "digest": "72bd22fc4e69aa557363543685d71655fa941651735c3ebc9ef9e28d001dee7d"
+      },
+      {
+        "revision": 2,
+        "request_id": "cyc-1",
+        "operation": "cycle.record",
+        "payload": {
+          "id": "cyc-1",
+          "hypothesis": "H-0950"
+        },
+        "changes": [
+          {
+            "kind": "cycle",
+            "key": "cyc-1",
+            "value": {
+              "id": "cyc-1",
+              "hypothesis": "H-0950"
+            }
+          }
+        ],
+        "result": {
+          "id": "cyc-1",
+          "hypothesis": "H-0950"
+        },
+        "digest": "951ca3d3e89a9cb277bbc4d12cf1cacda7e550deb2a3576f0410ae6e2282e589"
+      },
+      {
+        "revision": 3,
+        "request_id": "bind-a",
+        "operation": "execution.bind",
+        "payload": {
+          "admission_id": "adm-v0950-done",
+          "cycle_id": "cyc-1",
+          "script": "run.py",
+          "backend": "local",
+          "timeout_seconds": 30.0,
+          "seed": 7,
+          "inputs": [],
+          "declared_outputs": [],
+          "metric_output": null,
+          "interpreter": "python3",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37"
+        },
+        "changes": [
+          {
+            "kind": "execution_admission",
+            "key": "adm-v0950-done",
+            "value": {
+              "id": "adm-v0950-done",
+              "admission_id": "adm-v0950-done",
+              "cycle_id": "cyc-1",
+              "script": "run.py",
+              "backend": "local",
+              "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659"
+            }
+          },
+          {
+            "kind": "execution_binding",
+            "key": "adm-v0950-done",
+            "value": {
+              "admission_id": "adm-v0950-done",
+              "cycle_id": "cyc-1",
+              "script": "run.py",
+              "backend": "local",
+              "timeout_seconds": 30.0,
+              "seed": 7,
+              "inputs": [],
+              "declared_outputs": [],
+              "metric_output": null,
+              "interpreter": "python3",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "id": "adm-v0950-done",
+              "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659"
+            }
+          }
+        ],
+        "result": {
+          "admission_id": "adm-v0950-done",
+          "cycle_id": "cyc-1",
+          "script": "run.py",
+          "backend": "local",
+          "timeout_seconds": 30.0,
+          "seed": 7,
+          "inputs": [],
+          "declared_outputs": [],
+          "metric_output": null,
+          "interpreter": "python3",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "id": "adm-v0950-done",
+          "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659"
+        },
+        "digest": "8102e594cd293cb9d1db9bd5f109b5df05cf2e5f2978456eda986f9955f0c28a"
+      },
+      {
+        "revision": 4,
+        "request_id": "req-v0950-done:prelaunch",
+        "operation": "execution.prelaunch",
+        "payload": {
+          "id": "adm-v0950-done",
+          "admission_id": "adm-v0950-done",
+          "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+          "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+          "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "backend": "local"
+        },
+        "changes": [
+          {
+            "kind": "execution_prelaunch",
+            "key": "adm-v0950-done",
+            "value": {
+              "id": "adm-v0950-done",
+              "admission_id": "adm-v0950-done",
+              "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+              "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+              "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "backend": "local"
+            }
+          }
+        ],
+        "result": {
+          "id": "adm-v0950-done",
+          "admission_id": "adm-v0950-done",
+          "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+          "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+          "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "backend": "local"
+        },
+        "digest": "16ae7bd6e48a645391feff8e29ca5c87b0792459abff173498dfdbf432467c55"
+      },
+      {
+        "revision": 5,
+        "request_id": "req-v0950-done:observe",
+        "operation": "execution.observe",
+        "payload": {
+          "admission_id": "adm-v0950-done",
+          "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c"
+        },
+        "changes": [
+          {
+            "kind": "execution",
+            "key": "launched-928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+            "value": {
+              "id": "launched-928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+              "admission_id": "adm-v0950-done",
+              "cycle_id": "cyc-1",
+              "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+              "status": "completed",
+              "terminal": {
+                "status": "completed",
+                "exit_code": 0,
+                "duration_s": 0.125,
+                "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+                "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+                "actual_argv": [
+                  "python3",
+                  "run.py"
+                ],
+                "runtime": {
+                  "kind": "exactory-rust",
+                  "version": "0.95.0"
+                },
+                "backend": "local",
+                "output_seal": {
+                  "schema_version": 1,
+                  "origin": "worker",
+                  "files": [
+                    {
+                      "path": "stderr",
+                      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                      "size": 0
+                    },
+                    {
+                      "path": "stdout",
+                      "sha256": "7a696a565dff501c4a49d55616b6c967c52a9961625b52b9b2abb06771f5e3de",
+                      "size": 17
+                    }
+                  ]
+                }
+              },
+              "log_artifact": {
+                "sha256": "f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                "path": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                "size": 56,
+                "media_type": "text/plain"
+              }
+            }
+          },
+          {
+            "kind": "execution_observation",
+            "key": "adm-v0950-done",
+            "value": {
+              "id": "adm-v0950-done",
+              "admission_id": "adm-v0950-done",
+              "execution_id": "launched-928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+              "summary": {
+                "admission_id": "adm-v0950-done",
+                "cycle_id": "cyc-1",
+                "node": "run",
+                "ok": true,
+                "is_buggy": false,
+                "returncode": 0,
+                "timed_out": false,
+                "duration_s": 0.125,
+                "metric": 42.5,
+                "seed": 7,
+                "log": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                "log_artifact": {
+                  "sha256": "f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                  "path": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+                  "size": 56,
+                  "media_type": "text/plain"
+                },
+                "stderr_tail": "",
+                "backend": "local",
+                "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+                "timeout_seconds": 30.0,
+                "scientific_validation": false,
+                "status": "completed"
+              }
+            }
+          }
+        ],
+        "result": {
+          "admission_id": "adm-v0950-done",
+          "cycle_id": "cyc-1",
+          "node": "run",
+          "ok": true,
+          "is_buggy": false,
+          "returncode": 0,
+          "timed_out": false,
+          "duration_s": 0.125,
+          "metric": 42.5,
+          "seed": 7,
+          "log": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+          "log_artifact": {
+            "sha256": "f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+            "path": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+            "size": 56,
+            "media_type": "text/plain"
+          },
+          "stderr_tail": "",
+          "backend": "local",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "timeout_seconds": 30.0,
+          "scientific_validation": false,
+          "status": "completed"
+        },
+        "digest": "00dd03f4985ef9540231d85e9260c7fa201aec532ac7b5c8cf14ac8af2cc8bc1"
+      },
+      {
+        "revision": 6,
+        "request_id": "bind-b",
+        "operation": "execution.bind",
+        "payload": {
+          "admission_id": "adm-v0950-term",
+          "cycle_id": "cyc-1",
+          "script": "run.py",
+          "backend": "local",
+          "timeout_seconds": 30.0,
+          "seed": 11,
+          "inputs": [],
+          "declared_outputs": [
+            "results/out.txt"
+          ],
+          "metric_output": null,
+          "interpreter": "python3",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37"
+        },
+        "changes": [
+          {
+            "kind": "execution_admission",
+            "key": "adm-v0950-term",
+            "value": {
+              "id": "adm-v0950-term",
+              "admission_id": "adm-v0950-term",
+              "cycle_id": "cyc-1",
+              "script": "run.py",
+              "backend": "local",
+              "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1"
+            }
+          },
+          {
+            "kind": "execution_binding",
+            "key": "adm-v0950-term",
+            "value": {
+              "admission_id": "adm-v0950-term",
+              "cycle_id": "cyc-1",
+              "script": "run.py",
+              "backend": "local",
+              "timeout_seconds": 30.0,
+              "seed": 11,
+              "inputs": [],
+              "declared_outputs": [
+                "results/out.txt"
+              ],
+              "metric_output": null,
+              "interpreter": "python3",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "id": "adm-v0950-term",
+              "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1"
+            }
+          }
+        ],
+        "result": {
+          "admission_id": "adm-v0950-term",
+          "cycle_id": "cyc-1",
+          "script": "run.py",
+          "backend": "local",
+          "timeout_seconds": 30.0,
+          "seed": 11,
+          "inputs": [],
+          "declared_outputs": [
+            "results/out.txt"
+          ],
+          "metric_output": null,
+          "interpreter": "python3",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "id": "adm-v0950-term",
+          "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1"
+        },
+        "digest": "8d5e62bdc7cb401ecc6daaae3bf66ad2d158bb8bb38dc940fa09839ab4b64d40"
+      },
+      {
+        "revision": 7,
+        "request_id": "req-v0950-term:prelaunch",
+        "operation": "execution.prelaunch",
+        "payload": {
+          "id": "adm-v0950-term",
+          "admission_id": "adm-v0950-term",
+          "run_id": "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365",
+          "config_sha256": "30cba0e21770e489e7ec10987e5862b46e0cc11b4dc774dd9e3e3599a7b2847d",
+          "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "backend": "local"
+        },
+        "changes": [
+          {
+            "kind": "execution_prelaunch",
+            "key": "adm-v0950-term",
+            "value": {
+              "id": "adm-v0950-term",
+              "admission_id": "adm-v0950-term",
+              "run_id": "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365",
+              "config_sha256": "30cba0e21770e489e7ec10987e5862b46e0cc11b4dc774dd9e3e3599a7b2847d",
+              "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "backend": "local"
+            }
+          }
+        ],
+        "result": {
+          "id": "adm-v0950-term",
+          "admission_id": "adm-v0950-term",
+          "run_id": "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365",
+          "config_sha256": "30cba0e21770e489e7ec10987e5862b46e0cc11b4dc774dd9e3e3599a7b2847d",
+          "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "backend": "local"
+        },
+        "digest": "01883b7357e15f4988b65023f473d0554a9de1eebf3163f455b34ab75052a2a5"
+      },
+      {
+        "revision": 8,
+        "request_id": "bind-c",
+        "operation": "execution.bind",
+        "payload": {
+          "admission_id": "adm-v0950-unowned",
+          "cycle_id": "cyc-1",
+          "script": "run.py",
+          "backend": "local",
+          "timeout_seconds": 30.0,
+          "seed": 13,
+          "inputs": [],
+          "declared_outputs": [],
+          "metric_output": null,
+          "interpreter": "python3",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37"
+        },
+        "changes": [
+          {
+            "kind": "execution_admission",
+            "key": "adm-v0950-unowned",
+            "value": {
+              "id": "adm-v0950-unowned",
+              "admission_id": "adm-v0950-unowned",
+              "cycle_id": "cyc-1",
+              "script": "run.py",
+              "backend": "local",
+              "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed"
+            }
+          },
+          {
+            "kind": "execution_binding",
+            "key": "adm-v0950-unowned",
+            "value": {
+              "admission_id": "adm-v0950-unowned",
+              "cycle_id": "cyc-1",
+              "script": "run.py",
+              "backend": "local",
+              "timeout_seconds": 30.0,
+              "seed": 13,
+              "inputs": [],
+              "declared_outputs": [],
+              "metric_output": null,
+              "interpreter": "python3",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "id": "adm-v0950-unowned",
+              "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed"
+            }
+          }
+        ],
+        "result": {
+          "admission_id": "adm-v0950-unowned",
+          "cycle_id": "cyc-1",
+          "script": "run.py",
+          "backend": "local",
+          "timeout_seconds": 30.0,
+          "seed": 13,
+          "inputs": [],
+          "declared_outputs": [],
+          "metric_output": null,
+          "interpreter": "python3",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "id": "adm-v0950-unowned",
+          "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed"
+        },
+        "digest": "1e2e7ef2bcf6be0707a5ae960fd95b67d7b472363d2d98dfd4ee2480fde6b535"
+      },
+      {
+        "revision": 9,
+        "request_id": "req-v0950-unowned:prelaunch",
+        "operation": "execution.prelaunch",
+        "payload": {
+          "id": "adm-v0950-unowned",
+          "admission_id": "adm-v0950-unowned",
+          "run_id": "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3",
+          "config_sha256": "4817db3abec1d03095cbbe0fa6ff48f0ef1c5d7da5404936e489ff0ba6320b79",
+          "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "backend": "local"
+        },
+        "changes": [
+          {
+            "kind": "execution_prelaunch",
+            "key": "adm-v0950-unowned",
+            "value": {
+              "id": "adm-v0950-unowned",
+              "admission_id": "adm-v0950-unowned",
+              "run_id": "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3",
+              "config_sha256": "4817db3abec1d03095cbbe0fa6ff48f0ef1c5d7da5404936e489ff0ba6320b79",
+              "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed",
+              "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+              "backend": "local"
+            }
+          }
+        ],
+        "result": {
+          "id": "adm-v0950-unowned",
+          "admission_id": "adm-v0950-unowned",
+          "run_id": "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3",
+          "config_sha256": "4817db3abec1d03095cbbe0fa6ff48f0ef1c5d7da5404936e489ff0ba6320b79",
+          "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed",
+          "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+          "backend": "local"
+        },
+        "digest": "8b2bc5e2be289b11f34bd2e15f325614388b442c4d2b0e5680dc76f94c8fc89c"
+      }
+    ],
+    "receipts": {
+      "init-0950": {
+        "revision": 1,
+        "digest": "b8a22ca59dc2b5824e9605eef0ce91051dd0b45458da30224822175083fc1688",
+        "response": {
+          "revision": 1,
+          "request_id": "init-0950",
+          "result": {
+            "slug": "v0950-exec-golden"
+          }
+        }
+      },
+      "cyc-1": {
+        "revision": 2,
+        "digest": "6f39070552a29a16408060bf29b3134ef7100776b5788bd55653dc99c2109860",
+        "response": {
+          "revision": 2,
+          "request_id": "cyc-1",
+          "result": {
+            "id": "cyc-1",
+            "hypothesis": "H-0950"
+          }
+        }
+      },
+      "bind-a": {
+        "revision": 3,
+        "digest": "552574ddf40f7c1762862c42b1bfbe9fa090fec1d7b2e41014e394f43c203b27",
+        "response": {
+          "revision": 3,
+          "request_id": "bind-a",
+          "result": {
+            "admission_id": "adm-v0950-done",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "timeout_seconds": 30.0,
+            "seed": 7,
+            "inputs": [],
+            "declared_outputs": [],
+            "metric_output": null,
+            "interpreter": "python3",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "id": "adm-v0950-done",
+            "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659"
+          }
+        }
+      },
+      "req-v0950-done:prelaunch": {
+        "revision": 4,
+        "digest": "66d088b03e7b2b8609cc03e7c1d3e851f26e71d0ebdaae20174dd55390ded64e",
+        "response": {
+          "revision": 4,
+          "request_id": "req-v0950-done:prelaunch",
+          "result": {
+            "id": "adm-v0950-done",
+            "admission_id": "adm-v0950-done",
+            "run_id": "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c",
+            "config_sha256": "9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e",
+            "binding_digest": "20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "backend": "local"
+          }
+        }
+      },
+      "req-v0950-done:observe": {
+        "revision": 5,
+        "digest": "4283e8173e594d006cab6d671c6725c0dff620f99b9dbc104a82c876287a834b",
+        "response": {
+          "revision": 5,
+          "request_id": "req-v0950-done:observe",
+          "result": {
+            "admission_id": "adm-v0950-done",
+            "cycle_id": "cyc-1",
+            "node": "run",
+            "ok": true,
+            "is_buggy": false,
+            "returncode": 0,
+            "timed_out": false,
+            "duration_s": 0.125,
+            "metric": 42.5,
+            "seed": 7,
+            "log": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+            "log_artifact": {
+              "sha256": "f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+              "path": "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b",
+              "size": 56,
+              "media_type": "text/plain"
+            },
+            "stderr_tail": "",
+            "backend": "local",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "timeout_seconds": 30.0,
+            "scientific_validation": false,
+            "status": "completed"
+          }
+        }
+      },
+      "bind-b": {
+        "revision": 6,
+        "digest": "3af8aa0318895a85ddf53a37cffe7bc2697e95ba8abab4e6651a8bd8ab4e4637",
+        "response": {
+          "revision": 6,
+          "request_id": "bind-b",
+          "result": {
+            "admission_id": "adm-v0950-term",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "timeout_seconds": 30.0,
+            "seed": 11,
+            "inputs": [],
+            "declared_outputs": [
+              "results/out.txt"
+            ],
+            "metric_output": null,
+            "interpreter": "python3",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "id": "adm-v0950-term",
+            "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1"
+          }
+        }
+      },
+      "req-v0950-term:prelaunch": {
+        "revision": 7,
+        "digest": "9cf10f5a423b604cba72341e3263069db6190b141a635356d0c2e37a03b284cc",
+        "response": {
+          "revision": 7,
+          "request_id": "req-v0950-term:prelaunch",
+          "result": {
+            "id": "adm-v0950-term",
+            "admission_id": "adm-v0950-term",
+            "run_id": "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365",
+            "config_sha256": "30cba0e21770e489e7ec10987e5862b46e0cc11b4dc774dd9e3e3599a7b2847d",
+            "binding_digest": "409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "backend": "local"
+          }
+        }
+      },
+      "bind-c": {
+        "revision": 8,
+        "digest": "7e600d93c9b1e7ccec5206cac3ab43e38124f60e5c27b77e4a31f8ef6660858e",
+        "response": {
+          "revision": 8,
+          "request_id": "bind-c",
+          "result": {
+            "admission_id": "adm-v0950-unowned",
+            "cycle_id": "cyc-1",
+            "script": "run.py",
+            "backend": "local",
+            "timeout_seconds": 30.0,
+            "seed": 13,
+            "inputs": [],
+            "declared_outputs": [],
+            "metric_output": null,
+            "interpreter": "python3",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "id": "adm-v0950-unowned",
+            "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed"
+          }
+        }
+      },
+      "req-v0950-unowned:prelaunch": {
+        "revision": 9,
+        "digest": "3479eeace11b5b70f39aca3fd5230fe380fcc31ad766a128241ffa4120f044fa",
+        "response": {
+          "revision": 9,
+          "request_id": "req-v0950-unowned:prelaunch",
+          "result": {
+            "id": "adm-v0950-unowned",
+            "admission_id": "adm-v0950-unowned",
+            "run_id": "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3",
+            "config_sha256": "4817db3abec1d03095cbbe0fa6ff48f0ef1c5d7da5404936e489ff0ba6320b79",
+            "binding_digest": "d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed",
+            "program_sha256": "6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37",
+            "backend": "local"
+          }
+        }
+      }
+    }
+  },
+  "cas_objects": {
+    "research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b": "----- STDOUT -----\n{\"metric\": 42.5}\n\n----- STDERR -----\n"
+  },
+  "run_dirs": {
+    "928c98470f1cdb2e8b9ae60e1056db5bc9a630b5e13c44a3a229d4da4f896a1c": {
+      "config.json": "{\"admission_id\":\"adm-v0950-done\",\"backend\":\"local\",\"binding_digest\":\"20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659\",\"cycle_id\":\"cyc-1\",\"declared_outputs\":[],\"interpreter\":\"python3\",\"metric_output\":null,\"program_sha256\":\"6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37\",\"script\":\"run.py\",\"seed\":7,\"timeout_seconds\":30.0}",
+      "stdout": "{\"metric\": 42.5}\n",
+      "stderr": "",
+      "terminal.json": "{\"actual_argv\":[\"python3\",\"run.py\"],\"backend\":\"local\",\"binding_digest\":\"20367c2853411f5c65c424cb36e787179eb9cd2642dfd2e0a4533c8145844659\",\"config_sha256\":\"9491af71e010fe6b76581822259278ffcb2662b9a0bed9e217c5a537b807c43e\",\"duration_s\":0.125,\"exit_code\":0,\"output_seal\":{\"files\":[{\"path\":\"stderr\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"size\":0},{\"path\":\"stdout\",\"sha256\":\"7a696a565dff501c4a49d55616b6c967c52a9961625b52b9b2abb06771f5e3de\",\"size\":17}],\"origin\":\"worker\",\"schema_version\":1},\"runtime\":{\"kind\":\"exactory-rust\",\"version\":\"0.95.0\"},\"status\":\"completed\"}",
+      "summary.json": "{\"admission_id\":\"adm-v0950-done\",\"backend\":\"local\",\"cycle_id\":\"cyc-1\",\"duration_s\":0.125,\"is_buggy\":false,\"log\":\"research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b\",\"log_artifact\":{\"media_type\":\"text/plain\",\"path\":\"research/sources/objects/f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b\",\"sha256\":\"f806ed01c03a035c55d511d42010171b7803184785d2619cfbb08283e8330f8b\",\"size\":56},\"metric\":42.5,\"node\":\"run\",\"ok\":true,\"program_sha256\":\"6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37\",\"returncode\":0,\"scientific_validation\":false,\"seed\":7,\"status\":\"completed\",\"stderr_tail\":\"\",\"timed_out\":false,\"timeout_seconds\":30.0}"
+    },
+    "4395ce0be6495f28573075e65477b7ec0a0c796882974a2cac778d4460769365": {
+      "config.json": "{\"admission_id\":\"adm-v0950-term\",\"backend\":\"local\",\"binding_digest\":\"409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1\",\"cycle_id\":\"cyc-1\",\"declared_outputs\":[\"results/out.txt\"],\"interpreter\":\"python3\",\"metric_output\":null,\"program_sha256\":\"6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37\",\"script\":\"run.py\",\"seed\":11,\"timeout_seconds\":30.0}",
+      "stdout": "{\"metric\": 99.25}\n",
+      "stderr": "",
+      "work/results/out.txt": "sealed-0950-output\n",
+      "terminal.json": "{\"actual_argv\":[\"python3\",\"run.py\"],\"backend\":\"local\",\"binding_digest\":\"409f64461a2d1db8930d1846a5d4f4b817f772678a5c54b5f159210b61cf19a1\",\"config_sha256\":\"30cba0e21770e489e7ec10987e5862b46e0cc11b4dc774dd9e3e3599a7b2847d\",\"duration_s\":0.25,\"exit_code\":0,\"output_seal\":{\"files\":[{\"path\":\"stderr\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"size\":0},{\"path\":\"stdout\",\"sha256\":\"bf13a0e61e4275f93f87e3186f09d0fed314910966b30e6b7dbb9e65b3952103\",\"size\":18},{\"path\":\"work/results/out.txt\",\"sha256\":\"5c1c107c9ec31f5d0835eb2ddf256078a49d0a218a097d0fac9fe6f0a56dbb80\",\"size\":19}],\"origin\":\"worker\",\"schema_version\":1},\"runtime\":{\"kind\":\"exactory-rust\",\"version\":\"0.95.0\"},\"status\":\"completed\"}"
+    },
+    "918f2e81bd8649bea71729a73c00a5905e999a71941daa487f39441315e83ef3": {
+      "config.json": "{\"admission_id\":\"adm-v0950-unowned\",\"backend\":\"local\",\"binding_digest\":\"d23e5b99b42787d3121825238ad7335ef73fb2c198227f5efe0a094dbad4c8ed\",\"cycle_id\":\"cyc-1\",\"declared_outputs\":[],\"interpreter\":\"python3\",\"metric_output\":null,\"program_sha256\":\"6a7a93806c3503e1a62b92e1b267f9c879da092fc1c76f0d5e23e0ab5fa14c37\",\"script\":\"run.py\",\"seed\":13,\"timeout_seconds\":30.0}",
+      "stdout": "partial output before crash\n",
+      "stderr": ""
+    }
+  }
+}

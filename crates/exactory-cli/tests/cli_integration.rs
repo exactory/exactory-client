@@ -750,7 +750,52 @@ fn exercises_stage3_review_and_problem_cli_commands() -> Result<(), Box<dyn std:
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("verified_for_route"));
+        .stdout(predicate::str::contains("\"origin\": \"imported\""))
+        .stdout(predicate::str::contains(
+            "\"context_status\": \"unverified\"",
+        ));
+
+    // File-mode probe cannot verify a route; harness-observed execution seeds verified_for_route.
+    let rev_before_live = exactory_core::store::ResearchStore::open(root, false)?
+        .load_snapshot()?
+        .revision;
+    let live_probe_payload = json!({
+        "id": "pr-cli-live",
+        "route_id": "rt-cli",
+        "status": "completed",
+        "allowed_control": "a1",
+        "evidence_control": "e1",
+        "observed_text": "a1 e1",
+        "excluded_sources_checked": [
+            "author_history",
+            "prior_assessments",
+            "startup_memory",
+            "project_instructions",
+            "hooks",
+            "shared_cache",
+            "tool_context",
+            "fork_resume"
+        ],
+        "excluded_controls": [],
+        "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+        "context_evidence": {
+            "input_verified": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire",
+            "details": {}
+        }
+    });
+    let live_probe = exactory_core::review::record_route_probe(
+        root,
+        live_probe_payload,
+        rev_before_live,
+        "cli-pr-live",
+    )?;
+    assert_eq!(
+        live_probe
+            .pointer("/result/context_status")
+            .and_then(Value::as_str),
+        Some("verified_for_route")
+    );
 
     make_cli()?
         .current_dir(root)

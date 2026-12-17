@@ -617,18 +617,18 @@ fn exposes_canonical_research_examples_with_populated_fields() -> Result<(), Box
         .iter()
         .map(|entry| entry.as_str().ok_or("operation entry must be a string"))
         .collect::<Result<Vec<_>, _>>()?;
-    assert!(
-        operations.contains(&"problem-form-outcome"),
-        "expected problem-form-outcome in example list: {operations:?}"
-    );
+    for expected_op in ["problem-form-outcome", "budget", "gate-override"] {
+        assert!(
+            operations.contains(&expected_op),
+            "expected {expected_op} in example list: {operations:?}"
+        );
+    }
     for forbidden in [
-        "budget",
         "import-response",
         "forming-import",
         "fulltext",
         "fulltext-resume",
         "fulltext-start",
-        "gate-override",
         "problem-search-origin",
         "select-main-capture",
     ] {

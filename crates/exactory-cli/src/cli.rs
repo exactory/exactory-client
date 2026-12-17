@@ -391,6 +391,9 @@ pub enum Command {
     Math {
         #[arg(long, global = true, default_value = "attack")]
         attack_root: PathBuf,
+        /// Workspace root used to resolve relative --attack-root paths and parent research records
+        #[arg(long, global = true, visible_alias = "workspace")]
+        workspace_root: Option<PathBuf>,
         #[command(subcommand)]
         action: MathCommand,
     },
@@ -623,8 +626,12 @@ pub enum CheckCommand {
         arxiv_id: Option<String>,
         #[arg(long)]
         preprint: bool,
-        #[arg(long, default_value = "draft/references.bib")]
-        bib: PathBuf,
+        /// Bibliography file path (defaults to <workspace>/draft/references.bib or draft/references.bib)
+        #[arg(long)]
+        bib: Option<PathBuf>,
+        /// Workspace directory used to resolve default bibliography path
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         search_pages: usize,
     },
@@ -979,6 +986,9 @@ pub enum ResearchCommand {
     Init {
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Validate target workspace without creating directories or initializing the store
+        #[arg(long)]
+        check: bool,
     },
     /// Show revision, record counts, and active publication bundle
     Status {
@@ -1047,11 +1057,64 @@ pub enum ResearchCommand {
         file: PathBuf,
         #[arg(long)]
         media_type: String,
-        #[arg(long)]
-        request_id: String,
+        #[arg(long, required_unless_present = "check")]
+        request_id: Option<String>,
         #[arg(long)]
         expected_revision: Option<u64>,
+        /// Validate the local file and preview its artifact record without writing CAS or mutating the store
+        #[arg(long)]
+        check: bool,
     },
+    /// Record study intent JSON object
+    Intent(ResearchJsonMutationArgs),
+    /// Set active study target JSON object
+    Target(ResearchJsonMutationArgs),
+    /// Record grand challenge positioning JSON object
+    GrandChallenge(ResearchJsonMutationArgs),
+    /// Record field and cohort standards JSON object
+    Standards(ResearchJsonMutationArgs),
+    /// Record study rationale JSON object
+    Rationale(ResearchJsonMutationArgs),
+    /// Record innovation analysis JSON object
+    Innovation(ResearchJsonMutationArgs),
+    /// Record scientific context JSON object
+    Context(ResearchJsonMutationArgs),
+    /// Record literature search depth plan JSON object
+    Depth(ResearchJsonMutationArgs),
+    /// Record prospective or retrospective strategy dossier JSON object
+    Strategy(ResearchJsonMutationArgs),
+    /// Record tracked study work item JSON object
+    WorkItem(ResearchJsonMutationArgs),
+    /// Record verified research lead JSON object
+    ResearchLead(ResearchJsonMutationArgs),
+    /// Record strategic workspace decision JSON object
+    ResearchDecision(ResearchJsonMutationArgs),
+    /// Record source impact assessment JSON object
+    SourceImpact(ResearchJsonMutationArgs),
+    /// Record an imported (non-prospective) execution result JSON object
+    Result(ResearchJsonMutationArgs),
+    /// Record a cycle assessment JSON object
+    Assess(ResearchJsonMutationArgs),
+    /// Record manuscript files and claim-evidence links JSON object
+    Manuscript(ResearchJsonMutationArgs),
+    /// Record a manuscript review JSON object (supports verified isolated same-family standing)
+    ManuscriptReview(ResearchJsonMutationArgs),
+    /// Record a blind manuscript impact prediction JSON object
+    ManuscriptPrediction(ResearchJsonMutationArgs),
+    /// Record a contribution analysis JSON object
+    ContributionAnalysis(ResearchJsonMutationArgs),
+    /// Record a scoped publication candidate JSON object
+    PublicationScope(ResearchJsonMutationArgs),
+    /// Select an existing publication_scope record as active
+    SelectPublicationScope(ResearchJsonMutationArgs),
+    /// Record a scoped publication review JSON object
+    ScopedReview(ResearchJsonMutationArgs),
+    /// Record a study resource budget JSON object (distinct from review call budgets)
+    Budget(ResearchJsonMutationArgs),
+    /// Record an owner-authorized gate override backed by a workspace context/ instruction file
+    GateOverride(ResearchJsonMutationArgs),
+    /// Refuse caller-supplied gate auto-pass (fail-closed until trusted stop ingestion exists)
+    GateAutoPass(ResearchJsonMutationArgs),
     /// Record a research cycle JSON object
     Cycle(ResearchJsonMutationArgs),
     /// Record a frozen cycle_plan JSON object
@@ -1060,6 +1123,8 @@ pub enum ResearchCommand {
     Admit(ResearchJsonMutationArgs),
     /// Bind an experiment script, backend, timeout, and seed to an admission
     BindRun(ResearchJsonMutationArgs),
+    /// Reconcile an interrupted execution prelaunch claim or recover terminal artifacts
+    ReconcileRun(ResearchJsonMutationArgs),
     /// Record a checkpoint JSON object
     Checkpoint(ResearchJsonMutationArgs),
     /// Record a publication_bundle JSON object
@@ -1097,10 +1162,13 @@ pub struct ReviewProbeArgs {
     pub provider: Option<String>,
     #[arg(long)]
     pub model: Option<String>,
-    #[arg(long)]
-    pub request_id: String,
+    #[arg(long, required_unless_present = "check")]
+    pub request_id: Option<String>,
     #[arg(long)]
     pub expected_revision: Option<u64>,
+    /// Validate a file-mode probe payload in a dry-run workspace without mutating the store
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1117,10 +1185,13 @@ pub struct ReviewRunArgs {
     pub provider: Option<String>,
     #[arg(long)]
     pub model: Option<String>,
-    #[arg(long)]
-    pub request_id: String,
+    #[arg(long, required_unless_present = "check")]
+    pub request_id: Option<String>,
     #[arg(long)]
     pub expected_revision: Option<u64>,
+    /// Validate a file-mode review run payload in a dry-run workspace without mutating the store
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1224,10 +1295,13 @@ pub enum ProblemCommand {
         dir: Option<PathBuf>,
         #[arg(long, visible_alias = "input")]
         file: PathBuf,
-        #[arg(long)]
-        request_id: String,
+        #[arg(long, required_unless_present = "check")]
+        request_id: Option<String>,
         #[arg(long)]
         expected_revision: Option<u64>,
+        /// Validate the initialization payload without creating directories or writing the store
+        #[arg(long)]
+        check: bool,
     },
     /// Register an additional math.* area before slate or result assignments begin
     Area(ResearchJsonMutationArgs),
@@ -1568,7 +1642,7 @@ pub struct PostLeanCheckArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum MathCommand {
-    /// Initialize a native attack workspace (optional single-level --from parent)
+    /// Initialize a native attack workspace (optional multi-level --from parent)
     Init {
         slug: String,
         #[arg(long = "from")]
@@ -1637,14 +1711,12 @@ pub enum MathCommand {
     },
     /// Event-sourced managed objective search controller (.search/tree.json)
     Search {
-        /// Controller command (init, status, guard-status, next, strategy-context, review-packet, propose, review, admit, begin, reconcile, checkpoint, accept, invalidate, refresh, retreat, replan, focus, pause, resume, side-interval, set-aside, end-objective, audit, render, interpret, complete, deliver-attempt, deliver-closure). Run `exactory math search help [COMMAND]` for flags and flat --spec fields
+        /// Controller command (init, status, guard-status, next, strategy-context, review-packet, propose, review, admit, begin, reconcile, checkpoint, accept, invalidate, refresh, retreat, replan, focus, pause, resume, side-interval, set-aside, handoff, end-objective, audit, render, interpret, complete, deliver-attempt, deliver-closure). Run `exactory math search help [COMMAND]` for flags and flat --spec fields
         command: String,
         /// Optional target identifier (proposal_id, node_id, checkpoint_id, or acceptance_id)
         target: Option<String>,
         #[arg(long, alias = "file")]
         spec: Option<PathBuf>,
-        #[arg(long, visible_alias = "workspace")]
-        workspace_root: Option<PathBuf>,
         #[arg(long)]
         expected_revision: Option<u64>,
         #[arg(long)]

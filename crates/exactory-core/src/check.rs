@@ -1080,7 +1080,8 @@ async fn fetch_with_retry(
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(backoff);
             let wait_secs = retry_after.min(MAX_RETRY_WAIT_SECS);
-            tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
+            let wait_dur = Duration::try_from_secs_f64(wait_secs).unwrap_or(Duration::from_secs(1));
+            tokio::time::sleep(wait_dur).await;
             backoff *= 2.0;
             continue;
         }

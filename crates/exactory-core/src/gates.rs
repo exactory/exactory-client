@@ -100,8 +100,8 @@ const DENY_COMMAND_PATTERNS: &[(&str, &str)] = &[
         "download piped to python",
     ),
     (
-        r"(?i)/etc/shadow|/etc/sudoers|~/\.ssh/|/\.ssh/id_|~/\.aws/credentials|\.aws/credentials",
-        "credential or secret file access",
+        r"(?i)/etc/shadow|/etc/sudoers|~/\.ssh/|/\.ssh/id_|~/\.aws/credentials|\.aws/credentials|verifier-key-v1\.bin|/exactory/verifier(/|\b)",
+        "credential, verifier key, or secret file access",
     ),
     (
         r"(?i)\bsecurity\s+find-(generic|internet)-password\b|\bkeychain\b.*\bdump",
@@ -222,9 +222,41 @@ const MANAGED_READ_ONLY_COMMANDS: &[&str] = &[
     "cat", "ls", "grep", "rg", "head", "tail", "wc", "echo", "printf", "pwd", "du",
 ];
 
+const MANAGED_READ_ONLY_GLOB_COMMANDS: &[&str] = &["ls", "wc", "head", "tail", "cat", "du"];
+
+const VERSION_PROBE_BASE_COMMANDS: &[&str] = &[
+    "python", "python3", "lean", "lake", "rustc", "cargo", "node", "git", "bash", "sh", "zsh",
+];
+
 const MANAGED_WRITE_COMMANDS: &[&str] = &["tee", "cp", "mv", "rm", "truncate", "dd", "sed"];
 
+const PROTECTED_PATH_TEXT_MARKERS: &[&str] = &[
+    ".exactory",
+    ".search",
+    "search_tree.md",
+    "lineage.md",
+    "journal.jsonl",
+    "openings.json",
+    "parent.json",
+    "tasks.json",
+    "activity.jsonl",
+    "finished.json",
+    "check-unit.json",
+    "result.json",
+    "inspection.log",
+    "axioms-check.lean",
+    "axioms-check.stdout",
+    "verification-receipt.json",
+    "verifier-key-v1.bin",
+    "verified-steps",
+    "math-search.json",
+    "math-search.lock",
+    "final/",
+    "intermediate/",
+];
+
 const HARNESS_EXECUTABLES: &[&str] = &["exactory-math", "exactory", "attack.py"];
+const ALLOWED_CANONICAL_HARNESS_BIN_NAMES: &[&str] = &["exactory", "exactory-math"];
 
 const INTERPRETER_NAMES: &[&str] = &[
     "sh", "ash", "bash", "rbash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "python",
@@ -565,7 +597,11 @@ fn is_protected_attack_relpath(rel_posix: &str, include_container_dirs: bool) ->
         && !parts[1].is_empty()
         && matches!(
             parts[2],
-            "result.json" | "inspection.log" | "axioms-check.lean"
+            "result.json"
+                | "inspection.log"
+                | "axioms-check.lean"
+                | "axioms-check.stdout"
+                | "verification-receipt.json"
         )
     {
         return true;
@@ -704,7 +740,38 @@ fn check_unit_flow_write(abs_path: &Path) -> Option<GateDecision> {
     None
 }
 
+fn is_verifier_state_path(abs_path: &Path) -> bool {
+    let touches_key_name = abs_path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("verifier-key-v1.bin")
+    });
+    if touches_key_name {
+        return true;
+    }
+    let xdg_state = std::env::var("XDG_STATE_HOME").ok();
+    let home = crate::config::resolve_home_dir();
+    if let Ok(state_dir) = crate::config::resolve_state_dir(xdg_state.as_deref(), home.as_deref()) {
+        let verifier_dir = state_dir.join("verifier");
+        let canon_verifier =
+            fs::canonicalize(&verifier_dir).unwrap_or_else(|_| verifier_dir.clone());
+        if abs_path.starts_with(&verifier_dir) || abs_path.starts_with(&canon_verifier) {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_exactory_file_write(abs_path: &Path) -> Option<GateDecision> {
+    if is_verifier_state_path(abs_path) {
+        return Some(GateDecision::Deny {
+            rule: "guard-verifier-state".into(),
+            reason: format!(
+                "direct access targeting exactory verifier key or ledger is blocked ({})",
+                abs_path.display()
+            ),
+        });
+    }
     let touches_exactory = abs_path.components().any(|c| {
         c.as_os_str()
             .to_string_lossy()
@@ -1065,10 +1132,19 @@ fn remove_safe_data_heredoc_bodies(command: &str) -> String {
     headers
 }
 
-pub(crate) fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellToken {
+    text: String,
+    quoted: bool,
+    is_operator: bool,
+    fd_prefix: Option<u8>,
+}
+
+fn split_shell_tokens(input: &str) -> Result<Vec<ShellToken>, String> {
+    let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_word = false;
+    let mut word_quoted = false;
     let mut in_single = false;
     let mut in_ansi_single = false;
     let mut in_double = false;
@@ -1120,44 +1196,92 @@ pub(crate) fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
                 chars.next();
                 in_ansi_single = true;
                 in_word = true;
+                word_quoted = true;
             }
             '\'' => {
                 in_single = true;
                 in_word = true;
+                word_quoted = true;
             }
             '"' => {
                 in_double = true;
                 in_word = true;
+                word_quoted = true;
             }
             '\\' => {
                 let next = chars.next().ok_or("trailing backslash in shell command")?;
                 current.push(next);
                 in_word = true;
+                word_quoted = true;
             }
             '\n' => {
                 if in_word {
-                    words.push(std::mem::take(&mut current));
+                    tokens.push(ShellToken {
+                        text: std::mem::take(&mut current),
+                        quoted: word_quoted,
+                        is_operator: false,
+                        fd_prefix: None,
+                    });
                     in_word = false;
+                    word_quoted = false;
                 }
-                words.push("\n".into());
+                tokens.push(ShellToken {
+                    text: "\n".into(),
+                    quoted: false,
+                    is_operator: true,
+                    fd_prefix: None,
+                });
             }
             '(' | ')' => {
                 if in_word {
-                    words.push(std::mem::take(&mut current));
+                    tokens.push(ShellToken {
+                        text: std::mem::take(&mut current),
+                        quoted: word_quoted,
+                        is_operator: false,
+                        fd_prefix: None,
+                    });
                     in_word = false;
+                    word_quoted = false;
                 }
-                words.push(String::from(ch));
+                tokens.push(ShellToken {
+                    text: String::from(ch),
+                    quoted: false,
+                    is_operator: true,
+                    fd_prefix: None,
+                });
             }
             c if c.is_whitespace() => {
                 if in_word {
-                    words.push(std::mem::take(&mut current));
+                    tokens.push(ShellToken {
+                        text: std::mem::take(&mut current),
+                        quoted: word_quoted,
+                        is_operator: false,
+                        fd_prefix: None,
+                    });
                     in_word = false;
+                    word_quoted = false;
                 }
             }
             '|' | ';' | '&' | '>' | '<' => {
+                // Preserve exact file-descriptor adjacency (e.g. `2>/dev/null` vs `echo 2 > file`).
+                let mut fd_prefix = None;
                 if in_word {
-                    words.push(std::mem::take(&mut current));
+                    if matches!(ch, '>' | '<')
+                        && !word_quoted
+                        && matches!(current.as_str(), "0" | "1" | "2")
+                    {
+                        fd_prefix = current.parse::<u8>().ok();
+                        current.clear();
+                    } else {
+                        tokens.push(ShellToken {
+                            text: std::mem::take(&mut current),
+                            quoted: word_quoted,
+                            is_operator: false,
+                            fd_prefix: None,
+                        });
+                    }
                     in_word = false;
+                    word_quoted = false;
                 }
                 let mut op = String::from(ch);
                 if let Some(&next) = chars.peek()
@@ -1189,7 +1313,12 @@ pub(crate) fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
                         chars.next();
                     }
                 }
-                words.push(op);
+                tokens.push(ShellToken {
+                    text: op,
+                    quoted: false,
+                    is_operator: true,
+                    fd_prefix,
+                });
             }
             other => {
                 current.push(other);
@@ -1202,7 +1331,24 @@ pub(crate) fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
         return Err("unclosed quote in shell command".into());
     }
     if in_word {
-        words.push(current);
+        tokens.push(ShellToken {
+            text: current,
+            quoted: word_quoted,
+            is_operator: false,
+            fd_prefix: None,
+        });
+    }
+    Ok(tokens)
+}
+
+pub(crate) fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let tokens = split_shell_tokens(input)?;
+    let mut words = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if let Some(fd) = tok.fd_prefix {
+            words.push(fd.to_string());
+        }
+        words.push(tok.text);
     }
     Ok(words)
 }
@@ -1744,40 +1890,58 @@ pub(crate) fn discover_registries_strict(
     })
 }
 
-fn is_safe_bin_dir(dir: &Path, roots: &[PathBuf]) -> bool {
-    if !dir.is_absolute() || dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    #[cfg(unix)]
-    if meta.permissions().mode() & 0o002 != 0 {
+fn is_trusted_harness_bin_dir(
+    dir: &Path,
+    cwd: &Path,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> bool {
+    if !dir.is_absolute() || !is_safe_real_directory(dir) {
         return false;
     }
     let Ok(canon) = fs::canonicalize(dir) else {
         return false;
     };
-    !roots.iter().any(|root| canon.starts_with(root))
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon.starts_with(&norm_cwd) || roots.iter().any(|r| canon.starts_with(r)) {
+        return false;
+    }
+    if trusted_plugin_roots
+        .iter()
+        .any(|root| canon == root.join("bin"))
+    {
+        return true;
+    }
+    if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
+        && let Some(self_dir) = self_exe.parent()
+        && canon == self_dir
+        && !self_dir.starts_with(&norm_cwd)
+        && !roots.iter().any(|r| self_dir.starts_with(r))
+    {
+        return true;
+    }
+    false
 }
 
-fn strip_leading_path_export<'a>(command: &'a str, roots: &[PathBuf]) -> &'a str {
+fn strip_leading_path_export_with_dir<'a>(
+    command: &'a str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> (&'a str, Option<PathBuf>) {
     let trimmed = command.trim_start();
     let Some(rest) = trimmed.strip_prefix("export PATH=") else {
-        return trimmed;
+        return (trimmed, None);
     };
     let Some(semi_idx) = rest.find(';') else {
-        return trimmed;
+        return (trimmed, None);
     };
     let raw_value = rest[..semi_idx].trim();
     let Some(dir_part) = raw_value
         .strip_suffix(":\"$PATH\"")
         .or_else(|| raw_value.strip_suffix(":$PATH"))
     else {
-        return trimmed;
+        return (trimmed, None);
     };
     if dir_part.chars().any(|c| {
         matches!(
@@ -1801,48 +1965,417 @@ fn strip_leading_path_export<'a>(command: &'a str, roots: &[PathBuf]) -> &'a str
                 | ':'
         )
     }) {
-        return trimmed;
+        return (trimmed, None);
     }
     let Ok(tokens) = split_shell_words(dir_part) else {
-        return trimmed;
+        return (trimmed, None);
     };
     if tokens.len() != 1 {
-        return trimmed;
+        return (trimmed, None);
     }
-    if is_safe_bin_dir(Path::new(&tokens[0]), roots) {
-        rest[semi_idx + 1..].trim_start()
+    let candidate_dir = PathBuf::from(&tokens[0]);
+    if is_trusted_harness_bin_dir(&candidate_dir, cwd, roots, trusted_plugin_roots) {
+        (rest[semi_idx + 1..].trim_start(), Some(candidate_dir))
     } else {
-        trimmed
+        (trimmed, None)
     }
 }
 
-fn is_allowed_harness_exec(cwd: &Path, raw_exec: &str, roots: &[PathBuf]) -> bool {
+fn strip_leading_path_export<'a>(
+    command: &'a str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> &'a str {
+    strip_leading_path_export_with_dir(command, cwd, roots, trusted_plugin_roots).0
+}
+
+fn is_exec_resolution_env_assignment(raw_assignment: &str) -> bool {
+    let Some((key, _)) = raw_assignment.split_once('=') else {
+        return false;
+    };
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+        || upper.starts_with("GIT_")
+        || upper.starts_with("EXACTORY_")
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "CDPATH"
+            | "FPATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "ZDOTDIR"
+            | "SHELL"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "RUSTC"
+            | "RUSTC_WRAPPER"
+            | "CARGO"
+            | "LAKE"
+            | "LEAN_PATH"
+            | "LEAN_SYSROOT"
+            | "ELAN_HOME"
+            | "XDG_STATE_HOME"
+            | "HOME"
+            | "USERPROFILE"
+    )
+}
+
+fn is_trusted_system_command_exec(
+    cwd: &Path,
+    raw_exec: &str,
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+) -> bool {
+    if raw_exec.contains('/') {
+        return is_trusted_system_exec_path(cwd, Path::new(raw_exec), roots);
+    }
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if let Some(dir) = prepended_bin_dir {
+        let candidate = dir.join(raw_exec);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => {
+                return is_trusted_system_exec_path(cwd, &candidate, roots);
+            }
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
+        }
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            let candidate = cwd.join(&dir).join(raw_exec);
+            match check_effective_executable_file(&candidate) {
+                EffectiveExecAccess::NotExecutable => continue,
+                EffectiveExecAccess::Executable | EffectiveExecAccess::Ambiguous => return false,
+            }
+        }
+        let candidate = dir.join(raw_exec);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => {
+                if dir.starts_with(&norm_cwd) || roots.iter().any(|r| dir.starts_with(r)) {
+                    return false;
+                }
+                return is_trusted_system_exec_path(cwd, &candidate, roots);
+            }
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
+        }
+    }
+    // Not installed anywhere on PATH (and not shadowed locally); invoking it only yields command-not-found.
+    true
+}
+
+fn is_safe_real_directory(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    true
+}
+
+fn has_verified_exactory_plugin_manifest(plugin_root: &Path) -> bool {
+    for rel in [
+        ".claude-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".antigravity-plugin/plugin.json",
+    ] {
+        let manifest_path = plugin_root.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.permissions().mode() & 0o002 != 0 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&manifest_path) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(text)
+            && val.get("name").and_then(Value::as_str).map(str::trim) == Some("exactory")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonicalize_verified_plugin_root(
+    candidate: &Path,
+    cwd: &Path,
+    roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if !candidate.is_absolute() || !is_safe_real_directory(candidate) {
+        return None;
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon.starts_with(&norm_cwd) || roots.iter().any(|r| canon.starts_with(r)) {
+        return None;
+    }
+    if !has_verified_exactory_plugin_manifest(&canon) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn resolve_trusted_plugin_roots(
+    cwd: &Path,
+    roots: &[PathBuf],
+    explicit_plugin_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut trusted = Vec::new();
+    if let Some(root) = explicit_plugin_root {
+        if let Some(canon) = canonicalize_verified_plugin_root(root, cwd, roots) {
+            trusted.push(canon);
+        }
+        return trusted;
+    }
+    if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) {
+        let mut cursor = exe.parent();
+        while let Some(anc) = cursor {
+            if let Some(canon) = canonicalize_verified_plugin_root(anc, cwd, roots) {
+                if !trusted.contains(&canon) {
+                    trusted.push(canon);
+                }
+                break;
+            }
+            cursor = anc.parent();
+        }
+    }
+    if let Some(env_root) = std::env::var_os("EXACTORY_PLUGIN_ROOT") {
+        let candidate = PathBuf::from(env_root);
+        if let Some(canon) = canonicalize_verified_plugin_root(&candidate, cwd, roots)
+            && !trusted.contains(&canon)
+        {
+            trusted.push(canon);
+        }
+    }
+    trusted
+}
+
+fn is_allowed_harness_script(
+    cwd: &Path,
+    raw_script: &str,
+    roots: &[PathBuf],
+    trusted_plugin_roots: &[PathBuf],
+) -> bool {
+    if extract_basename(raw_script) != "attack.py" {
+        return false;
+    }
+    // Python resolves script operands relative to cwd (never via PATH); canonicalize using Python semantics (P1-L).
+    let raw_path = Path::new(raw_script);
+    let resolved = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+    let Ok(link_meta) = fs::symlink_metadata(&resolved) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if link_meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    let Ok(canon_script) = fs::canonicalize(&resolved) else {
+        return false;
+    };
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon_script.starts_with(&norm_cwd) || roots.iter().any(|r| canon_script.starts_with(r)) {
+        return false;
+    }
+    // Resolve harness script ONLY against independently established canonical plugin installation roots (P1-9).
+    for plugin_root in trusted_plugin_roots {
+        let expected_skill = plugin_root.join("skills/math-solver/scripts/attack.py");
+        if canon_script == expected_skill {
+            let skills_dir = plugin_root.join("skills");
+            let skill_dir = skills_dir.join("math-solver");
+            let scripts_dir = skill_dir.join("scripts");
+            if is_safe_real_directory(&skills_dir)
+                && is_safe_real_directory(&skill_dir)
+                && is_safe_real_directory(&scripts_dir)
+            {
+                return true;
+            }
+        }
+        let expected_bin = plugin_root.join("bin/attack.py");
+        if canon_script == expected_bin {
+            let bin_dir = plugin_root.join("bin");
+            if is_safe_real_directory(&bin_dir) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectiveExecAccess {
+    Executable,
+    NotExecutable,
+    Ambiguous,
+}
+
+fn check_effective_executable_file(path: &Path) -> EffectiveExecAccess {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return EffectiveExecAccess::NotExecutable;
+        }
+        Err(_) => return EffectiveExecAccess::Ambiguous,
+    };
+    if !meta.is_file() {
+        return EffectiveExecAccess::NotExecutable;
+    }
+    #[cfg(unix)]
+    {
+        if meta.permissions().mode() & 0o111 == 0 {
+            return EffectiveExecAccess::NotExecutable;
+        }
+        if !path.is_absolute() {
+            return EffectiveExecAccess::Ambiguous;
+        }
+        // Query kernel effective credentials (euid, egid, supplementary groups, ACLs, noexec)
+        // via POSIX `test -x` without unsafe code; fail closed as Ambiguous if unavailable (P1-K).
+        for test_bin in ["/bin/test", "/usr/bin/test"] {
+            if !Path::new(test_bin).is_file() {
+                continue;
+            }
+            let Ok(status) = std::process::Command::new(test_bin)
+                .arg("-x")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            else {
+                return EffectiveExecAccess::Ambiguous;
+            };
+            return match status.code() {
+                Some(0) => EffectiveExecAccess::Executable,
+                Some(1) => EffectiveExecAccess::NotExecutable,
+                _ => EffectiveExecAccess::Ambiguous,
+            };
+        }
+        EffectiveExecAccess::Ambiguous
+    }
+    #[cfg(not(unix))]
+    {
+        EffectiveExecAccess::Executable
+    }
+}
+
+fn is_allowed_harness_exec(
+    cwd: &Path,
+    raw_exec: &str,
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+    trusted_plugin_roots: &[PathBuf],
+) -> bool {
     let base = extract_basename(raw_exec);
     if !HARNESS_EXECUTABLES.contains(&base) {
         return false;
     }
-    if !raw_exec.contains('/') {
-        return true;
+    if base == "attack.py" {
+        return is_allowed_harness_script(cwd, raw_exec, roots, trusted_plugin_roots);
     }
-    let exec_path = Path::new(raw_exec);
-    if !exec_path.is_absolute() {
-        return false;
+    let check_abs = |exec_path: &Path| -> bool {
+        if !exec_path.is_absolute()
+            || check_effective_executable_file(exec_path) != EffectiveExecAccess::Executable
+        {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(exec_path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        if meta.permissions().mode() & 0o002 != 0 {
+            return false;
+        }
+        let Ok(canon_exec) = fs::canonicalize(exec_path) else {
+            return false;
+        };
+        let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+        if canon_exec.starts_with(&norm_cwd) || roots.iter().any(|r| canon_exec.starts_with(r)) {
+            return false;
+        }
+        if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
+            && canon_exec == self_exe
+        {
+            return true;
+        }
+        // Require BOTH an exact allowed canonical executable name AND canonical residence inside
+        // an independently established trusted harness bin directory (P1-11).
+        let Some(canon_name) = canon_exec.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if !ALLOWED_CANONICAL_HARNESS_BIN_NAMES.contains(&canon_name) {
+            return false;
+        }
+        canon_exec
+            .parent()
+            .is_some_and(|p| is_trusted_harness_bin_dir(p, cwd, roots, trusted_plugin_roots))
+    };
+    if raw_exec.contains('/') {
+        return check_abs(Path::new(raw_exec));
     }
-    let Ok(canon_exec) = fs::canonicalize(exec_path) else {
+    // Mirror POSIX shell PATH search semantics using kernel effective credentials: skip confirmed
+    // non-executable entries, and fail closed immediately on any ambiguous resolution (P1-11, P1-K).
+    if let Some(dir) = prepended_bin_dir {
+        let candidate = dir.join(raw_exec);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => return check_abs(&candidate),
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
+        }
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    if let Ok(self_exe) = std::env::current_exe().and_then(fs::canonicalize)
-        && canon_exec == self_exe
-    {
-        return true;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            let candidate = cwd.join(&dir).join(raw_exec);
+            match check_effective_executable_file(&candidate) {
+                EffectiveExecAccess::NotExecutable => continue,
+                EffectiveExecAccess::Executable | EffectiveExecAccess::Ambiguous => return false,
+            }
+        }
+        let candidate = dir.join(raw_exec);
+        match check_effective_executable_file(&candidate) {
+            EffectiveExecAccess::Executable => return check_abs(&candidate),
+            EffectiveExecAccess::NotExecutable => {}
+            EffectiveExecAccess::Ambiguous => return false,
+        }
     }
-    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
-    if canon_exec.starts_with(&norm_cwd) {
-        return false;
-    }
-    canon_exec
-        .parent()
-        .is_some_and(|parent| is_safe_bin_dir(parent, roots))
+    // Fail closed when bare harness executable identity cannot be resolved on PATH (P1-I).
+    false
 }
 
 fn is_safe_managed_sed(args: &[String]) -> bool {
@@ -1892,7 +2425,8 @@ fn has_glob_meta(token: &str) -> bool {
 }
 
 fn extract_shell_path_candidates(cwd: &Path, command: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let stripped = strip_leading_path_export(command, roots);
+    let trusted_plugin_roots = resolve_trusted_plugin_roots(cwd, roots, None);
+    let stripped = strip_leading_path_export(command, cwd, roots, &trusted_plugin_roots);
     let Ok(tokens) = split_shell_words(stripped) else {
         return Vec::new();
     };
@@ -1979,12 +2513,116 @@ fn check_cp_write_destination(args: &[String]) -> Result<&str, String> {
         .ok_or_else(|| "cp missing destination operand".into())
 }
 
+fn is_version_probe_executable_name(base: &str) -> bool {
+    VERSION_PROBE_BASE_COMMANDS.contains(&base)
+        || base
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_trusted_system_exec_path(cwd: &Path, exec_path: &Path, roots: &[PathBuf]) -> bool {
+    if !exec_path.is_absolute()
+        || check_effective_executable_file(exec_path) != EffectiveExecAccess::Executable
+    {
+        return false;
+    }
+    let Ok(canon_exec) = fs::canonicalize(exec_path) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon_exec) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    if canon_exec.starts_with(&norm_cwd) || roots.iter().any(|r| canon_exec.starts_with(r)) {
+        return false;
+    }
+    let Some(parent) = canon_exec.parent() else {
+        return false;
+    };
+    if let Ok(pmeta) = fs::metadata(parent) {
+        #[cfg(unix)]
+        if pmeta.permissions().mode() & 0o002 != 0 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn is_trusted_probe_executable(
+    cwd: &Path,
+    raw_exec: &str,
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+) -> bool {
+    let base = extract_basename(raw_exec);
+    if !is_version_probe_executable_name(base) && base != "which" {
+        return false;
+    }
+    is_trusted_system_command_exec(cwd, raw_exec, roots, prepended_bin_dir)
+}
+
+fn is_safe_version_probe_segment(
+    cwd: &Path,
+    raw_exec: &str,
+    args: &[String],
+    roots: &[PathBuf],
+    prepended_bin_dir: Option<&Path>,
+) -> bool {
+    let base = extract_basename(raw_exec);
+    if !is_trusted_probe_executable(cwd, raw_exec, roots, prepended_bin_dir) {
+        return false;
+    }
+    if base == "which" {
+        let mut saw_name = false;
+        for arg in args {
+            if arg == "-a" {
+                continue;
+            }
+            if arg.starts_with('-') || arg.contains('/') || has_glob_meta(arg) || arg.is_empty() {
+                return false;
+            }
+            saw_name = true;
+        }
+        return saw_name;
+    }
+    matches!(
+        args.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["-V"] | ["--version"] | ["-VV"]
+    )
+}
+
+fn is_null_sink_target(raw: &str) -> bool {
+    raw == "/dev/null"
+}
+
+fn is_fd_token(raw: &str) -> bool {
+    matches!(raw, "0" | "1" | "2")
+}
+
+fn is_token_separator(tok: &ShellToken) -> bool {
+    tok.is_operator && is_separator(&tok.text)
+}
+
 fn check_managed_shell_command(
     cwd: &Path,
     command: &str,
     state: &RegistrySnapshot,
+    trusted_plugin_roots: &[PathBuf],
 ) -> Result<Option<GateDecision>, String> {
-    let stripped = strip_leading_path_export(command, &state.roots);
+    let (stripped, prepended_bin_dir) =
+        strip_leading_path_export_with_dir(command, cwd, &state.roots, trusted_plugin_roots);
     if stripped
         .chars()
         .any(|c| matches!(c, '\n' | '\r' | '$' | '`' | '{' | '}' | '~' | '(' | ')'))
@@ -1995,24 +2633,27 @@ fn check_managed_shell_command(
                 .into(),
         }));
     }
-    let tokens = split_shell_words(stripped)?;
+    let tokens = split_shell_tokens(stripped)?;
     if tokens.is_empty() {
         return Ok(None);
     }
-    if tokens.last().is_some_and(|t| is_separator(t)) {
+    if tokens.last().is_some_and(is_token_separator) {
         return Err("trailing shell separator inside managed search tree".into());
     }
 
-    let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+    let mut segments: Vec<Vec<ShellToken>> = vec![Vec::new()];
     for tok in tokens {
-        if matches!(tok.as_str(), ";" | "&&" | "||" | "|") {
+        if tok.is_operator && matches!(tok.text.as_str(), ";" | "&&" | "||" | "|") {
             segments.push(Vec::new());
             continue;
         }
-        if matches!(tok.as_str(), "&" | "<" | "<<" | "<<-" | "<<<" | "<&") {
+        if tok.is_operator && matches!(tok.text.as_str(), "&" | "<" | "<<" | "<<-" | "<<<" | "<&") {
             return Ok(Some(GateDecision::Deny {
                 rule: "guard-attack-files".into(),
-                reason: format!("shell operator '{tok}' is blocked inside managed search tree"),
+                reason: format!(
+                    "shell operator '{}' is blocked inside managed search tree",
+                    tok.text
+                ),
             }));
         }
         if let Some(last) = segments.last_mut() {
@@ -2029,37 +2670,90 @@ fn check_managed_shell_command(
         let mut idx = 0;
         let mut clean_args = Vec::new();
         while idx < seg.len() {
-            let tok = seg[idx].as_str();
-            if matches!(tok, ">" | ">>" | ">|") {
-                let target = seg
-                    .get(idx + 1)
-                    .ok_or_else(|| "redirection missing target".to_string())?;
-                if has_glob_meta(target) {
+            let tok = &seg[idx];
+            if tok.is_operator {
+                let op = tok.text.as_str();
+                if matches!(op, ">" | ">>" | ">|") {
+                    let target = seg
+                        .get(idx + 1)
+                        .filter(|t| !t.is_operator)
+                        .ok_or_else(|| "redirection missing target".to_string())?;
+                    if !target.quoted && has_glob_meta(&target.text) {
+                        return Ok(Some(GateDecision::Deny {
+                            rule: "guard-attack-files".into(),
+                            reason: "glob metacharacter blocked in redirection target".into(),
+                        }));
+                    }
+                    if !is_null_sink_target(&target.text) {
+                        write_targets.extend(collect_candidate_paths(cwd, Path::new(&target.text)));
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if op == ">&"
+                    && seg
+                        .get(idx + 1)
+                        .is_some_and(|t| !t.is_operator && (t.text == "-" || is_fd_token(&t.text)))
+                {
+                    idx += 2;
+                    continue;
+                }
+                if OUTPUT_REDIRECTIONS.contains(&op) {
                     return Ok(Some(GateDecision::Deny {
                         rule: "guard-attack-files".into(),
-                        reason: "glob metacharacter blocked in redirection target".into(),
+                        reason: format!("redirection '{op}' is blocked inside managed search tree"),
                     }));
                 }
-                write_targets.extend(collect_candidate_paths(cwd, Path::new(target)));
-                idx += 2;
-                continue;
             }
-            if OUTPUT_REDIRECTIONS.contains(&tok) {
-                return Ok(Some(GateDecision::Deny {
-                    rule: "guard-attack-files".into(),
-                    reason: format!("redirection '{tok}' is blocked inside managed search tree"),
-                }));
-            }
-            clean_args.push(seg[idx].clone());
+            clean_args.push(tok.text.clone());
             idx += 1;
         }
         let mut cmd_idx = 0;
         while cmd_idx < clean_args.len() && is_env_assignment(&clean_args[cmd_idx]) {
+            if is_exec_resolution_env_assignment(&clean_args[cmd_idx]) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "environment override '{}' affecting executable resolution is blocked inside managed search tree",
+                        clean_args[cmd_idx]
+                    ),
+                }));
+            }
             cmd_idx += 1;
         }
         if clean_args.get(cmd_idx).map(String::as_str) == Some("env") {
+            if !is_trusted_system_command_exec(
+                cwd,
+                "env",
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            ) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: "untrusted 'env' executable is blocked inside managed search tree"
+                        .into(),
+                }));
+            }
             cmd_idx += 1;
+            if clean_args
+                .get(cmd_idx)
+                .is_some_and(|tok| tok.starts_with('-'))
+            {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: "env option flags are blocked inside managed search tree".into(),
+                }));
+            }
             while cmd_idx < clean_args.len() && is_env_assignment(&clean_args[cmd_idx]) {
+                if is_exec_resolution_env_assignment(&clean_args[cmd_idx]) {
+                    return Ok(Some(GateDecision::Deny {
+                        rule: "guard-attack-files".into(),
+                        reason: format!(
+                            "environment override '{}' affecting executable resolution is blocked inside managed search tree",
+                            clean_args[cmd_idx]
+                        ),
+                    }));
+                }
                 cmd_idx += 1;
             }
         }
@@ -2068,17 +2762,72 @@ fn check_managed_shell_command(
         };
         let mut raw_exec = exec_tok.as_str();
         let mut args = &clean_args[cmd_idx + 1..];
+        let mut is_validated_harness_script = false;
         let exec_base = extract_basename(raw_exec);
         if (exec_base == "python" || exec_base == "python3")
             && let Some(first_arg) = args.first()
+            && extract_basename(first_arg) == "attack.py"
         {
+            if !is_trusted_system_command_exec(
+                cwd,
+                raw_exec,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            ) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "untrusted python interpreter '{raw_exec}' is blocked inside managed search tree"
+                    ),
+                }));
+            }
+            // Separate interpreter check from Python script operand check (resolved relative to cwd, never PATH; P1-L, P1-9).
+            if !is_allowed_harness_script(cwd, first_arg, &state.roots, trusted_plugin_roots) {
+                return Ok(Some(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "untrusted or unresolved harness script '{first_arg}' is blocked inside managed search tree"
+                    ),
+                }));
+            }
             raw_exec = first_arg.as_str();
             args = &args[1..];
+            is_validated_harness_script = true;
         }
         let base = extract_basename(raw_exec);
-        let is_read_only = MANAGED_READ_ONLY_COMMANDS.contains(&base);
-        let is_harness = is_allowed_harness_exec(cwd, raw_exec, &state.roots);
-        let is_write = MANAGED_WRITE_COMMANDS.contains(&base);
+        let is_version_probe = !is_validated_harness_script
+            && is_safe_version_probe_segment(
+                cwd,
+                raw_exec,
+                args,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            );
+        let is_read_only = is_version_probe
+            || (!is_validated_harness_script
+                && MANAGED_READ_ONLY_COMMANDS.contains(&base)
+                && is_trusted_system_command_exec(
+                    cwd,
+                    raw_exec,
+                    &state.roots,
+                    prepended_bin_dir.as_deref(),
+                ));
+        let is_harness = is_validated_harness_script
+            || is_allowed_harness_exec(
+                cwd,
+                raw_exec,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+                trusted_plugin_roots,
+            );
+        let is_write = !is_validated_harness_script
+            && MANAGED_WRITE_COMMANDS.contains(&base)
+            && is_trusted_system_command_exec(
+                cwd,
+                raw_exec,
+                &state.roots,
+                prepended_bin_dir.as_deref(),
+            );
         if !is_read_only && !is_harness && !is_write {
             return Ok(Some(GateDecision::Deny {
                 rule: "guard-attack-files".into(),
@@ -2094,7 +2843,9 @@ fn check_managed_shell_command(
             }));
         }
         if is_read_only {
-            if args.iter().any(|a| has_glob_meta(a)) {
+            let allows_plain_glob =
+                write_targets.is_empty() && MANAGED_READ_ONLY_GLOB_COMMANDS.contains(&base);
+            if !allows_plain_glob && args.iter().any(|a| has_glob_meta(a)) {
                 return Ok(Some(GateDecision::Deny {
                     rule: "guard-attack-files".into(),
                     reason: format!(
@@ -2144,6 +2895,9 @@ fn check_managed_shell_command(
     }
 
     for target in &write_targets {
+        if let Some(denied) = check_exactory_file_write(target) {
+            return Ok(Some(denied));
+        }
         if let Some(denied) = check_protected_file_write(target, &state.registries, true) {
             return Ok(Some(denied));
         }
@@ -2154,38 +2908,6 @@ fn check_managed_shell_command(
     Ok(None)
 }
 
-const INLINE_INTERPRETER_WRITE_MARKERS: &[&str] = &[
-    "\"w\"",
-    "'w'",
-    "\"wb\"",
-    "'wb'",
-    "\"a\"",
-    "'a'",
-    "\"x\"",
-    "'x'",
-    "write_text",
-    "write_bytes",
-    "writefile",
-    "appendfile",
-    "unlink",
-    "os.remove",
-    "fs.rm",
-    "rename",
-    "replace(",
-    "rmtree",
-    "mkdir",
-    "shutil.copy",
-    "shutil.move",
-    " >",
-    ">>",
-    "tee ",
-    "rm ",
-    "mv ",
-    "cp ",
-    "truncate ",
-    "sed -i",
-];
-
 fn is_inline_interpreter_name(base: &str) -> bool {
     SHELL_NAMES.contains(&base)
         || base == "python"
@@ -2194,43 +2916,99 @@ fn is_inline_interpreter_name(base: &str) -> bool {
         || matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
 }
 
-fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<PathBuf> {
+fn has_protected_text_reference(text: &str, cwd: &Path, roots: &[PathBuf]) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if PROTECTED_PATH_TEXT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    let norm_cwd = resolve_effective_path(cwd, Path::new("."));
+    for root in roots {
+        let root_lower = root.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(&root_lower) {
+            return true;
+        }
+        if let Ok(rel) = root.strip_prefix(&norm_cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            let rel_prefix =
+                format!("{}/", rel.to_string_lossy().replace('\\', "/")).to_ascii_lowercase();
+            if lower.contains(&rel_prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_unquoted_zsh_glob_qualifier(tokens: &[ShellToken]) -> bool {
+    let mut depth = 0usize;
+    for tok in tokens {
+        if tok.is_operator && !tok.quoted {
+            if tok.text == "(" {
+                depth += 1;
+            } else if tok.text == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if depth > 0 && tok.text.contains("e:") {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_unmanaged_segment_write_targets(
+    cwd: &Path,
+    seg: &[ShellToken],
+    full_command: &str,
+    roots: &[PathBuf],
+) -> Result<Vec<PathBuf>, GateDecision> {
     let mut targets = Vec::new();
     let mut clean_args: Vec<&str> = Vec::new();
     let mut idx = 0usize;
+    let mut has_heredoc = false;
     while idx < seg.len() {
-        let tok = seg[idx].as_str();
-        if OUTPUT_REDIRECTIONS.contains(&tok) {
-            let is_fd_dup = tok == ">&"
-                && seg.get(idx + 1).is_some_and(|next| {
-                    next == "-" || (!next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
-                });
-            if !is_fd_dup
-                && let Some(next) = seg.get(idx + 1)
-                && !is_separator(next)
-                && !ALL_REDIRECTIONS.contains(&next.as_str())
-                && is_path_candidate(next)
-            {
-                targets.extend(collect_candidate_paths(cwd, Path::new(next)));
+        let tok = &seg[idx];
+        if tok.is_operator {
+            let op = tok.text.as_str();
+            if matches!(op, "<<" | "<<-" | "<<<") {
+                has_heredoc = true;
+                idx += 2;
+                continue;
+            }
+            if OUTPUT_REDIRECTIONS.contains(&op) {
+                let is_fd_dup = op == ">&"
+                    && seg.get(idx + 1).is_some_and(|next| {
+                        !next.is_operator
+                            && (next.text == "-"
+                                || (!next.text.is_empty()
+                                    && next.text.bytes().all(|b| b.is_ascii_digit())))
+                    });
+                if !is_fd_dup
+                    && let Some(next) = seg.get(idx + 1)
+                    && !next.is_operator
+                    && !is_null_sink_target(&next.text)
+                    && is_path_candidate(&next.text)
+                {
+                    targets.extend(collect_candidate_paths(cwd, Path::new(&next.text)));
+                    idx += 2;
+                    continue;
+                }
+                idx += 2;
+                continue;
+            }
+            if ALL_REDIRECTIONS.contains(&op) {
                 idx += 2;
                 continue;
             }
             idx += 1;
             continue;
         }
-        if ALL_REDIRECTIONS.contains(&tok) {
-            idx += 2;
-            continue;
-        }
-        if tok.bytes().all(|b| b.is_ascii_digit())
-            && seg
-                .get(idx + 1)
-                .is_some_and(|next| ALL_REDIRECTIONS.contains(&next.as_str()))
-        {
-            idx += 1;
-            continue;
-        }
-        clean_args.push(tok);
+        clean_args.push(tok.text.as_str());
         idx += 1;
     }
 
@@ -2245,13 +3023,13 @@ fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<Pa
         cmd_idx += 1;
     }
     let Some(&exec_tok) = clean_args.get(cmd_idx) else {
-        return targets;
+        return Ok(targets);
     };
     let base = extract_basename(exec_tok);
     let args = &clean_args[cmd_idx + 1..];
 
     let push_path = |raw: &str, out: &mut Vec<PathBuf>| {
-        if !raw.is_empty() && is_path_candidate(raw) {
+        if !raw.is_empty() && !is_null_sink_target(raw) && is_path_candidate(raw) {
             out.extend(collect_candidate_paths(cwd, Path::new(raw)));
         }
     };
@@ -2346,45 +3124,44 @@ fn collect_unmanaged_segment_write_targets(cwd: &Path, seg: &[String]) -> Vec<Pa
             }
         }
         other if is_inline_interpreter_name(other) => {
+            // Fail closed when an unmanaged interpreter references any protected path or managed root (P0-5).
             let joined = args.join(" ");
-            let lower = joined.to_ascii_lowercase();
-            let may_write = INLINE_INTERPRETER_WRITE_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker));
-            if may_write {
-                for piece in joined.split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '"' | '\'' | '(' | ')' | ',' | ';' | '[' | ']' | '{' | '}'
-                        )
-                }) {
-                    if piece.contains("final")
-                        || piece.contains("intermediate")
-                        || piece.contains(".exactory")
-                        || piece.contains(".search")
-                    {
-                        push_path(piece, &mut targets);
-                    }
-                }
+            let refs_protected = has_protected_text_reference(&joined, cwd, roots)
+                || (has_heredoc && has_protected_text_reference(full_command, cwd, roots));
+            if refs_protected {
+                return Err(GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "fail-closed: interpreter '{other}' referencing protected harness paths is blocked; use the exactory CLI"
+                    ),
+                });
             }
         }
         _ => {}
     }
 
-    targets
+    Ok(targets)
 }
 
 fn check_unmanaged_shell_writes(
     cwd: &Path,
-    tokens: &[String],
+    tokens: &[ShellToken],
     registries: &[PathBuf],
+    roots: &[PathBuf],
+    full_command: &str,
 ) -> Option<GateDecision> {
-    for seg in tokens.split(|tok| is_separator(tok)) {
+    for seg in tokens.split(is_token_separator) {
         if seg.is_empty() {
             continue;
         }
-        for abs in collect_unmanaged_segment_write_targets(cwd, seg) {
+        let targets = match collect_unmanaged_segment_write_targets(cwd, seg, full_command, roots) {
+            Ok(t) => t,
+            Err(denied) => return Some(denied),
+        };
+        for abs in targets {
+            if let Some(denied) = check_exactory_file_write(&abs) {
+                return Some(denied);
+            }
             if let Some(denied) = check_protected_file_write(&abs, registries, true) {
                 return Some(denied);
             }
@@ -2537,12 +3314,39 @@ pub fn is_read_only_fallback_action(action: &ToolAction) -> bool {
     }
 }
 
+/// Evaluates the PreToolUse attack-files policy gate.
+///
+/// Security boundary: this gate enforces direct file-tool protection on `.exactory/`, `.search/`,
+/// and managed attack records, and applies structured shell/interpreter policy screening.
+/// It is a PreToolUse policy boundary, not an OS-level process confinement sandbox; true filesystem
+/// confinement of arbitrary child executables requires OS or read-only staging enforcement.
 #[must_use]
 pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecision {
+    evaluate_attack_files_gate_with_plugin_root(cwd, action, None)
+}
+
+#[must_use]
+pub fn evaluate_attack_files_gate_with_plugin_root(
+    cwd: &Path,
+    action: &ToolAction,
+    explicit_plugin_root: Option<&Path>,
+) -> GateDecision {
     match action {
-        ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
+        ToolAction::ReadFile { path } | ToolAction::ListDir { path } => {
+            for abs in collect_candidate_paths(cwd, path) {
+                if is_verifier_state_path(&abs) {
+                    return GateDecision::Deny {
+                        rule: "guard-verifier-state".into(),
+                        reason: format!(
+                            "direct access targeting exactory verifier key or ledger is blocked ({})",
+                            abs.display()
+                        ),
+                    };
+                }
+            }
             GateDecision::Allow
         }
+        ToolAction::LoadSkill { .. } => GateDecision::Allow,
         ToolAction::WriteFile { path }
         | ToolAction::EditFile { path }
         | ToolAction::DeleteFile { path } => {
@@ -2560,6 +3364,9 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                 }
             };
             for abs in &candidates {
+                if let Some(denied) = check_exactory_file_write(abs) {
+                    return denied;
+                }
                 if let Some(denied) =
                     check_protected_file_write(abs, &state.registries, include_container_dirs)
                 {
@@ -2611,7 +3418,9 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                 || command.contains("math-search.json")
                 || command.contains("math-search.lock");
             if !relevant.is_empty() || touches_registry {
-                match check_managed_shell_command(cwd, command, &state) {
+                let trusted_plugin_roots =
+                    resolve_trusted_plugin_roots(cwd, &state.roots, explicit_plugin_root);
+                match check_managed_shell_command(cwd, command, &state, &trusted_plugin_roots) {
                     Ok(Some(denied)) => return denied,
                     Ok(None) => {}
                     Err(err) => {
@@ -2628,10 +3437,27 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                 }
                 return GateDecision::Allow;
             }
-            let Ok(tokens) = split_shell_words(command) else {
-                return GateDecision::Allow;
+            let tokens = match split_shell_tokens(command) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    if has_protected_text_reference(command, cwd, &state.roots) {
+                        return GateDecision::Deny {
+                            rule: "guard-attack-files".into(),
+                            reason: format!(
+                                "fail-closed: cannot parse shell command referencing protected path ({err})"
+                            ),
+                        };
+                    }
+                    return GateDecision::Allow;
+                }
             };
-            check_unmanaged_shell_writes(cwd, &tokens, &state.registries)
+            if has_unquoted_zsh_glob_qualifier(&tokens) {
+                return GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: "zsh glob qualifier execution is blocked".into(),
+                };
+            }
+            check_unmanaged_shell_writes(cwd, &tokens, &state.registries, &state.roots, command)
                 .unwrap_or(GateDecision::Allow)
         }
         ToolAction::Other { name, raw_input } => {
@@ -2649,6 +3475,14 @@ pub fn evaluate_attack_files_gate(cwd: &Path, action: &ToolAction) -> GateDecisi
                     };
                 }
             };
+            if has_protected_text_reference(raw_input, cwd, &state.roots) {
+                return GateDecision::Deny {
+                    rule: "guard-attack-files".into(),
+                    reason: format!(
+                        "fail-closed: unsupported tool '{name}' references protected harness paths"
+                    ),
+                };
+            }
             let norm_cwd = resolve_effective_path(cwd, Path::new("."));
             for root in &state.roots {
                 let root_str = root.to_string_lossy();
@@ -2706,9 +3540,21 @@ pub fn evaluate_unit_flow_gate(cwd: &Path, path: &Path) -> GateDecision {
 #[must_use]
 pub fn evaluate_pre_tool_gate(cwd: &Path, action: &ToolAction) -> GateDecision {
     match action {
-        ToolAction::ReadFile { .. } | ToolAction::ListDir { .. } | ToolAction::LoadSkill { .. } => {
+        ToolAction::ReadFile { path } | ToolAction::ListDir { path } => {
+            for abs in collect_candidate_paths(cwd, path) {
+                if is_verifier_state_path(&abs) {
+                    return GateDecision::Deny {
+                        rule: "guard-verifier-state".into(),
+                        reason: format!(
+                            "direct access targeting exactory verifier key or ledger is blocked ({})",
+                            abs.display()
+                        ),
+                    };
+                }
+            }
             GateDecision::Allow
         }
+        ToolAction::LoadSkill { .. } => GateDecision::Allow,
         ToolAction::WriteFile { path }
         | ToolAction::EditFile { path }
         | ToolAction::DeleteFile { path } => {
