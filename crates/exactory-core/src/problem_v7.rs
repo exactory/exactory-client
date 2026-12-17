@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1492,17 +1494,17 @@ pub struct LifecycleValidationStats {
 
 type LatestAdverseByCkptMap = BTreeMap<(String, String, String, String), Option<(String, u64)>>;
 
-/// Per-scope resolved index over packet-derived checkpoint/result assignments lacking both
-/// explicit `target_id` and explicit `checkpoint_sha256` on the assignment record (Round 29 P1-3).
-/// Resolved at most ONCE per `(scope_obj, scope_cdig)` per pinned snapshot so validating many
-/// distinct checkpoints in the same scope runs in O(K log K) instead of O(M * K).
+/// Once-per-snapshot resolved index over non-ordinary native/result assignments derived strictly
+/// from CAS-verified blind packets rather than unverified assignment scope metadata (Round 29 P1-3,
+/// Round 32 P0-1 & P2-1). Keys `by_target` by authenticated `(env_obj_id, env_cdig, target_id)`
+/// and `by_digest` by authenticated `native_packet` / historical digest so validating many
+/// checkpoints, routes, or closures runs in O(K) once per snapshot and tampered assignment scope
+/// metadata can never hide an authenticated review.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ResolvedPacketDerivedScope {
-    pub(crate) by_target: BTreeMap<String, Vec<String>>,
+    pub(crate) by_target: BTreeMap<(String, String, String), Vec<String>>,
     pub(crate) by_digest: BTreeMap<String, Vec<String>>,
 }
-
-type ResolvedPacketScopeMap = BTreeMap<(String, String), ResolvedPacketDerivedScope>;
 
 struct PendingCkptAdverseInvs<'a> {
     cid: &'a str,
@@ -1510,15 +1512,15 @@ struct PendingCkptAdverseInvs<'a> {
     invs: Vec<(String, String)>,
 }
 
-/// Reusable per-snapshot memo for checkpoint-level store adverse-review chronology checks
-/// (Round 28 P2-1, Round 29 P1-3 & P2-1): shares ONE lazily built event-revision index, ONE
-/// per-scope packet-derived target/digest index, ONE per-checkpoint cache of latest authenticated
-/// adverse reviews, and ONE aggregate work budget across all chronology checks on a pinned snapshot.
+/// Reusable per-snapshot memo for checkpoint, route, and closure store adverse-review chronology
+/// checks (Round 28 P2-1, Round 29 P1-3 & P2-1, Round 32 P0-1 & P1-1): shares ONE lazily built
+/// event-revision index, ONE once-per-snapshot verified blind-packet target/digest index, ONE
+/// per-target cache of latest authenticated adverse reviews, and ONE aggregate work budget.
 #[derive(Debug, Clone)]
 pub(crate) struct PinnedChronologyMemo {
     pub(crate) attempt_event_rev_by_id: Option<BTreeMap<(String, String), u64>>,
     pub(crate) latest_adverse_by_ckpt: LatestAdverseByCkptMap,
-    pub(crate) resolved_packet_scopes: ResolvedPacketScopeMap,
+    pub(crate) resolved_packet_index: Option<ResolvedPacketDerivedScope>,
     pub(crate) review_index_charged: bool,
     pub(crate) budget: crate::math_search::WitnessWorkBudget,
     pub(crate) index_budget: crate::math_search::WitnessWorkBudget,
@@ -1534,7 +1536,7 @@ impl PinnedChronologyMemo {
         Self {
             attempt_event_rev_by_id: None,
             latest_adverse_by_ckpt: BTreeMap::new(),
-            resolved_packet_scopes: BTreeMap::new(),
+            resolved_packet_index: None,
             review_index_charged: false,
             budget: crate::math_search::WitnessWorkBudget::new(
                 crate::math_search::MAX_WITNESS_WORK_UNITS,
@@ -1586,7 +1588,7 @@ struct LifecycleValidationCache {
     causal_reach: BTreeMap<(String, String), Option<String>>,
     adverse_causes: Vec<(String, String, u64)>,
     latest_adverse_by_ckpt: LatestAdverseByCkptMap,
-    resolved_packet_scopes: ResolvedPacketScopeMap,
+    resolved_packet_index: Option<ResolvedPacketDerivedScope>,
     budget: crate::math_search::WitnessWorkBudget,
     stats: LifecycleValidationStats,
 }
@@ -1599,7 +1601,7 @@ impl LifecycleValidationCache {
             causal_reach: BTreeMap::new(),
             adverse_causes: Vec::new(),
             latest_adverse_by_ckpt: BTreeMap::new(),
-            resolved_packet_scopes: BTreeMap::new(),
+            resolved_packet_index: None,
             budget: crate::math_search::WitnessWorkBudget::new(
                 crate::math_search::MAX_WITNESS_WORK_UNITS,
             ),
@@ -1998,52 +2000,74 @@ fn read_verified_assignment_blind_packet_for_chronology(
         return Ok(None);
     }
     if modern_native {
-        let has_native_pkt_obj = pkt_json
-            .pointer("/review_subject/native_packet")
-            .or_else(|| pkt_json.get("native_packet"))
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        if !has_native_pkt_obj {
-            return Err(CoreError::Validation(format!(
-                "{err_prefix}: completed modern native review_assignment '{cand_asg_id}'{context_label} blind packet is missing required native_packet subject"
-            )));
-        }
+        let _ = crate::math_search::validate_modern_blind_packet_and_assignment_scope(
+            cand_asg,
+            cand_asg_id,
+            &pkt_json,
+            false,
+        )
+        .map_err(|err| {
+            CoreError::Validation(format!(
+                "{err_prefix}: completed modern native review_assignment '{cand_asg_id}'{context_label} failed blind packet integrity check: {err}"
+            ))
+        })?;
     }
     Ok(Some(pkt_json))
 }
 
-/// Resolves packet-derived target and checkpoint digest bindings for a single `(scope_obj,
-/// scope_cdig)` bucket at most ONCE per pinned snapshot (Round 29 P1-3, Round 30 P1-2/P1-3/P2-1,
-/// Round 31 P0-1/P1-2/P1-3/P2-1), failing closed on contradictory provenance, missing/malformed
-/// references, or invalid native blind-packet structure while keeping ordinary and auxiliary
-/// `"result"` assignments isolated and deduplicating aliases per assignment in O(1).
-fn ensure_packet_derived_scope_resolved(
-    input: &CheckpointAdverseScanInput<'_>,
-    scope_obj: &str,
-    scope_cdig: &str,
+struct TrackedAssignmentKey<'a> {
+    id: &'a str,
+    eq_comparisons: &'a Cell<usize>,
+}
+
+impl PartialEq for TrackedAssignmentKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_comparisons.set(self.eq_comparisons.get() + 1);
+        self.id == other.id
+    }
+}
+
+impl Eq for TrackedAssignmentKey<'_> {}
+
+impl Hash for TrackedAssignmentKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+/// Resolves verified blind-packet target and digest bindings ONCE per pinned snapshot across all
+/// non-ordinary native/result assignments without trusting assignment scope metadata
+/// (Round 29 P1-3, Round 30 P1-2/P1-3/P2-1, Round 31 P0-1/P1-2/P1-3/P2-1, Round 32 P0-1/P1-2/P2-1).
+/// Deduplicates destination bucket insertions through `HashSet<TrackedAssignmentKey>` so actual
+/// container equality comparisons stay O(1) per alias and are directly measured.
+fn ensure_packet_derived_index_resolved(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    review_index: &crate::review::ReviewSnapshotIndex<'_>,
+    err_prefix: &str,
     state: &mut ChronologyScanState<'_>,
 ) -> CoreResult<()> {
-    let key = (scope_obj.to_string(), scope_cdig.to_string());
-    if state.resolved_scopes.contains_key(&key) {
+    if state.resolved_index.is_some() {
         return Ok(());
     }
     let mut resolved = ResolvedPacketDerivedScope::default();
-    if let Some(ids) = input
-        .review_index
-        .packet_derived_result_assignments_by_scope
-        .get(&(scope_obj, scope_cdig))
-    {
+    let eq_comparisons = Cell::new(0usize);
+    let mut by_target_seen: BTreeMap<(String, String, String), HashSet<TrackedAssignmentKey<'_>>> =
+        BTreeMap::new();
+    let mut by_digest_seen: BTreeMap<String, HashSet<TrackedAssignmentKey<'_>>> = BTreeMap::new();
+    let ids = &review_index.packet_derived_result_assignments;
+    if !ids.is_empty() {
         *state.scope_resolutions += 1;
         for &aid in ids {
             state
                 .budget
                 .charge(1, "native_attempt_lifecycle_resource_limit")?;
             *state.candidate_scans += 1;
-            let Some(cand_asg) = input.snap.get_record("review_assignment", aid) else {
+            let Some(cand_asg) = snap.get_record("review_assignment", aid) else {
                 continue;
             };
             let Ok((asg_state, _)) =
-                crate::review::assess_assignment_state_indexed(input.review_index, aid)
+                crate::review::assess_assignment_state_indexed(review_index, aid)
             else {
                 continue;
             };
@@ -2051,11 +2075,7 @@ fn ensure_packet_derived_scope_resolved(
                 continue;
             }
             let Some(pkt_json) = read_verified_assignment_blind_packet_for_chronology(
-                cand_asg,
-                aid,
-                input.artifacts,
-                input.err_prefix,
-                "",
+                cand_asg, aid, artifacts, err_prefix, "",
             )?
             else {
                 continue;
@@ -2065,27 +2085,69 @@ fn ensure_packet_derived_scope_resolved(
                 .or_else(|| pkt_json.get("native_packet"))
                 .filter(|v| v.is_object());
             if let Some(np) = native_pkt_opt {
+                let verified_obj = pkt_json
+                    .pointer("/review_subject/subject_envelope/objective_id")
+                    .or_else(|| pkt_json.pointer("/review_subject/objective_id"))
+                    .or_else(|| np.get("objective_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let verified_cdig = pkt_json
+                    .pointer("/review_subject/subject_envelope/contract_digest")
+                    .or_else(|| pkt_json.pointer("/review_subject/contract_digest"))
+                    .or_else(|| np.get("contract_digest"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
                 if let Some(tid) = extract_packet_derived_target_id(np) {
-                    *state.scope_index_membership_checks += 1;
+                    let tkey = (verified_obj, verified_cdig, tid.to_string());
+                    if by_target_seen.entry(tkey.clone()).or_default().insert(
+                        TrackedAssignmentKey {
+                            id: aid,
+                            eq_comparisons: &eq_comparisons,
+                        },
+                    ) {
+                        resolved
+                            .by_target
+                            .entry(tkey)
+                            .or_default()
+                            .push(aid.to_string());
+                    }
+                }
+                let actual_np_sha = compute_canonical_digest(np)?;
+                if by_digest_seen
+                    .entry(actual_np_sha.clone())
+                    .or_default()
+                    .insert(TrackedAssignmentKey {
+                        id: aid,
+                        eq_comparisons: &eq_comparisons,
+                    })
+                {
                     resolved
-                        .by_target
-                        .entry(tid.to_string())
+                        .by_digest
+                        .entry(actual_np_sha)
                         .or_default()
                         .push(aid.to_string());
                 }
-                let actual_np_sha = compute_canonical_digest(np)?;
-                *state.scope_index_membership_checks += 1;
-                resolved
-                    .by_digest
-                    .entry(actual_np_sha)
-                    .or_default()
-                    .push(aid.to_string());
             } else {
-                // Deduplicate the <= 3 aliases within THIS assignment before appending `aid`
-                // (each `aid` in `ids` is unique from the `BTreeMap`), avoiding O(K^2) scans
-                // when many historical assignments share one checkpoint target or digest
-                // (Round 30 P2-1, Round 31 P2-1 deterministic work instrumentation).
-                let mut local_targets: BTreeSet<&str> = BTreeSet::new();
+                let hist_obj = pkt_json
+                    .pointer("/review_subject/objective_id")
+                    .or_else(|| pkt_json.pointer("/context/objective_id"))
+                    .or_else(|| pkt_json.get("objective_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let hist_cdig = pkt_json
+                    .pointer("/review_subject/contract_digest")
+                    .or_else(|| pkt_json.pointer("/context/contract_digest"))
+                    .or_else(|| pkt_json.get("contract_digest"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
                 for ptr in [
                     "/review_subject/target_id",
                     "/context/target_id",
@@ -2097,127 +2159,143 @@ fn ensure_packet_derived_scope_resolved(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        *state.scope_index_membership_checks += 1;
-                        local_targets.insert(tid);
+                        let tkey = (hist_obj.clone(), hist_cdig.clone(), tid.to_string());
+                        if by_target_seen.entry(tkey.clone()).or_default().insert(
+                            TrackedAssignmentKey {
+                                id: aid,
+                                eq_comparisons: &eq_comparisons,
+                            },
+                        ) {
+                            resolved
+                                .by_target
+                                .entry(tkey)
+                                .or_default()
+                                .push(aid.to_string());
+                        }
                     }
                 }
-                for tid in local_targets {
-                    resolved
-                        .by_target
-                        .entry(tid.to_string())
-                        .or_default()
-                        .push(aid.to_string());
-                }
-                let mut local_digests: BTreeSet<&str> = BTreeSet::new();
                 for ptr in [
                     "/checkpoint_sha256",
                     "/review_subject/checkpoint_sha256",
                     "/context/checkpoint_sha256",
+                    "/packet_sha256",
+                    "/review_subject/packet_sha256",
+                    "/context/packet_sha256",
                 ] {
-                    if let Some(csha) = pkt_json
+                    if let Some(dsha) = pkt_json
                         .pointer(ptr)
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        *state.scope_index_membership_checks += 1;
-                        local_digests.insert(csha);
+                        let dkey = dsha.to_string();
+                        if by_digest_seen.entry(dkey.clone()).or_default().insert(
+                            TrackedAssignmentKey {
+                                id: aid,
+                                eq_comparisons: &eq_comparisons,
+                            },
+                        ) {
+                            resolved
+                                .by_digest
+                                .entry(dkey)
+                                .or_default()
+                                .push(aid.to_string());
+                        }
                     }
-                }
-                for csha in local_digests {
-                    resolved
-                        .by_digest
-                        .entry(csha.to_string())
-                        .or_default()
-                        .push(aid.to_string());
                 }
             }
         }
     }
-    state.resolved_scopes.insert(key, resolved);
+    *state.scope_index_membership_checks += eq_comparisons.get();
+    *state.resolved_index = Some(resolved);
     Ok(())
 }
 
-fn collect_checkpoint_chronology_candidates_cached(
-    input: &CheckpointAdverseScanInput<'_>,
+struct ResultChronologyQuery<'a> {
+    snap: &'a StoreSnapshot,
+    artifacts: &'a ArtifactStore,
+    review_index: &'a crate::review::ReviewSnapshotIndex<'a>,
+    obj_id: &'a str,
+    contract_digest: &'a str,
+    target_id: &'a str,
+    target_digest: &'a str,
+    err_prefix: &'a str,
+}
+
+fn collect_result_chronology_candidates_cached(
+    query: &ResultChronologyQuery<'_>,
     state: &mut ChronologyScanState<'_>,
 ) -> CoreResult<Vec<String>> {
+    ensure_packet_derived_index_resolved(
+        query.snap,
+        query.artifacts,
+        query.review_index,
+        query.err_prefix,
+        state,
+    )?;
     let mut out: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for key in [
-        (input.obj_id, input.contract_digest, input.ckpt_id),
-        (input.obj_id, "", input.ckpt_id),
-        ("", input.contract_digest, input.ckpt_id),
-        ("", "", input.ckpt_id),
-    ] {
-        if let Some(ids) = input
-            .review_index
-            .checkpoint_result_assignments_by_target
-            .get(&key)
-        {
-            for &aid in ids {
-                if seen.insert(aid.to_string()) {
-                    out.push(aid.to_string());
-                }
+    if let Some(ids) = query
+        .review_index
+        .result_assignments_by_target
+        .get(query.target_id)
+    {
+        for &aid in ids {
+            if seen.insert(aid.to_string()) {
+                out.push(aid.to_string());
             }
         }
     }
-    for key in [
-        (input.obj_id, input.contract_digest, input.ckpt_sha),
-        (input.obj_id, "", input.ckpt_sha),
-        ("", input.contract_digest, input.ckpt_sha),
-        ("", "", input.ckpt_sha),
-    ] {
-        if let Some(ids) = input
+    if !query.target_digest.is_empty()
+        && let Some(ids) = query
             .review_index
-            .checkpoint_result_assignments_by_digest
-            .get(&key)
-        {
-            for &aid in ids {
-                if seen.insert(aid.to_string()) {
-                    out.push(aid.to_string());
-                }
+            .result_assignments_by_digest
+            .get(query.target_digest)
+    {
+        for &aid in ids {
+            if seen.insert(aid.to_string()) {
+                out.push(aid.to_string());
             }
         }
     }
-    for (scope_obj, scope_cdig) in [
-        (input.obj_id, input.contract_digest),
-        (input.obj_id, ""),
-        ("", input.contract_digest),
-        ("", ""),
-    ] {
-        ensure_packet_derived_scope_resolved(input, scope_obj, scope_cdig, state)?;
-        let scope_key = (scope_obj.to_string(), scope_cdig.to_string());
-        if let Some(resolved) = state.resolved_scopes.get(&scope_key) {
-            if let Some(ids) = resolved.by_target.get(input.ckpt_id) {
+    if let Some(resolved) = state.resolved_index.as_ref() {
+        for key in [
+            (
+                query.obj_id.to_string(),
+                query.contract_digest.to_string(),
+                query.target_id.to_string(),
+            ),
+            (
+                query.obj_id.to_string(),
+                String::new(),
+                query.target_id.to_string(),
+            ),
+            (
+                String::new(),
+                query.contract_digest.to_string(),
+                query.target_id.to_string(),
+            ),
+            (String::new(), String::new(), query.target_id.to_string()),
+        ] {
+            if let Some(ids) = resolved.by_target.get(&key) {
                 for aid in ids {
                     if seen.insert(aid.clone()) {
                         out.push(aid.clone());
                     }
                 }
             }
-            if let Some(ids) = resolved.by_digest.get(input.ckpt_sha) {
-                for aid in ids {
-                    if seen.insert(aid.clone()) {
-                        out.push(aid.clone());
-                    }
+        }
+        if !query.target_digest.is_empty()
+            && let Some(ids) = resolved.by_digest.get(query.target_digest)
+        {
+            for aid in ids {
+                if seen.insert(aid.clone()) {
+                    out.push(aid.clone());
                 }
             }
         }
     }
     Ok(out)
-}
-
-fn is_artifact_integrity_error(err: &CoreError) -> bool {
-    if matches!(err, CoreError::Io { .. }) {
-        return true;
-    }
-    let msg = err.to_string();
-    msg.contains("digest mismatch")
-        || msg.contains("attestation_packet_missing")
-        || msg.contains("attestation_output_missing")
-        || msg.contains("failed to read")
-        || msg.contains("artifact")
 }
 
 fn extract_packet_derived_target_id(np: &Value) -> Option<&str> {
@@ -2388,7 +2466,7 @@ struct CheckpointAdverseScanInput<'a> {
 }
 
 struct ChronologyScanState<'a> {
-    resolved_scopes: &'a mut ResolvedPacketScopeMap,
+    resolved_index: &'a mut Option<ResolvedPacketDerivedScope>,
     budget: &'a mut crate::math_search::WitnessWorkBudget,
     candidate_scans: &'a mut usize,
     adv_auth_calls: &'a mut usize,
@@ -2400,15 +2478,25 @@ struct ChronologyScanState<'a> {
 /// Authenticates every completed matching adverse review (`"native_math"` or `"result"`, including
 /// packet-derived targets and historical digest-bound reviews) for
 /// `(obj_id, contract_digest, ckpt_id, ckpt_sha)` (Round 28 P0-1 & P1-1, Round 29 P0-1/P1-1/P1-2/P1-3):
-/// fails closed on missing/corrupted evidence or non-JSON strict-v2 outputs, preserves verified
-/// historical non-JSON outputs on non-strict assignments, and separates subject authentication
-/// from approval admissibility so `"approve"` with nonempty `blocking_objections` establishes
-/// authenticated adverse standing.
+/// fails closed on missing/corrupted evidence, malformed modern `subject_envelope`, scope metadata
+/// disagreements, or non-JSON strict-v2 outputs via typed error classification (Round 32 P0-1 & P1-2).
 fn collect_authenticated_checkpoint_adverse_invocations(
     input: &CheckpointAdverseScanInput<'_>,
     state: &mut ChronologyScanState<'_>,
 ) -> CoreResult<Vec<(String, String)>> {
-    let candidates = collect_checkpoint_chronology_candidates_cached(input, state)?;
+    let candidates = collect_result_chronology_candidates_cached(
+        &ResultChronologyQuery {
+            snap: input.snap,
+            artifacts: input.artifacts,
+            review_index: input.review_index,
+            obj_id: input.obj_id,
+            contract_digest: input.contract_digest,
+            target_id: input.ckpt_id,
+            target_digest: input.ckpt_sha,
+            err_prefix: input.err_prefix,
+        },
+        state,
+    )?;
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -2582,7 +2670,7 @@ fn collect_authenticated_checkpoint_adverse_invocations(
             .charge(1, "native_attempt_lifecycle_resource_limit")?;
         *state.adv_auth_calls += 1;
         let (verified_adv, scanned) =
-            match crate::math_search::resolve_review_attestation_in_snapshot_with_policy(
+            match crate::math_search::resolve_review_attestation_in_snapshot_typed(
                 input.snap,
                 input.artifacts,
                 &lookup,
@@ -2590,13 +2678,19 @@ fn collect_authenticated_checkpoint_adverse_invocations(
                 false,
             ) {
                 Ok(res) => res,
-                Err(e) => {
-                    if is_artifact_integrity_error(&e) {
-                        return Err(CoreError::Validation(format!(
-                            "{}: completed adverse review_assignment '{cand_asg_id}' on checkpoint '{}' failed evidence integrity check: {e}",
-                            input.err_prefix, input.ckpt_id
-                        )));
-                    }
+                Err(crate::math_search::AttestationResolutionError {
+                    kind: crate::math_search::AttestationResolutionFailureKind::EvidenceIntegrity,
+                    error,
+                }) => {
+                    return Err(CoreError::Validation(format!(
+                        "{}: completed adverse review_assignment '{cand_asg_id}' on checkpoint '{}' failed evidence integrity check: {error}",
+                        input.err_prefix, input.ckpt_id
+                    )));
+                }
+                Err(crate::math_search::AttestationResolutionError {
+                    kind: crate::math_search::AttestationResolutionFailureKind::SubjectNotApplicable,
+                    ..
+                }) => {
                     continue;
                 }
             };
@@ -2707,7 +2801,7 @@ fn resolve_latest_checkpoint_adverse_review_cached(
     let mut ignored_review_scans = 0usize;
     let authed_adverse_invs = {
         let mut scan_state = ChronologyScanState {
-            resolved_scopes: &mut memo.resolved_packet_scopes,
+            resolved_index: &mut memo.resolved_packet_index,
             budget: &mut memo.budget,
             candidate_scans: &mut memo.candidate_scans,
             adv_auth_calls: &mut memo.adv_auth_calls,
@@ -2778,6 +2872,325 @@ pub(crate) fn verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
         return Err(CoreError::Validation(format!(
             "{}: {} approval (rev={orig_order_rev}) on checkpoint '{}' predates authenticated adverse review '{adv_asg_id}' (rev={adv_order_rev})",
             req.err_prefix, req.context_label, req.ckpt_id
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) struct TargetResultChronologyCheckRequest<'a> {
+    pub(crate) snap: &'a StoreSnapshot,
+    pub(crate) artifacts: &'a ArtifactStore,
+    pub(crate) review_index: &'a crate::review::ReviewSnapshotIndex<'a>,
+    pub(crate) obj_id: &'a str,
+    pub(crate) contract_digest: &'a str,
+    pub(crate) target_id: &'a str,
+    pub(crate) packet_sha256: &'a str,
+    pub(crate) approving_assignment_id: &'a str,
+    pub(crate) approving_inv_id: &'a str,
+    pub(crate) context_label: &'a str,
+    pub(crate) err_prefix: &'a str,
+}
+
+/// Enforces store-backed reverse chronological precedence for route and objective-closure result
+/// approvals so an earlier approval cannot re-establish a rejected route or select a superseded
+/// objective-closure approval (Round 32 P1-1). Reuses `PinnedChronologyMemo`'s once-per-snapshot
+/// verified blind-packet index, lazy event-revision index, and typed integrity error handling.
+pub(crate) fn verify_target_result_approval_postdates_store_adverse_reviews_cached(
+    req: &TargetResultChronologyCheckRequest<'_>,
+    memo: &mut PinnedChronologyMemo,
+) -> CoreResult<()> {
+    let target_key = (
+        req.obj_id.to_string(),
+        req.contract_digest.to_string(),
+        req.target_id.to_string(),
+        req.packet_sha256.to_string(),
+    );
+    let latest_adv = if let Some(cached) = memo.latest_adverse_by_ckpt.get(&target_key) {
+        cached.clone()
+    } else {
+        ensure_memo_review_index_charged(memo, req.review_index)?;
+        let mut ignored_review_scans = 0usize;
+        let authed_adverse_invs = {
+            let mut scan_state = ChronologyScanState {
+                resolved_index: &mut memo.resolved_packet_index,
+                budget: &mut memo.budget,
+                candidate_scans: &mut memo.candidate_scans,
+                adv_auth_calls: &mut memo.adv_auth_calls,
+                review_record_scans: &mut ignored_review_scans,
+                scope_resolutions: &mut memo.scope_resolutions,
+                scope_index_membership_checks: &mut memo.scope_index_membership_checks,
+            };
+            let candidates = collect_result_chronology_candidates_cached(
+                &ResultChronologyQuery {
+                    snap: req.snap,
+                    artifacts: req.artifacts,
+                    review_index: req.review_index,
+                    obj_id: req.obj_id,
+                    contract_digest: req.contract_digest,
+                    target_id: req.target_id,
+                    target_digest: req.packet_sha256,
+                    err_prefix: req.err_prefix,
+                },
+                &mut scan_state,
+            )?;
+            let mut found: Vec<(String, String)> = Vec::new();
+            let target_label = format!(" on target '{}'", req.target_id);
+            for cand_asg_id in candidates {
+                scan_state
+                    .budget
+                    .charge(1, "native_attempt_lifecycle_resource_limit")?;
+                *scan_state.candidate_scans += 1;
+                let Some(cand_asg) = req.snap.get_record("review_assignment", &cand_asg_id) else {
+                    continue;
+                };
+                let Ok((asg_state, _)) =
+                    crate::review::assess_assignment_state_indexed(req.review_index, &cand_asg_id)
+                else {
+                    continue;
+                };
+                if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let pkt_json_opt = read_verified_assignment_blind_packet_for_chronology(
+                    cand_asg,
+                    &cand_asg_id,
+                    req.artifacts,
+                    req.err_prefix,
+                    &target_label,
+                )?;
+                let cand_strict = if let Some(pkt_json) = pkt_json_opt {
+                    let native_pkt_opt = pkt_json
+                        .pointer("/review_subject/native_packet")
+                        .or_else(|| pkt_json.get("native_packet"))
+                        .filter(|v| v.is_object());
+                    if let Some(np) = native_pkt_opt {
+                        if extract_packet_derived_target_id(np) != Some(req.target_id) {
+                            continue;
+                        }
+                        let pkt_obj = pkt_json
+                            .pointer("/review_subject/subject_envelope/objective_id")
+                            .or_else(|| pkt_json.pointer("/review_subject/objective_id"))
+                            .or_else(|| np.get("objective_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !req.obj_id.is_empty() && pkt_obj.is_some_and(|o| o != req.obj_id) {
+                            continue;
+                        }
+                        let pkt_cdig = pkt_json
+                            .pointer("/review_subject/subject_envelope/contract_digest")
+                            .or_else(|| pkt_json.pointer("/review_subject/contract_digest"))
+                            .or_else(|| np.get("contract_digest"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !req.contract_digest.is_empty()
+                            && pkt_cdig.is_some_and(|c| c != req.contract_digest)
+                        {
+                            continue;
+                        }
+                        let actual_np_sha = compute_canonical_digest(np)?;
+                        if !req.packet_sha256.is_empty() && actual_np_sha != req.packet_sha256 {
+                            continue;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !cand_strict {
+                    let hist_target_match = cand_asg
+                        .pointer("/review_subject/target_id")
+                        .or_else(|| cand_asg.pointer("/context/target_id"))
+                        .or_else(|| cand_asg.get("dossier_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(req.target_id);
+                    let hist_pkt_match = !req.packet_sha256.is_empty()
+                        && [
+                            "/review_subject/packet_sha256",
+                            "/context/packet_sha256",
+                            "/packet_sha256",
+                        ]
+                        .iter()
+                        .any(|ptr| {
+                            cand_asg.pointer(ptr).and_then(Value::as_str).map(str::trim)
+                                == Some(req.packet_sha256)
+                        });
+                    if !hist_target_match && !hist_pkt_match {
+                        continue;
+                    }
+                }
+                let attempt_id_label = asg_state
+                    .get("attempt_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&cand_asg_id);
+                let verified_art = crate::math_search::read_verified_attempt_output_artifact(
+                    req.artifacts,
+                    &asg_state,
+                    attempt_id_label,
+                )
+                .map_err(|e| {
+                    CoreError::Validation(format!(
+                        "{}: completed review_assignment '{cand_asg_id}'{target_label} output verification failed: {e}",
+                        req.err_prefix
+                    ))
+                })?;
+                let parsed_obj = match verified_art {
+                    crate::math_search::VerifiedAttemptOutputArtifact::NonJson { .. } => {
+                        if cand_strict {
+                            return Err(CoreError::Validation(format!(
+                                "{}: completed strict review_assignment '{cand_asg_id}'{target_label} output artifact is not structured JSON",
+                                req.err_prefix
+                            )));
+                        }
+                        continue;
+                    }
+                    crate::math_search::VerifiedAttemptOutputArtifact::JsonObject {
+                        value, ..
+                    } => value,
+                };
+                let Some(dec_raw) = parsed_obj
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                else {
+                    continue;
+                };
+                let Some(dec_enum) = crate::math_search::MathReviewDecision::parse_strict(dec_raw)
+                else {
+                    continue;
+                };
+                let has_blocking = parsed_obj
+                    .get("blocking_objections")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| !v.is_empty());
+                if !dec_enum.is_adverse(has_blocking) {
+                    continue;
+                }
+                let Some(cand_reviewer) = cand_asg
+                    .get("reviewer_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let att_id = format!("review-assignment:{cand_asg_id}");
+                let lookup = crate::math_search::AttestationLookup {
+                    attestation_id: &att_id,
+                    reviewer_id: cand_reviewer,
+                    role: "result",
+                    target_id: req.target_id,
+                    objective_id: req.obj_id,
+                    checkpoint_sha256: "",
+                    packet_sha256: req.packet_sha256,
+                    contract_digest: req.contract_digest,
+                    require_strict_envelope: cand_strict,
+                };
+                scan_state
+                    .budget
+                    .charge(1, "native_attempt_lifecycle_resource_limit")?;
+                *scan_state.adv_auth_calls += 1;
+                let (verified_adv, scanned) =
+                    match crate::math_search::resolve_review_attestation_in_snapshot_typed(
+                        req.snap,
+                        req.artifacts,
+                        &lookup,
+                        Some(req.review_index),
+                        false,
+                    ) {
+                        Ok(res) => res,
+                        Err(crate::math_search::AttestationResolutionError {
+                            kind:
+                                crate::math_search::AttestationResolutionFailureKind::EvidenceIntegrity,
+                            error,
+                        }) => {
+                            return Err(CoreError::Validation(format!(
+                                "{}: completed adverse review_assignment '{cand_asg_id}'{target_label} failed evidence integrity check: {error}",
+                                req.err_prefix
+                            )));
+                        }
+                        Err(crate::math_search::AttestationResolutionError {
+                            kind:
+                                crate::math_search::AttestationResolutionFailureKind::SubjectNotApplicable,
+                            ..
+                        }) => {
+                            continue;
+                        }
+                    };
+                *scan_state.review_record_scans += scanned;
+                if scanned > 0 {
+                    scan_state
+                        .budget
+                        .charge(scanned, "native_attempt_lifecycle_resource_limit")?;
+                }
+                if crate::math_search::verify_attestation_output_subject_binding(
+                    &verified_adv,
+                    &lookup,
+                    &format!("target '{}' adverse review '{cand_asg_id}'", req.target_id),
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let verified_has_blocking = verified_adv
+                    .output_blocking_objections
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty());
+                let verified_dec_ok = verified_adv
+                    .output_decision
+                    .as_deref()
+                    .and_then(crate::math_search::MathReviewDecision::parse_strict)
+                    .is_some_and(|d| d.is_adverse(verified_has_blocking));
+                if !verified_dec_ok {
+                    continue;
+                }
+                found.push((cand_asg_id, verified_adv.invocation_id));
+            }
+            found
+        };
+        let resolved = if authed_adverse_invs.is_empty() {
+            None
+        } else {
+            let rev_map = ensure_memo_attempt_event_rev_map(req.snap, memo)?;
+            let mut latest: Option<(String, u64)> = None;
+            for (adv_asg_id, adv_inv_id) in authed_adverse_invs {
+                let adv_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+                    req.snap,
+                    EventRevMapRef::Owned(rev_map),
+                    &adv_inv_id,
+                    &format!("target '{}' adverse review '{adv_asg_id}'", req.target_id),
+                )?;
+                if latest.as_ref().is_none_or(|(_, r)| adv_order_rev > *r) {
+                    latest = Some((adv_asg_id, adv_order_rev));
+                }
+            }
+            latest
+        };
+        memo.latest_adverse_by_ckpt
+            .insert(target_key, resolved.clone());
+        resolved
+    };
+    let Some((adv_asg_id, adv_order_rev)) = latest_adv else {
+        return Ok(());
+    };
+    if adv_asg_id == req.approving_assignment_id {
+        return Ok(());
+    }
+    let rev_map = ensure_memo_attempt_event_rev_map(req.snap, memo)?;
+    let orig_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+        req.snap,
+        EventRevMapRef::Owned(rev_map),
+        req.approving_inv_id,
+        req.context_label,
+    )?;
+    if orig_order_rev <= adv_order_rev {
+        return Err(CoreError::Validation(format!(
+            "{}: {} approval (assignment '{}', rev={orig_order_rev}) on target '{}' predates authenticated adverse review '{adv_asg_id}' (rev={adv_order_rev})",
+            req.err_prefix, req.context_label, req.approving_assignment_id, req.target_id
         )));
     }
     Ok(())
@@ -4956,7 +5369,7 @@ fn validate_v2_native_attempt_links_and_lifecycles<'a, 'b>(
             }
             let authed_invs = {
                 let mut scan_state = ChronologyScanState {
-                    resolved_scopes: &mut cache.resolved_packet_scopes,
+                    resolved_index: &mut cache.resolved_packet_index,
                     budget: &mut cache.budget,
                     candidate_scans: &mut cache.stats.chronology_candidate_scans,
                     adv_auth_calls: &mut cache.stats.chronology_adv_auth_calls,
@@ -6264,6 +6677,30 @@ pub(crate) fn validate_live_native_route_review_standing_indexed(
             )));
         }
     }
+    let mut local_route_memo = PinnedChronologyMemo::new();
+    let owned_review_index;
+    let effective_review_index = if let Some(idx) = review_index_opt {
+        idx
+    } else {
+        owned_review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
+        &owned_review_index
+    };
+    verify_target_result_approval_postdates_store_adverse_reviews_cached(
+        &TargetResultChronologyCheckRequest {
+            snap,
+            artifacts,
+            review_index: effective_review_index,
+            obj_id: objective_id,
+            contract_digest: effective_contract_digest,
+            target_id: route_id,
+            packet_sha256: effective_packet_sha,
+            approving_assignment_id: assignment_id,
+            approving_inv_id: &verified.invocation_id,
+            context_label: &format!("{field_prefix} route '{route_id}'"),
+            err_prefix: "native_route_review_superseded",
+        },
+        &mut local_route_memo,
+    )?;
     Ok(scan_delta)
 }
 
@@ -12172,10 +12609,13 @@ mod tests {
         )?["revision"]
             .as_u64()
             .ok_or("rev")?;
-        // 1b (Round 31 P1-3): Real `create_review_assignment` calls with reading-bound AND
-        // claim-bound auxiliary contexts (which build non-empty `review_subject` via
-        // `AUXILIARY_REVIEW_SUBJECT_KEYS`) MUST ALSO persist `subject_kind: "ordinary"` and stay
-        // isolated from native checkpoint chronology even if their blind packets are deleted!
+        // 1b (Round 31 P1-3 & Round 32 P1-3): Real `create_review_assignment` calls with
+        // reading-bound AND claim-bound auxiliary contexts, BOTH bare AND carrying enclosing
+        // `objective_id` + `contract_digest` metadata, MUST persist `subject_kind: "ordinary"`,
+        // classify as `AuthoritativeOrdinary`, and stay isolated from native checkpoint chronology
+        // even if their blind packets are deleted!
+        let obj_id = "objective-000001";
+        let cdig = crate::fs_atomic::compute_sha256_hex(b"r31-contract");
         let mut aux_pkt_paths = Vec::new();
         for (aux_id, aux_run_id, aux_ctx) in [
             (
@@ -12202,6 +12642,34 @@ mod tests {
                     }
                 }),
             ),
+            (
+                "asg-aux-reading-scoped",
+                "run-aux-reading-scoped",
+                json!({
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "reading_id": "reading-0002",
+                    "version_id": "v2",
+                    "locator": "Lemma 3.4"
+                }),
+            ),
+            (
+                "asg-aux-claim-scoped",
+                "run-aux-claim-scoped",
+                json!({
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "claim_id": "aux-claim-0002",
+                    "claim_digest": crate::fs_atomic::compute_sha256_hex(b"aux-claim-0002"),
+                    "claim_statement": "Scoped reading establishes uniform convergence.",
+                    "support_ref": {
+                        "kind": "reading",
+                        "reading_id": "reading-0002",
+                        "version_id": "v2",
+                        "locator": "Lemma 3.4"
+                    }
+                }),
+            ),
         ] {
             let aux_res = crate::review::create_review_assignment(
                 &ws,
@@ -12221,6 +12689,11 @@ mod tests {
                 aux_res["result"]["subject_kind"],
                 json!("ordinary"),
                 "auxiliary reading/claim assignment '{aux_id}' must persist subject_kind='ordinary'"
+            );
+            assert_eq!(
+                crate::review::classify_assignment_native_math_provenance(&aux_res["result"]),
+                crate::review::AssignmentNativeMathProvenance::AuthoritativeOrdinary,
+                "writer and provenance classifier must agree that '{aux_id}' is AuthoritativeOrdinary"
             );
             let pkt_p = ws.join(
                 aux_res["result"]["packet"]["path"]
@@ -12323,16 +12796,19 @@ mod tests {
                 Ok(json!({}))
             },
         )?;
-        // Delete ALL FOUR disjoint ordinary & auxiliary reading/claim result blind packets!
+        // Delete ALL SIX disjoint ordinary & auxiliary (bare + objective/contract-scoped) blind packets!
         std::fs::remove_file(&ord_new_pkt_path)?;
         std::fs::remove_file(&legacy_ord_pkt_path)?;
         for aux_p in &aux_pkt_paths {
             std::fs::remove_file(aux_p)?;
         }
 
-        let obj_id = "objective-000001";
-        let cdig = crate::fs_atomic::compute_sha256_hex(b"r31-contract");
-        let ck_sha = crate::fs_atomic::compute_sha256_hex(b"r31-ckpt-1");
+        let np_doc = json!({
+            "id": "checkpoint-000001",
+            "kind": "proof",
+            "claim": {"statement": "T", "quantifiers": [], "assumption_ids": [], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "s"}}
+        });
+        let ck_sha = compute_canonical_digest(&np_doc)?;
         let snap_ord = store.load_snapshot()?;
         let ridx_ord = crate::review::ReviewSnapshotIndex::build_from_snapshot(&snap_ord);
         let mut memo_ord = PinnedChronologyMemo::new();
@@ -12352,14 +12828,24 @@ mod tests {
             &mut memo_ord,
         )?;
 
-        // ---- Part B (Round 30 P1-2 & Round 31 P1-2): Missing/malformed references AND valid-CAS
-        //      structurally invalid blind packets on modern native assignments ----
-        // Test ALL SEVEN mutations across BOTH packet-derived scope path AND explicit-target path!
+        // ---- Part B (Round 30/31/32 P1-2): Missing/malformed references, valid-CAS structurally
+        //      invalid blind packets, AND missing/malformed mandatory modern `subject_envelope`
+        //      with an intact matching `native_packet` across BOTH scope and explicit paths! ----
         let cas_np = arts.put_bytes(
+            crate::store::encode_canonical_json(&np_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        let adv_reject_out = arts.put_bytes(
             crate::store::encode_canonical_json(&json!({
-                "id": "checkpoint-000001",
-                "kind": "proof",
-                "claim": {"statement": "T", "quantifiers": [], "assumption_ids": [], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "s"}}
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": "checkpoint-000001",
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha,
+                "reviewer_id": "rev-modern-bad",
+                "decision": "reject",
+                "blocking_objections": ["malformed envelope adverse test"],
+                "findings": {"openness": {"outcome": "supported_open"}}
             }))?
             .as_bytes(),
             "application/json",
@@ -12367,12 +12853,7 @@ mod tests {
         let empty_obj_pkt = arts.put_bytes(b"{}", "application/json")?;
         let non_obj_json_pkt = arts.put_bytes(b"[1,2,3]", "application/json")?;
         let raw_ckpt_pkt = arts.put_bytes(
-            crate::store::encode_canonical_json(&json!({
-                "id": "checkpoint-000001",
-                "kind": "proof",
-                "claim": {"statement": "T", "quantifiers": [], "assumption_ids": [], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "s"}}
-            }))?
-            .as_bytes(),
+            crate::store::encode_canonical_json(&np_doc)?.as_bytes(),
             "application/json",
         )?;
         let stripped_native_subject_pkt = arts.put_bytes(
@@ -12397,6 +12878,120 @@ mod tests {
             .as_bytes(),
             "application/json",
         )?;
+        let missing_envelope_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "reviewer_id": "rev-modern-bad",
+                "review_subject": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": np_doc
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let non_object_envelope_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "reviewer_id": "rev-modern-bad",
+                "review_subject": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": np_doc,
+                    "subject_envelope": "corrupt-envelope"
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let bad_version_envelope_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "reviewer_id": "rev-modern-bad",
+                "review_subject": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": np_doc,
+                    "subject_envelope": {
+                        "schema_version": 1,
+                        "objective_id": obj_id,
+                        "contract_digest": cdig,
+                        "target_id": "checkpoint-000001",
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha
+                    }
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let missing_env_obj_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "reviewer_id": "rev-modern-bad",
+                "review_subject": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": np_doc,
+                    "subject_envelope": {
+                        "schema_version": 2,
+                        "contract_digest": cdig,
+                        "target_id": "checkpoint-000001",
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": ck_sha
+                    }
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let mismatched_env_digest_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "reviewer_id": "rev-modern-bad",
+                "review_subject": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "packet_sha256": ck_sha,
+                    "checkpoint_sha256": ck_sha,
+                    "native_packet": np_doc,
+                    "subject_envelope": {
+                        "schema_version": 2,
+                        "objective_id": obj_id,
+                        "contract_digest": cdig,
+                        "target_id": "checkpoint-000001",
+                        "packet_sha256": ck_sha,
+                        "checkpoint_sha256": "f".repeat(64)
+                    }
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
         for (path_label, explicit_target) in [("scope_path", false), ("explicit_path", true)] {
             for (mut_label, pkt_mutation, expected_substr) in [
                 ("missing_key", None, "blind packet reference"),
@@ -12409,7 +13004,7 @@ mod tests {
                 (
                     "cas_empty_object",
                     Some(json!(empty_obj_pkt)),
-                    "missing required native_packet subject",
+                    "attestation_subject_missing",
                 ),
                 (
                     "cas_non_object_json",
@@ -12419,12 +13014,37 @@ mod tests {
                 (
                     "cas_raw_checkpoint_doc",
                     Some(json!(raw_ckpt_pkt)),
-                    "missing required native_packet subject",
+                    "attestation_subject_missing",
                 ),
                 (
                     "cas_stripped_native_subject",
                     Some(json!(stripped_native_subject_pkt)),
-                    "missing required native_packet subject",
+                    "attestation_subject_missing",
+                ),
+                (
+                    "cas_missing_subject_envelope",
+                    Some(json!(missing_envelope_pkt)),
+                    "attestation_envelope_missing",
+                ),
+                (
+                    "cas_non_object_subject_envelope",
+                    Some(json!(non_object_envelope_pkt)),
+                    "attestation_envelope_invalid",
+                ),
+                (
+                    "cas_wrong_envelope_schema_version",
+                    Some(json!(bad_version_envelope_pkt)),
+                    "attestation_envelope_invalid",
+                ),
+                (
+                    "cas_missing_envelope_objective_id",
+                    Some(json!(missing_env_obj_pkt)),
+                    "attestation_objective_missing",
+                ),
+                (
+                    "cas_mismatched_envelope_digest",
+                    Some(json!(mismatched_env_digest_pkt)),
+                    "attestation_envelope_invalid",
                 ),
             ] {
                 let mut mutated_snap = snap_ord.clone();
@@ -12475,7 +13095,7 @@ mod tests {
                     "route_id": "route-openai",
                     "origin": "instrumented",
                     "status": "completed",
-                    "output": ord_out,
+                    "output": adv_reject_out,
                     "context_evidence": {
                         "input_verified": true,
                         "context_provenance": "harness_constructed_http_wire",
@@ -12527,9 +13147,11 @@ mod tests {
             }
         }
 
-        // ---- Part C (Round 30 P2-1): 1,000 historical blind-packet assignments sharing ONE digest ----
-        // Every assignment puts the SAME `shared_hist_sha` in BOTH `/checkpoint_sha256` AND
-        // `/context/checkpoint_sha256` (testing alias deduplication WITHOUT O(K^2) Vec scans!).
+        // ---- Part C (Round 30/31/32 P2-1): Real destination-bucket equality comparisons across
+        //      10x scale (`N = 100` vs `N = 1,000`) sharing ONE digest across 2 duplicate alias
+        //      pointers per assignment — proves O(1) per-assignment duplicate-search work and
+        //      would explode ~100x if growing-vector `Vec::contains` were ever reintroduced! ----
+        const SMALL_HIST_N: usize = 100;
         const SHARED_HIST_N: usize = 1_000;
         let shared_hist_sha = crate::fs_atomic::compute_sha256_hex(b"r31-shared-hist-ckpt");
         let shared_hist_pkt = arts.put_bytes(
@@ -12546,128 +13168,142 @@ mod tests {
             .as_bytes(),
             "application/json",
         )?;
-        let mut hist_snap = snap_ord;
-        for i in 0..SHARED_HIST_N {
-            let aid = format!("asg-hist-shared-{i:04}");
-            let rid = format!("run-hist-shared-{i:04}");
-            let asg_v = json!({
-                "id": aid,
-                "slot_id": aid,
-                "dossier_id": "stmt-1",
-                "role": "result",
-                "route_id": "route-openai",
-                "route_digest": route_digest,
-                "reviewer_id": format!("rev-hist-{i:04}"),
-                "author_id": "author-1",
-                "origin": "instrumented",
-                "packet": shared_hist_pkt,
-                "context": {
-                    "contract_digest": cdig
-                },
-                "recorded_revision": 200
-            });
-            let run_v = json!({
-                "id": rid,
-                "assignment_id": aid,
-                "route_id": "route-openai",
-                "origin": "instrumented",
-                "status": "completed",
-                "output": ord_out,
-                "context_evidence": {
-                    "input_verified": true,
-                    "context_provenance": "harness_constructed_http_wire",
-                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
-                    "tool_calls_count": 0,
-                    "compaction_detected": false,
-                    "canary_clean": true,
-                    "email_leak_clean": true,
-                    "isolation_assurance_tier": "harness_constructed_http_wire"
-                },
-                "recorded_revision": 200
-            });
-            hist_snap
-                .records
-                .entry("review_assignment".into())
-                .or_default()
-                .insert(
-                    aid,
-                    crate::store::StoredRecord {
-                        digest: compute_canonical_digest(&asg_v)?,
-                        value: asg_v,
+        let measure_shared_hist =
+            |count: usize| -> Result<(PinnedChronologyMemo, usize), Box<dyn std::error::Error>> {
+                let mut hsnap = snap_ord.clone();
+                for i in 0..count {
+                    let aid = format!("asg-hist-shared-{i:04}");
+                    let rid = format!("run-hist-shared-{i:04}");
+                    let asg_v = json!({
+                        "id": aid,
+                        "slot_id": aid,
+                        "dossier_id": "stmt-1",
+                        "role": "result",
+                        "route_id": "route-openai",
+                        "route_digest": route_digest,
+                        "reviewer_id": format!("rev-hist-{i:04}"),
+                        "author_id": "author-1",
+                        "origin": "instrumented",
+                        "packet": shared_hist_pkt,
+                        "context": {
+                            "contract_digest": cdig
+                        },
+                        "recorded_revision": 200
+                    });
+                    let run_v = json!({
+                        "id": rid,
+                        "assignment_id": aid,
+                        "route_id": "route-openai",
+                        "origin": "instrumented",
+                        "status": "completed",
+                        "output": ord_out,
+                        "context_evidence": {
+                            "input_verified": true,
+                            "context_provenance": "harness_constructed_http_wire",
+                            "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                            "tool_calls_count": 0,
+                            "compaction_detected": false,
+                            "canary_clean": true,
+                            "email_leak_clean": true,
+                            "isolation_assurance_tier": "harness_constructed_http_wire"
+                        },
+                        "recorded_revision": 200
+                    });
+                    hsnap
+                        .records
+                        .entry("review_assignment".into())
+                        .or_default()
+                        .insert(
+                            aid,
+                            crate::store::StoredRecord {
+                                digest: compute_canonical_digest(&asg_v)?,
+                                value: asg_v,
+                            },
+                        );
+                    hsnap
+                        .records
+                        .entry("review_attempt".into())
+                        .or_default()
+                        .insert(
+                            rid,
+                            crate::store::StoredRecord {
+                                digest: compute_canonical_digest(&run_v)?,
+                                value: run_v,
+                            },
+                        );
+                }
+                let ridx_h = crate::review::ReviewSnapshotIndex::build_from_snapshot(&hsnap);
+                let mut memo_h = PinnedChronologyMemo::new();
+                verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+                    &CheckpointChronologyCheckRequest {
+                        snap: &hsnap,
+                        artifacts: &arts,
+                        review_index: &ridx_h,
+                        obj_id,
+                        contract_digest: &cdig,
+                        ckpt_id: "checkpoint-000001",
+                        ckpt_sha: &shared_hist_sha,
+                        approving_inv_id: "run-ord-new",
+                        context_label: "shared-hist-digest",
+                        err_prefix: "test_r31_p21",
                     },
-                );
-            hist_snap
-                .records
-                .entry("review_attempt".into())
-                .or_default()
-                .insert(
-                    rid,
-                    crate::store::StoredRecord {
-                        digest: compute_canonical_digest(&run_v)?,
-                        value: run_v,
+                    &mut memo_h,
+                )?;
+                assert_eq!(memo_h.scope_resolutions, 1);
+                verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+                    &CheckpointChronologyCheckRequest {
+                        snap: &hsnap,
+                        artifacts: &arts,
+                        review_index: &ridx_h,
+                        obj_id,
+                        contract_digest: &cdig,
+                        ckpt_id: "checkpoint-000002",
+                        ckpt_sha: &ck_sha,
+                        approving_inv_id: "run-ord-new",
+                        context_label: "shared-hist-digest-second",
+                        err_prefix: "test_r31_p21",
                     },
-                );
-        }
-        let ridx_h = crate::review::ReviewSnapshotIndex::build_from_snapshot(&hist_snap);
-        let mut memo_h = PinnedChronologyMemo::new();
-        verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
-            &CheckpointChronologyCheckRequest {
-                snap: &hist_snap,
-                artifacts: &arts,
-                review_index: &ridx_h,
-                obj_id,
-                contract_digest: &cdig,
-                ckpt_id: "checkpoint-000001",
-                ckpt_sha: &shared_hist_sha,
-                approving_inv_id: "run-ord-new",
-                context_label: "shared-hist-digest",
-                err_prefix: "test_r31_p21",
-            },
-            &mut memo_h,
-        )?;
-        // Exactly 2 non-empty scopes (`("", cdig)` for the 1,000 historical assignments + `("", "")`
-        // for the 1 legacy ordinary assignment), each resolved ONCE; a second checkpoint check on
-        // the same memo must perform ZERO additional scope resolutions!
-        assert_eq!(memo_h.scope_resolutions, 2);
-        verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
-            &CheckpointChronologyCheckRequest {
-                snap: &hist_snap,
-                artifacts: &arts,
-                review_index: &ridx_h,
-                obj_id,
-                contract_digest: &cdig,
-                ckpt_id: "checkpoint-000002",
-                ckpt_sha: &ck_sha,
-                approving_inv_id: "run-ord-new",
-                context_label: "shared-hist-digest-second",
-                err_prefix: "test_r31_p21",
-            },
-            &mut memo_h,
-        )?;
-        assert_eq!(memo_h.scope_resolutions, 2);
-        let resolved_bucket = memo_h
-            .resolved_packet_scopes
-            .get(&(String::new(), cdig.clone()))
-            .ok_or("resolved bucket")?;
-        let indexed_ids = resolved_bucket
-            .by_digest
-            .get(&shared_hist_sha)
-            .ok_or("indexed shared_hist_sha")?;
+                    &mut memo_h,
+                )?;
+                assert_eq!(memo_h.scope_resolutions, 1);
+                let indexed_len = memo_h
+                    .resolved_packet_index
+                    .as_ref()
+                    .and_then(|idx| idx.by_digest.get(&shared_hist_sha))
+                    .map(Vec::len)
+                    .ok_or("indexed shared_hist_sha")?;
+                Ok((memo_h, indexed_len))
+            };
+        let (memo_small, len_small) = measure_shared_hist(SMALL_HIST_N)?;
+        let (memo_large, len_large) = measure_shared_hist(SHARED_HIST_N)?;
+        assert_eq!(len_small, SMALL_HIST_N);
         assert_eq!(
-            indexed_ids.len(),
-            SHARED_HIST_N,
+            len_large, SHARED_HIST_N,
             "every assignment must be indexed exactly once without alias duplicates"
         );
-        // Deterministic work-count regression against quadratic growing-vector scans (Round 31 P2-1):
-        // 1,000 assignments * 2 digest pointers = 2,000 local-set checks (bounded by <= 6 * N),
-        // whereas growing-vector `entry.iter().any(...)` would perform ~1,000,000 comparisons.
+        // Real `HashSet<TrackedAssignmentKey>` `PartialEq::eq` comparisons on the destination
+        // bucket: each assignment has 2 identical digest pointers -> 1 real `Eq` hit per
+        // assignment (`~1.0 * N`). Growing-vector `Vec::contains` would perform `~0.5 * N^2`
+        // (`~500,000` at N=1,000, scaling 100x from N=100 to N=1,000).
+        let eq_small = memo_small.scope_index_membership_checks;
+        let eq_large = memo_large.scope_index_membership_checks;
         assert!(
-            memo_h.scope_index_membership_checks >= SHARED_HIST_N
-                && memo_h.scope_index_membership_checks <= 6 * SHARED_HIST_N,
-            "shared-digest alias deduplication must stay O(N) (expected {}..={}, got {})",
+            (SMALL_HIST_N..=3 * SMALL_HIST_N).contains(&eq_small),
+            "small-N bucket equality comparisons must stay O(N) (expected {}..={}, got {})",
+            SMALL_HIST_N,
+            3 * SMALL_HIST_N,
+            eq_small
+        );
+        assert!(
+            (SHARED_HIST_N..=3 * SHARED_HIST_N).contains(&eq_large),
+            "large-N bucket equality comparisons must stay O(N) (expected {}..={}, got {})",
             SHARED_HIST_N,
-            6 * SHARED_HIST_N,
-            memo_h.scope_index_membership_checks
+            3 * SHARED_HIST_N,
+            eq_large
+        );
+        assert!(
+            eq_large * SMALL_HIST_N <= eq_small * SHARED_HIST_N + SHARED_HIST_N * SMALL_HIST_N,
+            "per-assignment destination-bucket comparisons grew super-linearly across 10x scale: small={eq_small}/{SMALL_HIST_N}, large={eq_large}/{SHARED_HIST_N}"
         );
         Ok(())
     }

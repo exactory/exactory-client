@@ -405,6 +405,17 @@ pub struct CheckpointChronologyInput<'a> {
     pub err_prefix: &'a str,
 }
 
+pub struct TargetResultChronologyInput<'a> {
+    pub objective_id: &'a str,
+    pub contract_digest: &'a str,
+    pub target_id: &'a str,
+    pub packet_sha256: &'a str,
+    pub approving_assignment_id: &'a str,
+    pub approving_invocation_id: &'a str,
+    pub context_label: &'a str,
+    pub err_prefix: &'a str,
+}
+
 pub trait AttestationResolver: Send + Sync {
     fn resolve_review_attestation(
         &self,
@@ -427,6 +438,16 @@ pub trait AttestationResolver: Send + Sync {
     fn verify_checkpoint_approval_chronology(
         &self,
         _input: &CheckpointChronologyInput<'_>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Enforces route-level and objective-closure-level adverse-review chronology so an earlier
+    /// approval can never re-establish a rejected route or select a superseded closure approval
+    /// (Round 32 P1-1).
+    fn verify_target_result_approval_chronology(
+        &self,
+        _input: &TargetResultChronologyInput<'_>,
     ) -> CoreResult<()> {
         Ok(())
     }
@@ -1157,206 +1178,222 @@ fn read_verified_assignment_packet(
     Ok(Some(parsed))
 }
 
-pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
-    snap: &StoreSnapshot,
-    artifacts: &ArtifactStore,
-    lookup: &AttestationLookup<'_>,
-    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
-    require_active_unsuperceded: bool,
-) -> CoreResult<(VerifiedReviewAttestation, usize)> {
-    let raw_att_id = lookup.attestation_id.trim();
-    if raw_att_id.is_empty() {
-        return Err(CoreError::Validation(
-            "attestation_invalid: attestation_id must not be empty".into(),
-        ));
+/// Typed classification of attestation resolution failures so chronology validation distinguishes
+/// mandatory evidence/envelope/scope integrity failures (MUST fail closed) from structurally valid
+/// reviews targeting an unrelated subject (Round 32 P0-1 & P1-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttestationResolutionFailureKind {
+    EvidenceIntegrity,
+    SubjectNotApplicable,
+}
+
+#[derive(Debug)]
+pub(crate) struct AttestationResolutionError {
+    pub(crate) kind: AttestationResolutionFailureKind,
+    pub(crate) error: Box<CoreError>,
+}
+
+impl AttestationResolutionError {
+    fn integrity(err: CoreError) -> Self {
+        Self {
+            kind: AttestationResolutionFailureKind::EvidenceIntegrity,
+            error: Box::new(err),
+        }
     }
-    if raw_att_id.starts_with(SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR) {
-        return Err(CoreError::Validation(
-            "attestation_invalid: synthetic filesystem-audit attestation_id is forbidden".into(),
-        ));
+
+    fn not_applicable(err: CoreError) -> Self {
+        Self {
+            kind: AttestationResolutionFailureKind::SubjectNotApplicable,
+            error: Box::new(err),
+        }
     }
-    let assignment_id = raw_att_id
-        .strip_prefix(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR)
-        .filter(|id| !id.is_empty() && *id == id.trim())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedModernBlindPacketMeta {
+    pub(crate) is_checkpoint_pkt: bool,
+    pub(crate) actual_subject_digest: String,
+    pub(crate) target_id: String,
+    pub(crate) objective_id: String,
+    pub(crate) contract_digest: String,
+}
+
+/// Validates mandatory modern blind-packet structure (`native_packet`, versioned
+/// `review_subject.subject_envelope`) AND agreement between stored assignment scope metadata
+/// (`objective_id`, `contract_digest`, `target_id`, `checkpoint_sha256`) and the authenticated
+/// packet envelope (Round 32 P0-1 & P1-2).
+pub(crate) fn validate_modern_blind_packet_and_assignment_scope(
+    assignment: &Value,
+    assignment_id: &str,
+    parsed_packet: &Value,
+    require_checkpoint_envelope_digest_match: bool,
+) -> CoreResult<VerifiedModernBlindPacketMeta> {
+    let native_packet = parsed_packet
+        .pointer("/review_subject/native_packet")
+        .or_else(|| parsed_packet.get("native_packet"))
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "attestation_invalid: attestation_id '{raw_att_id}' must start with '{REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR}' followed by an assignment id"
+                "attestation_subject_missing: review_assignment '{assignment_id}' blind packet is missing full canonical 'native_packet' subject"
             ))
         })?;
-
-    let assignment = snap
-        .get_record("review_assignment", assignment_id)
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "attestation_not_found: unknown review_assignment '{assignment_id}'"
-            ))
-        })?;
-
-    let recorded_reviewer = assignment
-        .get("reviewer_id")
+    let native_packet_val = Value::Object(native_packet.clone());
+    let actual_subject_digest = compute_canonical_digest(&native_packet_val)?;
+    let is_checkpoint_pkt = native_packet
+        .get("id")
         .and_then(Value::as_str)
-        .map(normalize_actor_id)
-        .filter(|id| !id.is_empty())
+        .is_some_and(|s| s.trim().starts_with("checkpoint-"))
+        && native_packet.get("kind").is_some_and(Value::is_string)
+        && native_packet.get("claim").is_some_and(Value::is_object);
+    let is_closure_pkt =
+        native_packet.get("kind").and_then(Value::as_str) == Some("objective_closure_candidate");
+    let pkt_target = if is_checkpoint_pkt {
+        native_packet.get("id").and_then(Value::as_str)
+    } else if is_closure_pkt {
+        native_packet.get("objective_id").and_then(Value::as_str)
+    } else {
+        native_packet.get("target_id").and_then(Value::as_str)
+    }
+    .map(str::trim)
+    .unwrap_or("");
+    let env = match parsed_packet.pointer("/review_subject/subject_envelope") {
+        None | Some(Value::Null) => {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_missing: strict review_assignment '{assignment_id}' blind packet is missing versioned review_subject.subject_envelope"
+            )));
+        }
+        Some(Value::Object(obj)) => obj,
+        Some(_) => {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: strict review_assignment '{assignment_id}' review_subject.subject_envelope must be a JSON object"
+            )));
+        }
+    };
+    if env.get("schema_version").and_then(Value::as_u64) != Some(2) {
+        return Err(CoreError::Validation(format!(
+            "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope schema_version must be 2"
+        )));
+    }
+    let env_pkt = env
+        .get("packet_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "attestation_reviewer_mismatch: review_assignment '{assignment_id}' lacks reviewer_id"
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope is missing packet_sha256"
             ))
         })?;
-    let expected_reviewer = normalize_actor_id(lookup.reviewer_id);
-    if expected_reviewer.is_empty() || recorded_reviewer != expected_reviewer {
-        return Err(CoreError::Validation(format!(
-            "attestation_reviewer_mismatch: review_assignment '{assignment_id}' belongs to '{recorded_reviewer}', expected '{expected_reviewer}'"
-        )));
-    }
-
-    let recorded_role = assignment.get("role").and_then(Value::as_str).unwrap_or("");
-    let is_role_match = match lookup.role {
-        "result" => matches!(recorded_role, "result" | "native_math"),
-        // review::REVIEW_ROLES omits proposal and recovery, so native_math assignments cover those controller review kinds.
-        "proposal" | "recovery" => recorded_role == "native_math" || recorded_role == lookup.role,
-        other => recorded_role == other,
-    };
-    if !is_role_match {
-        return Err(CoreError::Validation(format!(
-            "attestation_role_mismatch: review_assignment '{assignment_id}' has role '{recorded_role}', expected '{}'",
-            lookup.role
-        )));
-    }
-
-    let packet_json = read_verified_assignment_packet(artifacts, assignment, assignment_id)?;
-    if lookup.require_strict_envelope {
-        // Strict semantic subject verification (P0-5): require verified CAS blind packet containing
-        // full canonical `native_packet` whose recomputed digest and semantic identity match lookup.
-        let parsed_packet = packet_json.as_ref().ok_or_else(|| {
+    let env_target = if is_checkpoint_pkt || !pkt_target.is_empty() {
+        let tid = env
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
                 CoreError::Validation(format!(
-                    "attestation_packet_missing: strict review_assignment '{assignment_id}' requires a verified CAS blind packet"
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope is missing target_id"
                 ))
             })?;
-        let native_packet = parsed_packet
-                .pointer("/review_subject/native_packet")
-                .or_else(|| parsed_packet.get("native_packet"))
-                .filter(|v| v.is_object())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "attestation_subject_missing: review_assignment '{assignment_id}' blind packet is missing full canonical 'native_packet' subject"
-                    ))
-                })?;
-        let actual_subject_digest = compute_canonical_digest(native_packet)?;
-        let is_checkpoint_pkt = native_packet
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().starts_with("checkpoint-"))
-            && native_packet.get("kind").is_some_and(Value::is_string)
-            && native_packet.get("claim").is_some_and(Value::is_object);
-        if !lookup.checkpoint_sha256.is_empty() {
-            if !is_checkpoint_pkt {
-                return Err(CoreError::Validation(format!(
-                    "attestation_subject_mismatch: review_assignment '{assignment_id}' native_packet is not a checkpoint subject"
-                )));
-            }
-            let pkt_ckpt_id = native_packet
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !lookup.target_id.is_empty() && pkt_ckpt_id != lookup.target_id.trim() {
-                return Err(CoreError::Validation(format!(
-                    "attestation_target_mismatch: review_assignment '{assignment_id}' native_packet checkpoint id '{pkt_ckpt_id}' does not match expected '{}'",
-                    lookup.target_id
-                )));
-            }
-            if actual_subject_digest != lookup.checkpoint_sha256 {
-                return Err(CoreError::Validation(format!(
-                    "attestation_checkpoint_mismatch: review_assignment '{assignment_id}' native_packet digest '{actual_subject_digest}' does not match expected checkpoint '{}'",
-                    lookup.checkpoint_sha256
-                )));
-            }
-            // Bind enclosing objective and contract via versioned subject_envelope on strict checkpoints (P1-D).
-            let env = parsed_packet
-                    .pointer("/review_subject/subject_envelope")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "attestation_envelope_missing: strict checkpoint review_assignment '{assignment_id}' blind packet is missing versioned review_subject.subject_envelope"
-                        ))
-                    })?;
-            if env.get("schema_version").and_then(Value::as_u64) != Some(2) {
-                return Err(CoreError::Validation(format!(
-                    "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope schema_version must be 2"
-                )));
-            }
-            let env_obj_id = env
-                    .get("objective_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "attestation_objective_missing: review_assignment '{assignment_id}' checkpoint subject_envelope is missing objective_id"
-                        ))
-                    })?;
-            if !lookup.objective_id.is_empty() && env_obj_id != lookup.objective_id.trim() {
-                return Err(CoreError::Validation(format!(
-                    "attestation_objective_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope objective_id '{env_obj_id}' does not match expected '{}'",
-                    lookup.objective_id
-                )));
-            }
-            let env_contract = env
-                    .get("contract_digest")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "attestation_contract_missing: review_assignment '{assignment_id}' checkpoint subject_envelope is missing contract_digest"
-                        ))
-                    })?;
-            if !lookup.contract_digest.is_empty() && env_contract != lookup.contract_digest.trim() {
-                return Err(CoreError::Validation(format!(
-                    "attestation_contract_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope contract_digest '{env_contract}' does not match expected '{}'",
-                    lookup.contract_digest
-                )));
-            }
-            let env_target = env
-                .get("target_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !lookup.target_id.is_empty() && env_target != lookup.target_id.trim() {
-                return Err(CoreError::Validation(format!(
-                    "attestation_target_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope target_id '{env_target}' does not match expected '{}'",
-                    lookup.target_id
-                )));
-            }
-            let env_ckpt = env
-                .get("checkpoint_sha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if env_ckpt != lookup.checkpoint_sha256 {
-                return Err(CoreError::Validation(format!(
-                    "attestation_checkpoint_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope checkpoint_sha256 '{env_ckpt}' does not match expected '{}'",
-                    lookup.checkpoint_sha256
-                )));
-            }
-            // Enforce full digest-alias agreement across subject_envelope.packet_sha256,
-            // subject_envelope.checkpoint_sha256, and review_subject.packet_sha256 (P2-1).
-            let env_pkt = env
-                .get("packet_sha256")
-                .and_then(Value::as_str)
+        if !pkt_target.is_empty() && tid != pkt_target {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope target_id '{tid}' disagrees with native_packet target '{pkt_target}'"
+            )));
+        }
+        tid
+    } else {
+        match env.get("target_id").filter(|v| !v.is_null()) {
+            None => "",
+            Some(v) => v
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     CoreError::Validation(format!(
-                        "attestation_envelope_invalid: review_assignment '{assignment_id}' checkpoint subject_envelope is missing packet_sha256"
+                        "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope target_id must be a non-empty string"
                     ))
-                })?;
-            if env_pkt != lookup.checkpoint_sha256
-                || (!lookup.packet_sha256.is_empty() && env_pkt != lookup.packet_sha256)
-            {
+                })?,
+        }
+    };
+    let env_obj_id = if is_checkpoint_pkt {
+        env.get("objective_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_objective_missing: review_assignment '{assignment_id}' checkpoint subject_envelope is missing objective_id"
+                ))
+            })?
+    } else {
+        let raw_env_obj = env
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if let Some(pkt_obj) = native_packet
+            .get("objective_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && raw_env_obj != pkt_obj
+        {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope objective_id '{raw_env_obj}' disagrees with native_packet objective_id '{pkt_obj}'"
+            )));
+        }
+        raw_env_obj
+    };
+    let env_contract = if is_checkpoint_pkt {
+        env.get("contract_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_contract_missing: review_assignment '{assignment_id}' checkpoint subject_envelope is missing contract_digest"
+                ))
+            })?
+    } else {
+        let raw_env_cd = env
+            .get("contract_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if let Some(pkt_cd) = native_packet
+            .get("contract_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && raw_env_cd != pkt_cd
+        {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope contract_digest '{raw_env_cd}' disagrees with native_packet contract_digest '{pkt_cd}'"
+            )));
+        }
+        raw_env_cd
+    };
+    if is_checkpoint_pkt {
+        let env_ckpt = env
+            .get("checkpoint_sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' checkpoint subject_envelope is missing checkpoint_sha256"
+                ))
+            })?;
+        if require_checkpoint_envelope_digest_match {
+            if env_ckpt != actual_subject_digest {
                 return Err(CoreError::Validation(format!(
-                    "attestation_packet_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope packet_sha256 '{env_pkt}' disagrees with checkpoint '{}'",
-                    lookup.checkpoint_sha256
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' checkpoint subject_envelope checkpoint_sha256 '{env_ckpt}' disagrees with native_packet '{actual_subject_digest}'"
+                )));
+            }
+            if env_pkt != actual_subject_digest {
+                return Err(CoreError::Validation(format!(
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' checkpoint subject_envelope packet_sha256 '{env_pkt}' disagrees with native_packet '{actual_subject_digest}'"
                 )));
             }
             let subj_pkt = parsed_packet
@@ -1369,195 +1406,355 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                         "attestation_packet_missing: review_assignment '{assignment_id}' checkpoint review_subject is missing packet_sha256"
                     ))
                 })?;
-            if subj_pkt != lookup.checkpoint_sha256
-                || (!lookup.packet_sha256.is_empty() && subj_pkt != lookup.packet_sha256)
-            {
+            if subj_pkt != actual_subject_digest {
                 return Err(CoreError::Validation(format!(
-                    "attestation_packet_mismatch: review_assignment '{assignment_id}' review_subject.packet_sha256 '{subj_pkt}' disagrees with checkpoint '{}'",
-                    lookup.checkpoint_sha256
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.packet_sha256 '{subj_pkt}' disagrees with native_packet '{actual_subject_digest}'"
                 )));
             }
-            if !lookup.target_id.is_empty()
-                && let Some(subj_target_val) = parsed_packet.pointer("/review_subject/target_id")
-            {
-                let subj_target = subj_target_val.as_str().map(str::trim).unwrap_or("");
-                if subj_target != lookup.target_id.trim() {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_target_mismatch: review_assignment '{assignment_id}' review_subject.target_id '{subj_target}' does not match expected '{}'",
-                        lookup.target_id
-                    )));
-                }
-            }
-            let subj_obj_id = parsed_packet
-                .pointer("/review_subject/objective_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !lookup.objective_id.is_empty() && subj_obj_id != lookup.objective_id.trim() {
+        }
+        if let Some(subj_target_val) = parsed_packet.pointer("/review_subject/target_id") {
+            let subj_target = subj_target_val.as_str().map(str::trim).unwrap_or("");
+            if subj_target != env_target {
                 return Err(CoreError::Validation(format!(
-                    "attestation_objective_mismatch: review_assignment '{assignment_id}' review_subject.objective_id '{subj_obj_id}' does not match expected '{}'",
-                    lookup.objective_id
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.target_id '{subj_target}' disagrees with subject_envelope target_id '{env_target}'"
                 )));
             }
-            let subj_contract = parsed_packet
-                .pointer("/review_subject/contract_digest")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !lookup.contract_digest.is_empty() && subj_contract != lookup.contract_digest.trim()
-            {
-                return Err(CoreError::Validation(format!(
-                    "attestation_contract_mismatch: review_assignment '{assignment_id}' review_subject.contract_digest '{subj_contract}' does not match expected '{}'",
-                    lookup.contract_digest
-                )));
-            }
-        } else {
-            let is_closure_pkt = native_packet.get("kind").and_then(Value::as_str)
-                == Some("objective_closure_candidate");
-            let pkt_target = if is_closure_pkt {
-                native_packet.get("objective_id").and_then(Value::as_str)
-            } else {
-                native_packet.get("target_id").and_then(Value::as_str)
-            }
+        }
+        let subj_obj_id = parsed_packet
+            .pointer("/review_subject/objective_id")
+            .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-            if pkt_target != lookup.target_id.trim() {
+        if subj_obj_id != env_obj_id {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.objective_id '{subj_obj_id}' disagrees with subject_envelope objective_id '{env_obj_id}'"
+            )));
+        }
+        let subj_contract = parsed_packet
+            .pointer("/review_subject/contract_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if subj_contract != env_contract {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.contract_digest '{subj_contract}' disagrees with subject_envelope contract_digest '{env_contract}'"
+            )));
+        }
+    } else {
+        if env_pkt != actual_subject_digest {
+            return Err(CoreError::Validation(format!(
+                "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope packet_sha256 '{env_pkt}' disagrees with native_packet '{actual_subject_digest}'"
+            )));
+        }
+        if let Some(subj_pkt_val) = parsed_packet.pointer("/review_subject/packet_sha256") {
+            let subj_pkt = subj_pkt_val.as_str().map(str::trim).unwrap_or("");
+            if subj_pkt != actual_subject_digest {
                 return Err(CoreError::Validation(format!(
-                    "attestation_target_mismatch: review_assignment '{assignment_id}' native_packet target '{pkt_target}' does not match expected '{}'",
-                    lookup.target_id
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.packet_sha256 '{subj_pkt}' disagrees with native_packet '{actual_subject_digest}'"
                 )));
             }
-            let pkt_obj_id = native_packet
-                .get("objective_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !lookup.objective_id.is_empty() && pkt_obj_id != lookup.objective_id.trim() {
+        }
+        if let Some(subj_target_val) = parsed_packet.pointer("/review_subject/target_id") {
+            let subj_target = subj_target_val.as_str().map(str::trim).unwrap_or("");
+            if subj_target != env_target {
                 return Err(CoreError::Validation(format!(
-                    "attestation_objective_mismatch: review_assignment '{assignment_id}' native_packet objective_id '{pkt_obj_id}' does not match expected '{}'",
-                    lookup.objective_id
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.target_id '{subj_target}' disagrees with subject_envelope target_id '{env_target}'"
                 )));
             }
-            let pkt_contract = native_packet
-                .get("contract_digest")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !lookup.contract_digest.is_empty() && pkt_contract != lookup.contract_digest.trim() {
+        }
+        if !env_obj_id.is_empty()
+            && let Some(subj_obj_val) = parsed_packet.pointer("/review_subject/objective_id")
+        {
+            let subj_obj = subj_obj_val.as_str().map(str::trim).unwrap_or("");
+            if subj_obj != env_obj_id {
                 return Err(CoreError::Validation(format!(
-                    "attestation_contract_mismatch: review_assignment '{assignment_id}' native_packet contract_digest '{pkt_contract}' does not match expected '{}'",
-                    lookup.contract_digest
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.objective_id '{subj_obj}' disagrees with subject_envelope objective_id '{env_obj_id}'"
                 )));
             }
-            if !lookup.packet_sha256.is_empty() && actual_subject_digest != lookup.packet_sha256 {
+        }
+        if !env_contract.is_empty()
+            && let Some(subj_cd_val) = parsed_packet.pointer("/review_subject/contract_digest")
+        {
+            let subj_cd = subj_cd_val.as_str().map(str::trim).unwrap_or("");
+            if subj_cd != env_contract {
                 return Err(CoreError::Validation(format!(
-                    "attestation_packet_mismatch: review_assignment '{assignment_id}' native_packet digest '{actual_subject_digest}' does not match expected '{}'",
-                    lookup.packet_sha256
+                    "attestation_envelope_invalid: review_assignment '{assignment_id}' review_subject.contract_digest '{subj_cd}' disagrees with subject_envelope contract_digest '{env_contract}'"
                 )));
             }
-            if let Some(subj_pkt_val) = parsed_packet.pointer("/review_subject/packet_sha256") {
-                let subj_pkt = subj_pkt_val.as_str().map(str::trim).unwrap_or("");
-                if subj_pkt != actual_subject_digest {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_packet_mismatch: review_assignment '{assignment_id}' review_subject.packet_sha256 '{subj_pkt}' disagrees with native_packet '{actual_subject_digest}'"
-                    )));
-                }
-            }
-            if !lookup.objective_id.is_empty()
-                && let Some(subj_obj_val) = parsed_packet.pointer("/review_subject/objective_id")
+        }
+    }
+
+    // Enforce agreement between stored assignment scope metadata and the authenticated native
+    // subject envelope so tampered `context.objective_id`, `context.contract_digest`,
+    // `context.target_id`, or `context.checkpoint_sha256` can never hide or misroute a completed
+    // native review (Round 32 P0-1).
+    let check_asg_field = |ptrs: &[&str], expected: &str, field_label: &str| -> CoreResult<()> {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        for ptr in ptrs {
+            if let Some(val) = assignment.pointer(ptr)
+                && !val.is_null()
             {
-                let subj_obj = subj_obj_val.as_str().map(str::trim).unwrap_or("");
-                if subj_obj != lookup.objective_id.trim() {
+                let got = val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "attestation_scope_metadata_mismatch: review_assignment '{assignment_id}' {ptr} must be a non-empty string matching authenticated {field_label} '{expected}'"
+                        ))
+                    })?;
+                if got != expected {
                     return Err(CoreError::Validation(format!(
-                        "attestation_objective_mismatch: review_assignment '{assignment_id}' review_subject.objective_id '{subj_obj}' does not match expected '{}'",
-                        lookup.objective_id
+                        "attestation_scope_metadata_mismatch: review_assignment '{assignment_id}' {ptr} '{got}' disagrees with authenticated {field_label} '{expected}'"
                     )));
                 }
             }
-            if !lookup.contract_digest.is_empty()
-                && let Some(subj_cd_val) = parsed_packet.pointer("/review_subject/contract_digest")
-            {
-                let subj_cd = subj_cd_val.as_str().map(str::trim).unwrap_or("");
-                if subj_cd != lookup.contract_digest.trim() {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_contract_mismatch: review_assignment '{assignment_id}' review_subject.contract_digest '{subj_cd}' does not match expected '{}'",
-                        lookup.contract_digest
-                    )));
-                }
-            }
-            if let Some(subj_target_val) = parsed_packet.pointer("/review_subject/target_id") {
-                let subj_target = subj_target_val.as_str().map(str::trim).unwrap_or("");
-                if subj_target != lookup.target_id.trim() {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_target_mismatch: review_assignment '{assignment_id}' review_subject.target_id '{subj_target}' does not match expected '{}'",
-                        lookup.target_id
-                    )));
-                }
-            }
-            let env = match parsed_packet.pointer("/review_subject/subject_envelope") {
-                None | Some(Value::Null) => {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_envelope_missing: strict review_assignment '{assignment_id}' blind packet is missing versioned review_subject.subject_envelope"
-                    )));
-                }
-                Some(Value::Object(obj)) => obj,
-                Some(_) => {
-                    return Err(CoreError::Validation(format!(
-                        "attestation_envelope_invalid: strict review_assignment '{assignment_id}' review_subject.subject_envelope must be a JSON object"
-                    )));
-                }
-            };
-            if env.get("schema_version").and_then(Value::as_u64) != Some(2) {
-                return Err(CoreError::Validation(format!(
-                    "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope schema_version must be 2"
-                )));
-            }
-            let env_pkt = env
-                .get("packet_sha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
+        }
+        Ok(())
+    };
+    check_asg_field(
+        &[
+            "/review_subject/objective_id",
+            "/context/objective_id",
+            "/context/native_packet/objective_id",
+        ],
+        env_obj_id,
+        "objective_id",
+    )?;
+    check_asg_field(
+        &[
+            "/review_subject/contract_digest",
+            "/context/contract_digest",
+            "/context/native_packet/contract_digest",
+        ],
+        env_contract,
+        "contract_digest",
+    )?;
+    check_asg_field(
+        &["/review_subject/target_id", "/context/target_id"],
+        env_target,
+        "target_id",
+    )?;
+    if require_checkpoint_envelope_digest_match && is_checkpoint_pkt {
+        check_asg_field(
+            &[
+                "/review_subject/checkpoint_sha256",
+                "/context/checkpoint_sha256",
+                "/checkpoint_sha256",
+            ],
+            &actual_subject_digest,
+            "checkpoint_sha256",
+        )?;
+    }
+
+    Ok(VerifiedModernBlindPacketMeta {
+        is_checkpoint_pkt,
+        actual_subject_digest,
+        target_id: env_target.to_string(),
+        objective_id: env_obj_id.to_string(),
+        contract_digest: env_contract.to_string(),
+    })
+}
+
+pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    lookup: &AttestationLookup<'_>,
+    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
+    require_active_unsuperceded: bool,
+) -> CoreResult<(VerifiedReviewAttestation, usize)> {
+    resolve_review_attestation_in_snapshot_typed(
+        snap,
+        artifacts,
+        lookup,
+        review_index_opt,
+        require_active_unsuperceded,
+    )
+    .map_err(|err| *err.error)
+}
+
+pub(crate) fn resolve_review_attestation_in_snapshot_typed(
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    lookup: &AttestationLookup<'_>,
+    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
+    require_active_unsuperceded: bool,
+) -> Result<(VerifiedReviewAttestation, usize), AttestationResolutionError> {
+    let raw_att_id = lookup.attestation_id.trim();
+    if raw_att_id.is_empty() {
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation("attestation_invalid: attestation_id must not be empty".into()),
+        ));
+    }
+    if raw_att_id.starts_with(SYNTHETIC_AUDIT_ATTESTATION_PREFIX_STR) {
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(
+                "attestation_invalid: synthetic filesystem-audit attestation_id is forbidden"
+                    .into(),
+            ),
+        ));
+    }
+    let assignment_id = raw_att_id
+        .strip_prefix(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR)
+        .filter(|id| !id.is_empty() && *id == id.trim())
+        .ok_or_else(|| {
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                "attestation_invalid: attestation_id '{raw_att_id}' must start with '{REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR}' followed by an assignment id"
+            )))
+        })?;
+
+    let assignment = snap
+        .get_record("review_assignment", assignment_id)
+        .ok_or_else(|| {
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                "attestation_not_found: unknown review_assignment '{assignment_id}'"
+            )))
+        })?;
+
+    let recorded_reviewer = assignment
+        .get("reviewer_id")
+        .and_then(Value::as_str)
+        .map(normalize_actor_id)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                "attestation_reviewer_mismatch: review_assignment '{assignment_id}' lacks reviewer_id"
+            )))
+        })?;
+    let expected_reviewer = normalize_actor_id(lookup.reviewer_id);
+    if expected_reviewer.is_empty() || recorded_reviewer != expected_reviewer {
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_reviewer_mismatch: review_assignment '{assignment_id}' belongs to '{recorded_reviewer}', expected '{expected_reviewer}'"
+            )),
+        ));
+    }
+
+    let recorded_role = assignment.get("role").and_then(Value::as_str).unwrap_or("");
+    let is_role_match = match lookup.role {
+        "result" => matches!(recorded_role, "result" | "native_math"),
+        // review::REVIEW_ROLES omits proposal and recovery, so native_math assignments cover those controller review kinds.
+        "proposal" | "recovery" => recorded_role == "native_math" || recorded_role == lookup.role,
+        other => recorded_role == other,
+    };
+    if !is_role_match {
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_role_mismatch: review_assignment '{assignment_id}' has role '{recorded_role}', expected '{}'",
+                lookup.role
+            )),
+        ));
+    }
+
+    let packet_json = read_verified_assignment_packet(artifacts, assignment, assignment_id)
+        .map_err(AttestationResolutionError::integrity)?;
+    if lookup.require_strict_envelope {
+        // Strict semantic subject verification (P0-5, P1-D, Round 32 P0-1 & P1-2): validate
+        // mandatory blind-packet structure, versioned `subject_envelope`, and assignment scope
+        // metadata agreement FIRST as `EvidenceIntegrity`, then match against `lookup` as
+        // `SubjectNotApplicable`.
+        let parsed_packet = packet_json.as_ref().ok_or_else(|| {
+            AttestationResolutionError::integrity(CoreError::Validation(format!(
+                "attestation_packet_missing: strict review_assignment '{assignment_id}' requires a verified CAS blind packet"
+            )))
+        })?;
+        let meta = validate_modern_blind_packet_and_assignment_scope(
+            assignment,
+            assignment_id,
+            parsed_packet,
+            true,
+        )
+        .map_err(AttestationResolutionError::integrity)?;
+        if !lookup.checkpoint_sha256.is_empty() {
+            if !meta.is_checkpoint_pkt {
+                return Err(AttestationResolutionError::not_applicable(
                     CoreError::Validation(format!(
-                        "attestation_envelope_invalid: review_assignment '{assignment_id}' subject_envelope is missing packet_sha256"
-                    ))
-                })?;
-            if env_pkt != actual_subject_digest {
-                return Err(CoreError::Validation(format!(
-                    "attestation_packet_mismatch: review_assignment '{assignment_id}' subject_envelope packet_sha256 '{env_pkt}' disagrees with native_packet '{actual_subject_digest}'"
-                )));
+                        "attestation_subject_mismatch: review_assignment '{assignment_id}' native_packet is not a checkpoint subject"
+                    )),
+                ));
             }
-            if !lookup.objective_id.is_empty()
-                && env
-                    .get("objective_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(lookup.objective_id.trim())
-            {
-                return Err(CoreError::Validation(format!(
-                    "attestation_objective_mismatch: review_assignment '{assignment_id}' subject_envelope objective_id disagrees with expected '{}'",
-                    lookup.objective_id
-                )));
+            if !lookup.target_id.is_empty() && meta.target_id != lookup.target_id.trim() {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_target_mismatch: review_assignment '{assignment_id}' native_packet checkpoint id '{}' does not match expected '{}'",
+                        meta.target_id, lookup.target_id
+                    )),
+                ));
+            }
+            if meta.actual_subject_digest != lookup.checkpoint_sha256 {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_checkpoint_mismatch: review_assignment '{assignment_id}' native_packet digest '{}' does not match expected checkpoint '{}'",
+                        meta.actual_subject_digest, lookup.checkpoint_sha256
+                    )),
+                ));
+            }
+            if !lookup.objective_id.is_empty() && meta.objective_id != lookup.objective_id.trim() {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_objective_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope objective_id '{}' does not match expected '{}'",
+                        meta.objective_id, lookup.objective_id
+                    )),
+                ));
             }
             if !lookup.contract_digest.is_empty()
-                && env
-                    .get("contract_digest")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    != Some(lookup.contract_digest.trim())
+                && meta.contract_digest != lookup.contract_digest.trim()
             {
-                return Err(CoreError::Validation(format!(
-                    "attestation_contract_mismatch: review_assignment '{assignment_id}' subject_envelope contract_digest disagrees with expected '{}'",
-                    lookup.contract_digest
-                )));
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_contract_mismatch: review_assignment '{assignment_id}' checkpoint subject_envelope contract_digest '{}' does not match expected '{}'",
+                        meta.contract_digest, lookup.contract_digest
+                    )),
+                ));
             }
-            if env.get("target_id").and_then(Value::as_str).map(str::trim)
-                != Some(lookup.target_id.trim())
+            if !lookup.packet_sha256.is_empty()
+                && meta.actual_subject_digest != lookup.packet_sha256
             {
-                return Err(CoreError::Validation(format!(
-                    "attestation_target_mismatch: review_assignment '{assignment_id}' subject_envelope target_id disagrees with expected '{}'",
-                    lookup.target_id
-                )));
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_packet_mismatch: review_assignment '{assignment_id}' checkpoint packet_sha256 '{}' disagrees with expected '{}'",
+                        meta.actual_subject_digest, lookup.packet_sha256
+                    )),
+                ));
+            }
+        } else {
+            if meta.target_id != lookup.target_id.trim() {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_target_mismatch: review_assignment '{assignment_id}' native_packet target '{}' does not match expected '{}'",
+                        meta.target_id, lookup.target_id
+                    )),
+                ));
+            }
+            if !lookup.objective_id.is_empty() && meta.objective_id != lookup.objective_id.trim() {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_objective_mismatch: review_assignment '{assignment_id}' native_packet objective_id '{}' does not match expected '{}'",
+                        meta.objective_id, lookup.objective_id
+                    )),
+                ));
+            }
+            if !lookup.contract_digest.is_empty()
+                && meta.contract_digest != lookup.contract_digest.trim()
+            {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_contract_mismatch: review_assignment '{assignment_id}' native_packet contract_digest '{}' does not match expected '{}'",
+                        meta.contract_digest, lookup.contract_digest
+                    )),
+                ));
+            }
+            if !lookup.packet_sha256.is_empty()
+                && meta.actual_subject_digest != lookup.packet_sha256
+            {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_packet_mismatch: review_assignment '{assignment_id}' native_packet digest '{}' does not match expected '{}'",
+                        meta.actual_subject_digest, lookup.packet_sha256
+                    )),
+                ));
             }
         }
     }
@@ -1568,7 +1765,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             lookup.checkpoint_sha256,
             assignment_id,
             "assignment",
-        )?;
+        )
+        .map_err(AttestationResolutionError::not_applicable)?;
         let has_packet_binding = match packet_json.as_ref() {
             Some(parsed_packet) => verify_checkpoint_binding(
                 parsed_packet,
@@ -1580,15 +1778,18 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                 lookup.checkpoint_sha256,
                 assignment_id,
                 "packet",
-            )?,
+            )
+            .map_err(AttestationResolutionError::not_applicable)?,
             None => false,
         };
         if (!has_assignment_binding && !has_packet_binding)
             || (lookup.require_strict_envelope && packet_json.is_some() && !has_packet_binding)
         {
-            return Err(CoreError::Validation(format!(
-                "attestation_checkpoint_missing: review_assignment '{assignment_id}' lacks matching checkpoint_sha256 binding in blind packet"
-            )));
+            return Err(AttestationResolutionError::not_applicable(
+                CoreError::Validation(format!(
+                    "attestation_checkpoint_missing: review_assignment '{assignment_id}' lacks matching checkpoint_sha256 binding in blind packet"
+                )),
+            ));
         }
     } else {
         ensure_no_checkpoint_binding(
@@ -1596,7 +1797,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             &["/context/checkpoint_sha256", "/checkpoint_sha256"],
             assignment_id,
             "assignment",
-        )?;
+        )
+        .map_err(AttestationResolutionError::not_applicable)?;
         if let Some(parsed_packet) = packet_json.as_ref() {
             ensure_no_checkpoint_binding(
                 parsed_packet,
@@ -1608,7 +1810,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                 ],
                 assignment_id,
                 "packet",
-            )?;
+            )
+            .map_err(AttestationResolutionError::not_applicable)?;
         }
         let expected_target = lookup.target_id.trim();
         let expected_objective = lookup.objective_id.trim();
@@ -1618,7 +1821,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             expected_objective,
             assignment_id,
             "assignment",
-        )?;
+        )
+        .map_err(AttestationResolutionError::not_applicable)?;
         let has_packet_target = match packet_json.as_ref() {
             Some(parsed_packet) => verify_non_checkpoint_target_binding(
                 parsed_packet,
@@ -1626,15 +1830,18 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                 expected_objective,
                 assignment_id,
                 "packet",
-            )?,
+            )
+            .map_err(AttestationResolutionError::not_applicable)?,
             None => false,
         };
         if (!has_assignment_target && !has_packet_target)
             || (lookup.require_strict_envelope && packet_json.is_some() && !has_packet_target)
         {
-            return Err(CoreError::Validation(format!(
-                "attestation_target_missing: review_assignment '{assignment_id}' lacks matching target_id '{expected_target}' binding in blind packet"
-            )));
+            return Err(AttestationResolutionError::not_applicable(
+                CoreError::Validation(format!(
+                    "attestation_target_missing: review_assignment '{assignment_id}' lacks matching target_id '{expected_target}' binding in blind packet"
+                )),
+            ));
         }
         if lookup.require_strict_envelope && !lookup.packet_sha256.is_empty() {
             let has_asg_pkt = verify_optional_digest_binding(
@@ -1648,7 +1855,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                 "packet",
                 assignment_id,
                 "assignment",
-            )?;
+            )
+            .map_err(AttestationResolutionError::not_applicable)?;
             let has_pkt_pkt = match packet_json.as_ref() {
                 Some(parsed_packet) => verify_optional_digest_binding(
                     parsed_packet,
@@ -1663,15 +1871,18 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                     "packet",
                     assignment_id,
                     "packet",
-                )?,
+                )
+                .map_err(AttestationResolutionError::not_applicable)?,
                 None => false,
             };
             if lookup.require_strict_envelope
                 && ((!has_asg_pkt && !has_pkt_pkt) || (packet_json.is_some() && !has_pkt_pkt))
             {
-                return Err(CoreError::Validation(format!(
-                    "attestation_packet_missing: review_assignment '{assignment_id}' lacks immutable packet_sha256 binding for target '{expected_target}' in blind packet"
-                )));
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_packet_missing: review_assignment '{assignment_id}' lacks immutable packet_sha256 binding for target '{expected_target}' in blind packet"
+                    )),
+                ));
             }
         }
     }
@@ -1683,7 +1894,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             "contract",
             assignment_id,
             "assignment",
-        )?;
+        )
+        .map_err(AttestationResolutionError::not_applicable)?;
         if let Some(parsed_packet) = packet_json.as_ref() {
             let _ = verify_optional_digest_binding(
                 parsed_packet,
@@ -1696,7 +1908,8 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                 "contract",
                 assignment_id,
                 "packet",
-            )?;
+            )
+            .map_err(AttestationResolutionError::not_applicable)?;
         }
     }
 
@@ -1705,32 +1918,32 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| {
-            CoreError::Validation(format!(
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
                 "attestation_route_missing: review_assignment '{assignment_id}' lacks route_id"
-            ))
+            )))
         })?;
     let route = snap.get_record("review_route", route_id).ok_or_else(|| {
-        CoreError::Validation(format!(
+        AttestationResolutionError::not_applicable(CoreError::Validation(format!(
             "attestation_route_missing: unknown review_route '{route_id}'"
-        ))
+        )))
     })?;
     let adapter = route
         .get("adapter")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            CoreError::Validation(format!(
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
                 "attestation_route_missing: review_route '{route_id}' lacks adapter"
-            ))
+            )))
         })?;
     let model = route
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            CoreError::Validation(format!(
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
                 "attestation_route_missing: review_route '{route_id}' lacks model"
-            ))
+            )))
         })?;
     let endpoint = route.get("endpoint").and_then(Value::as_str);
 
@@ -1749,9 +1962,11 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             })
     };
     if is_probe_contaminated {
-        return Err(CoreError::Validation(format!(
-            "attestation_contaminated: review_route '{route_id}' has a contaminated probe"
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_contaminated: review_route '{route_id}' has a contaminated probe"
+            )),
+        ));
     }
 
     if let Some(idx) = review_index_opt {
@@ -1762,9 +1977,11 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             .unwrap_or(&[]);
         review_records_inspected += attempts.len();
         if attempts.iter().any(|rec| has_contamination_signal(rec)) {
-            return Err(CoreError::Validation(format!(
-                "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated attempt"
-            )));
+            return Err(AttestationResolutionError::not_applicable(
+                CoreError::Validation(format!(
+                    "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated attempt"
+                )),
+            ));
         }
         let corrections = idx
             .corrections_by_assignment
@@ -1773,9 +1990,11 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
             .unwrap_or(&[]);
         review_records_inspected += corrections.len();
         if corrections.iter().any(|rec| has_contamination_signal(rec)) {
-            return Err(CoreError::Validation(format!(
-                "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated output correction"
-            )));
+            return Err(AttestationResolutionError::not_applicable(
+                CoreError::Validation(format!(
+                    "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated output correction"
+                )),
+            ));
         }
     } else {
         for (record_kind, label) in [
@@ -1792,9 +2011,11 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
                         && has_contamination_signal(&record.value)
                 });
             if is_contaminated {
-                return Err(CoreError::Validation(format!(
-                    "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated {label}"
-                )));
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated {label}"
+                    )),
+                ));
             }
         }
     }
@@ -1807,18 +2028,22 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
         );
         review_records_inspected += sup_scans;
         if is_superseded {
-            return Err(CoreError::Validation(format!(
-                "attestation_superseded: review_assignment '{assignment_id}' has been superseded"
-            )));
+            return Err(AttestationResolutionError::not_applicable(
+                CoreError::Validation(format!(
+                    "attestation_superseded: review_assignment '{assignment_id}' has been superseded"
+                )),
+            ));
         }
     }
 
     let assignment_state = if let Some(idx) = review_index_opt {
-        let (st, scanned) = crate::review::assess_assignment_state_indexed(idx, assignment_id)?;
+        let (st, scanned) = crate::review::assess_assignment_state_indexed(idx, assignment_id)
+            .map_err(AttestationResolutionError::not_applicable)?;
         review_records_inspected += scanned;
         st
     } else {
-        assess_assignment_state(snap, assignment_id)?
+        assess_assignment_state(snap, assignment_id)
+            .map_err(AttestationResolutionError::not_applicable)?
     };
     let obligations: Vec<&str> = assignment_state
         .get("obligations")
@@ -1835,10 +2060,12 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
         } else {
             "attestation_not_ready"
         };
-        return Err(CoreError::Validation(format!(
-            "{prefix}: review_assignment '{assignment_id}' has unresolved obligations: {}",
-            obligations.join(", ")
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "{prefix}: review_assignment '{assignment_id}' has unresolved obligations: {}",
+                obligations.join(", ")
+            )),
+        ));
     }
 
     let context_status = assignment_state
@@ -1846,41 +2073,45 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
         .and_then(Value::as_str)
         .unwrap_or("unverified");
     if context_status != "verified_for_route" {
-        return Err(CoreError::Validation(format!(
-            "attestation_route_unverified: review_route '{route_id}' has context_status '{context_status}'"
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_route_unverified: review_route '{route_id}' has context_status '{context_status}'"
+            )),
+        ));
     }
     let expected_route_digest = assignment_state
         .pointer("/route_state/route_digest")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            CoreError::Validation(format!(
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
                 "attestation_route_missing: review_route '{route_id}' lacks route_digest"
-            ))
+            )))
         })?;
     if assignment.get("route_digest").and_then(Value::as_str) != Some(expected_route_digest) {
-        return Err(CoreError::Validation(format!(
-            "attestation_route_mismatch: review_assignment '{assignment_id}' route_digest does not match route '{route_id}'"
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_route_mismatch: review_assignment '{assignment_id}' route_digest does not match route '{route_id}'"
+            )),
+        ));
     }
 
     let selected_attempt_id = assignment_state
-            .get("attempt_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "attestation_attempt_missing: review_assignment '{assignment_id}' has no selected completed attempt"
-                ))
-            })?;
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                "attestation_attempt_missing: review_assignment '{assignment_id}' has no selected completed attempt"
+            )))
+        })?;
     let completed_attempt = snap
-            .get_record("review_attempt", selected_attempt_id)
-            .ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a review_attempt"
-                ))
-            })?;
+        .get_record("review_attempt", selected_attempt_id)
+        .ok_or_else(|| {
+            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a review_attempt"
+            )))
+        })?;
     if completed_attempt
         .get("assignment_id")
         .and_then(Value::as_str)
@@ -1888,19 +2119,25 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
         || completed_attempt.get("origin").and_then(Value::as_str) != Some("instrumented")
         || completed_attempt.get("status").and_then(Value::as_str) != Some("completed")
     {
-        return Err(CoreError::Validation(format!(
-            "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a completed instrumented attempt"
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a completed instrumented attempt"
+            )),
+        ));
     }
     if completed_attempt.get("route_id").and_then(Value::as_str) != Some(route_id) {
-        return Err(CoreError::Validation(format!(
-            "attestation_route_mismatch: review_attempt '{selected_attempt_id}' route_id does not match expected route '{route_id}'"
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_route_mismatch: review_attempt '{selected_attempt_id}' route_id does not match expected route '{route_id}'"
+            )),
+        ));
     }
     if !is_context_evidence_verified(completed_attempt, Some(adapter), false) {
-        return Err(CoreError::Validation(format!(
-            "attestation_unverified_context: review_attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' failed context verification"
-        )));
+        return Err(AttestationResolutionError::not_applicable(
+            CoreError::Validation(format!(
+                "attestation_unverified_context: review_attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' failed context verification"
+            )),
+        ));
     }
 
     let invocation_id = completed_attempt
@@ -1911,26 +2148,26 @@ pub(crate) fn resolve_review_attestation_in_snapshot_with_policy(
         .unwrap_or(selected_attempt_id)
         .to_string();
     let isolation_assurance_tier = match completed_attempt
-            .pointer("/context_evidence/isolation_assurance_tier")
-            .filter(|val| !val.is_null())
-        {
-            Some(tier_val) => serde_json::from_value::<IsolationAssuranceTier>(tier_val.clone())
-                .map_err(|err| {
-                    CoreError::Validation(format!(
-                        "attestation_invalid_assurance_tier: review_attempt '{invocation_id}' has invalid isolation_assurance_tier: {err}"
-                    ))
-                })?,
-            None => find_review_adapter_spec(adapter)
-                .map(|spec| spec.assurance_tier)
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "attestation_unknown_adapter: review adapter '{adapter}' has no declared isolation assurance tier"
-                    ))
-                })?,
-        };
+        .pointer("/context_evidence/isolation_assurance_tier")
+        .filter(|val| !val.is_null())
+    {
+        Some(tier_val) => serde_json::from_value::<IsolationAssuranceTier>(tier_val.clone())
+            .map_err(|err| {
+                AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                    "attestation_invalid_assurance_tier: review_attempt '{invocation_id}' has invalid isolation_assurance_tier: {err}"
+                )))
+            })?,
+        None => find_review_adapter_spec(adapter)
+            .map(|spec| spec.assurance_tier)
+            .ok_or_else(|| {
+                AttestationResolutionError::not_applicable(CoreError::Validation(format!(
+                    "attestation_unknown_adapter: review adapter '{adapter}' has no declared isolation assurance tier"
+                )))
+            })?,
+    };
 
-    let parsed_output =
-        read_and_parse_attempt_output(artifacts, completed_attempt, &invocation_id)?;
+    let parsed_output = read_and_parse_attempt_output(artifacts, completed_attempt, &invocation_id)
+        .map_err(AttestationResolutionError::integrity)?;
 
     let lineage = resolve_model_lineage(adapter, model, endpoint);
     let panel = classify_panel_independence(
@@ -2063,6 +2300,59 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
                 contract_digest: input.contract_digest,
                 ckpt_id: input.checkpoint_id,
                 ckpt_sha: input.checkpoint_sha256,
+                approving_inv_id: input.approving_invocation_id,
+                context_label: input.context_label,
+                err_prefix: input.err_prefix,
+            },
+            &mut local_memo,
+        )
+    }
+
+    fn verify_target_result_approval_chronology(
+        &self,
+        input: &TargetResultChronologyInput<'_>,
+    ) -> CoreResult<()> {
+        let artifacts = self.store.build_artifact_store();
+        if let (Some(pinned), Some(review_index), Some(memo_lock)) = (
+            self.pinned_snapshot,
+            self.pinned_review_index.as_ref(),
+            self.pinned_chronology_memo.as_ref(),
+        ) {
+            let mut memo = memo_lock.lock().map_err(|_| {
+                CoreError::Validation(
+                    "chronology_cache_poisoned: pinned chronology memo lock poisoned".into(),
+                )
+            })?;
+            return crate::problem_v7::verify_target_result_approval_postdates_store_adverse_reviews_cached(
+                &crate::problem_v7::TargetResultChronologyCheckRequest {
+                    snap: pinned,
+                    artifacts: &artifacts,
+                    review_index,
+                    obj_id: input.objective_id,
+                    contract_digest: input.contract_digest,
+                    target_id: input.target_id,
+                    packet_sha256: input.packet_sha256,
+                    approving_assignment_id: input.approving_assignment_id,
+                    approving_inv_id: input.approving_invocation_id,
+                    context_label: input.context_label,
+                    err_prefix: input.err_prefix,
+                },
+                &mut memo,
+            );
+        }
+        let owned_snap = self.store.load_snapshot()?;
+        let owned_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(&owned_snap);
+        let mut local_memo = crate::problem_v7::PinnedChronologyMemo::new();
+        crate::problem_v7::verify_target_result_approval_postdates_store_adverse_reviews_cached(
+            &crate::problem_v7::TargetResultChronologyCheckRequest {
+                snap: &owned_snap,
+                artifacts: &artifacts,
+                review_index: &owned_index,
+                obj_id: input.objective_id,
+                contract_digest: input.contract_digest,
+                target_id: input.target_id,
+                packet_sha256: input.packet_sha256,
+                approving_assignment_id: input.approving_assignment_id,
                 approving_inv_id: input.approving_invocation_id,
                 context_label: input.context_label,
                 err_prefix: input.err_prefix,
@@ -23140,6 +23430,26 @@ fn verify_delivery_lineage_provenance(
                 "attestation_drift: route '{route_id}' review '{rev_id}': {detail}"
             )));
         }
+        let route_label = format!("route '{route_id}' review '{rev_id}'");
+        resolver.verify_target_result_approval_chronology(&TargetResultChronologyInput {
+            objective_id: state.objective_id.as_str(),
+            contract_digest: state.contract_digest.as_str(),
+            target_id: &route_id,
+            packet_sha256: &pkt_sha,
+            approving_assignment_id: &verified.assignment_id,
+            approving_invocation_id: &verified.invocation_id,
+            context_label: &route_label,
+            err_prefix: "native_route_review_superseded",
+        })?;
+        verify_approval_postdates_recorded_adverse_reviews(
+            state,
+            &route_id,
+            &pkt_sha,
+            &verified.invocation_id,
+            &route_label,
+            "native_route_review_superseded",
+            resolver,
+        )?;
         let route_classification = extract_review_classification_strict(
             rv,
             &format!("route '{route_id}' review '{rev_id}'"),
@@ -23307,6 +23617,25 @@ fn verify_accepted_attestations(
                 "attestation_drift: closure: {detail}"
             )));
         }
+        resolver.verify_target_result_approval_chronology(&TargetResultChronologyInput {
+            objective_id: state.objective_id.as_str(),
+            contract_digest: state.contract_digest.as_str(),
+            target_id: state.objective_id.as_str(),
+            packet_sha256: &pkt_sha,
+            approving_assignment_id: &verified_cls.assignment_id,
+            approving_invocation_id: &verified_cls.invocation_id,
+            context_label: "closure",
+            err_prefix: "native_closure_review_superseded",
+        })?;
+        verify_approval_postdates_recorded_adverse_reviews(
+            state,
+            state.objective_id.as_str(),
+            &pkt_sha,
+            &verified_cls.invocation_id,
+            "closure",
+            "native_closure_review_superseded",
+            resolver,
+        )?;
     }
     let mut lifecycle_transitions: BTreeMap<String, VerifiedLifecycleTransition> = BTreeMap::new();
     if matches!(scope, DeliveryVerificationScope::AllAttempt) {
@@ -24546,23 +24875,46 @@ fn append_attestation_audit_findings(
                     &target.context_label,
                 )?;
             }
-            if target.require_active_unsuperseded
-                && role == "result"
-                && target.target_id.starts_with("checkpoint-")
-                && !checkpoint_sha256.is_empty()
-            {
-                active_resolver.verify_checkpoint_approval_chronology(
-                    &CheckpointChronologyInput {
-                        objective_id: target.objective_id,
-                        contract_digest: state.contract_digest.as_str(),
-                        checkpoint_id: target.target_id,
-                        checkpoint_sha256: &checkpoint_sha256,
-                        approving_assignment_id: &verified.assignment_id,
-                        approving_invocation_id: &verified.invocation_id,
-                        context_label: &target.context_label,
-                        err_prefix: "audit_review_superseded",
-                    },
-                )?;
+            if target.require_active_unsuperseded && role == "result" {
+                if target.target_id.starts_with("checkpoint-") && !checkpoint_sha256.is_empty() {
+                    active_resolver.verify_checkpoint_approval_chronology(
+                        &CheckpointChronologyInput {
+                            objective_id: target.objective_id,
+                            contract_digest: state.contract_digest.as_str(),
+                            checkpoint_id: target.target_id,
+                            checkpoint_sha256: &checkpoint_sha256,
+                            approving_assignment_id: &verified.assignment_id,
+                            approving_invocation_id: &verified.invocation_id,
+                            context_label: &target.context_label,
+                            err_prefix: "audit_review_superseded",
+                        },
+                    )?;
+                } else if (state.routes.contains_key(target.target_id)
+                    || target.target_id == state.objective_id)
+                    && !packet_sha256.is_empty()
+                {
+                    active_resolver.verify_target_result_approval_chronology(
+                        &TargetResultChronologyInput {
+                            objective_id: target.objective_id,
+                            contract_digest: state.contract_digest.as_str(),
+                            target_id: target.target_id,
+                            packet_sha256: &packet_sha256,
+                            approving_assignment_id: &verified.assignment_id,
+                            approving_invocation_id: &verified.invocation_id,
+                            context_label: &target.context_label,
+                            err_prefix: "audit_review_superseded",
+                        },
+                    )?;
+                    verify_approval_postdates_recorded_adverse_reviews(
+                        state,
+                        target.target_id,
+                        &packet_sha256,
+                        &verified.invocation_id,
+                        &target.context_label,
+                        "audit_review_superseded",
+                        active_resolver,
+                    )?;
+                }
             }
             Ok(verified)
         },
@@ -25288,6 +25640,74 @@ fn resolve_review_record_ordering_invocation_id(
     Ok(Some(verified.invocation_id))
 }
 
+/// Enforces reverse chronological precedence for approving route and objective-closure result
+/// reviews against recorded adverse reviews on the same immutable packet digest so an older
+/// approval submitted after a newer rejection can never re-establish a rejected route or become
+/// the selected objective-closure approval (Round 32 P1-1).
+fn verify_approval_postdates_recorded_adverse_reviews(
+    state: &ControllerState,
+    target_id: &str,
+    expected_packet_sha256: &str,
+    approving_invocation_id: &str,
+    context_label: &str,
+    err_code: &str,
+    resolver: &dyn AttestationResolver,
+) -> CoreResult<()> {
+    let Some(app_order_rev) = resolver
+        .resolve_review_invocation_ordering_revision(approving_invocation_id, context_label)?
+    else {
+        return Ok(());
+    };
+    for (adv_rev_id, adv_rv) in &state.reviews {
+        if adv_rv
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(target_id)
+            || adv_rv.get("kind").and_then(Value::as_str).map(str::trim) != Some("result")
+        {
+            continue;
+        }
+        if !is_submitted_review_adverse(adv_rv, &format!("recorded review '{adv_rev_id}'"))? {
+            continue;
+        }
+        if !expected_packet_sha256.is_empty() {
+            let adv_pkt = state
+                .replayed_review_packet_digests
+                .get(adv_rev_id)
+                .map(String::as_str)
+                .or_else(|| {
+                    adv_rv
+                        .get("reviewed_packet_sha256")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(pkt) = adv_pkt
+                && pkt != expected_packet_sha256
+            {
+                continue;
+            }
+        }
+        let Some(adv_inv_id) = resolve_review_record_ordering_invocation_id(
+            state, adv_rev_id, adv_rv, target_id, resolver,
+        )?
+        else {
+            continue;
+        };
+        if let Some(adv_order_rev) = resolver.resolve_review_invocation_ordering_revision(
+            &adv_inv_id,
+            &format!("adverse review '{adv_rev_id}'"),
+        )? && app_order_rev <= adv_order_rev
+        {
+            return Err(CoreError::Validation(format!(
+                "{err_code}: approving {context_label} (rev={app_order_rev}) on '{target_id}' does not strictly postdate recorded adverse review '{adv_rev_id}' (rev={adv_order_rev}); record a newer independent approval to restore standing"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn prepare_review_admission(
     workspace_root: &Path,
     state: &ControllerState,
@@ -25545,6 +25965,36 @@ fn prepare_review_admission(
                         &lookup,
                         &review_label,
                     )?;
+                    // Round 32 P1-1: Enforce bidirectional chronological precedence when admitting
+                    // an approving result review on a route or objective closure so an older
+                    // approval submitted after a newer rejection (whether already recorded in the
+                    // journal or completed in the workspace store) cannot re-establish a rejected
+                    // route or become the selected closure approval.
+                    if kind == "result"
+                        && (state.routes.contains_key(target_id) || target_id == state.objective_id)
+                    {
+                        verify_approval_postdates_recorded_adverse_reviews(
+                            state,
+                            target_id,
+                            &reviewed_packet_sha256,
+                            &verified_att.invocation_id,
+                            &review_label,
+                            "review_approval_predates_adverse",
+                            active_resolver,
+                        )?;
+                        active_resolver.verify_target_result_approval_chronology(
+                            &TargetResultChronologyInput {
+                                objective_id: state.objective_id.as_str(),
+                                contract_digest: state.contract_digest.as_str(),
+                                target_id,
+                                packet_sha256: &reviewed_packet_sha256,
+                                approving_assignment_id: &verified_att.assignment_id,
+                                approving_invocation_id: &verified_att.invocation_id,
+                                context_label: &review_label,
+                                err_prefix: "review_approval_predates_adverse",
+                            },
+                        )?;
+                    }
                 }
                 let mut admission = Map::new();
                 insert_verified_attestation_fields(&mut admission, &verified_att);
@@ -25872,6 +26322,32 @@ fn revalidate_review_dependency(
             };
             let verified = active_resolver.resolve_review_attestation(&lookup)?;
             verify_review_against_attestation_output(dep.review, &verified, &lookup, dep.label)?;
+            if dep.role == "result"
+                && (state.routes.contains_key(dep.target_id) || dep.target_id == state.objective_id)
+                && !dep.packet_sha256.is_empty()
+            {
+                active_resolver.verify_target_result_approval_chronology(
+                    &TargetResultChronologyInput {
+                        objective_id: state.objective_id.as_str(),
+                        contract_digest: state.contract_digest.as_str(),
+                        target_id: dep.target_id,
+                        packet_sha256: dep.packet_sha256,
+                        approving_assignment_id: &verified.assignment_id,
+                        approving_invocation_id: &verified.invocation_id,
+                        context_label: dep.label,
+                        err_prefix: "completion_route_review_superseded",
+                    },
+                )?;
+                verify_approval_postdates_recorded_adverse_reviews(
+                    state,
+                    dep.target_id,
+                    dep.packet_sha256,
+                    &verified.invocation_id,
+                    dep.label,
+                    "completion_route_review_superseded",
+                    active_resolver,
+                )?;
+            }
             Ok(())
         }
         MathReviewProvenance::LocalUnattested => Ok(()),
@@ -26123,6 +26599,27 @@ fn prepare_complete_admission(
             };
             let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
             verify_review_against_attestation_output(review, &verified_att, &lookup, "closure")?;
+            active_resolver.verify_target_result_approval_chronology(
+                &TargetResultChronologyInput {
+                    objective_id: state.objective_id.as_str(),
+                    contract_digest: state.contract_digest.as_str(),
+                    target_id: state.objective_id.as_str(),
+                    packet_sha256: &cls_pkt_sha,
+                    approving_assignment_id: &verified_att.assignment_id,
+                    approving_invocation_id: &verified_att.invocation_id,
+                    context_label: "closure",
+                    err_prefix: "completion_closure_review_superseded",
+                },
+            )?;
+            verify_approval_postdates_recorded_adverse_reviews(
+                state,
+                state.objective_id.as_str(),
+                &cls_pkt_sha,
+                &verified_att.invocation_id,
+                "closure",
+                "completion_closure_review_superseded",
+                active_resolver,
+            )?;
             insert_verified_attestation_fields(&mut admission, &verified_att);
         }
         MathReviewProvenance::LocalUnattested => {

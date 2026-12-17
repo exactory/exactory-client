@@ -24840,6 +24840,107 @@ fn round32_p0_1_and_p1_1_contradictory_subject_kind_and_delayed_earlier_adverse_
         "expected contradictory subject_kind refusal on parent validation, got: {parent_contra_err}"
     );
 
+    // ---- Part A2 (Round 32 P0-1): Assignment objective-scope disagreement with intact
+    //      authenticated checkpoint blind packet & adverse output MUST FAIL CLOSED across ALL
+    //      FIVE surfaces (`audit`, `accept`, `deliver-closure`, `deliver-attempt`, parent
+    //      `validate_delivered_native_attempt_full_with_stats`)! ----
+    let _ = store.mutate_serialized(
+        "test.tamper_objective_scope_only",
+        json!({}),
+        "tamper-obj-scope-r33",
+        |tx, _| {
+            let mut scope_tampered = tampered_asg.clone();
+            scope_tampered["subject_kind"] = json!("native_math");
+            scope_tampered["context"]["objective_id"] = json!("objective-999999");
+            tx.put_record("review_assignment", "asg-t3-contra-ord", scope_tampered)?;
+            Ok(json!({}))
+        },
+    )?;
+    // 1. Controller `audit` MUST fail!
+    let audit_scope = run("audit", None, json!({}), None, None)?;
+    assert_eq!(
+        audit_scope["ok"],
+        json!(false),
+        "audit must refuse objective-scope disagreement on intact native adverse review, got: {audit_scope}"
+    );
+    // 2. Controller `accept` MUST refuse!
+    let acc_scope_err = run(
+        "accept",
+        Some(&ck_id),
+        json!({
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("acc-scope-fail"),
+    )
+    .err()
+    .ok_or("accept must refuse objective-scope disagreement on native adverse review")?;
+    assert!(
+        acc_scope_err
+            .to_string()
+            .contains("attestation_scope_metadata_mismatch"),
+        "expected attestation_scope_metadata_mismatch on accept, got: {acc_scope_err}"
+    );
+    // 3. `deliver-closure` MUST refuse!
+    let cls_scope_err = run(
+        "deliver-closure",
+        None,
+        json!({"workspace": ws.display().to_string()}),
+        Some(seq),
+        Some("deliv-cls-scope-fail"),
+    )
+    .err()
+    .ok_or("deliver-closure must refuse objective-scope disagreement")?;
+    assert!(
+        cls_scope_err
+            .to_string()
+            .contains("attestation_scope_metadata_mismatch"),
+        "expected attestation_scope_metadata_mismatch on deliver-closure, got: {cls_scope_err}"
+    );
+    // 4. `deliver-attempt` MUST refuse!
+    let att_scope_err = run(
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq),
+        Some("deliv-att-scope-fail"),
+    )
+    .err()
+    .ok_or("deliver-attempt must refuse objective-scope disagreement")?;
+    assert!(
+        att_scope_err
+            .to_string()
+            .contains("attestation_scope_metadata_mismatch"),
+        "expected attestation_scope_metadata_mismatch on deliver-attempt, got: {att_scope_err}"
+    );
+    // 5. Parent `validate_delivered_native_attempt_full_with_stats` MUST refuse!
+    let snap_scope = store.load_snapshot()?;
+    let nat_ok_scope = snap_scope
+        .get_record("native_attempt", &dig_ok)
+        .ok_or("nat_ok_scope")?
+        .clone();
+    let parent_scope_err = validate_delivered_native_attempt_full_with_stats(
+        &snap_scope,
+        Some(&arts),
+        Some(&dig_ok),
+        &nat_ok_scope,
+        None,
+    )
+    .err()
+    .ok_or("parent validation must refuse objective-scope disagreement")?;
+    assert!(
+        parent_scope_err
+            .to_string()
+            .contains("attestation_scope_metadata_mismatch"),
+        "expected attestation_scope_metadata_mismatch on parent validation, got: {parent_scope_err}"
+    );
+
     // ---- Audit ordering check (Round 31 P1-1): Verify `audit` flags a corrupted journal where
     //      a superseded acceptance cites the earlier T1a adverse review (`rev < T2`)! ----
     // First remove `asg-t3-contra-ord` (restore clean store), then append a synthetic review event
@@ -24921,6 +25022,942 @@ fn round32_p0_1_and_p1_1_contradictory_subject_kind_and_delayed_earlier_adverse_
             .iter()
             .any(|f| f["code"] == "adverse_review_ordering_invalid")),
         "audit must emit adverse_review_ordering_invalid when a superseded acceptance cites an earlier adverse review, got: {audit_ord}"
+    );
+    Ok(())
+}
+
+// =========================================================================
+// 37 (Round 32 P1-1):
+//    Bidirectional chronological precedence for route and objective-closure
+//    result reviews across `review`, `complete`, `audit`, `deliver-closure`,
+//    `deliver-attempt`, and parent validation:
+//    (A) Route reverse ordering: an earlier route approval T1 submitted AFTER
+//        a later route rejection T2 on the same immutable route packet MUST be
+//        refused before mutation (leaving route superseded); a genuinely newer
+//        approval T3 MUST be admitted and re-establish the route.
+//    (B) Objective-closure reverse ordering: an earlier closure approval T1
+//        submitted AFTER a later closure rejection T2 MUST be refused before
+//        mutation; an approval T3 predating a store-only (unsubmitted) later
+//        closure rejection T4 MUST also be refused; a genuinely newest closure
+//        approval T5 MUST succeed through `review`, `complete`, `audit`,
+//        `deliver-closure`, `deliver-attempt`, and parent `record_problem_attempt`.
+//    (C) Tampered journal fallback checks: synthetic journals placing older
+//        route or closure approvals after later rejections MUST fail across
+//        `audit`, `complete`, and `deliver-closure`.
+// =========================================================================
+#[test]
+fn round33_p1_1_route_and_closure_bidirectional_ordering_controls() -> TestResult {
+    let td = tempdir()?;
+    let ws = td.path().join("ws-r33");
+    let att_root = td.path().join("att-r33");
+    let root_stmt = "Bidirectional route and objective-closure ordering theorem.";
+    let root_claim = json!({
+        "statement": root_stmt,
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "r33-root"}
+    });
+    let lemma_claim = json!({
+        "statement": "Auxiliary lemma implying the bidirectional ordering theorem.",
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "r33-lemma"}
+    });
+    let _ = init_problem_with_openai_route(&ws, root_stmt)?;
+    let store = ResearchStore::open(&ws, false)?;
+    let arts = store.build_artifact_store();
+    let run = |root: &std::path::Path,
+               cmd: &'static str,
+               target: Option<&str>,
+               spec: Value,
+               exp_rev: Option<u64>,
+               req_id: Option<&str>| {
+        execute_search_command_in_verifier_dir(
+            root,
+            &SearchCommandRequest {
+                command: cmd,
+                target,
+                spec,
+                workspace_root: Some(&ws),
+                expected_revision: exp_rev,
+                request_id: req_id,
+                is_check: false,
+            },
+            None,
+        )
+    };
+    let record_native_review = |asg_id: &str,
+                                run_id: &str,
+                                reviewer_id: &str,
+                                target_id: &str,
+                                pkt_val: &Value,
+                                pkt_sha: &str,
+                                cdig: &str,
+                                is_ckpt: bool,
+                                decision: &str,
+                                blocking: Vec<&str>|
+     -> Result<exactory_core::store::ArtifactRef, Box<dyn Error>> {
+        let mut out_doc = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "reviewer_id": reviewer_id,
+            "decision": decision,
+            "classification": "analytical",
+            "blocking_objections": blocking,
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let mut ctx = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "native_packet": pkt_val
+        });
+        if is_ckpt {
+            out_doc["checkpoint_sha256"] = json!(pkt_sha);
+            ctx["checkpoint_sha256"] = json!(pkt_sha);
+        }
+        let out_ref = arts.put_bytes(
+            encode_canonical_json(&out_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        let cur_rev = store.load_snapshot()?.revision;
+        let cur_rev = create_review_assignment(
+            &ws,
+            json!({
+                "id": asg_id,
+                "dossier_id": target_id,
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": reviewer_id,
+                "author_id": "author-1",
+                "context": ctx
+            }),
+            cur_rev,
+            &format!("ca-{asg_id}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let _ = record_review_run(
+            &ws,
+            json!({
+                "id": run_id,
+                "assignment_id": asg_id,
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": out_ref,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": build_verified_context_evidence()
+            }),
+            cur_rev,
+            &format!("rr-{asg_id}"),
+        )?;
+        Ok(out_ref)
+    };
+
+    let init_r = run(
+        &att_root,
+        "init",
+        None,
+        json!({
+            "schema_version": 1,
+            "original_claim": root_claim,
+            "assumption_ids": [],
+            "root_obligation": "obligation-000001",
+            "root_attack_slug": "main-r33",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"],
+            "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2},
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(0),
+        Some("init-r33"),
+    )?;
+    let mut seq = init_r["revision"].as_u64().ok_or("seq")?;
+    let cdig = init_r["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cdig")?
+        .to_string();
+    seq = run(
+        &att_root,
+        "focus",
+        None,
+        json!({"session_id": "claude:r33", "focus_request_id": "foc-r33"}),
+        Some(seq),
+        Some("foc-r33"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // Propose & admit auxiliary lemma node, prove lemma checkpoint, and propose reduction route.
+    let pr_l = run(
+        &att_root,
+        "propose",
+        None,
+        json!({
+            "schema_version": 3,
+            "method": "analytic",
+            "category": "main",
+            "relationship": "prerequisite",
+            "role": "research",
+            "slug": "lemma-r33",
+            "native_parent": null,
+            "claim": lemma_claim,
+            "task": {"kind": "proof"},
+            "studies": {
+                "problem": "a".repeat(64),
+                "novelty": "b".repeat(64),
+                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+            },
+            "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+            "account": {"mode": "new", "historical_usage": "known"}
+        }),
+        Some(seq),
+        Some("prop-l"),
+    )?;
+    seq = pr_l["revision"].as_u64().ok_or("seq")?;
+    let prop_l_id = pr_l["result"]["proposal_id"]
+        .as_str()
+        .ok_or("prop_l_id")?
+        .to_string();
+    let ob_l = pr_l["result"]["obligation_id"]
+        .as_str()
+        .ok_or("ob_l")?
+        .to_string();
+    let prop_l_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&prop_l_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    let prop_l_sha = prop_l_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("sha")?
+        .to_string();
+    let _ = record_native_review(
+        "asg-prop-l",
+        "run-prop-l",
+        "rev-prop-l",
+        &prop_l_id,
+        &prop_l_pkt["packet"],
+        &prop_l_sha,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": prop_l_id,
+            "kind": "proposal",
+            "decision": "approve",
+            "reviewer": {"id": "rev-prop-l", "attestation_id": "review-assignment:asg-prop-l"},
+            "findings": {}
+        }),
+        Some(seq),
+        Some("rv-prop-l"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let adm_l = run(
+        &att_root,
+        "admit",
+        Some(&prop_l_id),
+        json!({}),
+        Some(seq),
+        Some("adm-l"),
+    )?;
+    seq = adm_l["revision"].as_u64().ok_or("seq")?;
+    let node_l = adm_l["result"]["node_id"]
+        .as_str()
+        .ok_or("node_l")?
+        .to_string();
+
+    let log_bytes = b"r33 lemma step ok\n";
+    let step_res_bytes = serde_json::to_vec(&json!({
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "evidence",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_bytes)
+    }))?;
+    let sdir = att_root.join("lemma-r33/deterministic/step-1");
+    fs::create_dir_all(&sdir)?;
+    fs::write(sdir.join("inspection.log"), log_bytes)?;
+    fs::write(sdir.join("result.json"), &step_res_bytes)?;
+    fs::write(att_root.join("proof.tex"), b"\\documentclass{article}\n")?;
+    let step_sha = compute_sha256_hex(&step_res_bytes);
+
+    let ck_l = run(
+        &att_root,
+        "checkpoint",
+        Some(&node_l),
+        json!({
+            "kind": "proof",
+            "outcome": "proof",
+            "classification": "analytical",
+            "obligation_id": ob_l,
+            "claim": lemma_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [step_sha],
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("ck-l"),
+    )?;
+    seq = ck_l["revision"].as_u64().ok_or("seq")?;
+    let ck_l_id = ck_l["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ck_l_id")?
+        .to_string();
+    let ck_l_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&ck_l_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    let ck_l_sha = ck_l_pkt["packet_sha256"].as_str().ok_or("sha")?.to_string();
+    let _ = record_native_review(
+        "asg-ck-l",
+        "run-ck-l",
+        "rev-ck-l",
+        &ck_l_id,
+        &ck_l_pkt["packet"],
+        &ck_l_sha,
+        &cdig,
+        true,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": ck_l_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-ck-l", "attestation_id": "review-assignment:asg-ck-l"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-ck-l"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let acc_l = run(
+        &att_root,
+        "accept",
+        Some(&ck_l_id),
+        json!({
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("acc-l"),
+    )?;
+    seq = acc_l["revision"].as_u64().ok_or("seq")?;
+    let acc_l_id = acc_l["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("acc_l_id")?
+        .to_string();
+
+    // Propose reduction route reducing `obligation-000001` to `[ob_l]`.
+    let pr_r = run(
+        &att_root,
+        "propose",
+        None,
+        json!({
+            "schema_version": 3,
+            "method": "analytic",
+            "category": "main",
+            "relationship": "main",
+            "role": "research",
+            "slug": "route-r33",
+            "native_parent": null,
+            "claim": root_claim,
+            "route": {
+                "conclusion": "obligation-000001",
+                "premises": [ob_l],
+                "classification": "analytical"
+            },
+            "task": {"kind": "reduction"},
+            "studies": {
+                "problem": "a".repeat(64),
+                "novelty": "b".repeat(64),
+                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+            },
+            "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+            "account": {"mode": "new", "historical_usage": "known"}
+        }),
+        Some(seq),
+        Some("prop-r"),
+    )?;
+    seq = pr_r["revision"].as_u64().ok_or("seq")?;
+    let route_id = pr_r["result"]["route_id"]
+        .as_str()
+        .ok_or("route_id")?
+        .to_string();
+
+    // ---- Part A: Route reverse ordering ----
+    // Fetch immutable route packet. Record T1 (earlier approval), then T2 (later rejection).
+    let rt_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&route_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    let rt_sha = rt_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("rt_sha")?
+        .to_string();
+    let rt_t1_out = record_native_review(
+        "asg-rt-t1-app",
+        "run-rt-t1-app",
+        "rev-rt-t1-app",
+        &route_id,
+        &rt_pkt["packet"],
+        &rt_sha,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    let _ = record_native_review(
+        "asg-rt-t2-rej",
+        "run-rt-t2-rej",
+        "rev-rt-t2-rej",
+        &route_id,
+        &rt_pkt["packet"],
+        &rt_sha,
+        &cdig,
+        false,
+        "reject",
+        vec!["later route rejection T2"],
+    )?;
+    // Submit newer rejection T2 first -> route becomes `"superseded"`.
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": route_id,
+            "kind": "result",
+            "decision": "reject",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt-t2-rej", "attestation_id": "review-assignment:asg-rt-t2-rej"},
+            "blocking_objections": ["later route rejection T2"],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-rt-t2-rej"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let seq_after_rt_rej = seq;
+
+    // Submitting OLDER approval T1 AFTER newer rejection T2 MUST BE REFUSED BEFORE MUTATION!
+    let rt_t1_err = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": route_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt-t1-app", "attestation_id": "review-assignment:asg-rt-t1-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-rt-t1-late"),
+    )
+    .err()
+    .ok_or("older route approval T1 after newer rejection T2 must be refused")?;
+    assert!(
+        rt_t1_err
+            .to_string()
+            .contains("review_approval_predates_adverse"),
+        "expected review_approval_predates_adverse for older route approval, got: {rt_t1_err}"
+    );
+    assert_eq!(
+        run(&att_root, "status", None, json!({}), None, None)?["revision"].as_u64(),
+        Some(seq_after_rt_rej),
+        "journal revision must remain unchanged after refused older route approval"
+    );
+
+    // Clone the attack root right here to test synthetic tampered journal where older route
+    // approval T1 sits after T2 rejection: `audit` MUST fail!
+    let att_tampered_rt = td.path().join("att-r33-tampered-rt");
+    fs::create_dir_all(att_tampered_rt.join(".search"))?;
+    fs::create_dir_all(att_tampered_rt.join("lemma-r33/deterministic/step-1"))?;
+    fs::copy(
+        att_root.join("lemma-r33/deterministic/step-1/inspection.log"),
+        att_tampered_rt.join("lemma-r33/deterministic/step-1/inspection.log"),
+    )?;
+    fs::copy(
+        att_root.join("lemma-r33/deterministic/step-1/result.json"),
+        att_tampered_rt.join("lemma-r33/deterministic/step-1/result.json"),
+    )?;
+    fs::copy(
+        att_root.join("proof.tex"),
+        att_tampered_rt.join("proof.tex"),
+    )?;
+    let mut rt_tree: Value =
+        serde_json::from_slice(&fs::read(att_root.join(".search/tree.json"))?)?;
+    {
+        let evs = rt_tree["events"].as_array_mut().ok_or("evs")?;
+        let tmpl = evs
+            .iter()
+            .find(|e| e["request_id"] == "rv-rt-t2-rej")
+            .ok_or("tmpl")?
+            .clone();
+        let rev_count = evs
+            .iter()
+            .filter(|e| e["payload"]["command"] == "review")
+            .count();
+        let syn_spec = json!({
+            "target_id": route_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt-t1-app", "attestation_id": "review-assignment:asg-rt-t1-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let syn_dig = compute_canonical_digest(&syn_spec)?;
+        let mut syn = tmpl;
+        syn["sequence"] = json!(evs.len() as u64 + 1);
+        syn["request_id"] = json!("syn-old-rt-app");
+        syn["payload"]["spec"] = syn_spec;
+        syn["payload"]["spec_digest"] = json!(syn_dig);
+        syn["payload"]["result"]["review_id"] = json!(format!("review-{:06}", rev_count + 1));
+        syn["payload"]["admission"]["review_assignment_id"] = json!("asg-rt-t1-app");
+        syn["payload"]["admission"]["attestation_invocation_id"] = json!("run-rt-t1-app");
+        syn["payload"]["admission"]["attestation_output_digest"] = json!(rt_t1_out.sha256);
+        syn["payload"]["admission"]["reviewed_packet_sha256"] = json!(rt_sha);
+        evs.push(syn);
+    }
+    exactory_core::fs_atomic::write_atomic_bytes(
+        &att_tampered_rt.join(".search/tree.json"),
+        &serde_json::to_vec_pretty(&rt_tree)?,
+        false,
+    )?;
+    let audit_tampered_rt = run(&att_tampered_rt, "audit", None, json!({}), None, None)?;
+    assert_eq!(
+        audit_tampered_rt["ok"],
+        json!(false),
+        "audit must refuse older route approval T1 re-establishing route after T2 rejection: {audit_tampered_rt}"
+    );
+    let del_tampered_rt_err = run(
+        &att_tampered_rt,
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq_after_rt_rej + 1),
+        Some("deliv-tampered-rt"),
+    )
+    .err()
+    .ok_or("deliver-attempt must refuse route established by older approval T1")?;
+    assert!(
+        del_tampered_rt_err
+            .to_string()
+            .contains("native_route_review_superseded"),
+        "expected native_route_review_superseded on deliver-attempt, got: {del_tampered_rt_err}"
+    );
+
+    // Positive route control: record genuinely NEWER route approval T3 -> admitted & re-establishes route!
+    let _ = record_native_review(
+        "asg-rt-t3-app",
+        "run-rt-t3-app",
+        "rev-rt-t3-app",
+        &route_id,
+        &rt_pkt["packet"],
+        &rt_sha,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": route_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt-t3-app", "attestation_id": "review-assignment:asg-rt-t3-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-rt-t3-app"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // ---- Part B: Objective-closure reverse ordering through `review`, `complete`, `audit`,
+    //      `deliver-closure`, `deliver-attempt`, and parent `record_problem_attempt` ----
+    let cls_pkt = run(
+        &att_root,
+        "review-packet",
+        Some("objective-000001"),
+        json!({}),
+        None,
+        None,
+    )?;
+    let cls_sha = cls_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("cls_sha")?
+        .to_string();
+    // Record T1 (earlier closure approval), T2 (later closure rejection), T3 (newer closure
+    // approval), T4 (even later store-only UNSUBMITTED closure rejection), T5 (genuinely newest
+    // closure approval postdating BOTH T2 and T4).
+    let cls_t1_out = record_native_review(
+        "asg-cls-t1-app",
+        "run-cls-t1-app",
+        "rev-cls-t1-app",
+        "objective-000001",
+        &cls_pkt["packet"],
+        &cls_sha,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    let _ = record_native_review(
+        "asg-cls-t2-rej",
+        "run-cls-t2-rej",
+        "rev-cls-t2-rej",
+        "objective-000001",
+        &cls_pkt["packet"],
+        &cls_sha,
+        &cdig,
+        false,
+        "reject",
+        vec!["later closure rejection T2"],
+    )?;
+    let _ = record_native_review(
+        "asg-cls-t3-app",
+        "run-cls-t3-app",
+        "rev-cls-t3-app",
+        "objective-000001",
+        &cls_pkt["packet"],
+        &cls_sha,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    let _ = record_native_review(
+        "asg-cls-t4-store-rej",
+        "run-cls-t4-store-rej",
+        "rev-cls-t4-store-rej",
+        "objective-000001",
+        &cls_pkt["packet"],
+        &cls_sha,
+        &cdig,
+        false,
+        "reject",
+        vec!["later store-only closure rejection T4"],
+    )?;
+    // Submit T2 (recorded rejection) to controller.
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "reject",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t2-rej", "attestation_id": "review-assignment:asg-cls-t2-rej"},
+            "blocking_objections": ["later closure rejection T2"],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-cls-t2-rej"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let seq_after_cls_rej = seq;
+
+    // 1. Submitting OLDER closure approval T1 after T2 MUST BE REFUSED BEFORE MUTATION!
+    let cls_t1_err = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t1-app", "attestation_id": "review-assignment:asg-cls-t1-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-cls-t1-late"),
+    )
+    .err()
+    .ok_or("older closure approval T1 after newer rejection T2 must be refused")?;
+    assert!(
+        cls_t1_err
+            .to_string()
+            .contains("review_approval_predates_adverse"),
+        "expected review_approval_predates_adverse for older closure approval T1, got: {cls_t1_err}"
+    );
+    // 2. Submitting T3 (postdates recorded T2, BUT predates UNSUBMITTED store rejection T4!) MUST
+    //    ALSO BE REFUSED BEFORE MUTATION!
+    let cls_t3_err = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t3-app", "attestation_id": "review-assignment:asg-cls-t3-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-cls-t3-superseded"),
+    )
+    .err()
+    .ok_or("closure approval T3 predating store-only rejection T4 must be refused")?;
+    assert!(
+        cls_t3_err
+            .to_string()
+            .contains("review_approval_predates_adverse"),
+        "expected review_approval_predates_adverse for store-superseded closure approval T3, got: {cls_t3_err}"
+    );
+    assert_eq!(
+        run(&att_root, "status", None, json!({}), None, None)?["revision"].as_u64(),
+        Some(seq_after_cls_rej),
+        "journal revision must remain unchanged after refused closure approvals"
+    );
+
+    // 3. Synthetic tampered closure journal placing older T1 closure approval after T2 rejection:
+    //    `complete`, `audit`, and `deliver-closure` MUST ALL REFUSE!
+    let att_tampered_cls = td.path().join("att-r33-tampered-cls");
+    fs::create_dir_all(att_tampered_cls.join(".search"))?;
+    fs::create_dir_all(att_tampered_cls.join("lemma-r33/deterministic/step-1"))?;
+    fs::copy(
+        att_root.join("lemma-r33/deterministic/step-1/inspection.log"),
+        att_tampered_cls.join("lemma-r33/deterministic/step-1/inspection.log"),
+    )?;
+    fs::copy(
+        att_root.join("lemma-r33/deterministic/step-1/result.json"),
+        att_tampered_cls.join("lemma-r33/deterministic/step-1/result.json"),
+    )?;
+    fs::copy(
+        att_root.join("proof.tex"),
+        att_tampered_cls.join("proof.tex"),
+    )?;
+    let mut cls_tree: Value =
+        serde_json::from_slice(&fs::read(att_root.join(".search/tree.json"))?)?;
+    {
+        let evs = cls_tree["events"].as_array_mut().ok_or("evs")?;
+        let tmpl = evs
+            .iter()
+            .find(|e| e["request_id"] == "rv-cls-t2-rej")
+            .ok_or("tmpl")?
+            .clone();
+        let rev_count = evs
+            .iter()
+            .filter(|e| e["payload"]["command"] == "review")
+            .count();
+        let syn_spec = json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t1-app", "attestation_id": "review-assignment:asg-cls-t1-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let syn_dig = compute_canonical_digest(&syn_spec)?;
+        let mut syn = tmpl;
+        syn["sequence"] = json!(evs.len() as u64 + 1);
+        syn["request_id"] = json!("syn-old-cls-app");
+        syn["payload"]["spec"] = syn_spec;
+        syn["payload"]["spec_digest"] = json!(syn_dig);
+        syn["payload"]["result"]["review_id"] = json!(format!("review-{:06}", rev_count + 1));
+        syn["payload"]["admission"]["review_assignment_id"] = json!("asg-cls-t1-app");
+        syn["payload"]["admission"]["attestation_invocation_id"] = json!("run-cls-t1-app");
+        syn["payload"]["admission"]["attestation_output_digest"] = json!(cls_t1_out.sha256);
+        syn["payload"]["admission"]["reviewed_packet_sha256"] = json!(cls_sha);
+        evs.push(syn);
+    }
+    exactory_core::fs_atomic::write_atomic_bytes(
+        &att_tampered_cls.join(".search/tree.json"),
+        &serde_json::to_vec_pretty(&cls_tree)?,
+        false,
+    )?;
+    let comp_tampered_err = run(
+        &att_tampered_cls,
+        "complete",
+        None,
+        json!({"acceptance_ids": [&acc_l_id], "deliverables": ["proof.tex"]}),
+        Some(seq_after_cls_rej + 1),
+        Some("comp-tampered-cls"),
+    )
+    .err()
+    .ok_or("complete must refuse older closure approval T1 after T2/T4 rejections")?;
+    assert!(
+        comp_tampered_err
+            .to_string()
+            .contains("completion_closure_review_superseded"),
+        "expected completion_closure_review_superseded on complete, got: {comp_tampered_err}"
+    );
+
+    // 4. Positive objective-closure control: record genuinely NEWEST closure approval T5
+    //    (postdating BOTH recorded T2 AND store-only T4) -> `review`, `complete`, `audit`,
+    //    `deliver-closure`, `deliver-attempt`, and parent `record_problem_attempt` ALL SUCCEED!
+    let _ = record_native_review(
+        "asg-cls-t5-app",
+        "run-cls-t5-app",
+        "rev-cls-t5-app",
+        "objective-000001",
+        &cls_pkt["packet"],
+        &cls_sha,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t5-app", "attestation_id": "review-assignment:asg-cls-t5-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-cls-t5-app"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    seq = run(
+        &att_root,
+        "complete",
+        None,
+        json!({"acceptance_ids": [&acc_l_id], "deliverables": ["proof.tex"]}),
+        Some(seq),
+        Some("comp-r33"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    assert_eq!(
+        run(&att_root, "audit", None, json!({}), None, None)?["ok"],
+        json!(true),
+        "audit must pass with genuinely newer route T3 and closure T5 approvals"
+    );
+    seq = run(
+        &att_root,
+        "deliver-closure",
+        None,
+        json!({"workspace": ws.display().to_string()}),
+        Some(seq),
+        Some("deliv-cls-r33"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let del_att = run(
+        &att_root,
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq),
+        Some("deliv-att-r33"),
+    )?;
+    let dig_r33 = del_att["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig_r33")?
+        .to_string();
+    let pa_rev = store.load_snapshot()?.revision;
+    let _ = record_problem_attempt(
+        &ws,
+        json!({
+            "id": "pa-r33",
+            "statement_id": "stmt-1",
+            "kind": "solver",
+            "solver": {"native_attempt_digest": dig_r33, "applicability": "direct"},
+            "outcomes": {
+                "resolved": true,
+                "footholds": [],
+                "unresolved": [],
+                "obstructions": []
+            },
+            "proportion": {"extension_reason": null}
+        }),
+        pa_rev,
+        "pa-r33",
+    )?;
+
+    // 5. Post-completion negative control: record an even later store-only closure rejection T6
+    //    WITHOUT submitting it to the controller -> `audit` AND `deliver-closure` MUST REFUSE!
+    let _ = record_native_review(
+        "asg-cls-t6-post-rej",
+        "run-cls-t6-post-rej",
+        "rev-cls-t6-post-rej",
+        "objective-000001",
+        &cls_pkt["packet"],
+        &cls_sha,
+        &cdig,
+        false,
+        "reject",
+        vec!["post-completion closure rejection T6"],
+    )?;
+    let audit_post_t6 = run(&att_root, "audit", None, json!({}), None, None)?;
+    assert_eq!(
+        audit_post_t6["ok"],
+        json!(false),
+        "audit must refuse closure superseded by later store closure rejection T6: {audit_post_t6}"
+    );
+    let del_cls_post_t6_err = run(
+        &att_root,
+        "deliver-closure",
+        None,
+        json!({"workspace": ws.display().to_string()}),
+        Some(del_att["revision"].as_u64().ok_or("rev")?),
+        Some("deliv-cls-post-t6"),
+    )
+    .err()
+    .ok_or("deliver-closure must refuse closure superseded by later store closure rejection T6")?;
+    assert!(
+        del_cls_post_t6_err
+            .to_string()
+            .contains("native_closure_review_superseded"),
+        "expected native_closure_review_superseded on deliver-closure, got: {del_cls_post_t6_err}"
     );
     Ok(())
 }

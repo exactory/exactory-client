@@ -3126,8 +3126,41 @@ fn build_blind_packet_inner(input: &BlindPacketInput<'_>) -> CoreResult<Value> {
     Ok(packet)
 }
 
+const NATIVE_MATH_SUBJECT_TRIGGER_KEYS: &[&str] = &[
+    "native_packet",
+    "native_packet_ref",
+    "target_id",
+    "checkpoint_sha256",
+    "packet_sha256",
+    "blind_packet_sha256",
+    "result_candidate",
+];
+
+const AUXILIARY_REVIEW_SUBJECT_KEYS: &[&str] = &[
+    "claim_id",
+    "claim_digest",
+    "claim_statement",
+    "support_ref",
+    "reading_id",
+    "version_id",
+    "locator",
+];
+
+/// Single shared native-math trigger predicate used by BOTH assignment creation
+/// (`build_verified_review_subject`) and provenance classification
+/// (`classify_assignment_native_math_provenance`) so ordinary reading/claim reviews carrying
+/// enclosing `objective_id` or `contract_digest` metadata stay consistent across write and read
+/// paths (Round 32 P1-3).
+fn has_native_math_context_trigger(role: &str, ctx_obj: &Map<String, Value>) -> bool {
+    role == "native_math"
+        || NATIVE_MATH_SUBJECT_TRIGGER_KEYS
+            .iter()
+            .any(|key| ctx_obj.get(*key).is_some_and(|v| !v.is_null()))
+}
+
 /// Single shared provenance classification rule for `"native_math"` / `"result"` review
-/// assignments across snapshot indexing and chronology validation (Round 31 P0-1 & P1-3).
+/// assignments across assignment creation, snapshot indexing, and chronology validation
+/// (Round 31 P0-1 & P1-3, Round 32 P1-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AssignmentNativeMathProvenance {
     ModernNative,
@@ -3159,12 +3192,11 @@ pub(crate) fn classify_assignment_native_math_provenance(
                 c.get("native_packet").is_some_and(|v| !v.is_null())
                     || c.get("native_packet_ref").is_some_and(|v| !v.is_null())
             });
-    let has_historical_native_signal = role == "native_math"
+    let has_native_subject_signal = role == "native_math"
         || asg
-            .get("dossier_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| s.starts_with("checkpoint-"))
+            .get("context")
+            .and_then(Value::as_object)
+            .is_some_and(|c| has_native_math_context_trigger(role, c))
         || asg.get("checkpoint_sha256").is_some_and(|v| !v.is_null())
         || asg.get("packet_sha256").is_some_and(|v| !v.is_null())
         || asg
@@ -3172,67 +3204,57 @@ pub(crate) fn classify_assignment_native_math_provenance(
             .and_then(Value::as_object)
             .is_some_and(|rs| {
                 [
-                    "objective_id",
-                    "contract_digest",
                     "target_id",
                     "checkpoint_sha256",
                     "packet_sha256",
                     "subject_envelope",
-                ]
-                .iter()
-                .any(|k| rs.get(*k).is_some_and(|v| !v.is_null()))
-            })
-        || asg
-            .get("context")
-            .and_then(Value::as_object)
-            .is_some_and(|c| {
-                [
-                    "objective_id",
-                    "contract_digest",
-                    "target_id",
-                    "checkpoint_sha256",
-                    "packet_sha256",
-                    "blind_packet_sha256",
+                    "native_packet",
+                    "native_packet_ref",
                     "result_candidate",
                 ]
                 .iter()
-                .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
+                .any(|k| rs.get(*k).is_some_and(|v| !v.is_null()))
             });
+    // Legacy records written before `subject_kind` existed (`subject_kind.is_none()`) treat
+    // enclosing `objective_id` / `contract_digest` or `checkpoint-*` `dossier_id` as
+    // `HistoricalNative` so corrupted blind packets in historical math scopes fail closed, while
+    // modern `subject_kind == "ordinary"` records only check `has_modern_native_signal ||
+    // has_native_subject_signal` to match `create_review_assignment` exactly (Round 32 P1-3).
+    let has_legacy_native_scope_signal = subject_kind.is_none()
+        && (asg
+            .get("dossier_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| s.starts_with("checkpoint-"))
+            || asg
+                .get("review_subject")
+                .and_then(Value::as_object)
+                .is_some_and(|rs| {
+                    rs.get("objective_id").is_some_and(|v| !v.is_null())
+                        || rs.get("contract_digest").is_some_and(|v| !v.is_null())
+                })
+            || asg
+                .get("context")
+                .and_then(Value::as_object)
+                .is_some_and(|c| {
+                    c.get("objective_id").is_some_and(|v| !v.is_null())
+                        || c.get("contract_digest").is_some_and(|v| !v.is_null())
+                }));
 
     if subject_kind == Some("ordinary") {
-        if has_modern_native_signal || has_historical_native_signal {
+        if has_modern_native_signal || has_native_subject_signal {
             AssignmentNativeMathProvenance::Contradictory
         } else {
             AssignmentNativeMathProvenance::AuthoritativeOrdinary
         }
     } else if subject_kind == Some("native_math") || has_modern_native_signal {
         AssignmentNativeMathProvenance::ModernNative
-    } else if has_historical_native_signal {
+    } else if has_native_subject_signal || has_legacy_native_scope_signal {
         AssignmentNativeMathProvenance::HistoricalNative
     } else {
         AssignmentNativeMathProvenance::LegacyOrdinary
     }
 }
-
-const NATIVE_MATH_SUBJECT_TRIGGER_KEYS: &[&str] = &[
-    "native_packet",
-    "native_packet_ref",
-    "target_id",
-    "checkpoint_sha256",
-    "packet_sha256",
-    "blind_packet_sha256",
-    "result_candidate",
-];
-
-const AUXILIARY_REVIEW_SUBJECT_KEYS: &[&str] = &[
-    "claim_id",
-    "claim_digest",
-    "claim_statement",
-    "support_ref",
-    "reading_id",
-    "version_id",
-    "locator",
-];
 
 fn is_cas_artifact_ref_object(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
@@ -3288,10 +3310,7 @@ fn build_verified_review_subject(
     ctx_obj: &Map<String, Value>,
     artifacts: Option<&ArtifactStore>,
 ) -> CoreResult<Option<Map<String, Value>>> {
-    let requires_native_subject = role == "native_math"
-        || NATIVE_MATH_SUBJECT_TRIGGER_KEYS
-            .iter()
-            .any(|key| ctx_obj.get(*key).is_some_and(|v| !v.is_null()));
+    let requires_native_subject = has_native_math_context_trigger(role, ctx_obj);
 
     if !requires_native_subject {
         let mut subject = Map::new();
@@ -5074,12 +5093,9 @@ pub(crate) struct ReviewSnapshotIndex<'a> {
     pub(crate) route_states_by_id: BTreeMap<&'a str, Value>,
     pub(crate) contaminated_assignments: BTreeSet<&'a str>,
     pub(crate) superseded_assignments: BTreeSet<&'a str>,
-    pub(crate) checkpoint_result_assignments_by_target:
-        BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
-    pub(crate) checkpoint_result_assignments_by_digest:
-        BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
-    pub(crate) packet_derived_result_assignments_by_scope:
-        BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
+    pub(crate) result_assignments_by_target: BTreeMap<&'a str, Vec<&'a str>>,
+    pub(crate) result_assignments_by_digest: BTreeMap<&'a str, Vec<&'a str>>,
+    pub(crate) packet_derived_result_assignments: Vec<&'a str>,
     pub(crate) attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) corrections_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) indexed_record_count: usize,
@@ -5117,18 +5133,9 @@ impl<'a> ReviewSnapshotIndex<'a> {
             }
         }
         let mut superseded_assignments: BTreeSet<&'a str> = BTreeSet::new();
-        let mut checkpoint_result_assignments_by_target: BTreeMap<
-            (&'a str, &'a str, &'a str),
-            Vec<&'a str>,
-        > = BTreeMap::new();
-        let mut checkpoint_result_assignments_by_digest: BTreeMap<
-            (&'a str, &'a str, &'a str),
-            Vec<&'a str>,
-        > = BTreeMap::new();
-        let mut packet_derived_result_assignments_by_scope: BTreeMap<
-            (&'a str, &'a str),
-            Vec<&'a str>,
-        > = BTreeMap::new();
+        let mut result_assignments_by_target: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+        let mut result_assignments_by_digest: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+        let mut packet_derived_result_assignments: Vec<&'a str> = Vec::new();
         if let Some(asg_map) = assignments {
             let mut best_by_slot: BTreeMap<&'a str, (u64, Vec<&'a str>)> = BTreeMap::new();
             for (aid, stored) in asg_map {
@@ -5139,107 +5146,100 @@ impl<'a> ReviewSnapshotIndex<'a> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                // Match the exact role policy accepted by `resolve_review_attestation_in_snapshot_with_policy`
+                // Match the exact role policy accepted by `resolve_review_attestation_in_snapshot_typed`
                 // for `lookup.role == "result"` (`"native_math"` OR `"result"`, Round 28 P0-1).
+                // Never gate chronology discovery on unverified assignment `objective_id` or
+                // `contract_digest` metadata (Round 32 P0-1): key target/digest lookups directly
+                // by target/digest and collect every non-ordinary candidate for once-per-snapshot
+                // verified blind-packet indexing so tampered scope metadata can never hide a
+                // completed native adverse review.
                 if matches!(role, "native_math" | "result") {
-                    let obj_id = val
-                        .pointer("/review_subject/objective_id")
-                        .or_else(|| val.pointer("/context/objective_id"))
-                        .or_else(|| val.pointer("/context/native_packet/objective_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let cdig = val
-                        .pointer("/review_subject/contract_digest")
-                        .or_else(|| val.pointer("/context/contract_digest"))
-                        .or_else(|| val.pointer("/context/native_packet/contract_digest"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let inline_pkt = val
-                        .pointer("/context/native_packet")
-                        .filter(|v| v.is_object());
-                    let inline_pkt_target = inline_pkt.and_then(|pkt| {
-                        let is_ckpt = pkt
-                            .get("id")
+                    let prov = classify_assignment_native_math_provenance(val);
+                    if prov != AssignmentNativeMathProvenance::AuthoritativeOrdinary {
+                        let inline_pkt = val
+                            .pointer("/context/native_packet")
+                            .filter(|v| v.is_object());
+                        let inline_pkt_target = inline_pkt.and_then(|pkt| {
+                            let is_ckpt = pkt
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.trim().starts_with("checkpoint-"))
+                                && pkt.get("kind").is_some_and(Value::is_string)
+                                && pkt.get("claim").is_some_and(Value::is_object);
+                            let is_cls = pkt.get("kind").and_then(Value::as_str)
+                                == Some("objective_closure_candidate");
+                            if is_ckpt {
+                                pkt.get("id")
+                            } else if is_cls {
+                                pkt.get("objective_id")
+                            } else {
+                                pkt.get("target_id")
+                            }
                             .and_then(Value::as_str)
-                            .is_some_and(|s| s.trim().starts_with("checkpoint-"))
-                            && pkt.get("kind").is_some_and(Value::is_string)
-                            && pkt.get("claim").is_some_and(Value::is_object);
-                        let is_cls = pkt.get("kind").and_then(Value::as_str)
-                            == Some("objective_closure_candidate");
-                        if is_ckpt {
-                            pkt.get("id")
-                        } else if is_cls {
-                            pkt.get("objective_id")
-                        } else {
-                            pkt.get("target_id")
-                        }
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    });
-                    let explicit_target_id = val
-                        .pointer("/review_subject/target_id")
-                        .or_else(|| val.pointer("/context/target_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or(inline_pkt_target);
-                    let explicit_ckpt_sha = val
-                        .pointer("/review_subject/checkpoint_sha256")
-                        .or_else(|| val.pointer("/context/checkpoint_sha256"))
-                        .or_else(|| val.get("checkpoint_sha256"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(target_id) = explicit_target_id {
-                        checkpoint_result_assignments_by_target
-                            .entry((obj_id, cdig, target_id))
-                            .or_default()
-                            .push(aid.as_str());
-                    }
-                    if let Some(ckpt_sha) = explicit_ckpt_sha {
-                        checkpoint_result_assignments_by_digest
-                            .entry((obj_id, cdig, ckpt_sha))
-                            .or_default()
-                            .push(aid.as_str());
-                    }
-                    if explicit_target_id.is_none() {
-                        if let Some(dossier_id) = val
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        });
+                        let explicit_target_id = val
+                            .pointer("/review_subject/target_id")
+                            .or_else(|| val.pointer("/context/target_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(inline_pkt_target);
+                        if let Some(target_id) = explicit_target_id {
+                            result_assignments_by_target
+                                .entry(target_id)
+                                .or_default()
+                                .push(aid.as_str());
+                        } else if let Some(dossier_id) = val
                             .get("dossier_id")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            checkpoint_result_assignments_by_target
-                                .entry((obj_id, cdig, dossier_id))
+                            result_assignments_by_target
+                                .entry(dossier_id)
                                 .or_default()
                                 .push(aid.as_str());
                         }
-                        // Share ONE provenance classifier between indexing and chronology
-                        // validation (Round 31 P0-1 & P1-3): exclude strictly
-                        // `AuthoritativeOrdinary` assignments, retain `ModernNative`,
-                        // `HistoricalNative`, and `Contradictory` assignments unconditionally,
-                        // and retain `LegacyOrdinary` assignments that carry a blind `packet`
-                        // object for historical digest compatibility.
-                        if explicit_ckpt_sha.is_none() {
-                            let prov = classify_assignment_native_math_provenance(val);
-                            let should_index_in_scope = match prov {
-                                AssignmentNativeMathProvenance::ModernNative
-                                | AssignmentNativeMathProvenance::HistoricalNative
-                                | AssignmentNativeMathProvenance::Contradictory => true,
-                                AssignmentNativeMathProvenance::LegacyOrdinary => {
-                                    val.get("packet").is_some_and(Value::is_object)
+                        let mut seen_digests: [&str; 4] = [""; 4];
+                        let mut seen_digest_len = 0usize;
+                        for dig_opt in [
+                            val.pointer("/review_subject/checkpoint_sha256"),
+                            val.pointer("/context/checkpoint_sha256"),
+                            val.get("checkpoint_sha256"),
+                            val.pointer("/review_subject/packet_sha256"),
+                            val.pointer("/context/packet_sha256"),
+                            val.get("packet_sha256"),
+                            val.pointer("/context/blind_packet_sha256"),
+                        ] {
+                            if let Some(dig) = dig_opt
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && !seen_digests[..seen_digest_len].contains(&dig)
+                            {
+                                if seen_digest_len < seen_digests.len() {
+                                    seen_digests[seen_digest_len] = dig;
+                                    seen_digest_len += 1;
                                 }
-                                AssignmentNativeMathProvenance::AuthoritativeOrdinary => false,
-                            };
-                            if should_index_in_scope {
-                                packet_derived_result_assignments_by_scope
-                                    .entry((obj_id, cdig))
+                                result_assignments_by_digest
+                                    .entry(dig)
                                     .or_default()
                                     .push(aid.as_str());
                             }
+                        }
+                        let should_index_from_packet = match prov {
+                            AssignmentNativeMathProvenance::ModernNative
+                            | AssignmentNativeMathProvenance::HistoricalNative
+                            | AssignmentNativeMathProvenance::Contradictory => true,
+                            AssignmentNativeMathProvenance::LegacyOrdinary => {
+                                val.get("packet").is_some_and(Value::is_object)
+                            }
+                            AssignmentNativeMathProvenance::AuthoritativeOrdinary => false,
+                        };
+                        if should_index_from_packet {
+                            packet_derived_result_assignments.push(aid.as_str());
                         }
                     }
                 }
@@ -5323,9 +5323,9 @@ impl<'a> ReviewSnapshotIndex<'a> {
             route_states_by_id,
             contaminated_assignments,
             superseded_assignments,
-            checkpoint_result_assignments_by_target,
-            checkpoint_result_assignments_by_digest,
-            packet_derived_result_assignments_by_scope,
+            result_assignments_by_target,
+            result_assignments_by_digest,
+            packet_derived_result_assignments,
             attempts_by_assignment,
             corrections_by_assignment,
             indexed_record_count,
