@@ -4069,6 +4069,13 @@ pub fn create_review_assignment(
             };
 
             let packet_ref = artifacts.put_bytes(packet_bytes.as_bytes(), "application/json")?;
+            let subject_kind =
+                if packet.get("review_subject").is_some_and(Value::is_object) || role == "native_math"
+                {
+                    "native_math"
+                } else {
+                    "ordinary"
+                };
             let mut record = json!({
                 "id": id,
                 "slot_id": slot_id,
@@ -4076,6 +4083,7 @@ pub fn create_review_assignment(
                 "route_digest": route_state["route_digest"],
                 "dossier_id": dossier_id,
                 "role": role,
+                "subject_kind": subject_kind,
                 "reviewer_id": reviewer_id,
                 "author_id": author_id,
                 "context": context,
@@ -5122,8 +5130,18 @@ impl<'a> ReviewSnapshotIndex<'a> {
                         // digest stored solely inside the blind packet), index by `(obj_id, cdig)`
                         // scope so packet-derived targets/digests are resolved once per scope and
                         // can never escape chronology discovery (Round 28 P0-1, Round 29 P0-1/P1-3).
-                        if explicit_ckpt_sha.is_none() {
+                        // Newly created ordinary problem/study `"result"` assignments carry
+                        // authoritative `subject_kind == "ordinary"` and stay disjoint from native
+                        // math chronology scopes (Round 30 P1-3).
+                        let subject_kind = val
+                            .get("subject_kind")
+                            .and_then(Value::as_str)
+                            .map(str::trim);
+                        let is_authoritative_ordinary =
+                            subject_kind == Some("ordinary") && role != "native_math";
+                        if explicit_ckpt_sha.is_none() && !is_authoritative_ordinary {
                             let has_native_trigger = role == "native_math"
+                                || subject_kind == Some("native_math")
                                 || val.get("packet").is_some_and(Value::is_object)
                                 || val.get("review_subject").is_some_and(Value::is_object)
                                 || val

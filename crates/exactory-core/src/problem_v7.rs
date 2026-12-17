@@ -1886,9 +1886,155 @@ pub(crate) struct CheckpointChronologyCheckRequest<'a> {
 /// might target `(obj_id, contract_digest, ckpt_id)` — covering BOTH explicit/dossier-indexed
 /// assignments and packet-derived assignments whose target is stored only inside the verified
 /// CAS blind packet (Round 28 P0-1). Returns `(assignment_id, is_explicit_target)` pairs.
+fn has_modern_native_packet_provenance(cand_asg: &Value) -> bool {
+    cand_asg
+        .get("subject_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("native_math")
+        || cand_asg.get("review_subject").is_some_and(Value::is_object)
+        || cand_asg
+            .get("context")
+            .and_then(Value::as_object)
+            .is_some_and(|c| {
+                c.get("native_packet").is_some_and(|v| !v.is_null())
+                    || c.get("native_packet_ref").is_some_and(|v| !v.is_null())
+            })
+}
+
+fn has_native_chronology_provenance(cand_asg: &Value) -> bool {
+    if has_modern_native_packet_provenance(cand_asg) {
+        return true;
+    }
+    if cand_asg
+        .get("subject_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("ordinary")
+        && cand_asg.get("role").and_then(Value::as_str).map(str::trim) != Some("native_math")
+    {
+        return false;
+    }
+    if cand_asg.get("role").and_then(Value::as_str).map(str::trim) == Some("native_math") {
+        return true;
+    }
+    if cand_asg
+        .get("dossier_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| s.starts_with("checkpoint-"))
+    {
+        return true;
+    }
+    if cand_asg
+        .get("checkpoint_sha256")
+        .is_some_and(|v| !v.is_null())
+        || cand_asg.get("packet_sha256").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    cand_asg
+        .get("context")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            [
+                "objective_id",
+                "contract_digest",
+                "target_id",
+                "checkpoint_sha256",
+                "packet_sha256",
+                "blind_packet_sha256",
+                "result_candidate",
+            ]
+            .iter()
+            .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
+        })
+}
+
+/// Loads and verifies an assignment's blind-packet JSON according to provenance rules
+/// (Round 30 P1-2 & P1-3):
+/// - Assignments carrying modern native-packet provenance (`subject_kind == "native_math"`,
+///   `review_subject`, or `context.native_packet` / `native_packet_ref`) MUST carry an intact
+///   object `packet` `ArtifactRef` whose verified CAS payload parses as strict JSON; missing,
+///   `null`, or non-object `packet` values fail closed.
+/// - Native-scoped historical assignments fail closed on malformed (`null` / non-object) `packet`
+///   values and on corrupted CAS blind packets, while permitting genuinely absent (`None`)
+///   historical `packet` keys.
+/// - Disjoint legacy ordinary `"result"` assignments lacking any native provenance do not block
+///   unrelated math objectives if their blind packet is missing or unreadable, while still
+///   exposing intact historical blind packets for digest discovery.
+fn read_verified_assignment_blind_packet_for_chronology(
+    cand_asg: &Value,
+    cand_asg_id: &str,
+    artifacts: &ArtifactStore,
+    err_prefix: &str,
+    context_label: &str,
+) -> CoreResult<Option<Value>> {
+    let modern_native = has_modern_native_packet_provenance(cand_asg);
+    let native_scoped = has_native_chronology_provenance(cand_asg);
+    let pkt_val = match cand_asg.get("packet") {
+        None => {
+            if modern_native {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} is missing required blind packet reference"
+                )));
+            }
+            return Ok(None);
+        }
+        Some(v) if !v.is_object() => {
+            if native_scoped {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} has malformed non-object blind packet reference"
+                )));
+            }
+            return Ok(None);
+        }
+        Some(v) => v,
+    };
+    let pkt_ref: ArtifactRef = match serde_json::from_value(pkt_val.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            if native_scoped {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} has invalid blind packet reference: {e}"
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    let pkt_bytes = match artifacts.read_verified(&pkt_ref) {
+        Ok(b) => b,
+        Err(e) => {
+            if native_scoped {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} blind packet integrity check failed: {e}"
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    let pkt_json = match std::str::from_utf8(&pkt_bytes)
+        .ok()
+        .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok())
+    {
+        Some(v) => v,
+        None => {
+            if native_scoped {
+                return Err(CoreError::Validation(format!(
+                    "{err_prefix}: completed review_assignment '{cand_asg_id}'{context_label} blind packet is not valid JSON"
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(pkt_json))
+}
+
 /// Resolves packet-derived target and checkpoint digest bindings for a single `(scope_obj,
-/// scope_cdig)` bucket at most ONCE per pinned snapshot (Round 29 P1-3), failing closed on
-/// missing, corrupt, or non-JSON blind packet artifacts for completed assignments.
+/// scope_cdig)` bucket at most ONCE per pinned snapshot (Round 29 P1-3, Round 30 P1-2/P1-3/P2-1),
+/// failing closed on missing, malformed, corrupted, or non-JSON blind packet artifacts for
+/// native-scoped completed assignments while keeping disjoint ordinary `"result"` assignments
+/// isolated and deduplicating aliases per assignment in O(1) without quadratic vector scans.
 fn ensure_packet_derived_scope_resolved(
     input: &CheckpointAdverseScanInput<'_>,
     scope_obj: &str,
@@ -1922,30 +2068,16 @@ fn ensure_packet_derived_scope_resolved(
             if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
                 continue;
             }
-            let Some(pkt_val) = cand_asg.get("packet").filter(|v| v.is_object()) else {
+            let Some(pkt_json) = read_verified_assignment_blind_packet_for_chronology(
+                cand_asg,
+                aid,
+                input.artifacts,
+                input.err_prefix,
+                "",
+            )?
+            else {
                 continue;
             };
-            let pkt_ref: ArtifactRef = serde_json::from_value(pkt_val.clone()).map_err(|e| {
-                CoreError::Validation(format!(
-                    "{}: completed review_assignment '{aid}' has invalid blind packet reference: {e}",
-                    input.err_prefix
-                ))
-            })?;
-            let pkt_bytes = input.artifacts.read_verified(&pkt_ref).map_err(|e| {
-                CoreError::Validation(format!(
-                    "{}: completed review_assignment '{aid}' blind packet integrity check failed: {e}",
-                    input.err_prefix
-                ))
-            })?;
-            let pkt_json: Value = std::str::from_utf8(&pkt_bytes)
-                .ok()
-                .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "{}: completed review_assignment '{aid}' blind packet is not valid JSON",
-                        input.err_prefix
-                    ))
-                })?;
             let native_pkt_opt = pkt_json
                 .pointer("/review_subject/native_packet")
                 .or_else(|| pkt_json.get("native_packet"))
@@ -1965,6 +2097,11 @@ fn ensure_packet_derived_scope_resolved(
                     .or_default()
                     .push(aid.to_string());
             } else {
+                // Deduplicate the <= 3 aliases within THIS assignment before appending `aid`
+                // (each `aid` in `ids` is unique from the `BTreeMap`), avoiding O(K^2) scans
+                // when many historical assignments share one checkpoint target or digest
+                // (Round 30 P2-1).
+                let mut local_targets: BTreeSet<&str> = BTreeSet::new();
                 for ptr in [
                     "/review_subject/target_id",
                     "/context/target_id",
@@ -1976,12 +2113,17 @@ fn ensure_packet_derived_scope_resolved(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let entry = resolved.by_target.entry(tid.to_string()).or_default();
-                        if !entry.iter().any(|existing| existing == aid) {
-                            entry.push(aid.to_string());
-                        }
+                        local_targets.insert(tid);
                     }
                 }
+                for tid in local_targets {
+                    resolved
+                        .by_target
+                        .entry(tid.to_string())
+                        .or_default()
+                        .push(aid.to_string());
+                }
+                let mut local_digests: BTreeSet<&str> = BTreeSet::new();
                 for ptr in [
                     "/checkpoint_sha256",
                     "/review_subject/checkpoint_sha256",
@@ -1993,11 +2135,15 @@ fn ensure_packet_derived_scope_resolved(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let entry = resolved.by_digest.entry(csha.to_string()).or_default();
-                        if !entry.iter().any(|existing| existing == aid) {
-                            entry.push(aid.to_string());
-                        }
+                        local_digests.insert(csha);
                     }
+                }
+                for csha in local_digests {
+                    resolved
+                        .by_digest
+                        .entry(csha.to_string())
+                        .or_default()
+                        .push(aid.to_string());
                 }
             }
         }
@@ -2298,30 +2444,18 @@ fn collect_authenticated_checkpoint_adverse_invocations(
         }
         // Step 1: Determine whether this completed assignment positively matches
         // `(obj_id, contract_digest, ckpt_id, ckpt_sha)` using its verified blind packet (or
-        // historical digest/context bindings).
+        // positively identified historical digest/context bindings). Modern native assignments
+        // missing or carrying malformed `packet` references fail closed (Round 30 P1-2).
         let cand_strict: bool;
-        if let Some(pkt_val) = cand_asg.get("packet").filter(|v| v.is_object()) {
-            let pkt_ref: ArtifactRef = serde_json::from_value(pkt_val.clone()).map_err(|e| {
-                CoreError::Validation(format!(
-                    "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' has invalid blind packet reference: {e}",
-                    input.err_prefix, input.ckpt_id
-                ))
-            })?;
-            let pkt_bytes = input.artifacts.read_verified(&pkt_ref).map_err(|e| {
-                CoreError::Validation(format!(
-                    "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' blind packet integrity check failed: {e}",
-                    input.err_prefix, input.ckpt_id
-                ))
-            })?;
-            let pkt_json: Value = std::str::from_utf8(&pkt_bytes)
-                .ok()
-                .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok())
-                .ok_or_else(|| {
-                    CoreError::Validation(format!(
-                        "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' blind packet is not valid JSON",
-                        input.err_prefix, input.ckpt_id
-                    ))
-                })?;
+        let ckpt_label = format!(" on checkpoint '{}'", input.ckpt_id);
+        let pkt_json_opt = read_verified_assignment_blind_packet_for_chronology(
+            cand_asg,
+            &cand_asg_id,
+            input.artifacts,
+            input.err_prefix,
+            &ckpt_label,
+        )?;
+        if let Some(pkt_json) = pkt_json_opt {
             let native_pkt_opt = pkt_json
                 .pointer("/review_subject/native_packet")
                 .or_else(|| pkt_json.get("native_packet"))
@@ -11868,6 +12002,502 @@ mod tests {
                 .to_string()
                 .contains("blind packet integrity check failed"),
             "expected blind packet integrity failure, got: {corrupt_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn round31_p1_2_p1_3_p2_1_packet_ref_integrity_ordinary_isolation_and_shared_hist_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempfile::tempdir()?;
+        let ws = td.path().join("ws-r31-controls");
+        let mut ws_rev = crate::problem::init_problem_workspace(
+            &ws,
+            json!({
+                "slug": "r31-controls",
+                "area": "math.NT",
+                "field": "Number Theory",
+                "authors": ["author-1"],
+                "statement": "Packet provenance, ordinary result isolation, and shared historical digest theorem.",
+                "review_protocol": "exactory-problem-review-v7"
+            }),
+            0,
+            "init-r31",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::problem::record_problem_statement(
+            &ws,
+            json!({
+                "id": "stmt-1",
+                "title": "Round 31 theorem",
+                "area": "math.NT",
+                "statement": "Packet provenance, ordinary result isolation, and shared historical digest theorem.",
+                "resolution_criteria": "Prove the stated mathematical property rigorously or construct an explicit counterexample.",
+                "neighbours": [],
+                "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+            }),
+            ws_rev,
+            "stmt-r31",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::register_review_route(
+            &ws,
+            json!({
+                "id": "route-openai",
+                "adapter": "openai_responses_v1",
+                "model": "gpt-6.3-astra",
+                "endpoint": "https://api.openai.com/v1/responses",
+                "configuration": {}
+            }),
+            ws_rev,
+            "reg-r31",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::set_review_budget(
+            &ws,
+            Some(2048),
+            "r31 budget",
+            ws_rev,
+            "bud-r31",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::record_route_probe(
+            &ws,
+            json!({
+                "id": "probe-r31",
+                "route_id": "route-openai",
+                "status": "completed",
+                "allowed_control": "allow-r31",
+                "evidence_control": "evid-r31",
+                "observed_text": "allow-r31 evid-r31",
+                "excluded_sources_checked": crate::review::EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            ws_rev,
+            "probe-r31",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        let store = crate::store::ResearchStore::open(&ws, false)?;
+        let arts = store.build_artifact_store();
+        let init_snap = store.load_snapshot()?;
+        let route_digest = crate::review::ReviewSnapshotIndex::build_from_snapshot(&init_snap)
+            .route_states_by_id
+            .get("route-openai")
+            .and_then(|st| st.get("route_digest"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or("route_digest")?;
+
+        // ---- Part A (Round 30 P1-3): Disjoint ordinary problem-level `role: "result"` reviews ----
+        // 1. Newly created ordinary problem `role: "result"` assignment via real `create_review_assignment`
+        //    persists `subject_kind: "ordinary"`.
+        let ord_out = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "decision": "approve",
+                "blocking_objections": []
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let ord_asg_res = crate::review::create_review_assignment(
+            &ws,
+            json!({
+                "id": "asg-ord-new",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "route_id": "route-openai",
+                "reviewer_id": "rev-ord-new",
+                "author_id": "author-1",
+                "context": { "problem_evidence": {} }
+            }),
+            ws_rev,
+            "ca-ord-new",
+        )?;
+        assert_eq!(
+            ord_asg_res["result"]["subject_kind"],
+            json!("ordinary"),
+            "ordinary problem result assignment must persist subject_kind='ordinary'"
+        );
+        let ord_new_pkt_path = ws.join(
+            ord_asg_res["result"]["packet"]["path"]
+                .as_str()
+                .ok_or("ord_new_pkt_path")?,
+        );
+        ws_rev = ord_asg_res["revision"].as_u64().ok_or("rev")?;
+        let _ = crate::review::record_review_run(
+            &ws,
+            json!({
+                "id": "run-ord-new",
+                "assignment_id": "asg-ord-new",
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": ord_out,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            ws_rev,
+            "rr-ord-new",
+        )?;
+        // 2. Legacy ordinary `role: "result"` assignment (no `subject_kind`, empty `context`,
+        //    pointing to a missing CAS packet artifact).
+        let legacy_ord_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-problem-review-v7",
+                "role": "result",
+                "dossier_id": "stmt-1"
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let legacy_ord_pkt_path = ws.join(&legacy_ord_pkt.path);
+        let _ = store.mutate_serialized(
+            "test.seed_legacy_ord",
+            json!({}),
+            "seed-leg-ord",
+            |tx, rev| {
+                tx.put_record(
+                    "review_assignment",
+                    "asg-ord-legacy",
+                    json!({
+                        "id": "asg-ord-legacy",
+                        "slot_id": "asg-ord-legacy",
+                        "dossier_id": "stmt-1",
+                        "role": "result",
+                        "route_id": "route-openai",
+                        "route_digest": route_digest,
+                        "reviewer_id": "rev-ord-legacy",
+                        "author_id": "author-1",
+                        "origin": "instrumented",
+                        "packet": legacy_ord_pkt,
+                        "context": {},
+                        "recorded_revision": rev
+                    }),
+                )?;
+                tx.put_record(
+                    "review_attempt",
+                    "run-ord-legacy",
+                    json!({
+                        "id": "run-ord-legacy",
+                        "assignment_id": "asg-ord-legacy",
+                        "route_id": "route-openai",
+                        "origin": "instrumented",
+                        "status": "completed",
+                        "output": ord_out,
+                        "context_evidence": {
+                            "input_verified": true,
+                            "context_provenance": "harness_constructed_http_wire",
+                            "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                            "tool_calls_count": 0,
+                            "compaction_detected": false,
+                            "canary_clean": true,
+                            "email_leak_clean": true,
+                            "isolation_assurance_tier": "harness_constructed_http_wire"
+                        },
+                        "recorded_revision": rev
+                    }),
+                )?;
+                Ok(json!({}))
+            },
+        )?;
+        // Delete BOTH disjoint ordinary problem-result blind packets!
+        std::fs::remove_file(&ord_new_pkt_path)?;
+        std::fs::remove_file(&legacy_ord_pkt_path)?;
+
+        let obj_id = "objective-000001";
+        let cdig = crate::fs_atomic::compute_sha256_hex(b"r31-contract");
+        let ck_sha = crate::fs_atomic::compute_sha256_hex(b"r31-ckpt-1");
+        let snap_ord = store.load_snapshot()?;
+        let ridx_ord = crate::review::ReviewSnapshotIndex::build_from_snapshot(&snap_ord);
+        let mut memo_ord = PinnedChronologyMemo::new();
+        verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+            &CheckpointChronologyCheckRequest {
+                snap: &snap_ord,
+                artifacts: &arts,
+                review_index: &ridx_ord,
+                obj_id,
+                contract_digest: &cdig,
+                ckpt_id: "checkpoint-000001",
+                ckpt_sha: &ck_sha,
+                approving_inv_id: "run-ord-new",
+                context_label: "disjoint-ordinary-check",
+                err_prefix: "test_r31_p13",
+            },
+            &mut memo_ord,
+        )?;
+
+        // ---- Part B (Round 30 P1-2): Missing, null, and non-object `packet` on modern native ----
+        // Test ALL THREE mutations across BOTH packet-derived scope path AND explicit-target path!
+        let cas_np = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "id": "checkpoint-000001",
+                "kind": "proof",
+                "claim": {"statement": "T", "quantifiers": [], "assumption_ids": [], "proof_policy": "reviewed", "scope": {"kind": "named", "name": "s"}}
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        for (path_label, explicit_target) in [("scope_path", false), ("explicit_path", true)] {
+            for (mut_label, pkt_mutation) in [
+                ("missing_key", None),
+                ("null_val", Some(Value::Null)),
+                ("non_object_str", Some(json!("corrupt-packet-ref"))),
+            ] {
+                let mut mutated_snap = snap_ord.clone();
+                let mut asg_val = json!({
+                    "id": "asg-modern-bad-pkt",
+                    "slot_id": "asg-modern-bad-pkt",
+                    "dossier_id": "stmt-1",
+                    "role": "result",
+                    "subject_kind": "native_math",
+                    "route_id": "route-openai",
+                    "route_digest": route_digest,
+                    "reviewer_id": "rev-modern-bad",
+                    "author_id": "author-1",
+                    "origin": "instrumented",
+                    "context": if explicit_target {
+                        json!({
+                            "objective_id": obj_id,
+                            "contract_digest": cdig,
+                            "target_id": "checkpoint-000001",
+                            "native_packet": cas_np
+                        })
+                    } else {
+                        json!({
+                            "objective_id": obj_id,
+                            "contract_digest": cdig,
+                            "native_packet": cas_np
+                        })
+                    },
+                    "recorded_revision": 100
+                });
+                if let Some(pv) = pkt_mutation {
+                    asg_val["packet"] = pv;
+                }
+                mutated_snap
+                    .records
+                    .entry("review_assignment".into())
+                    .or_default()
+                    .insert(
+                        "asg-modern-bad-pkt".into(),
+                        crate::store::StoredRecord {
+                            digest: compute_canonical_digest(&asg_val)?,
+                            value: asg_val,
+                        },
+                    );
+                let run_val = json!({
+                    "id": "run-modern-bad-pkt",
+                    "assignment_id": "asg-modern-bad-pkt",
+                    "route_id": "route-openai",
+                    "origin": "instrumented",
+                    "status": "completed",
+                    "output": ord_out,
+                    "context_evidence": {
+                        "input_verified": true,
+                        "context_provenance": "harness_constructed_http_wire",
+                        "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                        "tool_calls_count": 0,
+                        "compaction_detected": false,
+                        "canary_clean": true,
+                        "email_leak_clean": true,
+                        "isolation_assurance_tier": "harness_constructed_http_wire"
+                    },
+                    "recorded_revision": 100
+                });
+                mutated_snap
+                    .records
+                    .entry("review_attempt".into())
+                    .or_default()
+                    .insert(
+                        "run-modern-bad-pkt".into(),
+                        crate::store::StoredRecord {
+                            digest: compute_canonical_digest(&run_val)?,
+                            value: run_val,
+                        },
+                    );
+                let ridx_m = crate::review::ReviewSnapshotIndex::build_from_snapshot(&mutated_snap);
+                let mut memo_m = PinnedChronologyMemo::new();
+                let err = verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+                    &CheckpointChronologyCheckRequest {
+                        snap: &mutated_snap,
+                        artifacts: &arts,
+                        review_index: &ridx_m,
+                        obj_id,
+                        contract_digest: &cdig,
+                        ckpt_id: "checkpoint-000001",
+                        ckpt_sha: &ck_sha,
+                        approving_inv_id: "run-ord-new",
+                        context_label: path_label,
+                        err_prefix: "test_r31_p12",
+                    },
+                    &mut memo_m,
+                )
+                .err()
+                .ok_or_else(|| {
+                    format!("modern native assignment with {mut_label} packet on {path_label} must fail closed")
+                })?;
+                assert!(
+                    err.to_string().contains("blind packet reference"),
+                    "({path_label}/{mut_label}) expected blind packet reference failure, got: {err}"
+                );
+            }
+        }
+
+        // ---- Part C (Round 30 P2-1): 1,000 historical blind-packet assignments sharing ONE digest ----
+        // Every assignment puts the SAME `shared_hist_sha` in BOTH `/checkpoint_sha256` AND
+        // `/context/checkpoint_sha256` (testing alias deduplication WITHOUT O(K^2) Vec scans!).
+        const SHARED_HIST_N: usize = 1_000;
+        let shared_hist_sha = crate::fs_atomic::compute_sha256_hex(b"r31-shared-hist-ckpt");
+        let shared_hist_pkt = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "protocol": "exactory-independent-review-v1",
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "checkpoint_sha256": shared_hist_sha,
+                "context": {
+                    "contract_digest": cdig,
+                    "checkpoint_sha256": shared_hist_sha
+                }
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let mut hist_snap = snap_ord;
+        for i in 0..SHARED_HIST_N {
+            let aid = format!("asg-hist-shared-{i:04}");
+            let rid = format!("run-hist-shared-{i:04}");
+            let asg_v = json!({
+                "id": aid,
+                "slot_id": aid,
+                "dossier_id": "stmt-1",
+                "role": "result",
+                "route_id": "route-openai",
+                "route_digest": route_digest,
+                "reviewer_id": format!("rev-hist-{i:04}"),
+                "author_id": "author-1",
+                "origin": "instrumented",
+                "packet": shared_hist_pkt,
+                "context": {
+                    "contract_digest": cdig
+                },
+                "recorded_revision": 200
+            });
+            let run_v = json!({
+                "id": rid,
+                "assignment_id": aid,
+                "route_id": "route-openai",
+                "origin": "instrumented",
+                "status": "completed",
+                "output": ord_out,
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                },
+                "recorded_revision": 200
+            });
+            hist_snap
+                .records
+                .entry("review_assignment".into())
+                .or_default()
+                .insert(
+                    aid,
+                    crate::store::StoredRecord {
+                        digest: compute_canonical_digest(&asg_v)?,
+                        value: asg_v,
+                    },
+                );
+            hist_snap
+                .records
+                .entry("review_attempt".into())
+                .or_default()
+                .insert(
+                    rid,
+                    crate::store::StoredRecord {
+                        digest: compute_canonical_digest(&run_v)?,
+                        value: run_v,
+                    },
+                );
+        }
+        let ridx_h = crate::review::ReviewSnapshotIndex::build_from_snapshot(&hist_snap);
+        let mut memo_h = PinnedChronologyMemo::new();
+        verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+            &CheckpointChronologyCheckRequest {
+                snap: &hist_snap,
+                artifacts: &arts,
+                review_index: &ridx_h,
+                obj_id,
+                contract_digest: &cdig,
+                ckpt_id: "checkpoint-000001",
+                ckpt_sha: &shared_hist_sha,
+                approving_inv_id: "run-ord-new",
+                context_label: "shared-hist-digest",
+                err_prefix: "test_r31_p21",
+            },
+            &mut memo_h,
+        )?;
+        // Exactly 2 non-empty scopes (`("", cdig)` for the 1,000 historical assignments + `("", "")`
+        // for the 1 legacy ordinary assignment), each resolved ONCE; a second checkpoint check on
+        // the same memo must perform ZERO additional scope resolutions!
+        assert_eq!(memo_h.scope_resolutions, 2);
+        verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+            &CheckpointChronologyCheckRequest {
+                snap: &hist_snap,
+                artifacts: &arts,
+                review_index: &ridx_h,
+                obj_id,
+                contract_digest: &cdig,
+                ckpt_id: "checkpoint-000002",
+                ckpt_sha: &ck_sha,
+                approving_inv_id: "run-ord-new",
+                context_label: "shared-hist-digest-second",
+                err_prefix: "test_r31_p21",
+            },
+            &mut memo_h,
+        )?;
+        assert_eq!(memo_h.scope_resolutions, 2);
+        let resolved_bucket = memo_h
+            .resolved_packet_scopes
+            .get(&(String::new(), cdig.clone()))
+            .ok_or("resolved bucket")?;
+        let indexed_ids = resolved_bucket
+            .by_digest
+            .get(&shared_hist_sha)
+            .ok_or("indexed shared_hist_sha")?;
+        assert_eq!(
+            indexed_ids.len(),
+            SHARED_HIST_N,
+            "every assignment must be indexed exactly once without alias duplicates"
         );
         Ok(())
     }

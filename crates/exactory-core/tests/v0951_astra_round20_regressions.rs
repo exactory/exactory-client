@@ -21819,6 +21819,63 @@ fn round29_p1_2_historical_v1_closure_with_pending_and_benign_secondary_assignme
             .contains("output artifact is not structured JSON"),
         "expected strict non-JSON refusal, got: {strict_pt_err}"
     );
+
+    // 5 (Round 30 P2-2): Historical non-JSON artifact containing INVALID UTF-8 bytes MUST FAIL
+    // CLOSED rather than being accepted as compatible historical plaintext!
+    let bad_utf8_out =
+        arts.put_bytes(b"\xff\xfe\xfd invalid utf8 historical output", "text/plain")?;
+    let _ = store.mutate_serialized(
+        "test.bad_utf8_hist_out",
+        json!({}),
+        "bad-utf8-hist",
+        |tx, rev| {
+            // Restore strict `run-v1-later-adverse` to clean approving JSON so only the historical
+            // non-UTF-8 output `run-v1-secondary-plaintext` triggers the error!
+            tx.put_record(
+                "review_attempt",
+                "run-v1-later-adverse",
+                json!({
+                    "id": "run-v1-later-adverse",
+                    "assignment_id": "asg-v1-later-adverse",
+                    "route_id": route_id,
+                    "origin": "instrumented",
+                    "status": "completed",
+                    "output": benign_out,
+                    "context_evidence": build_verified_context_evidence(),
+                    "recorded_revision": rev
+                }),
+            )?;
+            tx.put_record(
+                "review_attempt",
+                "run-v1-secondary-plaintext",
+                json!({
+                    "id": "run-v1-secondary-plaintext",
+                    "assignment_id": "asg-v1-secondary-plaintext",
+                    "route_id": route_id,
+                    "origin": "instrumented",
+                    "status": "completed",
+                    "output": bad_utf8_out,
+                    "context_evidence": build_verified_context_evidence(),
+                    "recorded_revision": rev
+                }),
+            )?;
+            Ok(json!({}))
+        },
+    )?;
+    let post_bad_utf8_snap = store.load_snapshot()?;
+    let bad_utf8_err = validate_delivered_native_attempt_full_with_stats(
+        &post_bad_utf8_snap,
+        Some(&arts),
+        Some(dig),
+        &nat_val,
+        None,
+    )
+    .err()
+    .ok_or("historical non-JSON output with invalid UTF-8 must fail closed")?;
+    assert!(
+        bad_utf8_err.to_string().contains("not valid UTF-8"),
+        "expected invalid UTF-8 failure on historical output, got: {bad_utf8_err}"
+    );
     Ok(())
 }
 
@@ -23607,7 +23664,7 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
     )?["revision"]
         .as_u64()
         .ok_or("rev")?;
-    ws_rev = record_review_run(
+    let _ = record_review_run(
         &ws,
         json!({
             "id": "run-block-app-p11",
@@ -23620,9 +23677,7 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
         }),
         ws_rev,
         "rr-block-app-p11",
-    )?["revision"]
-        .as_u64()
-        .ok_or("rev")?;
+    )?;
 
     // Every enforcement surface MUST treat `"decision": "approve"` + nonempty `blocking_objections`
     // as an authenticated adverse review!
@@ -23703,7 +23758,107 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
         "expected accept_review_superseded, got: {acc_pre_err}"
     );
 
-    // Positive control: a LATER unblocked approval (`rev > run-block-app-p11`) restores eligibility!
+    // Round 30 P1-1 end-to-end controller ingestion + automatic causal supersession + audit +
+    // delivery WITHOUT manual `invalidate`:
+    //   1. Negative control: submitting `review` claiming an UNBLOCKED approval (`blocking_objections: []`)
+    //      against `asg-block-app-p11` MUST STILL FAIL with `attestation_objections_mismatch`!
+    let unblocked_claim_err = run(
+        "review",
+        None,
+        json!({
+            "target_id": ck_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-block-app", "attestation_id": "review-assignment:asg-block-app-p11"},
+            "blocking_objections": [],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-blk-unblocked-must-fail"),
+    )
+    .err()
+    .ok_or("claiming unblocked approval against blocking referee output must fail")?;
+    assert!(
+        unblocked_claim_err
+            .to_string()
+            .contains("attestation_objections_mismatch"),
+        "expected attestation_objections_mismatch, got: {unblocked_claim_err}"
+    );
+    //   2. Submitting the EXACT matching `"decision": "approve"` WITH nonempty `blocking_objections`
+    //      through `review` MUST SUCCEED and AUTOMATICALLY SUPERSEDE `acc1_id`!
+    let rv_blk = run(
+        "review",
+        None,
+        json!({
+            "target_id": ck_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-block-app", "attestation_id": "review-assignment:asg-block-app-p11"},
+            "blocking_objections": ["Lemma 2 step 3 lacks uniform convergence bound"],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-blk-adverse-supersede"),
+    )?;
+    seq = rv_blk["revision"].as_u64().ok_or("seq")?;
+    assert_eq!(
+        rv_blk["result"]["superseded_acceptances"],
+        json!([acc1_id]),
+        "ingesting approve-with-blocking-objections via `review` must automatically supersede acc1_id, got: {rv_blk}"
+    );
+    //   3. `audit` MUST pass cleanly while re-validating that historical adverse review!
+    let audit_after_sup = run("audit", None, json!({}), None, None)?;
+    assert_eq!(
+        audit_after_sup["ok"],
+        json!(true),
+        "audit must accept historical approve-with-blocking-objections adverse review, got: {audit_after_sup}"
+    );
+    //   4. Delivering the attempt produces an authenticated `adverse_review_supersession` lifecycle
+    //      record WITHOUT manual invalidation, and parent full validation PASSES!
+    let del_sup = run(
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq),
+        Some("deliv-sup-p11"),
+    )?;
+    seq = del_sup["revision"].as_u64().ok_or("seq")?;
+    let dig_sup = del_sup["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig_sup")?
+        .to_string();
+    let snap_sup = store.load_snapshot()?;
+    let nat_sup = snap_sup
+        .get_record("native_attempt", &dig_sup)
+        .ok_or("nat_sup")?
+        .clone();
+    assert!(
+        snap_sup
+            .list_kind("native_acceptance_lifecycle")
+            .values()
+            .any(|lc| {
+                lc["acceptance_id"] == json!(acc1_id)
+                    && lc["status"] == json!("superseded")
+                    && lc["reason"] == json!("adverse_review_supersession")
+            }),
+        "deliver-attempt must record adverse_review_supersession lifecycle for acc1_id"
+    );
+    let _ = validate_delivered_native_attempt_full_with_stats(
+        &snap_sup,
+        Some(&arts),
+        Some(&dig_sup),
+        &nat_sup,
+        None,
+    )?;
+
+    //   5. Positive control: a LATER unblocked approval (`rev > run-block-app-p11`) restores
+    //      eligibility cleanly WITHOUT any manual `invalidate`!
+    ws_rev = store.load_snapshot()?.revision;
     let t2_out = arts.put_bytes(
         encode_canonical_json(&json!({
             "objective_id": "objective-000001",
@@ -23757,15 +23912,6 @@ fn round30_p0_1_and_p1_1_historical_digest_only_and_approve_with_blocking_object
         ws_rev,
         "rr-t2-clean-p11",
     )?;
-    seq = run(
-        "invalidate",
-        None,
-        json!({"acceptance_id": acc1_id}),
-        Some(seq),
-        Some("inv-t1-p11"),
-    )?["revision"]
-        .as_u64()
-        .ok_or("seq")?;
     seq = run(
         "review",
         None,

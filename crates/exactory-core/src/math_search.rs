@@ -2317,19 +2317,21 @@ pub(crate) fn read_verified_attempt_output_artifact(
         .split(';')
         .next()
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"));
-    let trimmed_text = std::str::from_utf8(&bytes).ok().map(str::trim);
-    let looks_json = trimmed_text.is_some_and(|t| t.starts_with('{') && t.ends_with('}'));
+    // Validate UTF-8 BEFORE classifying non-JSON historical artifacts as plaintext so corrupted
+    // non-UTF-8 bytes always fail closed (Round 30 P2-2).
+    let raw_text = std::str::from_utf8(&bytes).map_err(|err| {
+        CoreError::Validation(format!(
+            "attestation_output_invalid: review_attempt '{invocation_id}' output artifact is not valid UTF-8: {err}"
+        ))
+    })?;
+    let trimmed_text = raw_text.trim();
+    let looks_json = trimmed_text.starts_with('{') && trimmed_text.ends_with('}');
     if !is_json_media && !looks_json {
         return Ok(VerifiedAttemptOutputArtifact::NonJson {
             output_digest: output_ref.sha256,
         });
     }
-    let text = trimmed_text.ok_or_else(|| {
-        CoreError::Validation(format!(
-            "attestation_output_invalid: review_attempt '{invocation_id}' JSON output is not valid UTF-8"
-        ))
-    })?;
-    let parsed = parse_strict_json(text, DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
+    let parsed = parse_strict_json(trimmed_text, DEFAULT_JSON_MAX_DEPTH).map_err(|err| {
         CoreError::Validation(format!(
             "attestation_output_invalid: review_attempt '{invocation_id}' JSON output failed strict parsing: {err}"
         ))
@@ -2677,6 +2679,26 @@ pub(crate) fn verify_review_against_attestation_output(
         "attestation",
         label,
     )
+}
+
+fn is_submitted_review_adverse(review: &Value, label: &str) -> CoreResult<bool> {
+    let Some(dec_raw) = review
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let Some(dec_enum) = MathReviewDecision::parse_strict(dec_raw) else {
+        return Ok(false);
+    };
+    let has_blocking = review
+        .as_object()
+        .map(|o| extract_normalized_blocking_objections(o, label))
+        .transpose()?
+        .is_some_and(|v| !v.is_empty());
+    Ok(dec_enum.is_adverse(has_blocking))
 }
 
 pub(crate) fn verify_adverse_review_against_attestation_output(
@@ -6911,6 +6933,8 @@ fn verify_isolated_same_family_review_evidence_with_packet(
         }
         _ => {}
     }
+    let isolated_is_adverse =
+        is_submitted_review_adverse(review, &format!("isolated review '{norm_path}'"))?;
     verify_review_semantic_claims(
         review,
         &ReviewSemanticOutput {
@@ -6920,7 +6944,7 @@ fn verify_isolated_same_family_review_evidence_with_packet(
             classification: env.classification.as_deref(),
         },
         true,
-        false,
+        isolated_is_adverse,
         "isolated_review",
         &format!("isolated review '{norm_path}'"),
     )?;
@@ -24456,12 +24480,28 @@ fn append_attestation_audit_findings(
             } else {
                 active_resolver.resolve_historical_review_attestation(&lookup)?
             };
-            verify_review_against_attestation_output(
-                target.review,
-                &verified,
-                &lookup,
-                &target.context_label,
-            )?;
+            // For active approving dependencies (`require_active_unsuperseded == true`), always
+            // enforce the ordinary approval verifier; for historical adverse review records
+            // (`require_active_unsuperseded == false` and adverse decision/blocking_objections),
+            // allow authenticated `"approve"` carrying matching nonempty `blocking_objections`
+            // (Round 30 P1-1).
+            if !target.require_active_unsuperseded
+                && is_submitted_review_adverse(target.review, &target.context_label)?
+            {
+                verify_adverse_review_against_attestation_output(
+                    target.review,
+                    &verified,
+                    &lookup,
+                    &target.context_label,
+                )?;
+            } else {
+                verify_review_against_attestation_output(
+                    target.review,
+                    &verified,
+                    &lookup,
+                    &target.context_label,
+                )?;
+            }
             if target.require_active_unsuperseded
                 && role == "result"
                 && target.target_id.starts_with("checkpoint-")
@@ -25121,12 +25161,30 @@ fn prepare_review_admission(
                     require_strict_envelope: true,
                 };
                 let verified_att = active_resolver.resolve_review_attestation(&lookup)?;
-                verify_review_against_attestation_output(
-                    raw_spec,
-                    &verified_att,
-                    &lookup,
-                    &format!("review target '{target_id}'"),
-                )?;
+                // When the caller submits an adverse checkpoint review (including `"approve"`
+                // carrying explicit matching nonempty `blocking_objections`), authenticate it via
+                // the adverse verifier so `apply_operation("review")` can ingest it and record
+                // causal supersession; any submission claiming an unblocked approval still runs
+                // the ordinary verifier and fails on blocking objections (Round 30 P1-1).
+                let review_label = format!("review target '{target_id}'");
+                if kind == "result"
+                    && state.checkpoints.contains_key(target_id)
+                    && is_submitted_review_adverse(raw_spec, &review_label)?
+                {
+                    verify_adverse_review_against_attestation_output(
+                        raw_spec,
+                        &verified_att,
+                        &lookup,
+                        &review_label,
+                    )?;
+                } else {
+                    verify_review_against_attestation_output(
+                        raw_spec,
+                        &verified_att,
+                        &lookup,
+                        &review_label,
+                    )?;
+                }
                 let mut admission = Map::new();
                 insert_verified_attestation_fields(&mut admission, &verified_att);
                 admission.insert(
