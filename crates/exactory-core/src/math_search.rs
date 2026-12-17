@@ -364,6 +364,8 @@ pub struct FormalCorrespondenceApproval {
 pub struct VerifiedReviewAttestation {
     pub assignment_id: String,
     pub invocation_id: String,
+    #[serde(default)]
+    pub invocation_record_kind: Option<String>,
     pub isolation_assurance_tier: IsolationAssuranceTier,
     pub independence_standing: IndependenceStanding,
     #[serde(default)]
@@ -2248,8 +2250,21 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
         ));
     }
 
-    let context_status = assignment_state
-        .pointer("/route_state/context_status")
+    let selected_record_kind = match assignment_state
+        .get("attempt_record_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("review_output_correction") => "review_output_correction",
+        _ => "review_attempt",
+    };
+    let effective_route_state = assignment_state
+        .get("effective_route_state")
+        .filter(|v| v.is_object())
+        .or_else(|| assignment_state.get("route_state"));
+    let context_status = effective_route_state
+        .and_then(|st| st.get("context_status"))
         .and_then(Value::as_str)
         .unwrap_or("unverified");
     if context_status != "verified_for_route" {
@@ -2286,10 +2301,10 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
             )))
         })?;
     let completed_attempt = snap
-        .get_record("review_attempt", selected_attempt_id)
+        .get_record(selected_record_kind, selected_attempt_id)
         .ok_or_else(|| {
-            AttestationResolutionError::not_applicable(CoreError::Validation(format!(
-                "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a review_attempt"
+            AttestationResolutionError::integrity(CoreError::Validation(format!(
+                "attestation_attempt_missing: selected {selected_record_kind} '{selected_attempt_id}' for review_assignment '{assignment_id}' is missing from store"
             )))
         })?;
     if completed_attempt
@@ -2301,21 +2316,97 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
     {
         return Err(AttestationResolutionError::not_applicable(
             CoreError::Validation(format!(
-                "attestation_attempt_missing: selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a completed instrumented attempt"
+                "attestation_attempt_missing: selected {selected_record_kind} '{selected_attempt_id}' for review_assignment '{assignment_id}' is not a completed instrumented record"
             )),
         ));
     }
-    if completed_attempt.get("route_id").and_then(Value::as_str) != Some(route_id) {
+    let (eff_adapter, eff_model, eff_endpoint) = if selected_record_kind
+        == "review_output_correction"
+    {
+        let cor_route_id = completed_attempt
+            .get("route_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AttestationResolutionError::integrity(CoreError::Validation(format!(
+                    "attestation_route_missing: review_output_correction '{selected_attempt_id}' lacks route_id"
+                )))
+            })?;
+        if cor_route_id == route_id {
+            (adapter, model, endpoint)
+        } else {
+            if assignment_state
+                .pointer("/route_state/retired")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                return Err(AttestationResolutionError::integrity(
+                    CoreError::Validation(format!(
+                        "attestation_route_mismatch: review_output_correction '{selected_attempt_id}' route_id '{cor_route_id}' disagrees with active assignment route '{route_id}'"
+                    )),
+                ));
+            }
+            let cor_probe_contaminated = if let Some(idx) = review_index_opt {
+                review_records_inspected += 1;
+                idx.contaminated_probe_routes.contains(cor_route_id)
+            } else {
+                snap.records_of_kind("review_route_probe")
+                    .into_iter()
+                    .flat_map(|m| m.values())
+                    .any(|probe| {
+                        review_records_inspected += 1;
+                        probe.value.get("route_id").and_then(Value::as_str) == Some(cor_route_id)
+                            && has_contamination_signal(&probe.value)
+                    })
+            };
+            if cor_probe_contaminated {
+                return Err(AttestationResolutionError::not_applicable(
+                    CoreError::Validation(format!(
+                        "attestation_contaminated: correction review_route '{cor_route_id}' has a contaminated probe"
+                    )),
+                ));
+            }
+            let cor_route = snap.get_record("review_route", cor_route_id).ok_or_else(|| {
+                AttestationResolutionError::integrity(CoreError::Validation(format!(
+                    "attestation_route_missing: unknown correction review_route '{cor_route_id}'"
+                )))
+            })?;
+            let cor_adapter = cor_route
+                .get("adapter")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AttestationResolutionError::integrity(CoreError::Validation(format!(
+                        "attestation_route_missing: correction review_route '{cor_route_id}' lacks adapter"
+                    )))
+                })?;
+            let cor_model = cor_route
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AttestationResolutionError::integrity(CoreError::Validation(format!(
+                        "attestation_route_missing: correction review_route '{cor_route_id}' lacks model"
+                    )))
+                })?;
+            let cor_endpoint = cor_route.get("endpoint").and_then(Value::as_str);
+            (cor_adapter, cor_model, cor_endpoint)
+        }
+    } else {
+        if completed_attempt.get("route_id").and_then(Value::as_str) != Some(route_id) {
+            return Err(AttestationResolutionError::not_applicable(
+                CoreError::Validation(format!(
+                    "attestation_route_mismatch: review_attempt '{selected_attempt_id}' route_id does not match expected route '{route_id}'"
+                )),
+            ));
+        }
+        (adapter, model, endpoint)
+    };
+    if !is_context_evidence_verified(completed_attempt, Some(eff_adapter), false) {
         return Err(AttestationResolutionError::not_applicable(
             CoreError::Validation(format!(
-                "attestation_route_mismatch: review_attempt '{selected_attempt_id}' route_id does not match expected route '{route_id}'"
-            )),
-        ));
-    }
-    if !is_context_evidence_verified(completed_attempt, Some(adapter), false) {
-        return Err(AttestationResolutionError::not_applicable(
-            CoreError::Validation(format!(
-                "attestation_unverified_context: review_attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' failed context verification"
+                "attestation_unverified_context: {selected_record_kind} '{selected_attempt_id}' for review_assignment '{assignment_id}' failed context verification"
             )),
         ));
     }
@@ -2329,19 +2420,24 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
         .to_string();
     let isolation_assurance_tier = match completed_attempt
         .pointer("/context_evidence/isolation_assurance_tier")
+        .or_else(|| {
+            (selected_record_kind == "review_output_correction")
+                .then(|| completed_attempt.get("isolation_assurance_tier"))
+                .flatten()
+        })
         .filter(|val| !val.is_null())
     {
         Some(tier_val) => serde_json::from_value::<IsolationAssuranceTier>(tier_val.clone())
             .map_err(|err| {
                 AttestationResolutionError::not_applicable(CoreError::Validation(format!(
-                    "attestation_invalid_assurance_tier: review_attempt '{invocation_id}' has invalid isolation_assurance_tier: {err}"
+                    "attestation_invalid_assurance_tier: {selected_record_kind} '{invocation_id}' has invalid isolation_assurance_tier: {err}"
                 )))
             })?,
-        None => find_review_adapter_spec(adapter)
+        None => find_review_adapter_spec(eff_adapter)
             .map(|spec| spec.assurance_tier)
             .ok_or_else(|| {
                 AttestationResolutionError::not_applicable(CoreError::Validation(format!(
-                    "attestation_unknown_adapter: review adapter '{adapter}' has no declared isolation assurance tier"
+                    "attestation_unknown_adapter: review adapter '{eff_adapter}' has no declared isolation assurance tier"
                 )))
             })?,
     };
@@ -2349,7 +2445,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
     let parsed_output = read_and_parse_attempt_output(artifacts, completed_attempt, &invocation_id)
         .map_err(AttestationResolutionError::integrity)?;
 
-    let lineage = resolve_model_lineage(adapter, model, endpoint);
+    let lineage = resolve_model_lineage(eff_adapter, eff_model, eff_endpoint);
     let panel = classify_panel_independence(
         &[PanelReviewerLineage {
             reviewer_id: lookup.reviewer_id.to_string(),
@@ -2372,6 +2468,7 @@ pub(crate) fn resolve_review_attestation_in_snapshot_typed(
         VerifiedReviewAttestation {
             assignment_id: assignment_id.to_string(),
             invocation_id,
+            invocation_record_kind: Some(selected_record_kind.to_string()),
             isolation_assurance_tier,
             independence_standing: panel.standing,
             output_digest: parsed_output.output_digest,
@@ -19382,6 +19479,9 @@ fn collect_active_reduction_acceptances_for_route(
             if acc.get("status").and_then(Value::as_str) != Some("accepted") {
                 return false;
             }
+            if acc.get("outcome").and_then(Value::as_str) != Some("reduction") {
+                return false;
+            }
             if acc.get("route_id").and_then(Value::as_str).map(str::trim) == Some(route_id) {
                 return true;
             }
@@ -24847,6 +24947,9 @@ fn deliver_closure_record(
         }
         let mut acc_ckpt_by_id: BTreeMap<String, String> = BTreeMap::new();
         let mut acc_ckpt_sha_by_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut scoped_route_ids: BTreeSet<String> = BTreeSet::new();
+        let mut acc_route_by_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut route_approval_inv_by_id: BTreeMap<String, String> = BTreeMap::new();
         let mut verified_acc_inv_by_id: BTreeMap<String, String> = verified_cls_lineage
             .assignments
             .iter()
@@ -24878,6 +24981,32 @@ fn deliver_closure_record(
             {
                 verified_acc_inv_by_id.insert(acc_id.clone(), inv_id.to_string());
             }
+            if acc.get("outcome").and_then(Value::as_str) == Some("reduction")
+                && let Some(rid) = acc
+                    .get("route_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        acc.get("checkpoint_id")
+                            .and_then(Value::as_str)
+                            .and_then(|cid| state.checkpoints.get(cid))
+                            .and_then(|c| c.get("route_id"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                scoped_route_ids.insert(rid.to_string());
+                acc_route_by_id.insert(acc_id.clone(), rid.to_string());
+                if let Some(inv_id) = verified_acc_inv_by_id.get(acc_id) {
+                    route_approval_inv_by_id
+                        .entry(rid.to_string())
+                        .or_insert_with(|| inv_id.clone());
+                }
+            }
+        }
+        for (rid, vrr) in &verified_cls_lineage.route_reviews {
+            scoped_route_ids.insert(rid.clone());
+            route_approval_inv_by_id.insert(rid.clone(), vrr.attestation.invocation_id.clone());
         }
         let artifacts = store.build_artifact_store();
         let closure_lc_req = crate::problem_v7::ClosureLifecycleCheckRequest {
@@ -24891,6 +25020,9 @@ fn deliver_closure_record(
             acc_ckpt_by_id: &acc_ckpt_by_id,
             acc_ckpt_sha_by_id: &acc_ckpt_sha_by_id,
             verified_acc_inv_by_id: &verified_acc_inv_by_id,
+            scoped_route_ids: &scoped_route_ids,
+            acc_route_by_id: &acc_route_by_id,
+            route_approval_inv_by_id: &route_approval_inv_by_id,
         };
         if resolver
             .with_pinned_chronology_memo(|memo| {
@@ -25686,6 +25818,7 @@ fn build_audit_report(
                     .map(str::trim)
                     .filter(|s| {
                         !s.is_empty()
+                            && acc.get("outcome").and_then(Value::as_str) == Some("reduction")
                             && (acc.get("route_id").and_then(Value::as_str).map(str::trim)
                                 == Some(*s)
                                 || state
@@ -26417,80 +26550,115 @@ fn prepare_review_admission(
                             }
                         }
                     } else if let Some(route) = state.routes.get(target_id)
-                        && route.get("status").and_then(Value::as_str) == Some("established")
                         && let Some(adv_order_rev) = active_resolver
                             .resolve_review_invocation_ordering_revision(
                                 &verified_att.invocation_id,
                                 &review_label,
                             )?
                     {
-                        let est_kind = route
-                            .pointer("/establishment/kind")
-                            .and_then(Value::as_str)
-                            .or_else(|| {
-                                if route.get("acceptance_id").and_then(Value::as_str).is_some() {
-                                    Some("reduction_acceptance")
-                                } else if route.get("review_id").and_then(Value::as_str).is_some() {
-                                    Some("route_review")
-                                } else {
-                                    None
-                                }
-                            });
-                        let orig_inv_id = if est_kind == Some("reduction_acceptance") {
-                            route
-                                .pointer("/establishment/acceptance_id")
-                                .or_else(|| route.get("acceptance_id"))
+                        if route.get("status").and_then(Value::as_str) == Some("established") {
+                            let est_kind = route
+                                .pointer("/establishment/kind")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    if route.get("acceptance_id").and_then(Value::as_str).is_some()
+                                    {
+                                        Some("reduction_acceptance")
+                                    } else if route
+                                        .get("review_id")
+                                        .and_then(Value::as_str)
+                                        .is_some()
+                                    {
+                                        Some("route_review")
+                                    } else {
+                                        None
+                                    }
+                                });
+                            let orig_inv_id = if est_kind == Some("reduction_acceptance") {
+                                route
+                                    .pointer("/establishment/acceptance_id")
+                                    .or_else(|| route.get("acceptance_id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|est_acc_id| {
+                                        state
+                                            .acceptances
+                                            .get(est_acc_id)
+                                            .map(|acc| (est_acc_id, acc))
+                                    })
+                                    .map(|(est_acc_id, acc)| {
+                                        resolve_acceptance_ordering_invocation_id(
+                                            state,
+                                            est_acc_id,
+                                            acc,
+                                            active_resolver,
+                                        )
+                                    })
+                                    .transpose()?
+                                    .flatten()
+                            } else if let Some(est_rev_id) = route
+                                .pointer("/establishment/review_id")
+                                .or_else(|| route.get("review_id"))
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .and_then(|est_acc_id| {
-                                    state
-                                        .acceptances
-                                        .get(est_acc_id)
-                                        .map(|acc| (est_acc_id, acc))
-                                })
-                                .map(|(est_acc_id, acc)| {
-                                    resolve_acceptance_ordering_invocation_id(
+                            {
+                                match state.reviews.get(est_rev_id) {
+                                    Some(rv) => resolve_review_record_ordering_invocation_id(
                                         state,
-                                        est_acc_id,
-                                        acc,
+                                        est_rev_id,
+                                        rv,
+                                        target_id,
                                         active_resolver,
-                                    )
-                                })
-                                .transpose()?
-                                .flatten()
-                        } else if let Some(est_rev_id) = route
-                            .pointer("/establishment/review_id")
-                            .or_else(|| route.get("review_id"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            match state.reviews.get(est_rev_id) {
-                                Some(rv) => resolve_review_record_ordering_invocation_id(
-                                    state,
-                                    est_rev_id,
-                                    rv,
-                                    target_id,
-                                    active_resolver,
-                                )?,
-                                None => None,
+                                    )?,
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(orig_inv) = orig_inv_id
+                                && let Some(orig_order_rev) = active_resolver
+                                    .resolve_review_invocation_ordering_revision(
+                                        &orig_inv,
+                                        &format!("route '{target_id}'"),
+                                    )?
+                                && adv_order_rev <= orig_order_rev
+                            {
+                                return Err(CoreError::Validation(format!(
+                                    "review_adverse_predates_route_establishment: adverse review '{}' (rev={adv_order_rev}) on route '{target_id}' predates active route establishment (rev={orig_order_rev}) and cannot supersede it",
+                                    verified_att.assignment_id
+                                )));
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(orig_inv) = orig_inv_id
-                            && let Some(orig_order_rev) = active_resolver
+                        }
+                        // Round 35 P1-1: Enforce chronological precedence against the EXACT set
+                        // of active reduction acceptances that `apply_operation("review")` will
+                        // supersede (including pending/unsettled Lean reductions whether or not
+                        // the route is already established), rejecting intervening adverse reviews
+                        // BEFORE mutating the journal.
+                        let active_route_reductions =
+                            collect_active_reduction_acceptances_for_route(state, target_id, None);
+                        for acc_id in active_route_reductions {
+                            let Some(acc) = state.acceptances.get(&acc_id) else {
+                                continue;
+                            };
+                            if let Some(orig_inv_id) = resolve_acceptance_ordering_invocation_id(
+                                state,
+                                &acc_id,
+                                acc,
+                                active_resolver,
+                            )? && let Some(orig_order_rev) = active_resolver
                                 .resolve_review_invocation_ordering_revision(
-                                    &orig_inv,
-                                    &format!("route '{target_id}'"),
+                                    &orig_inv_id,
+                                    &format!("acceptance '{acc_id}'"),
                                 )?
-                            && adv_order_rev <= orig_order_rev
-                        {
-                            return Err(CoreError::Validation(format!(
-                                "review_adverse_predates_route_establishment: adverse review '{}' (rev={adv_order_rev}) on route '{target_id}' predates active route establishment (rev={orig_order_rev}) and cannot supersede it",
-                                verified_att.assignment_id
-                            )));
+                                && adv_order_rev <= orig_order_rev
+                            {
+                                return Err(CoreError::Validation(format!(
+                                    "review_adverse_predates_acceptance: adverse review '{}' (rev={adv_order_rev}) on route '{target_id}' predates active reduction acceptance '{acc_id}' (rev={orig_order_rev}) and cannot supersede it",
+                                    verified_att.assignment_id
+                                )));
+                            }
                         }
                     } else if target_id == state.objective_id
                         && matches!(state.proof_status.as_str(), "proved" | "disproved")

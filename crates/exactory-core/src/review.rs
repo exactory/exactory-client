@@ -5032,9 +5032,19 @@ fn assess_assignment_state_from_maps(
         "ready": obligations.is_empty(),
         "obligations": obligations,
         "attempt_id": selected_attempt.as_ref().and_then(|a| a.get("id")).cloned(),
+        "attempt_record_kind": if selected_attempt.is_some() {
+            Value::String(if selected_is_correction {
+                "review_output_correction"
+            } else {
+                "review_attempt"
+            }.into())
+        } else {
+            Value::Null
+        },
         "output": selected_attempt.as_ref().and_then(|a| a.get("output")).cloned(),
         "refused_attempt_ids": refused_ids,
         "route_state": route_state,
+        "effective_route_state": eval_route_state,
     }))
 }
 
@@ -5494,9 +5504,19 @@ pub(crate) fn assess_assignment_state_indexed(
             "ready": obligations.is_empty(),
             "obligations": obligations,
             "attempt_id": selected_attempt.as_ref().and_then(|a| a.get("id")).cloned(),
+            "attempt_record_kind": if selected_attempt.is_some() {
+                Value::String(if selected_is_correction {
+                    "review_output_correction"
+                } else {
+                    "review_attempt"
+                }.into())
+            } else {
+                Value::Null
+            },
             "output": selected_attempt.as_ref().and_then(|a| a.get("output")).cloned(),
             "refused_attempt_ids": refused_ids,
             "route_state": route_state,
+            "effective_route_state": eval_route_state,
         }),
         records_inspected,
     ))

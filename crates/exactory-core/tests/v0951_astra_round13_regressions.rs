@@ -10392,3 +10392,567 @@ print("done")
     fs::write(res_dir.join("DONE"), &orig_done_bytes)?;
     Ok(())
 }
+
+// =========================================================================
+// Round 35 P1-1 (Controls #2 & #3):
+//   Adverse route review admission MUST enforce chronological precedence
+//   against the EXACT set returned by `collect_active_reduction_acceptances_for_route`
+//   BEFORE mutating the journal:
+//   - Control #2: older settled reduction establishing `route-000001` +
+//     intervening adverse route review T2 + newer pending unsettled Lean
+//     reduction T3 -> submitting T2 MUST fail with `review_adverse_predates_acceptance`
+//     with zero journal mutation.
+//   - Control #3: pending unsettled Lean reduction T2 on unestablished
+//     (proposed) `route-000002` + earlier adverse route review T1 ->
+//     submitting T1 MUST fail with `review_adverse_predates_acceptance`
+//     with zero journal mutation.
+// =========================================================================
+#[tokio::test]
+async fn round36_p1_1_adverse_route_admission_protects_pending_reductions() -> TestResult {
+    const PROP_P: &str = "∀ n : Nat, n + 0 = n";
+    const PROP_Q: &str = "∀ k : Nat, k + 0 = k";
+    const PROP_R: &str = "∀ m : Nat, m + 0 = m";
+
+    let td = tempdir()?;
+    let verifier_td = tempdir()?;
+    let verifier_dir = verifier_td.path().join("verifier");
+    let ws = td.path().join("ws-r36-p11");
+    let attack_root = td.path().join("attack-r36-p11");
+    let mut ws_rev = init_problem_with_openai_route(
+        &ws,
+        "For every natural number n, the additive right identity n + 0 = n holds unconditionally across pending reductions.",
+    )?;
+    let store = ResearchStore::open(&ws, false)?;
+    let arts = store.build_artifact_store();
+
+    let run = |cmd: &'static str,
+               target: Option<&str>,
+               spec: Value,
+               r: Option<u64>,
+               req: Option<&str>| {
+        execute_search_command_in_verifier_dir(
+            &attack_root,
+            &SearchCommandRequest {
+                command: cmd,
+                target,
+                spec,
+                workspace_root: Some(&ws),
+                expected_revision: r,
+                request_id: req,
+                is_check: false,
+            },
+            Some(&verifier_dir),
+        )
+    };
+    let contract = build_contract("n-root", PROP_P, "lean-kernel");
+    let claim_p = contract["original_claim"].clone();
+    let claim_q = json!({
+        "statement": PROP_Q,
+        "quantifiers": ["forall k >= 0"],
+        "assumption_ids": [],
+        "proof_policy": "lean-kernel",
+        "scope": {"kind": "named", "name": "q-r36"}
+    });
+    let claim_r = json!({
+        "statement": PROP_R,
+        "quantifiers": ["forall m >= 0"],
+        "assumption_ids": [],
+        "proof_policy": "lean-kernel",
+        "scope": {"kind": "named", "name": "r-r36"}
+    });
+    let init_res = run("init", None, contract, Some(0), Some("init"))?;
+    let mut rev = init_res["revision"].as_u64().ok_or("rev")?;
+    let cdig = init_res["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cdig")?
+        .to_string();
+    rev = run(
+        "focus",
+        None,
+        json!({"session_id": "antigravity:r36-p11", "focus_request_id": "f-r36-p11"}),
+        Some(rev),
+        Some("foc"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    let p_r = run(
+        "propose",
+        None,
+        build_proposal("formal", "n-root", claim_p.clone()),
+        Some(rev),
+        Some("pr-root"),
+    )?;
+    rev = p_r["revision"].as_u64().ok_or("rev")?;
+    let pid_r = p_r["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid_r")?
+        .to_string();
+
+    let mut prop_q = build_proposal("formal", "n-prem-q", claim_q.clone());
+    if let Some(m) = prop_q.as_object_mut() {
+        m.insert(
+            "route".into(),
+            json!({
+                "conclusion": "obligation-000001",
+                "premises": ["obligation-000002"],
+                "classification": "analytical"
+            }),
+        );
+    }
+    let p_q = run("propose", None, prop_q, Some(rev), Some("pr-q"))?;
+    rev = p_q["revision"].as_u64().ok_or("rev")?;
+    let ob_q = p_q["result"]["obligation_id"]
+        .as_str()
+        .ok_or("ob_q")?
+        .to_string();
+    let route_1 = p_q["result"]["route_id"]
+        .as_str()
+        .ok_or("route_1")?
+        .to_string();
+
+    let mut prop_m = build_proposal("formal", "n-prem-r", claim_r.clone());
+    if let Some(m) = prop_m.as_object_mut() {
+        m.insert(
+            "route".into(),
+            json!({
+                "conclusion": "obligation-000001",
+                "premises": ["obligation-000003"],
+                "classification": "analytical"
+            }),
+        );
+    }
+    let p_m = run("propose", None, prop_m, Some(rev), Some("pr-m"))?;
+    rev = p_m["revision"].as_u64().ok_or("rev")?;
+    let ob_r = p_m["result"]["obligation_id"]
+        .as_str()
+        .ok_or("ob_r")?
+        .to_string();
+    let route_2 = p_m["result"]["route_id"]
+        .as_str()
+        .ok_or("route_2")?
+        .to_string();
+
+    let _ = record_attested_review(
+        &attack_root,
+        &ws,
+        &verifier_dir,
+        &mut ws_rev,
+        &mut rev,
+        &AttestedReviewSpec {
+            asg_id: "asg-pr-root",
+            run_id: "run-pr-root",
+            review_role: "proposal",
+            target_id: &pid_r,
+            contract_digest: &cdig,
+        },
+    )?;
+    let adm_r = run("admit", Some(&pid_r), json!({}), Some(rev), Some("adm-r"))?;
+    rev = adm_r["revision"].as_u64().ok_or("rev")?;
+    let nid_r = adm_r["result"]["node_id"]
+        .as_str()
+        .ok_or("nid_r")?
+        .to_string();
+    rev = run(
+        "begin",
+        Some(&nid_r),
+        json!({"move": 1, "author_id": "author-1", "runs_used": 1}),
+        Some(rev),
+        Some("beg-r"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("rev")?;
+
+    let write_and_verify = |slug: &'static str,
+                            step_name: &'static str,
+                            main_lean: &'static str,
+                            decl: &'static str,
+                            ft: Value| {
+        let step_dir = attack_root.join(slug).join("deterministic").join(step_name);
+        let attack_root_ref = &attack_root;
+        let verifier_dir_ref = &verifier_dir;
+        async move {
+            fs::create_dir_all(&step_dir)?;
+            fs::write(
+                step_dir.join("lakefile.toml"),
+                "name = \"step_check\"\ndefaultTargets = [\"Main\"]\n\n[[lean_lib]]\nname = \"Main\"\n",
+            )?;
+            fs::write(step_dir.join("Main.lean"), main_lean)?;
+            fs::write(
+                step_dir.join("axioms-check.lean"),
+                format!("import Main\n#print axioms {decl}\n"),
+            )?;
+            fs::write(
+                step_dir.join(LEAN_FORMAL_TARGET_FILE_NAME),
+                serde_json::to_vec(&ft)?,
+            )?;
+            let ver = verify_attack_step_in_verifier_dir(
+                attack_root_ref,
+                slug,
+                step_name,
+                StepVerifyKind::Lean,
+                Some(verifier_dir_ref),
+            )
+            .await?;
+            assert_eq!(ver["status"], json!("pass"));
+            let sha = compute_sha256_hex(&fs::read(step_dir.join("result.json"))?);
+            Ok::<String, Box<dyn Error>>(sha)
+        }
+    };
+
+    let record_route_adverse = |ws_rev: &mut u64,
+                                asg_id: &str,
+                                run_id: &str,
+                                reviewer_id: &str,
+                                rid: &str|
+     -> Result<(), Box<dyn Error>> {
+        let rpkt = run("review-packet", Some(rid), json!({}), None, None)?;
+        let rsha = rpkt["packet_sha256"].as_str().ok_or("rsha")?;
+        let out_ref = arts.put_bytes(
+            encode_canonical_json(&json!({
+                "objective_id": "objective-000001",
+                "contract_digest": cdig,
+                "target_id": rid,
+                "packet_sha256": rsha,
+                "reviewer_id": reviewer_id,
+                "decision": "reject",
+                "classification": "analytical",
+                "blocking_objections": [format!("adverse route review on {rid}")],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        *ws_rev = create_review_assignment(
+            &ws,
+            json!({
+                "id": asg_id,
+                "dossier_id": rid,
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": reviewer_id,
+                "author_id": "author-1",
+                "context": {
+                    "objective_id": "objective-000001",
+                    "contract_digest": cdig,
+                    "target_id": rid,
+                    "packet_sha256": rsha,
+                    "native_packet": rpkt["packet"]
+                }
+            }),
+            *ws_rev,
+            &format!("ca-{asg_id}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        *ws_rev = record_review_run(
+            &ws,
+            json!({
+                "id": run_id,
+                "assignment_id": asg_id,
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": out_ref,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": build_verified_context_evidence()
+            }),
+            *ws_rev,
+            &format!("rr-{asg_id}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        Ok(())
+    };
+
+    // ---- Control #2: Older settled reduction (T1, establishes `route_1`) + intervening adverse
+    //      route review (T2 > T1) + newer pending unsettled Lean reduction (T3 > T2) ----
+    let ft_red_settled = json!({
+        "outcome": "reduction",
+        "module": "Main",
+        "declaration": "red_settled",
+        "proposition": PROP_P,
+        "premise_propositions": [PROP_Q],
+        "premise_targets": [{
+            "obligation_id": ob_q,
+            "claim_statement": PROP_Q,
+            "assumption_ids": [],
+            "proposition": PROP_Q
+        }],
+        "claim_statement": PROP_P,
+        "assumption_ids": []
+    });
+    let sha_red_settled = write_and_verify(
+        "n-root",
+        "step-red-settled",
+        "theorem red_settled : (∀ k : Nat, k + 0 = k) → (∀ n : Nat, n + 0 = n) := fun h n => h n\n",
+        "red_settled",
+        ft_red_settled.clone(),
+    )
+    .await?;
+    let ck_s = run(
+        "checkpoint",
+        Some(&nid_r),
+        json!({
+            "kind": "reduction",
+            "standard": "lean-kernel",
+            "obligation_id": "obligation-000001",
+            "route_id": route_1,
+            "claim": claim_p,
+            "formal_target": ft_red_settled,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [sha_red_settled]
+        }),
+        Some(rev),
+        Some("ck-s"),
+    )?;
+    rev = ck_s["revision"].as_u64().ok_or("rev")?;
+    let ck_s_id = ck_s["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("cks")?
+        .to_string();
+    let _ = record_attested_review(
+        &attack_root,
+        &ws,
+        &verifier_dir,
+        &mut ws_rev,
+        &mut rev,
+        &AttestedReviewSpec {
+            asg_id: "asg-red-s-t1",
+            run_id: "run-red-s-t1",
+            review_role: "result",
+            target_id: &ck_s_id,
+            contract_digest: &cdig,
+        },
+    )?;
+    let acc_s = run(
+        "accept",
+        Some(&ck_s_id),
+        json!({"outcome": "reduction", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+        Some(rev),
+        Some("acc-s"),
+    )?;
+    rev = acc_s["revision"].as_u64().ok_or("rev")?;
+
+    // T2: Intervening adverse route review on `route_1` (NOT yet submitted to journal).
+    record_route_adverse(
+        &mut ws_rev,
+        "asg-rt1-t2-adv",
+        "run-rt1-t2-adv",
+        "rev-rt1-t2-adv",
+        &route_1,
+    )?;
+
+    // T3 (> T2): Newer pending unsettled Lean reduction on `route_1` (`proposition != claim_statement`
+    // and review without `formal_correspondence` approval -> accepted, coexists without replacing
+    // `route_1.establishment`).
+    let ft_red_pend = json!({
+        "outcome": "reduction",
+        "module": "Main",
+        "declaration": "red_pend",
+        "proposition": "∀ x : Nat, x ≥ 0 → x + 0 = x",
+        "premise_propositions": [PROP_Q],
+        "premise_targets": [{
+            "obligation_id": ob_q,
+            "claim_statement": PROP_Q,
+            "assumption_ids": [],
+            "proposition": PROP_Q
+        }],
+        "claim_statement": PROP_P,
+        "assumption_ids": []
+    });
+    let sha_red_pend = write_and_verify(
+        "n-root",
+        "step-red-pend",
+        "theorem red_pend : (∀ k : Nat, k + 0 = k) → (∀ x : Nat, x ≥ 0 → x + 0 = x) := fun h x _ => h x\n",
+        "red_pend",
+        ft_red_pend.clone(),
+    )
+    .await?;
+    let ck_p = run(
+        "checkpoint",
+        Some(&nid_r),
+        json!({
+            "kind": "reduction",
+            "standard": "lean-kernel",
+            "obligation_id": "obligation-000001",
+            "route_id": route_1,
+            "claim": claim_p,
+            "formal_target": ft_red_pend,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [sha_red_pend]
+        }),
+        Some(rev),
+        Some("ck-p"),
+    )?;
+    rev = ck_p["revision"].as_u64().ok_or("rev")?;
+    let ck_p_id = ck_p["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ckp")?
+        .to_string();
+    let _ = record_attested_review_with_correspondence(
+        &attack_root,
+        &ws,
+        &verifier_dir,
+        &mut ws_rev,
+        &mut rev,
+        &AttestedReviewSpec {
+            asg_id: "asg-red-p-t3",
+            run_id: "run-red-p-t3",
+            review_role: "result",
+            target_id: &ck_p_id,
+            contract_digest: &cdig,
+        },
+        false,
+    )?;
+    let acc_p = run(
+        "accept",
+        Some(&ck_p_id),
+        json!({"outcome": "reduction", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+        Some(rev),
+        Some("acc-p"),
+    )?;
+    rev = acc_p["revision"].as_u64().ok_or("rev")?;
+
+    // Attempt to admit intervening adverse route review T2 on `route_1`: MUST fail BEFORE
+    // mutating the journal (`review_adverse_predates_acceptance`)!
+    let rev_before_c2 = rev;
+    let c2_err = run(
+        "review",
+        None,
+        json!({
+            "target_id": route_1,
+            "kind": "result",
+            "decision": "reject",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt1-t2-adv", "attestation_id": "review-assignment:asg-rt1-t2-adv"},
+            "blocking_objections": [format!("adverse route review on {route_1}")],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(rev),
+        Some("rv-rt1-t2-intervening"),
+    )
+    .err()
+    .ok_or("intervening adverse review older than pending reduction must fail admission")?;
+    assert!(
+        c2_err
+            .to_string()
+            .contains("review_adverse_predates_acceptance"),
+        "Control #2: expected review_adverse_predates_acceptance, got: {c2_err}"
+    );
+    let status_after_c2 = run("status", None, json!({}), None, None)?;
+    assert_eq!(
+        status_after_c2["revision"].as_u64(),
+        Some(rev_before_c2),
+        "Control #2: refused intervening adverse review must leave journal revision untouched"
+    );
+
+    // ---- Control #3: Unestablished (proposed) `route_2` + earlier adverse route review T1 +
+    //      newer pending unsettled Lean reduction T2 (> T1) -> submitting T1 MUST fail BEFORE
+    //      mutating the journal! ----
+    record_route_adverse(
+        &mut ws_rev,
+        "asg-rt2-t1-adv",
+        "run-rt2-t1-adv",
+        "rev-rt2-t1-adv",
+        &route_2,
+    )?;
+    let ft_red2_pend = json!({
+        "outcome": "reduction",
+        "module": "Main",
+        "declaration": "red2_pend",
+        "proposition": "∀ z : Nat, z ≥ 0 → z + 0 = z",
+        "premise_propositions": [PROP_R],
+        "premise_targets": [{
+            "obligation_id": ob_r,
+            "claim_statement": PROP_R,
+            "assumption_ids": [],
+            "proposition": PROP_R
+        }],
+        "claim_statement": PROP_P,
+        "assumption_ids": []
+    });
+    let sha_red2_pend = write_and_verify(
+        "n-root",
+        "step-red2-pend",
+        "theorem red2_pend : (∀ m : Nat, m + 0 = m) → (∀ z : Nat, z ≥ 0 → z + 0 = z) := fun h z _ => h z\n",
+        "red2_pend",
+        ft_red2_pend.clone(),
+    )
+    .await?;
+    let ck_p2 = run(
+        "checkpoint",
+        Some(&nid_r),
+        json!({
+            "kind": "reduction",
+            "standard": "lean-kernel",
+            "obligation_id": "obligation-000001",
+            "route_id": route_2,
+            "claim": claim_p,
+            "formal_target": ft_red2_pend,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [sha_red2_pend]
+        }),
+        Some(rev),
+        Some("ck-p2"),
+    )?;
+    rev = ck_p2["revision"].as_u64().ok_or("rev")?;
+    let ck_p2_id = ck_p2["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ckp2")?
+        .to_string();
+    let _ = record_attested_review_with_correspondence(
+        &attack_root,
+        &ws,
+        &verifier_dir,
+        &mut ws_rev,
+        &mut rev,
+        &AttestedReviewSpec {
+            asg_id: "asg-red2-p-t2",
+            run_id: "run-red2-p-t2",
+            review_role: "result",
+            target_id: &ck_p2_id,
+            contract_digest: &cdig,
+        },
+        false,
+    )?;
+    let acc_p2 = run(
+        "accept",
+        Some(&ck_p2_id),
+        json!({"outcome": "reduction", "classification": "analytical", "standard": "lean-kernel", "dependency_ids": []}),
+        Some(rev),
+        Some("acc-p2"),
+    )?;
+    rev = acc_p2["revision"].as_u64().ok_or("rev")?;
+
+    let rev_before_c3 = rev;
+    let c3_err = run(
+        "review",
+        None,
+        json!({
+            "target_id": route_2,
+            "kind": "result",
+            "decision": "reject",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt2-t1-adv", "attestation_id": "review-assignment:asg-rt2-t1-adv"},
+            "blocking_objections": [format!("adverse route review on {route_2}")],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(rev),
+        Some("rv-rt2-t1-before-pending"),
+    )
+    .err()
+    .ok_or("adverse review predating pending reduction on unestablished route must fail admission")?;
+    assert!(
+        c3_err
+            .to_string()
+            .contains("review_adverse_predates_acceptance"),
+        "Control #3: expected review_adverse_predates_acceptance, got: {c3_err}"
+    );
+    let status_after_c3 = run("status", None, json!({}), None, None)?;
+    assert_eq!(
+        status_after_c3["revision"].as_u64(),
+        Some(rev_before_c3),
+        "Control #3: refused adverse review on unestablished route must leave journal revision untouched"
+    );
+    Ok(())
+}

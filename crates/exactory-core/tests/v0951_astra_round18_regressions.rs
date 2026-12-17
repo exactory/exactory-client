@@ -2223,6 +2223,58 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
             "objective_id": obj_id
         }))?;
 
+        let mut ob_cids: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for ob in &obligations {
+            if let (Some(oid), Some(cl)) = (ob.get("id").and_then(Value::as_str), ob.get("claim")) {
+                ob_cids.insert(oid.to_string(), compute_claim_identity(cl)?);
+            }
+        }
+        let mut route_imp_by_id: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for rt in &routes {
+            if let Some(rid) = rt.get("id").and_then(Value::as_str) {
+                let conc = rt.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                let prems: Vec<&str> = rt
+                    .get("premises")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let prem_claims: Vec<Value> = prems
+                    .iter()
+                    .map(|pid| {
+                        json!({
+                            "obligation_id": pid,
+                            "claim_identity": ob_cids.get(*pid).cloned(),
+                        })
+                    })
+                    .collect();
+                let mut imm = serde_json::Map::new();
+                imm.insert("id".into(), json!(rid));
+                imm.insert("conclusion".into(), json!(conc));
+                imm.insert(
+                    "conclusion_claim_identity".into(),
+                    json!(ob_cids.get(conc).cloned()),
+                );
+                imm.insert("premises".into(), json!(prems));
+                imm.insert("premise_claims".into(), json!(prem_claims));
+                if let Some(cls) = rt
+                    .get("classification")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    imm.insert("classification".into(), json!(cls));
+                }
+                let imp_dig = compute_canonical_digest(&json!({
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": rid,
+                    "route": Value::Object(imm),
+                }))?;
+                route_imp_by_id.insert(rid.to_string(), imp_dig);
+            }
+        }
         let mut cks_with_sha = Vec::with_capacity(checkpoints.len());
         let mut accs_with_review = Vec::with_capacity(acceptances.len());
         let mut acc_review_records: Vec<(String, Value)> = Vec::new();
@@ -2232,6 +2284,14 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
             let asg_id = format!("asg-{aid}");
             let run_id = format!("run-{aid}");
             let rev_id = format!("rev-{aid}");
+            let mut cand_val = ck["result_candidate"].clone();
+            if cand_val.get("outcome").and_then(Value::as_str) == Some("reduction")
+                && let Some(rid) = cand_val.get("route_id").and_then(Value::as_str)
+                && let Some(imp_dig) = route_imp_by_id.get(rid)
+            {
+                cand_val["route_implication_digest"] = json!(imp_dig);
+            }
+            let cand_dig = compute_canonical_digest(&cand_val)?;
             let mut pkt_obj = json!({
                 "id": cid,
                 "obligation_id": ck["obligation_id"],
@@ -2240,7 +2300,7 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
                 "objective_id": obj_id,
                 "contract_digest": cdig,
                 "target_id": cid,
-                "result_candidate": ck["result_candidate"],
+                "result_candidate": cand_val,
                 "subject_envelope": {
                     "schema_version": 2,
                     "objective_id": obj_id,
@@ -2305,9 +2365,12 @@ fn round18_p1_6_memoized_dag_witness_and_beyond_64_route_combinations() -> TestR
                 .as_u64()
                 .ok_or("rev")?;
             let mut ck2 = ck.clone();
+            ck2["result_candidate"] = cand_val;
+            ck2["result_candidate_digest"] = json!(cand_dig);
             ck2["checkpoint_sha256"] = json!(ck_sha);
             cks_with_sha.push(ck2);
             let mut a2 = acc.clone();
+            a2["result_candidate_digest"] = json!(cand_dig);
             a2["checkpoint_sha256"] = json!(ck_sha);
             a2["review_assignment_id"] = json!(asg_id);
             a2["acceptance_policy_version"] = json!(2);

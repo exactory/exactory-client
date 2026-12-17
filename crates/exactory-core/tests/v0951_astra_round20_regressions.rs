@@ -26957,6 +26957,56 @@ fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResu
         has_route_adv_lc,
         "same-journal redelivery must persist route_adverse_review_supersession lifecycle for '{acc_red_id}'"
     );
+    // End-to-end Round 35 P1-2 (Control #4) check: on a copy of `ws` carrying the persisted
+    // `route_adverse_review_supersession` lifecycle where `asg-rt-t2-rej` subsequently becomes
+    // unready (contaminated -> skipped by live route chronology), `deliver-closure` on `att_root`
+    // (using distinct replacement `acc_red_t3_id`) MUST STILL fail closed!
+    {
+        let ws_unready = td.path().join("ws-r36-p12-unready");
+        copy_tree_dir(&ws, &ws_unready)?;
+        let ws_u_rev = ResearchStore::open(&ws_unready, false)?
+            .load_snapshot()?
+            .revision;
+        let _ = exactory_core::review::record_output_refusal(
+            &ws_unready,
+            json!({
+                "id": "ref-r36-unready-t2",
+                "assignment_id": "asg-rt-t2-rej",
+                "attempt_id": "run-rt-t2-rej",
+                "code": "invalid_json",
+                "check": "review.shape",
+                "details": "adverse assignment attempt subsequently refused"
+            }),
+            ws_u_rev,
+            "ref-r36-unready-t2",
+        )?;
+        let att_u_seq = run(&att_root, "status", None, json!({}), None, None)?["revision"]
+            .as_u64()
+            .ok_or("seq")?;
+        let del_cls_unready_err = execute_search_command_in_verifier_dir(
+            &att_root,
+            &SearchCommandRequest {
+                command: "deliver-closure",
+                target: None,
+                spec: json!({"workspace": ws_unready.display().to_string()}),
+                workspace_root: Some(&ws_unready),
+                expected_revision: Some(att_u_seq),
+                request_id: Some("del-cls-unready-dest-rt-lc"),
+                is_check: false,
+            },
+            None,
+        )
+        .err()
+        .ok_or(
+            "deliver-closure must fail closed when destination route_adverse_review_supersession assignment is no longer ready",
+        )?;
+        assert!(
+            del_cls_unready_err
+                .to_string()
+                .contains("native_attempt_acceptance_status_unauthenticated"),
+            "expected native_attempt_acceptance_status_unauthenticated on unready destination route-adverse lifecycle, got: {del_cls_unready_err}"
+        );
+    }
     let native_t3 = snap_t3
         .get_record("native_attempt", &dig_t3)
         .ok_or("native_t3")?;

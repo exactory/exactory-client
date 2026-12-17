@@ -1385,12 +1385,17 @@ fn validate_authenticated_checkpoint_subject_indexed(
                     "native_review_subject_mismatch: {field_prefix} delivered route '{auth_rid}' premises disagree with authenticated reduction checkpoint '{ckpt_id}'"
                 )));
             }
-            if let Some(auth_imp_dig) = auth_cand
+            let auth_imp_dig_opt = auth_cand
                 .get("route_implication_digest")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if require_strict_envelope && auth_imp_dig_opt.is_none() {
+                return Err(CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} strict reduction candidate for '{ckpt_id}' missing route_implication_digest"
+                )));
+            }
+            if let Some(auth_imp_dig) = auth_imp_dig_opt {
                 let objective_id = native
                     .get("objective_id")
                     .and_then(Value::as_str)
@@ -1439,6 +1444,25 @@ fn validate_authenticated_checkpoint_subject_indexed(
                         "native_review_subject_mismatch: {field_prefix} delivered route '{auth_rid}' implication digest '{reconstructed_imp_dig}' disagrees with authenticated reduction checkpoint '{auth_imp_dig}'"
                     )));
                 }
+            }
+        } else {
+            // Round 35 P0-1: Non-reduction acceptances and checkpoints MUST NOT carry a `route_id`
+            // association so a proof or counterexample can never be linked to an unrelated route
+            // adverse lifecycle transition.
+            let has_non_empty_route_id = |v: &Value| {
+                v.get("route_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            };
+            if has_non_empty_route_id(acc)
+                || has_non_empty_route_id(ckpt)
+                || has_non_empty_route_id(auth_cand)
+                || has_non_empty_route_id(auth_pkt)
+            {
+                return Err(CoreError::Validation(format!(
+                    "native_review_subject_mismatch: {field_prefix} non-reduction acceptance '{acc_id}' (outcome '{outcome}') cannot carry route_id metadata"
+                )));
             }
         }
     }
@@ -1509,7 +1533,7 @@ pub(crate) struct ResolvedPacketDerivedScope {
 struct PendingCkptAdverseInvs<'a> {
     cid: &'a str,
     ckpt_sha: String,
-    invs: Vec<(String, String)>,
+    invs: Vec<(String, String, Option<String>)>,
 }
 
 /// Reusable per-snapshot memo for checkpoint, route, and closure store adverse-review chronology
@@ -2717,7 +2741,7 @@ struct ChronologyScanState<'a> {
 fn collect_authenticated_checkpoint_adverse_invocations(
     input: &CheckpointAdverseScanInput<'_>,
     state: &mut ChronologyScanState<'_>,
-) -> CoreResult<Vec<(String, String)>> {
+) -> CoreResult<Vec<(String, String, Option<String>)>> {
     let candidates = collect_result_chronology_candidates_cached(
         &ResultChronologyQuery {
             snap: input.snap,
@@ -2734,7 +2758,7 @@ fn collect_authenticated_checkpoint_adverse_invocations(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut authed_adverse_invs: Vec<(String, String)> = Vec::new();
+    let mut authed_adverse_invs: Vec<(String, String, Option<String>)> = Vec::new();
     for cand_asg_id in candidates {
         state
             .budget
@@ -2963,7 +2987,11 @@ fn collect_authenticated_checkpoint_adverse_invocations(
         if !verified_dec_ok {
             continue;
         }
-        authed_adverse_invs.push((cand_asg_id, verified_adv.invocation_id));
+        authed_adverse_invs.push((
+            cand_asg_id,
+            verified_adv.invocation_id,
+            verified_adv.invocation_record_kind,
+        ));
     }
     Ok(authed_adverse_invs)
 }
@@ -3058,10 +3086,11 @@ fn resolve_latest_checkpoint_adverse_review_cached(
     } else {
         let rev_map = ensure_memo_attempt_event_rev_map(input.snap, memo)?;
         let mut latest: Option<(String, u64)> = None;
-        for (adv_asg_id, adv_inv_id) in authed_adverse_invs {
-            let adv_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+        for (adv_asg_id, adv_inv_id, adv_rec_kind) in authed_adverse_invs {
+            let adv_order_rev = resolve_review_record_ordering_revision_from_ref(
                 input.snap,
                 EventRevMapRef::Owned(rev_map),
+                adv_rec_kind.as_deref(),
                 &adv_inv_id,
                 &format!(
                     "checkpoint '{}' adverse review '{adv_asg_id}'",
@@ -3174,7 +3203,7 @@ pub(crate) fn verify_target_result_approval_postdates_store_adverse_reviews_cach
                 },
                 &mut scan_state,
             )?;
-            let mut found: Vec<(String, String)> = Vec::new();
+            let mut found: Vec<(String, String, Option<String>)> = Vec::new();
             let target_label = format!(" on target '{}'", req.target_id);
             for cand_asg_id in candidates {
                 scan_state
@@ -3379,7 +3408,11 @@ pub(crate) fn verify_target_result_approval_postdates_store_adverse_reviews_cach
                 if !verified_dec_ok {
                     continue;
                 }
-                found.push((cand_asg_id, verified_adv.invocation_id));
+                found.push((
+                    cand_asg_id,
+                    verified_adv.invocation_id,
+                    verified_adv.invocation_record_kind,
+                ));
             }
             found
         };
@@ -3388,10 +3421,11 @@ pub(crate) fn verify_target_result_approval_postdates_store_adverse_reviews_cach
         } else {
             let rev_map = ensure_memo_attempt_event_rev_map(req.snap, memo)?;
             let mut latest: Option<(String, u64)> = None;
-            for (adv_asg_id, adv_inv_id) in authed_adverse_invs {
-                let adv_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+            for (adv_asg_id, adv_inv_id, adv_rec_kind) in authed_adverse_invs {
+                let adv_order_rev = resolve_review_record_ordering_revision_from_ref(
                     req.snap,
                     EventRevMapRef::Owned(rev_map),
+                    adv_rec_kind.as_deref(),
                     &adv_inv_id,
                     &format!("target '{}' adverse review '{adv_asg_id}'", req.target_id),
                 )?;
@@ -3438,6 +3472,9 @@ pub(crate) struct ClosureLifecycleCheckRequest<'a> {
     pub(crate) acc_ckpt_by_id: &'a BTreeMap<String, String>,
     pub(crate) acc_ckpt_sha_by_id: &'a BTreeMap<String, String>,
     pub(crate) verified_acc_inv_by_id: &'a BTreeMap<String, String>,
+    pub(crate) scoped_route_ids: &'a BTreeSet<String>,
+    pub(crate) acc_route_by_id: &'a BTreeMap<String, String>,
+    pub(crate) route_approval_inv_by_id: &'a BTreeMap<String, String>,
 }
 
 struct DestAdverseAuthContext<'a> {
@@ -3487,17 +3524,30 @@ pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
                     "native_closure_superseded_acceptance: closure depends on acceptance '{ex_acc_id}' which has terminal lifecycle status '{ex_status}' in destination store"
                 )));
             }
-            if matches!(
-                ex_lc.get("reason").and_then(Value::as_str).map(str::trim),
-                Some("adverse_review_supersession")
-            ) && let Some(adv_ckpt_id) = ex_lc
-                .pointer("/adverse_review/checkpoint_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && scoped_ckpts.contains(adv_ckpt_id)
-            {
-                matching_adverse_lcs.push(ex_lc);
+            match ex_lc.get("reason").and_then(Value::as_str).map(str::trim) {
+                Some("adverse_review_supersession") => {
+                    if let Some(adv_ckpt_id) = ex_lc
+                        .pointer("/adverse_review/checkpoint_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && scoped_ckpts.contains(adv_ckpt_id)
+                    {
+                        matching_adverse_lcs.push(ex_lc);
+                    }
+                }
+                Some("route_adverse_review_supersession") => {
+                    if let Some(adv_route_id) = ex_lc
+                        .pointer("/adverse_review/route_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && req.scoped_route_ids.contains(adv_route_id)
+                    {
+                        matching_adverse_lcs.push(ex_lc);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -3525,6 +3575,7 @@ pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
             .ok_or_else(|| CoreError::Validation("missing chronology memo".into()))?,
     };
     let mut authed_adv_ckpt_revs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut authed_adv_route_revs: BTreeMap<String, u64> = BTreeMap::new();
     if !matching_adverse_lcs.is_empty() {
         ensure_memo_review_index_charged(memo, review_index)?;
         let rev_map = ensure_memo_attempt_event_rev_map(req.dest_snap, memo)?;
@@ -3538,16 +3589,26 @@ pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
         };
         let mut seen_adv_pairs: BTreeSet<(String, String)> = BTreeSet::new();
         for ex_lc in matching_adverse_lcs {
-            if let Some((DestAdverseLifecycleTarget::Checkpoint(adv_ckpt_id), adv_order_rev)) =
+            if let Some((adv_target, adv_order_rev)) =
                 authenticate_destination_adverse_lifecycle_record(
                     &auth_ctx,
                     ex_lc,
                     &mut seen_adv_pairs,
                 )?
             {
-                let entry = authed_adv_ckpt_revs.entry(adv_ckpt_id).or_insert(0);
-                if adv_order_rev > *entry {
-                    *entry = adv_order_rev;
+                match adv_target {
+                    DestAdverseLifecycleTarget::Checkpoint(adv_ckpt_id) => {
+                        let entry = authed_adv_ckpt_revs.entry(adv_ckpt_id).or_insert(0);
+                        if adv_order_rev > *entry {
+                            *entry = adv_order_rev;
+                        }
+                    }
+                    DestAdverseLifecycleTarget::Route(adv_route_id) => {
+                        let entry = authed_adv_route_revs.entry(adv_route_id).or_insert(0);
+                        if adv_order_rev > *entry {
+                            *entry = adv_order_rev;
+                        }
+                    }
                 }
             }
         }
@@ -3608,6 +3669,49 @@ pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
                     "native_closure_superseded_acceptance: closure acceptance '{acc_id}' (rev={orig_order_rev}) on checkpoint '{ckpt_id}' predates destination adverse review (rev={adv_order_rev})"
                 )));
             }
+        }
+        if let Some(route_id) = req.acc_route_by_id.get(acc_id)
+            && let Some(&adv_order_rev) = authed_adv_route_revs.get(route_id)
+        {
+            let Some(orig_inv_id) = req.verified_acc_inv_by_id.get(acc_id) else {
+                return Err(CoreError::Validation(format!(
+                    "native_closure_superseded_acceptance: closure reduction acceptance '{acc_id}' on adversely reviewed route '{route_id}' lacks verified invocation ordering"
+                )));
+            };
+            let rev_map = ensure_memo_attempt_event_rev_map(req.dest_snap, memo)?;
+            let orig_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+                req.dest_snap,
+                EventRevMapRef::Owned(rev_map),
+                orig_inv_id,
+                &format!("closure acceptance '{acc_id}'"),
+            )?;
+            if orig_order_rev <= adv_order_rev {
+                return Err(CoreError::Validation(format!(
+                    "native_closure_superseded_acceptance: closure reduction acceptance '{acc_id}' (rev={orig_order_rev}) on route '{route_id}' predates destination route adverse review (rev={adv_order_rev})"
+                )));
+            }
+        }
+    }
+    for route_id in req.scoped_route_ids {
+        let Some(&adv_order_rev) = authed_adv_route_revs.get(route_id) else {
+            continue;
+        };
+        let Some(orig_inv_id) = req.route_approval_inv_by_id.get(route_id) else {
+            return Err(CoreError::Validation(format!(
+                "native_closure_superseded_acceptance: closure route '{route_id}' on adversely reviewed route lacks verified approval invocation ordering"
+            )));
+        };
+        let rev_map = ensure_memo_attempt_event_rev_map(req.dest_snap, memo)?;
+        let orig_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+            req.dest_snap,
+            EventRevMapRef::Owned(rev_map),
+            orig_inv_id,
+            &format!("closure route '{route_id}'"),
+        )?;
+        if orig_order_rev <= adv_order_rev {
+            return Err(CoreError::Validation(format!(
+                "native_closure_superseded_acceptance: closure route '{route_id}' approval (rev={orig_order_rev}) predates destination route adverse review (rev={adv_order_rev})"
+            )));
         }
     }
     Ok(())
@@ -3753,9 +3857,10 @@ fn authenticate_destination_adverse_lifecycle_record(
             "native_attempt_acceptance_status_unauthenticated: destination adverse review '{adv_asg_id}' is an unblocked approval"
         )));
     }
-    let adv_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+    let adv_order_rev = resolve_review_record_ordering_revision_from_ref(
         ctx.snap,
         ctx.attempt_event_rev_by_id,
+        verified_adv.invocation_record_kind.as_deref(),
         &verified_adv.invocation_id,
         &format!("destination adverse review '{adv_asg_id}'"),
     )?;
@@ -3830,39 +3935,64 @@ fn index_lifecycle_store_events<'a>(
 /// `review_output_correction` record. On evented stores, verifies against the committed
 /// `StoreEvent.revision` (and rejects any tampered `recorded_revision`). On eventless stores,
 /// requires a positive `recorded_revision` stamped by immutable review recording, refusing
-/// supersession whenever ordering cannot be established (Round 24 P0-1).
-fn resolve_review_attempt_ordering_revision(
-    snap: &StoreSnapshot,
-    attempt_event_rev_by_id: &BTreeMap<(&str, &str), u64>,
-    inv_id: &str,
-    label: &str,
-) -> CoreResult<u64> {
-    resolve_review_attempt_ordering_revision_from_ref(
-        snap,
-        EventRevMapRef::Borrowed(attempt_event_rev_by_id),
-        inv_id,
-        label,
-    )
-}
-
+/// supersession whenever ordering cannot be established (Round 24 P0-1, Round 35 P1-3).
 fn resolve_review_attempt_ordering_revision_from_ref(
     snap: &StoreSnapshot,
     attempt_event_rev_by_id: EventRevMapRef<'_>,
     inv_id: &str,
     label: &str,
 ) -> CoreResult<u64> {
-    let (rec_kind, att_rec) = snap
-        .get_record("review_attempt", inv_id)
-        .map(|r| ("review_attempt", r))
-        .or_else(|| {
-            snap.get_record("review_output_correction", inv_id)
-                .map(|r| ("review_output_correction", r))
-        })
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "native_attempt_acceptance_status_unauthenticated: {label} review_attempt '{inv_id}' not found in store"
-            ))
-        })?;
+    resolve_review_record_ordering_revision_from_ref(
+        snap,
+        attempt_event_rev_by_id,
+        None,
+        inv_id,
+        label,
+    )
+}
+
+fn resolve_review_record_ordering_revision_from_ref(
+    snap: &StoreSnapshot,
+    attempt_event_rev_by_id: EventRevMapRef<'_>,
+    preferred_kind_opt: Option<&str>,
+    inv_id: &str,
+    label: &str,
+) -> CoreResult<u64> {
+    let (rec_kind, att_rec) = match preferred_kind_opt {
+        Some("review_output_correction") => snap
+            .get_record("review_output_correction", inv_id)
+            .map(|r| ("review_output_correction", r))
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: {label} review_output_correction '{inv_id}' not found in store"
+                ))
+            })?,
+        Some("review_attempt") => snap
+            .get_record("review_attempt", inv_id)
+            .map(|r| ("review_attempt", r))
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: {label} review_attempt '{inv_id}' not found in store"
+                ))
+            })?,
+        _ => match (
+            snap.get_record("review_attempt", inv_id),
+            snap.get_record("review_output_correction", inv_id),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: {label} invocation '{inv_id}' is ambiguous across both review_attempt and review_output_correction"
+                )));
+            }
+            (Some(r), None) => ("review_attempt", r),
+            (None, Some(r)) => ("review_output_correction", r),
+            (None, None) => {
+                return Err(CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: {label} review_attempt '{inv_id}' not found in store"
+                )));
+            }
+        },
+    };
     let recorded_rev = match att_rec.get("recorded_revision") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().filter(|&r| r > 0).ok_or_else(|| {
@@ -4212,25 +4342,38 @@ fn verify_causal_acceptance_subject_binding_cached(
             "native_attempt_acceptance_status_unauthenticated: original review output_digest disagrees for '{cur_id}'"
         )));
     }
-    let orig_order_rev = resolve_review_attempt_ordering_revision(
+    let orig_order_rev = resolve_review_record_ordering_revision_from_ref(
         ctx.snap,
-        ctx.attempt_event_rev_by_id,
+        EventRevMapRef::Borrowed(ctx.attempt_event_rev_by_id),
+        orig_verified.invocation_record_kind.as_deref(),
         &orig_verified.invocation_id,
         &format!("original acceptance '{cur_id}'"),
     )?;
-    let cur_route_id = cur_acc
-        .get("route_id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            ctx.subject_index
-                .ckpt_by_id
-                .get(cur_ckpt_id)
-                .and_then(|c| c.get("route_id"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    // Round 35 P0-1: Derive causal route identity EXCLUSIVELY from the authenticated reduction
+    // `result_candidate` (whose `route_id` and `route_implication_digest` were just verified
+    // against `native.routes[]` by `validate_authenticated_checkpoint_subject_indexed`). Non-reduction
+    // proofs and counterexamples NEVER acquire a route association.
+    let cur_route_id = if cur_acc.get("outcome").and_then(Value::as_str) == Some("reduction") {
+        orig_verified
+            .authenticated_native_packet
+            .as_ref()
+            .and_then(|pkt| pkt.get("result_candidate"))
+            .filter(|cand| {
+                cand.get("outcome").and_then(Value::as_str) == Some("reduction")
+                    && cand
+                        .get("route_implication_digest")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+            })
+            .and_then(|cand| cand.get("route_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let entry = VerifiedCausalAcceptance {
         checkpoint_id: cur_ckpt_id.to_string(),
         checkpoint_sha256: cur_ckpt_sha.to_string(),
@@ -4664,9 +4807,10 @@ fn validate_native_acceptance_lifecycle_transition(
                         ))
                     })?;
                 }
-                let adv_order_rev = resolve_review_attempt_ordering_revision(
+                let adv_order_rev = resolve_review_record_ordering_revision_from_ref(
                     snap,
-                    ctx.attempt_event_rev_by_id,
+                    EventRevMapRef::Borrowed(ctx.attempt_event_rev_by_id),
+                    verified_adv.invocation_record_kind.as_deref(),
                     &verified_adv.invocation_id,
                     &format!("adverse review '{adv_asg_id}' superseding '{acc_id}'"),
                 )?;
@@ -4955,9 +5099,10 @@ fn validate_native_acceptance_lifecycle_transition(
                         )));
                     }
                 }
-                let adv_order_rev = resolve_review_attempt_ordering_revision(
+                let adv_order_rev = resolve_review_record_ordering_revision_from_ref(
                     snap,
-                    ctx.attempt_event_rev_by_id,
+                    EventRevMapRef::Borrowed(ctx.attempt_event_rev_by_id),
+                    verified_adv.invocation_record_kind.as_deref(),
                     &verified_adv.invocation_id,
                     &format!("route adverse review '{adv_asg_id}' superseding '{acc_id}'"),
                 )?;
@@ -5917,18 +6062,19 @@ fn validate_v2_native_attempt_links_and_lifecycles<'a, 'b>(
                     .filter(|s| !s.is_empty())
             {
                 accepted_by_ckpt.entry(cid).or_default().push((aid, acc));
-                if let Some(rid) = acc
-                    .get("route_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        subject_index
-                            .ckpt_by_id
-                            .get(cid)
-                            .and_then(|c| c.get("route_id"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if acc.get("outcome").and_then(Value::as_str) == Some("reduction")
+                    && let Some(rid) = acc
+                        .get("route_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            subject_index
+                                .ckpt_by_id
+                                .get(cid)
+                                .and_then(|c| c.get("route_id"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                 {
                     accepted_by_route.entry(rid).or_default().push((aid, acc));
                 }
@@ -6169,17 +6315,18 @@ fn validate_v2_native_attempt_links_and_lifecycles<'a, 'b>(
                     .filter(|s| !s.is_empty())
             {
                 accepted_by_ckpt.entry(cid).or_default().push((aid, acc));
-                if let Some(rid) = acc
-                    .get("route_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        route_subj_idx
-                            .and_then(|sidx| sidx.ckpt_by_id.get(cid))
-                            .and_then(|c| c.get("route_id"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if acc.get("outcome").and_then(Value::as_str) == Some("reduction")
+                    && let Some(rid) = acc
+                        .get("route_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            route_subj_idx
+                                .and_then(|sidx| sidx.ckpt_by_id.get(cid))
+                                .and_then(|c| c.get("route_id"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                 {
                     accepted_by_route.entry(rid).or_default().push((aid, acc));
                 }
@@ -6421,10 +6568,11 @@ fn validate_v2_native_attempt_links_and_lifecycles<'a, 'b>(
             } in ckpt_adverse_invs
             {
                 let mut latest: Option<(String, u64)> = None;
-                for (adv_asg_id, adv_inv_id) in authed_invs {
-                    let adv_order_rev = resolve_review_attempt_ordering_revision(
+                for (adv_asg_id, adv_inv_id, adv_rec_kind) in authed_invs {
+                    let adv_order_rev = resolve_review_record_ordering_revision_from_ref(
                         snap,
-                        &event_indexes.attempt_event_rev_by_id,
+                        EventRevMapRef::Borrowed(&event_indexes.attempt_event_rev_by_id),
+                        adv_rec_kind.as_deref(),
                         &adv_inv_id,
                         &format!("checkpoint '{cid}' adverse review '{adv_asg_id}'"),
                     )?;
@@ -6892,12 +7040,20 @@ pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
                 "native_review_attempt_missing: {field_prefix} review_assignment '{assignment_id}' has no selected attempt"
             ))
         })?;
+    let selected_record_kind = match asg_state
+        .get("attempt_record_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("review_output_correction") => "review_output_correction",
+        _ => "review_attempt",
+    };
     let selected_rec = snap
-        .get_record("review_attempt", selected_attempt_id)
-        .or_else(|| snap.get_record("review_output_correction", selected_attempt_id))
+        .get_record(selected_record_kind, selected_attempt_id)
         .ok_or_else(|| {
             CoreError::Validation(format!(
-                "native_review_attempt_missing: {field_prefix} selected attempt '{selected_attempt_id}' for review_assignment '{assignment_id}' is missing"
+                "native_review_attempt_missing: {field_prefix} selected {selected_record_kind} '{selected_attempt_id}' for review_assignment '{assignment_id}' is missing"
             ))
         })?;
     let route_id = selected_rec
@@ -9792,9 +9948,16 @@ fn has_verified_claim_bound_review(
         else {
             return false;
         };
-        let selected_record = snap
-            .get_record("review_attempt", selected_attempt_id)
-            .or_else(|| snap.get_record("review_output_correction", selected_attempt_id));
+        let selected_record_kind = match asg_state
+            .get("attempt_record_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some("review_output_correction") => "review_output_correction",
+            _ => "review_attempt",
+        };
+        let selected_record = snap.get_record(selected_record_kind, selected_attempt_id);
         let Some(selected_rec) = selected_record else {
             return false;
         };
@@ -13491,6 +13654,8 @@ mod tests {
             [("acceptance-401".to_string(), post_adv_app_inv_id.clone())]
                 .into_iter()
                 .collect();
+        let empty_routes = BTreeSet::new();
+        let empty_route_map = BTreeMap::new();
         validate_closure_acceptances_against_destination_lifecycles(
             &ClosureLifecycleCheckRequest {
                 dest_snap: &snap,
@@ -13503,6 +13668,9 @@ mod tests {
                 acc_ckpt_by_id: &acc_ckpt,
                 acc_ckpt_sha_by_id: &acc_sha,
                 verified_acc_inv_by_id: &acc_inv,
+                scoped_route_ids: &empty_routes,
+                acc_route_by_id: &empty_route_map,
+                route_approval_inv_by_id: &empty_route_map,
             },
             Some(&mut closure_memo),
         )?;
@@ -16291,6 +16459,1058 @@ mod tests {
                 .contains("native_attempt_lifecycle_resource_limit"),
             "expected native_attempt_lifecycle_resource_limit, got: {over_err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn round36_p0_1_p1_2_p1_3_causal_route_closure_and_output_correction_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempfile::tempdir()?;
+        let ws = td.path().join("ws-r36");
+        let stmt = "Round 36 causal route binding, closure route-adverse lifecycle, and output correction chronology theorem.";
+        let mut ws_rev = crate::problem::init_problem_workspace(
+            &ws,
+            json!({
+                "slug": "r36-unit",
+                "area": "math.CO",
+                "field": "Combinatorics",
+                "authors": ["author-1"],
+                "statement": stmt,
+                "review_protocol": "exactory-problem-review-v7"
+            }),
+            0,
+            "init-r36",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::problem::record_problem_statement(
+            &ws,
+            json!({
+                "id": "stmt-1",
+                "title": "Round 36 theorem",
+                "area": "math.CO",
+                "statement": stmt,
+                "resolution_criteria": "Prove the stated mathematical property rigorously or construct an explicit counterexample.",
+                "neighbours": [],
+                "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+            }),
+            ws_rev,
+            "stmt-r36",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::register_review_route(
+            &ws,
+            json!({
+                "id": "route-openai",
+                "adapter": "openai_responses_v1",
+                "model": "gpt-6.3-astra",
+                "endpoint": "https://api.openai.com/v1/responses",
+                "configuration": {}
+            }),
+            ws_rev,
+            "reg-r36",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::set_review_budget(
+            &ws,
+            Some(4096),
+            "r36 budget",
+            ws_rev,
+            "bud-r36",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::record_route_probe(
+            &ws,
+            json!({
+                "id": "probe-r36",
+                "route_id": "route-openai",
+                "status": "completed",
+                "allowed_control": "allow-r36",
+                "evidence_control": "evid-r36",
+                "observed_text": "allow-r36 evid-r36",
+                "excluded_sources_checked": crate::review::EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            ws_rev,
+            "probe-r36",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        let store = crate::store::ResearchStore::open(&ws, false)?;
+        let arts = store.build_artifact_store();
+        let obj_id = "objective-000001";
+        let att_root = "/tmp/att-r36";
+        let claim = json!({
+            "statement": stmt,
+            "quantifiers": [],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "r36-root"}
+        });
+        let lemma_claim = json!({
+            "statement": "Round 36 auxiliary lemma.",
+            "quantifiers": [],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "r36-lemma"}
+        });
+        let contract = json!({
+            "objective_id": obj_id,
+            "original_claim": claim,
+            "assumption_ids": [],
+            "root_obligation": "obligation-000001",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"]
+        });
+        let cdig = compute_canonical_digest(&contract)?;
+        let root_cid = compute_claim_identity(&claim)?;
+        let lemma_cid = compute_claim_identity(&lemma_claim)?;
+        let ctx_ev = json!({
+            "input_verified": true,
+            "context_provenance": "harness_constructed_http_wire",
+            "excluded_sources": crate::review::EXCLUDED_SOURCES,
+            "tool_calls_count": 0,
+            "compaction_detected": false,
+            "canary_clean": true,
+            "email_leak_clean": true,
+            "isolation_assurance_tier": "harness_constructed_http_wire"
+        });
+
+        let route_rec = json!({
+            "id": "route-000001",
+            "conclusion": "obligation-000001",
+            "premises": ["obligation-000002"],
+            "classification": "analytical",
+            "status": "proposed"
+        });
+        let (rt_sha, rt_pkt) = build_canonical_route_review_packet_and_digest(
+            obj_id,
+            &cdig,
+            "route-000001",
+            &route_rec,
+            |oid| match oid {
+                "obligation-000001" => Ok(Some(root_cid.clone())),
+                "obligation-000002" => Ok(Some(lemma_cid.clone())),
+                _ => Ok(None),
+            },
+        )?;
+
+        let make_non_red_ckpt =
+            |ckpt_id: &str,
+             outcome: &str|
+             -> Result<(Value, String, String), Box<dyn std::error::Error>> {
+                let ck = json!({
+                    "id": ckpt_id,
+                    "kind": "proof",
+                    "outcome": outcome,
+                    "classification": "analytical",
+                    "obligation_id": "obligation-000001",
+                    "claim": claim,
+                    "claim_identity": root_cid,
+                    "standard": "reviewed",
+                    "dependency_ids": [],
+                    "evidence_digests": [],
+                    "result_candidate": {
+                        "kind": "proof",
+                        "outcome": outcome,
+                        "classification": "analytical",
+                        "obligation_id": "obligation-000001",
+                        "claim": claim,
+                        "claim_identity": root_cid,
+                        "standard": "reviewed",
+                        "dependency_ids": [],
+                        "evidence_digests": []
+                    }
+                });
+                let sha = compute_canonical_digest(&ck)?;
+                let cand = compute_canonical_digest(&ck["result_candidate"])?;
+                Ok((ck, sha, cand))
+            };
+        let (pf_ck_pkt, pf_ck_sha, pf_cand_dig) = make_non_red_ckpt("checkpoint-000001", "proof")?;
+        let (ce_ck_pkt, ce_ck_sha, ce_cand_dig) =
+            make_non_red_ckpt("checkpoint-000002", "counterexample")?;
+        let red_ck_pkt = json!({
+            "id": "checkpoint-000003",
+            "kind": "reduction",
+            "outcome": "reduction",
+            "classification": "analytical",
+            "obligation_id": "obligation-000001",
+            "route_id": "route-000001",
+            "claim": claim,
+            "claim_identity": root_cid,
+            "standard": "reviewed",
+            "dependency_ids": [],
+            "evidence_digests": [],
+            "result_candidate": {
+                "kind": "reduction",
+                "outcome": "reduction",
+                "classification": "analytical",
+                "obligation_id": "obligation-000001",
+                "route_id": "route-000001",
+                "premise_obligation_ids": ["obligation-000002"],
+                "route_implication_digest": rt_sha,
+                "claim": claim,
+                "claim_identity": root_cid,
+                "standard": "reviewed",
+                "dependency_ids": [],
+                "evidence_digests": []
+            }
+        });
+        let red_ck_sha = compute_canonical_digest(&red_ck_pkt)?;
+        let cls_pkt = json!({
+            "objective_id": obj_id,
+            "contract_digest": cdig,
+            "target_id": obj_id,
+            "root_obligation": "obligation-000001",
+            "outcome": "proof",
+            "acceptance_ids": ["acceptance-000001"]
+        });
+        let cls_sha = compute_canonical_digest(&cls_pkt)?;
+
+        let record_strict = |ws_rev: &mut u64,
+                             asg_id: &str,
+                             run_id: &str,
+                             reviewer_id: &str,
+                             target_id: &str,
+                             pkt: &Value,
+                             pkt_sha: &str,
+                             is_ckpt: bool,
+                             decision: &str,
+                             blocking: Vec<&str>|
+         -> Result<String, Box<dyn std::error::Error>> {
+            let mut out_doc = json!({
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": target_id,
+                "packet_sha256": pkt_sha,
+                "reviewer_id": reviewer_id,
+                "decision": decision,
+                "classification": "analytical",
+                "blocking_objections": blocking,
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            let mut ctx = json!({
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": target_id,
+                "packet_sha256": pkt_sha,
+                "native_packet": pkt
+            });
+            if is_ckpt {
+                out_doc["checkpoint_sha256"] = json!(pkt_sha);
+                ctx["checkpoint_sha256"] = json!(pkt_sha);
+            }
+            let out_ref = arts.put_bytes(
+                crate::store::encode_canonical_json(&out_doc)?.as_bytes(),
+                "application/json",
+            )?;
+            let out_sha = out_ref.sha256.clone();
+            *ws_rev = crate::review::create_review_assignment(
+                &ws,
+                json!({
+                    "id": asg_id,
+                    "dossier_id": target_id,
+                    "role": "native_math",
+                    "route_id": "route-openai",
+                    "reviewer_id": reviewer_id,
+                    "author_id": "author-1",
+                    "context": ctx
+                }),
+                *ws_rev,
+                &format!("ca-{asg_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            *ws_rev = crate::review::record_review_run(
+                &ws,
+                json!({
+                    "id": run_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": out_ref,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": ctx_ev
+                }),
+                *ws_rev,
+                &format!("rr-{asg_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            Ok(out_sha)
+        };
+
+        // T1 approvals for proof, counterexample, reduction, route, and closure.
+        let pf_out_dig = record_strict(
+            &mut ws_rev,
+            "asg-pf-t1",
+            "run-pf-t1",
+            "rev-pf-t1",
+            "checkpoint-000001",
+            &pf_ck_pkt,
+            &pf_ck_sha,
+            true,
+            "approve",
+            vec![],
+        )?;
+        let ce_out_dig = record_strict(
+            &mut ws_rev,
+            "asg-ce-t1",
+            "run-ce-t1",
+            "rev-ce-t1",
+            "checkpoint-000002",
+            &ce_ck_pkt,
+            &ce_ck_sha,
+            true,
+            "approve",
+            vec![],
+        )?;
+        let _red_t1_out = record_strict(
+            &mut ws_rev,
+            "asg-red-t1",
+            "run-red-t1",
+            "rev-red-t1",
+            "checkpoint-000003",
+            &red_ck_pkt,
+            &red_ck_sha,
+            true,
+            "approve",
+            vec![],
+        )?;
+        let _rt_t1_out = record_strict(
+            &mut ws_rev,
+            "asg-rt-t1",
+            "run-rt-t1",
+            "rev-rt-t1",
+            "route-000001",
+            &rt_pkt,
+            &rt_sha,
+            false,
+            "approve",
+            vec![],
+        )?;
+        let _cls_t1_out = record_strict(
+            &mut ws_rev,
+            "asg-cls-t1",
+            "run-cls-t1",
+            "rev-cls-t1",
+            obj_id,
+            &cls_pkt,
+            &cls_sha,
+            false,
+            "approve",
+            vec![],
+        )?;
+
+        // T2 adverse review on `route-000001`.
+        let rt_adv_out_dig = record_strict(
+            &mut ws_rev,
+            "asg-rt-t2-adv",
+            "run-rt-t2-adv",
+            "rev-rt-t2-adv",
+            "route-000001",
+            &rt_pkt,
+            &rt_sha,
+            false,
+            "reject",
+            vec!["route implication defect T2"],
+        )?;
+
+        // T3 genuinely newer replacement reduction approval (> T2).
+        let _red_t3_out = record_strict(
+            &mut ws_rev,
+            "asg-red-t3",
+            "run-red-t3",
+            "rev-red-t3",
+            "checkpoint-000003",
+            &red_ck_pkt,
+            &red_ck_sha,
+            true,
+            "approve",
+            vec![],
+        )?;
+        let snap_after_t3 = store.load_snapshot()?;
+
+        // ---- Control #1 (Round 35 P0-1): Authenticated non-reduction proof AND counterexample
+        //      MUST refuse an unrelated `route_adverse_review_supersession` lifecycle association,
+        //      including when checkpoint-only or acceptance `route_id` metadata is planted! ----
+        for (label, outcome, ckpt_id, ck_pkt, ck_sha, cand_dig, asg_id, run_id, rev_id, out_dig) in [
+            (
+                "proof",
+                "proof",
+                "checkpoint-000001",
+                &pf_ck_pkt,
+                &pf_ck_sha,
+                &pf_cand_dig,
+                "asg-pf-t1",
+                "run-pf-t1",
+                "rev-pf-t1",
+                &pf_out_dig,
+            ),
+            (
+                "counterexample",
+                "counterexample",
+                "checkpoint-000002",
+                &ce_ck_pkt,
+                &ce_ck_sha,
+                &ce_cand_dig,
+                "asg-ce-t1",
+                "run-ce-t1",
+                "rev-ce-t1",
+                &ce_out_dig,
+            ),
+        ] {
+            for plant_mode in ["plain", "checkpoint_only_route_id", "acceptance_route_id"] {
+                let mut ck_entry = ck_pkt.clone();
+                ck_entry["checkpoint_sha256"] = json!(ck_sha);
+                ck_entry["result_candidate_digest"] = json!(cand_dig);
+                if plant_mode == "checkpoint_only_route_id" {
+                    ck_entry["route_id"] = json!("route-000001");
+                }
+                let mut acc_entry = json!({
+                    "id": "acceptance-000001",
+                    "checkpoint_id": ckpt_id,
+                    "obligation_id": "obligation-000001",
+                    "outcome": outcome,
+                    "classification": "analytical",
+                    "standard": "reviewed",
+                    "status": "superseded",
+                    "claims_openness": true,
+                    "evidence_digests": [],
+                    "dependency_ids": [],
+                    "claim_identity": root_cid,
+                    "checkpoint_sha256": ck_sha,
+                    "result_candidate_digest": cand_dig,
+                    "acceptance_policy_version": 2,
+                    "witness_eligible": false,
+                    "review_id": "review-000001",
+                    "review_assignment_id": asg_id,
+                    "attestation_invocation_id": run_id,
+                    "attestation_output_digest": out_dig
+                });
+                if plant_mode == "acceptance_route_id" {
+                    acc_entry["route_id"] = json!("route-000001");
+                }
+                let deliv_dig = compute_delivered_acceptance_canonical_digest(&acc_entry)?;
+                let as_acc_dig =
+                    crate::math_search::compute_delivered_acceptance_as_accepted_digest(
+                        &acc_entry,
+                    )?;
+                let link_key = compute_canonical_digest(&json!({
+                    "attack_root": att_root,
+                    "objective_id": obj_id,
+                    "acceptance_digest": as_acc_dig
+                }))?;
+                let link_val = json!({
+                    "attack_root": att_root,
+                    "objective_id": obj_id,
+                    "acceptance_digest": as_acc_dig,
+                    "delivered_acceptance_digest": as_acc_dig,
+                    "acceptance_id": "acceptance-000001",
+                    "checkpoint_id": ckpt_id,
+                    "evidence_digests": [],
+                    "review": {
+                        "assignment_id": asg_id,
+                        "invocation_id": run_id,
+                        "output_digest": out_dig,
+                        "reviewer_id": rev_id,
+                        "checkpoint_sha256": ck_sha,
+                        "contract_digest": cdig,
+                        "strict_envelope": true,
+                        "acceptance_policy_version": 2,
+                        "summary_policy_version": 2
+                    }
+                });
+                let lc_key = compute_canonical_digest(&json!({
+                    "attack_root": att_root,
+                    "objective_id": obj_id,
+                    "acceptance_id": "acceptance-000001",
+                    "delivered_acceptance_digest": deliv_dig
+                }))?;
+                let lc_val = json!({
+                    "attack_root": att_root,
+                    "objective_id": obj_id,
+                    "acceptance_id": "acceptance-000001",
+                    "status": "superseded",
+                    "delivered_acceptance_digest": deliv_dig,
+                    "reason": "route_adverse_review_supersession",
+                    "adverse_review": {
+                        "assignment_id": "asg-rt-t2-adv",
+                        "invocation_id": "run-rt-t2-adv",
+                        "output_digest": rt_adv_out_dig,
+                        "reviewer_id": "rev-rt-t2-adv",
+                        "decision": "reject",
+                        "blocking_objections": ["route implication defect T2"],
+                        "route_id": "route-000001",
+                        "packet_sha256": rt_sha,
+                        "contract_digest": cdig,
+                        "strict_envelope": true
+                    }
+                });
+                let summary = json!({
+                    "summary_policy_version": 2,
+                    "attack_root": att_root,
+                    "objective_id": obj_id,
+                    "contract": contract,
+                    "obligations": [
+                        {"id": "obligation-000001", "claim": claim, "proof_policy": "reviewed", "status": "open"},
+                        {"id": "obligation-000002", "claim": lemma_claim, "proof_policy": "reviewed", "status": "open"}
+                    ],
+                    "checkpoints": [ck_entry],
+                    "acceptances": [acc_entry],
+                    "routes": [route_rec],
+                    "state": {
+                        "proof_status": "open",
+                        "execution_status": "active",
+                        "witness_mode": "strict_v2",
+                        "root_resolution_eligible": false,
+                        "root_resolution_outcome": null,
+                        "root_witness_kind": null,
+                        "root_witness_acceptance_ids": [],
+                        "root_witness_route_ids": []
+                    }
+                });
+                let err = validate_proposed_native_attempt_lifecycle_before_publish(
+                    &snap_after_t3,
+                    &arts,
+                    &summary,
+                    &[(link_key, link_val)],
+                    &[(lc_key, lc_val)],
+                    &[],
+                    2,
+                )
+                .err()
+                .ok_or_else(|| {
+                    format!(
+                        "non-reduction {label} ({plant_mode}) must refuse route_adverse_review_supersession"
+                    )
+                })?;
+                let msg = err.to_string();
+                if plant_mode == "plain" {
+                    assert!(
+                        msg.contains("not causally linked to acceptance"),
+                        "{label} ({plant_mode}): expected causal-link refusal, got: {msg}"
+                    );
+                } else {
+                    assert!(
+                        msg.contains("cannot carry route_id metadata")
+                            || msg.contains("native_review_subject_mismatch"),
+                        "{label} ({plant_mode}): expected route_id rejection on non-reduction, got: {msg}"
+                    );
+                }
+            }
+        }
+
+        // ---- Controls #4 & #5 (Round 35 P1-2): Closure delivery MUST enforce a destination
+        //      `route_adverse_review_supersession` lifecycle against distinct replacement
+        //      acceptances (including when the original adverse assignment is no longer ready),
+        //      while still permitting a genuinely newer replacement approval! ----
+        let dest_route_adv_lc = json!({
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "acceptance_id": "acceptance-000001",
+            "status": "superseded",
+            "delivered_acceptance_digest": "a".repeat(64),
+            "reason": "route_adverse_review_supersession",
+            "adverse_review": {
+                "assignment_id": "asg-rt-t2-adv",
+                "invocation_id": "run-rt-t2-adv",
+                "output_digest": rt_adv_out_dig,
+                "reviewer_id": "rev-rt-t2-adv",
+                "decision": "reject",
+                "blocking_objections": ["route implication defect T2"],
+                "route_id": "route-000001",
+                "packet_sha256": rt_sha,
+                "contract_digest": cdig,
+                "strict_envelope": true
+            }
+        });
+        let mut snap_with_dest_rt_lc = snap_after_t3.clone();
+        snap_with_dest_rt_lc
+            .records
+            .entry("native_acceptance_lifecycle".into())
+            .or_default()
+            .insert(
+                "lc-rt-adv-r36".into(),
+                crate::store::StoredRecord {
+                    digest: compute_canonical_digest(&dest_route_adv_lc)?,
+                    value: dest_route_adv_lc,
+                },
+            );
+        let scoped_rep_ids: BTreeSet<String> =
+            ["acceptance-000002".to_string()].into_iter().collect();
+        let rep_ckpts: BTreeMap<String, String> = [(
+            "acceptance-000002".to_string(),
+            "checkpoint-000003".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let rep_ck_shas: BTreeMap<String, String> =
+            [("acceptance-000002".to_string(), red_ck_sha.clone())]
+                .into_iter()
+                .collect();
+        let scoped_routes: BTreeSet<String> = ["route-000001".to_string()].into_iter().collect();
+        let acc_routes: BTreeMap<String, String> =
+            [("acceptance-000002".to_string(), "route-000001".to_string())]
+                .into_iter()
+                .collect();
+
+        // 4a: Original adverse assignment is NO LONGER READY (contaminated -> live chronology skips
+        //     it!) -> closure validation MUST fail closed on the destination route-adverse lifecycle!
+        {
+            let mut snap_unready = snap_with_dest_rt_lc.clone();
+            let contam_ev = json!({
+                "id": "ce-contam-r36",
+                "assignment_id": "asg-rt-t2-adv",
+                "route_id": "route-openai",
+                "kind": "contamination",
+                "reason": "later contamination",
+                "recorded_revision": 999
+            });
+            snap_unready
+                .records
+                .entry("review_context_event".into())
+                .or_default()
+                .insert(
+                    "ce-contam-r36".into(),
+                    crate::store::StoredRecord {
+                        digest: compute_canonical_digest(&contam_ev)?,
+                        value: contam_ev,
+                    },
+                );
+            let ridx_unready =
+                crate::review::ReviewSnapshotIndex::build_from_snapshot(&snap_unready);
+            let (st_unready, _) =
+                crate::review::assess_assignment_state_indexed(&ridx_unready, "asg-rt-t2-adv")?;
+            assert_eq!(st_unready["ready"], json!(false));
+            let old_acc_invs: BTreeMap<String, String> =
+                [("acceptance-000002".to_string(), "run-red-t1".to_string())]
+                    .into_iter()
+                    .collect();
+            let old_rt_invs: BTreeMap<String, String> =
+                [("route-000001".to_string(), "run-red-t1".to_string())]
+                    .into_iter()
+                    .collect();
+            let unready_err = validate_closure_acceptances_against_destination_lifecycles(
+                &ClosureLifecycleCheckRequest {
+                    dest_snap: &snap_unready,
+                    artifacts: &arts,
+                    shared_review_index: Some(&ridx_unready),
+                    att_root,
+                    obj_id,
+                    contract_digest: &cdig,
+                    scoped_acceptance_ids: &scoped_rep_ids,
+                    acc_ckpt_by_id: &rep_ckpts,
+                    acc_ckpt_sha_by_id: &rep_ck_shas,
+                    verified_acc_inv_by_id: &old_acc_invs,
+                    scoped_route_ids: &scoped_routes,
+                    acc_route_by_id: &acc_routes,
+                    route_approval_inv_by_id: &old_rt_invs,
+                },
+                None,
+            )
+            .err()
+            .ok_or(
+                "unready destination route-adverse assignment must fail closed in closure check",
+            )?;
+            assert!(
+                unready_err
+                    .to_string()
+                    .contains("native_attempt_acceptance_status_unauthenticated"),
+                "expected unauthenticated refusal for unready route-adverse lifecycle, got: {unready_err}"
+            );
+        }
+        // 4b: Original adverse assignment IS ready -> distinct older replacement acceptance (`run-red-t1`
+        //     predating T2) MUST fail closed with `native_closure_superseded_acceptance`!
+        {
+            let ridx_dest =
+                crate::review::ReviewSnapshotIndex::build_from_snapshot(&snap_with_dest_rt_lc);
+            let old_acc_invs: BTreeMap<String, String> =
+                [("acceptance-000002".to_string(), "run-red-t1".to_string())]
+                    .into_iter()
+                    .collect();
+            let old_rt_invs: BTreeMap<String, String> =
+                [("route-000001".to_string(), "run-red-t1".to_string())]
+                    .into_iter()
+                    .collect();
+            let older_err = validate_closure_acceptances_against_destination_lifecycles(
+                &ClosureLifecycleCheckRequest {
+                    dest_snap: &snap_with_dest_rt_lc,
+                    artifacts: &arts,
+                    shared_review_index: Some(&ridx_dest),
+                    att_root,
+                    obj_id,
+                    contract_digest: &cdig,
+                    scoped_acceptance_ids: &scoped_rep_ids,
+                    acc_ckpt_by_id: &rep_ckpts,
+                    acc_ckpt_sha_by_id: &rep_ck_shas,
+                    verified_acc_inv_by_id: &old_acc_invs,
+                    scoped_route_ids: &scoped_routes,
+                    acc_route_by_id: &acc_routes,
+                    route_approval_inv_by_id: &old_rt_invs,
+                },
+                None,
+            )
+            .err()
+            .ok_or("distinct replacement acceptance predating destination route-adverse lifecycle must fail")?;
+            assert!(
+                older_err
+                    .to_string()
+                    .contains("native_closure_superseded_acceptance"),
+                "expected native_closure_superseded_acceptance, got: {older_err}"
+            );
+            // 5: Genuinely newer replacement approval (`run-red-t3` > T2) MUST succeed!
+            let new_acc_invs: BTreeMap<String, String> =
+                [("acceptance-000002".to_string(), "run-red-t3".to_string())]
+                    .into_iter()
+                    .collect();
+            let new_rt_invs: BTreeMap<String, String> =
+                [("route-000001".to_string(), "run-red-t3".to_string())]
+                    .into_iter()
+                    .collect();
+            validate_closure_acceptances_against_destination_lifecycles(
+                &ClosureLifecycleCheckRequest {
+                    dest_snap: &snap_with_dest_rt_lc,
+                    artifacts: &arts,
+                    shared_review_index: Some(&ridx_dest),
+                    att_root,
+                    obj_id,
+                    contract_digest: &cdig,
+                    scoped_acceptance_ids: &scoped_rep_ids,
+                    acc_ckpt_by_id: &rep_ckpts,
+                    acc_ckpt_sha_by_id: &rep_ck_shas,
+                    verified_acc_inv_by_id: &new_acc_invs,
+                    scoped_route_ids: &scoped_routes,
+                    acc_route_by_id: &acc_routes,
+                    route_approval_inv_by_id: &new_rt_invs,
+                },
+                None,
+            )?;
+        }
+
+        // ---- Control #6 (Round 35 P1-3): A selected instrumented `review_output_correction`
+        //      carrying a matching adverse decision MUST be authenticated and enforced across
+        //      checkpoint, route, AND objective-closure chronology (while genuinely newer
+        //      post-correction approvals pass)! ----
+        let record_adverse_correction = |ws_rev: &mut u64,
+                                         asg_id: &str,
+                                         refused_run_id: &str,
+                                         cor_id: &str,
+                                         reviewer_id: &str,
+                                         target_id: &str,
+                                         pkt: &Value,
+                                         pkt_sha: &str,
+                                         is_ckpt: bool|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let bad_out = arts.put_bytes(b"malformed initial review output", "text/plain")?;
+            let mut adv_doc = json!({
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": target_id,
+                "packet_sha256": pkt_sha,
+                "reviewer_id": reviewer_id,
+                "decision": "reject",
+                "classification": "analytical",
+                "blocking_objections": [format!("adverse output correction on {target_id}")],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            let mut ctx = json!({
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": target_id,
+                "packet_sha256": pkt_sha,
+                "native_packet": pkt
+            });
+            if is_ckpt {
+                adv_doc["checkpoint_sha256"] = json!(pkt_sha);
+                ctx["checkpoint_sha256"] = json!(pkt_sha);
+            }
+            let adv_out = arts.put_bytes(
+                crate::store::encode_canonical_json(&adv_doc)?.as_bytes(),
+                "application/json",
+            )?;
+            *ws_rev = crate::review::create_review_assignment(
+                &ws,
+                json!({
+                    "id": asg_id,
+                    "dossier_id": target_id,
+                    "role": "native_math",
+                    "route_id": "route-openai",
+                    "reviewer_id": reviewer_id,
+                    "author_id": "author-1",
+                    "context": ctx
+                }),
+                *ws_rev,
+                &format!("ca-{asg_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            *ws_rev = crate::review::record_review_run(
+                &ws,
+                json!({
+                    "id": refused_run_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "status": "completed",
+                    "output": bad_out,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": ctx_ev
+                }),
+                *ws_rev,
+                &format!("rr-{refused_run_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            *ws_rev = crate::review::record_output_refusal(
+                &ws,
+                json!({
+                    "id": format!("ref-{refused_run_id}"),
+                    "assignment_id": asg_id,
+                    "attempt_id": refused_run_id,
+                    "code": "invalid_json",
+                    "check": "review.shape",
+                    "details": "initial attempt was malformed"
+                }),
+                *ws_rev,
+                &format!("ref-{refused_run_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            *ws_rev = crate::review::record_output_correction(
+                &ws,
+                json!({
+                    "id": cor_id,
+                    "assignment_id": asg_id,
+                    "route_id": "route-openai",
+                    "output": adv_out,
+                    "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                    "context_evidence": ctx_ev
+                }),
+                *ws_rev,
+                &format!("cor-{cor_id}"),
+            )?["revision"]
+                .as_u64()
+                .ok_or("rev")?;
+            Ok(())
+        };
+
+        record_adverse_correction(
+            &mut ws_rev,
+            "asg-cor-ck",
+            "run-cor-ck-bad",
+            "cor-ck-adv",
+            "rev-cor-ck",
+            "checkpoint-000001",
+            &pf_ck_pkt,
+            &pf_ck_sha,
+            true,
+        )?;
+        record_adverse_correction(
+            &mut ws_rev,
+            "asg-cor-rt",
+            "run-cor-rt-bad",
+            "cor-rt-adv",
+            "rev-cor-rt",
+            "route-000001",
+            &rt_pkt,
+            &rt_sha,
+            false,
+        )?;
+        record_adverse_correction(
+            &mut ws_rev,
+            "asg-cor-cls",
+            "run-cor-cls-bad",
+            "cor-cls-adv",
+            "rev-cor-cls",
+            obj_id,
+            &cls_pkt,
+            &cls_sha,
+            false,
+        )?;
+        // Record genuinely newer post-correction approvals (T4 > correction revisions).
+        let _ = record_strict(
+            &mut ws_rev,
+            "asg-pf-t4",
+            "run-pf-t4",
+            "rev-pf-t4",
+            "checkpoint-000001",
+            &pf_ck_pkt,
+            &pf_ck_sha,
+            true,
+            "approve",
+            vec![],
+        )?;
+        let _ = record_strict(
+            &mut ws_rev,
+            "asg-rt-t4",
+            "run-rt-t4",
+            "rev-rt-t4",
+            "route-000001",
+            &rt_pkt,
+            &rt_sha,
+            false,
+            "approve",
+            vec![],
+        )?;
+        let _ = record_strict(
+            &mut ws_rev,
+            "asg-cls-t4",
+            "run-cls-t4",
+            "rev-cls-t4",
+            obj_id,
+            &cls_pkt,
+            &cls_sha,
+            false,
+            "approve",
+            vec![],
+        )?;
+
+        let snap_cor = store.load_snapshot()?;
+        let ridx_cor = crate::review::ReviewSnapshotIndex::build_from_snapshot(&snap_cor);
+        let mut memo_cor = PinnedChronologyMemo::new();
+
+        // Confirm `assess_assignment_state_indexed` preserves `attempt_record_kind == "review_output_correction"`.
+        let (st_cor_ck, _) =
+            crate::review::assess_assignment_state_indexed(&ridx_cor, "asg-cor-ck")?;
+        assert_eq!(st_cor_ck["ready"], json!(true));
+        assert_eq!(
+            st_cor_ck["attempt_record_kind"],
+            json!("review_output_correction")
+        );
+
+        // 6a. Checkpoint chronology catches adverse output correction `asg-cor-ck`!
+        let ck_cor_err = verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+            &CheckpointChronologyCheckRequest {
+                snap: &snap_cor,
+                artifacts: &arts,
+                review_index: &ridx_cor,
+                obj_id,
+                contract_digest: &cdig,
+                ckpt_id: "checkpoint-000001",
+                ckpt_sha: &pf_ck_sha,
+                approving_inv_id: "run-pf-t1",
+                context_label: "r36-cor-ck",
+                err_prefix: "test_r36_p13_ck",
+            },
+            &mut memo_cor,
+        )
+        .err()
+        .ok_or("adverse output correction on checkpoint must refuse earlier T1 approval")?;
+        assert!(
+            ck_cor_err.to_string().contains("asg-cor-ck"),
+            "expected checkpoint chronology to cite 'asg-cor-ck', got: {ck_cor_err}"
+        );
+        verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+            &CheckpointChronologyCheckRequest {
+                snap: &snap_cor,
+                artifacts: &arts,
+                review_index: &ridx_cor,
+                obj_id,
+                contract_digest: &cdig,
+                ckpt_id: "checkpoint-000001",
+                ckpt_sha: &pf_ck_sha,
+                approving_inv_id: "run-pf-t4",
+                context_label: "r36-cor-ck-t4",
+                err_prefix: "test_r36_p13_ck_ok",
+            },
+            &mut memo_cor,
+        )?;
+
+        // 6b. Route chronology catches adverse output correction `asg-cor-rt`!
+        let rt_cor_err = verify_target_result_approval_postdates_store_adverse_reviews_cached(
+            &TargetResultChronologyCheckRequest {
+                snap: &snap_cor,
+                artifacts: &arts,
+                review_index: &ridx_cor,
+                obj_id,
+                contract_digest: &cdig,
+                target_id: "route-000001",
+                packet_sha256: &rt_sha,
+                approving_assignment_id: "asg-rt-t1",
+                approving_inv_id: "run-rt-t1",
+                context_label: "r36-cor-rt",
+                err_prefix: "test_r36_p13_rt",
+            },
+            &mut memo_cor,
+        )
+        .err()
+        .ok_or("adverse output correction on route must refuse earlier T1 approval")?;
+        assert!(
+            rt_cor_err.to_string().contains("asg-cor-rt"),
+            "expected route chronology to cite 'asg-cor-rt', got: {rt_cor_err}"
+        );
+        verify_target_result_approval_postdates_store_adverse_reviews_cached(
+            &TargetResultChronologyCheckRequest {
+                snap: &snap_cor,
+                artifacts: &arts,
+                review_index: &ridx_cor,
+                obj_id,
+                contract_digest: &cdig,
+                target_id: "route-000001",
+                packet_sha256: &rt_sha,
+                approving_assignment_id: "asg-rt-t4",
+                approving_inv_id: "run-rt-t4",
+                context_label: "r36-cor-rt-t4",
+                err_prefix: "test_r36_p13_rt_ok",
+            },
+            &mut memo_cor,
+        )?;
+
+        // 6c. Objective-closure chronology catches adverse output correction `asg-cor-cls`!
+        let cls_cor_err = verify_target_result_approval_postdates_store_adverse_reviews_cached(
+            &TargetResultChronologyCheckRequest {
+                snap: &snap_cor,
+                artifacts: &arts,
+                review_index: &ridx_cor,
+                obj_id,
+                contract_digest: &cdig,
+                target_id: obj_id,
+                packet_sha256: &cls_sha,
+                approving_assignment_id: "asg-cls-t1",
+                approving_inv_id: "run-cls-t1",
+                context_label: "r36-cor-cls",
+                err_prefix: "test_r36_p13_cls",
+            },
+            &mut memo_cor,
+        )
+        .err()
+        .ok_or("adverse output correction on objective closure must refuse earlier T1 approval")?;
+        assert!(
+            cls_cor_err.to_string().contains("asg-cor-cls"),
+            "expected closure chronology to cite 'asg-cor-cls', got: {cls_cor_err}"
+        );
+        verify_target_result_approval_postdates_store_adverse_reviews_cached(
+            &TargetResultChronologyCheckRequest {
+                snap: &snap_cor,
+                artifacts: &arts,
+                review_index: &ridx_cor,
+                obj_id,
+                contract_digest: &cdig,
+                target_id: obj_id,
+                packet_sha256: &cls_sha,
+                approving_assignment_id: "asg-cls-t4",
+                approving_inv_id: "run-cls-t4",
+                context_label: "r36-cor-cls-t4",
+                err_prefix: "test_r36_p13_cls_ok",
+            },
+            &mut memo_cor,
+        )?;
         Ok(())
     }
 }
