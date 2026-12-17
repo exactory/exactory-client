@@ -394,6 +394,17 @@ pub struct VerifiedReviewAttestation {
     pub authenticated_native_packet: Option<Value>,
 }
 
+pub struct CheckpointChronologyInput<'a> {
+    pub objective_id: &'a str,
+    pub contract_digest: &'a str,
+    pub checkpoint_id: &'a str,
+    pub checkpoint_sha256: &'a str,
+    pub approving_assignment_id: &'a str,
+    pub approving_invocation_id: &'a str,
+    pub context_label: &'a str,
+    pub err_prefix: &'a str,
+}
+
 pub trait AttestationResolver: Send + Sync {
     fn resolve_review_attestation(
         &self,
@@ -401,12 +412,23 @@ pub trait AttestationResolver: Send + Sync {
     ) -> CoreResult<VerifiedReviewAttestation>;
 
     /// Resolves a historical review attestation strictly for authenticating adverse lifecycle
-    /// transitions without rejecting assignments whose slot was later replaced (Round 26 P1-3).
+    /// transitions or auditing inactive/historical records without rejecting assignments whose
+    /// slot was later replaced (Round 26 P1-3, Round 27 P1-2).
     fn resolve_historical_review_attestation(
         &self,
         lookup: &AttestationLookup<'_>,
     ) -> CoreResult<VerifiedReviewAttestation> {
         self.resolve_review_attestation(lookup)
+    }
+
+    /// Enforces checkpoint-level adverse-review chronology independently of acceptance lifecycle
+    /// transitions (Round 27 P0-1 & P1-1), refusing any approval whose ordering revision does not
+    /// strictly postdate every authenticated completed adverse review of the same checkpoint.
+    fn verify_checkpoint_approval_chronology(
+        &self,
+        _input: &CheckpointChronologyInput<'_>,
+    ) -> CoreResult<()> {
+        Ok(())
     }
 }
 
@@ -1960,6 +1982,41 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
             false,
         )
         .map(|(verified, _)| verified)
+    }
+
+    fn verify_checkpoint_approval_chronology(
+        &self,
+        input: &CheckpointChronologyInput<'_>,
+    ) -> CoreResult<()> {
+        let owned_snap;
+        let owned_index;
+        let (snap, review_index): (&StoreSnapshot, &crate::review::ReviewSnapshotIndex<'_>) =
+            if let (Some(pinned), Some(idx)) =
+                (self.pinned_snapshot, self.pinned_review_index.as_ref())
+            {
+                (pinned, idx)
+            } else {
+                owned_snap = self.store.load_snapshot()?;
+                owned_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(&owned_snap);
+                (&owned_snap, &owned_index)
+            };
+        let artifacts = self.store.build_artifact_store();
+        crate::problem_v7::verify_checkpoint_approval_postdates_store_adverse_reviews(
+            &crate::problem_v7::CheckpointChronologyCheckRequest {
+                snap,
+                artifacts: &artifacts,
+                review_index,
+                attempt_event_rev_by_id: None,
+                obj_id: input.objective_id,
+                contract_digest: input.contract_digest,
+                ckpt_id: input.checkpoint_id,
+                ckpt_sha: input.checkpoint_sha256,
+                approving_asg_id: input.approving_assignment_id,
+                approving_inv_id: input.approving_invocation_id,
+                context_label: input.context_label,
+                err_prefix: input.err_prefix,
+            },
+        )
     }
 }
 
@@ -23002,6 +23059,18 @@ fn verify_accepted_attestations(
             &format!("acceptance '{acc_id}'"),
         )?;
         verify_persisted_acceptance_attestation_details(acc_id, acc, &verified, is_v2)?;
+        if matches!(scope, DeliveryVerificationScope::ActiveClosure(_)) {
+            resolver.verify_checkpoint_approval_chronology(&CheckpointChronologyInput {
+                objective_id: state.objective_id.as_str(),
+                contract_digest: state.contract_digest.as_str(),
+                checkpoint_id,
+                checkpoint_sha256: &checkpoint_sha256,
+                approving_assignment_id: &verified.assignment_id,
+                approving_invocation_id: &verified.invocation_id,
+                context_label: &format!("acceptance '{acc_id}'"),
+                err_prefix: "native_closure_superseded_acceptance",
+            })?;
+        }
         verified_assignments.insert(acc_id.clone(), verified);
     }
     let closure_to_verify = match scope {
@@ -23198,19 +23267,19 @@ fn deliver_attempt_records(
         build_attempt_summary_for_policy(attack_root, state, SEARCH_EVENT_POLICY_VERSION_V2)?;
     apply_attempt_authoring_provenance(&mut summary, state, Some(spec))?;
     let summary_digest = compute_canonical_digest(&summary)?;
-    let delivered_acc_digests: BTreeMap<String, String> = summary
-        .get("acceptances")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|acc| {
-                    let aid = acc.get("id").and_then(Value::as_str)?.trim().to_string();
-                    let dig = compute_delivered_acceptance_canonical_digest(acc).ok()?;
-                    Some((aid, dig))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut delivered_acc_digests: BTreeMap<String, String> = BTreeMap::new();
+    for arr_key in ["acceptances", "historical_acceptances"] {
+        if let Some(arr) = summary.get(arr_key).and_then(Value::as_array) {
+            for acc in arr {
+                if let Some(aid) = acc.get("id").and_then(Value::as_str).map(str::trim)
+                    && !aid.is_empty()
+                    && let Ok(dig) = compute_delivered_acceptance_canonical_digest(acc)
+                {
+                    delivered_acc_digests.insert(aid.to_string(), dig);
+                }
+            }
+        }
+    }
     let delivered_route_digests: BTreeMap<String, String> = summary
         .get("routes")
         .and_then(Value::as_array)
@@ -23570,14 +23639,17 @@ fn deliver_attempt_records(
                         )?;
                     }
                 }
-                for (lc_key, lc_val) in &proposed_lifecycles {
-                    crate::problem_v7::verify_existing_lifecycle_matches_logical_identity(
+                let mut tx_lc_budget =
+                    WitnessWorkBudget::new(crate::problem_v7::MAX_SNAPSHOT_INDEX_SCAN_UNITS);
+                let mut tx_lc_index =
+                    crate::problem_v7::NativeLifecycleLogicalIndex::build_from_records(
                         tx.records_of_kind("native_acceptance_lifecycle"),
                         &canon_root,
                         &state.objective_id,
-                        lc_key,
-                        lc_val,
+                        &mut tx_lc_budget,
                     )?;
+                for (lc_key, lc_val) in &proposed_lifecycles {
+                    tx_lc_index.verify_and_record(lc_key, lc_val, &mut tx_lc_budget)?;
                     if tx.get_record("native_acceptance_lifecycle", lc_key).is_none() {
                         put_immutable_record(
                             tx,
@@ -23763,23 +23835,51 @@ fn deliver_closure_record(
             }
         }
         let mut acc_ckpt_by_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut acc_ckpt_sha_by_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut acc_asg_by_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut verified_acc_inv_by_id: BTreeMap<String, String> = verified_cls_lineage
+            .assignments
+            .iter()
+            .map(|(aid, v)| (aid.clone(), v.invocation_id.clone()))
+            .collect();
         for acc_id in &scoped_cls_acc_ids {
-            if let Some(cid) = state
-                .acceptances
-                .get(acc_id)
-                .and_then(|a| a.get("checkpoint_id"))
+            let Some(acc) = state.acceptances.get(acc_id) else {
+                continue;
+            };
+            if let Some(cid) = acc
+                .get("checkpoint_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 acc_ckpt_by_id.insert(acc_id.clone(), cid.to_string());
             }
+            if let Ok(csha) = resolve_acceptance_checkpoint_digest(state, acc_id, acc)
+                && !csha.is_empty()
+            {
+                acc_ckpt_sha_by_id.insert(acc_id.clone(), csha);
+            }
+            if let Some(verified) = verified_cls_lineage.assignments.get(acc_id) {
+                acc_asg_by_id.insert(acc_id.clone(), verified.assignment_id.clone());
+            } else if let Some(att_id) = acc
+                .pointer("/review/reviewer/attestation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && let Some(asg_id) = att_id.strip_prefix(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR)
+                && !asg_id.is_empty()
+            {
+                acc_asg_by_id.insert(acc_id.clone(), asg_id.to_string());
+            }
+            if !verified_acc_inv_by_id.contains_key(acc_id)
+                && let Some(inv_id) = acc
+                    .get("attestation_invocation_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                verified_acc_inv_by_id.insert(acc_id.clone(), inv_id.to_string());
+            }
         }
-        let verified_acc_inv_by_id: BTreeMap<String, String> = verified_cls_lineage
-            .assignments
-            .iter()
-            .map(|(aid, v)| (aid.clone(), v.invocation_id.clone()))
-            .collect();
         let artifacts = store.build_artifact_store();
         crate::problem_v7::validate_closure_acceptances_against_destination_lifecycles(
             &crate::problem_v7::ClosureLifecycleCheckRequest {
@@ -23790,6 +23890,8 @@ fn deliver_closure_record(
                 contract_digest: &state.contract_digest,
                 scoped_acceptance_ids: &scoped_cls_acc_ids,
                 acc_ckpt_by_id: &acc_ckpt_by_id,
+                acc_ckpt_sha_by_id: &acc_ckpt_sha_by_id,
+                acc_asg_by_id: &acc_asg_by_id,
                 verified_acc_inv_by_id: &verified_acc_inv_by_id,
             },
         )?;
@@ -23913,6 +24015,7 @@ struct AuditAttestationTarget<'a> {
     require_persisted_metadata: bool,
     require_strict_envelope: bool,
     require_output_digest: bool,
+    require_active_unsuperseded: bool,
     historical_packet_sha256: Option<&'a str>,
     checkpoint_sha256: CoreResult<String>,
 }
@@ -24212,13 +24315,35 @@ fn append_attestation_audit_findings(
                 contract_digest: state.contract_digest.as_str(),
                 require_strict_envelope: strict_envelope,
             };
-            let verified = active_resolver.resolve_review_attestation(&lookup)?;
+            let verified = if target.require_active_unsuperseded {
+                active_resolver.resolve_review_attestation(&lookup)?
+            } else {
+                active_resolver.resolve_historical_review_attestation(&lookup)?
+            };
             verify_review_against_attestation_output(
                 target.review,
                 &verified,
                 &lookup,
                 &target.context_label,
             )?;
+            if target.require_active_unsuperseded
+                && role == "result"
+                && target.target_id.starts_with("checkpoint-")
+                && !checkpoint_sha256.is_empty()
+            {
+                active_resolver.verify_checkpoint_approval_chronology(
+                    &CheckpointChronologyInput {
+                        objective_id: target.objective_id,
+                        contract_digest: state.contract_digest.as_str(),
+                        checkpoint_id: target.target_id,
+                        checkpoint_sha256: &checkpoint_sha256,
+                        approving_assignment_id: &verified.assignment_id,
+                        approving_invocation_id: &verified.invocation_id,
+                        context_label: &target.context_label,
+                        err_prefix: "audit_review_superseded",
+                    },
+                )?;
+            }
             Ok(verified)
         },
     );
@@ -24287,6 +24412,77 @@ fn build_audit_report(
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
     let mut findings = Vec::new();
+    // Round 27 P1-2: Distinguish active contributing reviews (which must remain unsuperseded) from
+    // historical/superseded reviews and inactive acceptances (which are still cryptographically
+    // audited via `resolve_historical_review_attestation` without flagging legitimate replacements).
+    let mut active_contributing_review_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut active_node_ids: BTreeSet<&str> = BTreeSet::new();
+    for acc in state.acceptances.values() {
+        if acc.get("status").and_then(Value::as_str) != Some("accepted") {
+            continue;
+        }
+        if let Some(rev_id) = acc
+            .pointer("/review/id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            active_contributing_review_ids.insert(rev_id);
+        }
+        if let Some(ckpt_id) = acc
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            && let Some(ckpt) = state.checkpoints.get(ckpt_id)
+            && let Some(node_id) = ckpt
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            active_node_ids.insert(node_id);
+        }
+    }
+    for route in state.routes.values() {
+        let is_active_route = matches!(
+            route.get("status").and_then(Value::as_str),
+            Some("established" | "accepted")
+        );
+        if is_active_route
+            && route.pointer("/establishment/kind").and_then(Value::as_str) == Some("route_review")
+            && let Some(rev_id) = route
+                .pointer("/establishment/review_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            active_contributing_review_ids.insert(rev_id);
+        }
+    }
+    for node_id in active_node_ids {
+        if let Some(node) = state.nodes.get(node_id)
+            && let Some(rev_ids) = node.get("approval_review_ids").and_then(Value::as_array)
+        {
+            for rev_id in rev_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                active_contributing_review_ids.insert(rev_id);
+            }
+        }
+    }
+    if let Some(closure) = resolve_active_closure(state)
+        && let Some(rev_id) = closure
+            .pointer("/review/id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        active_contributing_review_ids.insert(rev_id);
+    }
+
     for (review_id, review) in &state.reviews {
         let target_id = review
             .get("target_id")
@@ -24336,6 +24532,8 @@ fn build_audit_report(
                 require_persisted_metadata: is_v2_review && is_verified_assignment,
                 require_strict_envelope: is_v2_review,
                 require_output_digest: is_v2_review && is_verified_assignment,
+                require_active_unsuperseded: active_contributing_review_ids
+                    .contains(review_id.as_str()),
                 historical_packet_sha256: historical_pkt,
                 checkpoint_sha256: resolve_target_checkpoint_digest(state, target_id),
             },
@@ -24377,6 +24575,7 @@ fn build_audit_report(
             .copied()
             .unwrap_or(1)
             >= SEARCH_EVENT_POLICY_VERSION_V2;
+        let is_accepted = acc.get("status").and_then(Value::as_str) == Some("accepted");
         append_attestation_audit_findings(
             &mut findings,
             AuditAttestationTarget {
@@ -24390,6 +24589,7 @@ fn build_audit_report(
                 require_persisted_metadata: is_v2_acc,
                 require_strict_envelope: is_v2_acc,
                 require_output_digest: is_v2_acc,
+                require_active_unsuperseded: is_accepted,
                 historical_packet_sha256: None,
                 checkpoint_sha256: resolve_acceptance_checkpoint_digest(state, acc_id, acc),
             },
@@ -24398,7 +24598,6 @@ fn build_audit_report(
             resolver,
         );
 
-        let is_accepted = acc.get("status").and_then(Value::as_str) == Some("accepted");
         let has_non_empty_digests = acc
             .get("evidence_digests")
             .is_some_and(|v| v.as_array().is_some_and(|arr| !arr.is_empty()));
@@ -24436,6 +24635,7 @@ fn build_audit_report(
                 require_persisted_metadata: is_v2_cls,
                 require_strict_envelope: is_v2_cls,
                 require_output_digest: is_v2_cls,
+                require_active_unsuperseded: true,
                 historical_packet_sha256: None,
                 checkpoint_sha256: Ok(String::new()),
             },
@@ -25019,6 +25219,16 @@ fn prepare_accept_admission(
                 &lookup,
                 &format!("checkpoint '{ckpt_id}'"),
             )?;
+            active_resolver.verify_checkpoint_approval_chronology(&CheckpointChronologyInput {
+                objective_id: state.objective_id.as_str(),
+                contract_digest: state.contract_digest.as_str(),
+                checkpoint_id: ckpt_id,
+                checkpoint_sha256: &checkpoint_sha256,
+                approving_assignment_id: &verified_att.assignment_id,
+                approving_invocation_id: &verified_att.invocation_id,
+                context_label: &format!("checkpoint '{ckpt_id}'"),
+                err_prefix: "accept_review_superseded",
+            })?;
             // P1-2: Promote requires_correspondence_review -> natural_language_review_attested
             // ONLY when a verified referee explicitly approves formal-to-natural-language
             // correspondence for the exact formal_target_digest and assumption_ids.
@@ -25243,6 +25453,18 @@ fn prepare_complete_admission(
                 // P1-1: Revalidate persisted invocation/output digest AND promoted formal
                 // correspondence approval identically to delivery and audit.
                 verify_persisted_acceptance_attestation_details(acc_id, acc, &verified, is_v2_acc)?;
+                active_resolver.verify_checkpoint_approval_chronology(
+                    &CheckpointChronologyInput {
+                        objective_id: state.objective_id.as_str(),
+                        contract_digest: state.contract_digest.as_str(),
+                        checkpoint_id: ckpt_id,
+                        checkpoint_sha256: &ckpt_sha,
+                        approving_assignment_id: &verified.assignment_id,
+                        approving_invocation_id: &verified.invocation_id,
+                        context_label: &acc_label,
+                        err_prefix: "completion_review_superseded",
+                    },
+                )?;
             }
             MathReviewProvenance::LocalUnattested => {}
         }

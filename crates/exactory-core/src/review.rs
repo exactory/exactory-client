@@ -4974,6 +4974,8 @@ pub(crate) struct ReviewSnapshotIndex<'a> {
     pub(crate) route_states_by_id: BTreeMap<&'a str, Value>,
     pub(crate) contaminated_assignments: BTreeSet<&'a str>,
     pub(crate) superseded_assignments: BTreeSet<&'a str>,
+    pub(crate) native_math_assignments_by_target:
+        BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
     pub(crate) attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) corrections_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) indexed_record_count: usize,
@@ -5011,11 +5013,42 @@ impl<'a> ReviewSnapshotIndex<'a> {
             }
         }
         let mut superseded_assignments: BTreeSet<&'a str> = BTreeSet::new();
+        let mut native_math_assignments_by_target: BTreeMap<
+            (&'a str, &'a str, &'a str),
+            Vec<&'a str>,
+        > = BTreeMap::new();
         if let Some(asg_map) = assignments {
             let mut best_by_slot: BTreeMap<&'a str, (u64, Vec<&'a str>)> = BTreeMap::new();
             for (aid, stored) in asg_map {
                 indexed_record_count += 1;
                 let val = &stored.value;
+                if val.get("role").and_then(Value::as_str).map(str::trim) == Some("native_math") {
+                    let obj_id = val
+                        .pointer("/review_subject/objective_id")
+                        .or_else(|| val.pointer("/context/objective_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let cdig = val
+                        .pointer("/review_subject/contract_digest")
+                        .or_else(|| val.pointer("/context/contract_digest"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let target_id = val
+                        .pointer("/review_subject/target_id")
+                        .or_else(|| val.pointer("/context/target_id"))
+                        .or_else(|| val.get("dossier_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !target_id.is_empty() {
+                        native_math_assignments_by_target
+                            .entry((obj_id, cdig, target_id))
+                            .or_default()
+                            .push(aid.as_str());
+                    }
+                }
                 if let Some(parent_id) = val
                     .pointer("/context/parent_assignment_id")
                     .and_then(Value::as_str)
@@ -5096,6 +5129,7 @@ impl<'a> ReviewSnapshotIndex<'a> {
             route_states_by_id,
             contaminated_assignments,
             superseded_assignments,
+            native_math_assignments_by_target,
             attempts_by_assignment,
             corrections_by_assignment,
             indexed_record_count,

@@ -2524,6 +2524,76 @@ fn parse_strict_claim_assumptions_set(
     }
 }
 
+fn resolve_expected_reduction_premises_indexed(
+    field: &str,
+    rid: &str,
+    subject_index: &crate::problem_v7::DeliveredNativeIndexes<'_>,
+    subject_scans: &mut usize,
+) -> CoreResult<Vec<ExpectedReductionPremise>> {
+    *subject_scans += 1;
+    let route_rec = subject_index.route_by_id.get(rid).copied().ok_or_else(|| {
+        CoreError::Validation(format!(
+            "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
+        ))
+    })?;
+    let prem_ids = route_rec
+        .get("premises")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
+            ))
+        })?;
+    let mut expected_list = Vec::with_capacity(prem_ids.len());
+    for (pidx, pid_val) in prem_ids.iter().enumerate() {
+        let pid = pid_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
+                ))
+            })?;
+        *subject_scans += 1;
+        let pob = subject_index
+            .ob_by_id
+            .get(pid)
+            .copied()
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
+                ))
+            })?;
+        let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
+            ))
+        })?;
+        let pstmt = pclaim
+            .get("statement")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
+                ))
+            })?;
+        let passumps = parse_strict_claim_assumptions_set(
+            pclaim,
+            &format!("{field} route '{rid}' premise '{pid}'.claim"),
+        )?;
+        expected_list.push(ExpectedReductionPremise {
+            obligation_id: pid.to_string(),
+            claim_statement: pstmt.to_string(),
+            assumption_ids: passumps,
+        });
+    }
+    Ok(expected_list)
+}
+
 fn validate_native_lean_acceptance_formal_targets(
     snap: &StoreSnapshot,
     artifacts: Option<&ArtifactStore>,
@@ -2531,6 +2601,26 @@ fn validate_native_lean_acceptance_formal_targets(
     native_key_opt: Option<&str>,
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<()> {
+    let _ = validate_delivered_native_attempt_full_with_stats(
+        snap,
+        artifacts,
+        native_key_opt,
+        native,
+        verifier_dir_opt,
+    )?;
+    Ok(())
+}
+
+/// Validates BOTH Lean formal-target / step-evidence bindings AND composed root witness + live
+/// review lineage for a delivered `native_attempt` using ONE shared set of snapshot and subject
+/// indexes (Round 27 P2-2), returning combined scan statistics across both phases.
+pub fn validate_delivered_native_attempt_full_with_stats(
+    snap: &StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native_key_opt: Option<&str>,
+    native: &Value,
+    verifier_dir_opt: Option<&Path>,
+) -> CoreResult<ParentNativeAttemptValidationStats> {
     let is_v2_summary = crate::math_search::is_v2_delivered_native_summary(native);
 
     let acceptances = native
@@ -2538,16 +2628,13 @@ fn validate_native_lean_acceptance_formal_targets(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let obligations = native
-        .get("obligations")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let routes = native
-        .get("routes")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let subject_index = crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
+    let mut shared_review_index: Option<crate::review::ReviewSnapshotIndex<'_>> = None;
+    let mut shared_link_index: Option<crate::problem_v7::NativeLinkIndex<'_>> = None;
+    let mut lean_stats = ParentNativeAttemptValidationStats {
+        parent_subject_record_scans: subject_index.indexed_subject_count,
+        ..ParentNativeAttemptValidationStats::default()
+    };
     let root_ob = native
         .pointer("/contract/root_obligation")
         .and_then(Value::as_str)
@@ -2601,14 +2688,12 @@ fn validate_native_lean_acceptance_formal_targets(
                     "evidence_formal_target_mismatch: {field} is missing obligation_id"
                 ))
             })?;
-        let ob_rec = obligations
-            .iter()
-            .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(ob_id))
-            .ok_or_else(|| {
-                CoreError::Validation(format!(
-                    "evidence_formal_target_mismatch: {field} references missing obligation '{ob_id}'"
-                ))
-            })?;
+        lean_stats.parent_subject_record_scans += 1;
+        let ob_rec = subject_index.ob_by_id.get(ob_id).copied().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "evidence_formal_target_mismatch: {field} references missing obligation '{ob_id}'"
+            ))
+        })?;
         let ob_claim = ob_rec
             .get("claim")
             .filter(|v| v.is_object())
@@ -2661,137 +2746,25 @@ fn validate_native_lean_acceptance_formal_targets(
                             "evidence_formal_target_mismatch: {field} v2 reduction acceptance is missing route_id"
                         ))
                     })?;
-                let route_rec = routes
-                    .iter()
-                    .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(rid))
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
-                        ))
-                    })?;
-                let prem_ids = route_rec
-                    .get("premises")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
-                        ))
-                    })?;
-                let mut expected_list = Vec::with_capacity(prem_ids.len());
-                for (pidx, pid_val) in prem_ids.iter().enumerate() {
-                    let pid = pid_val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
-                            ))
-                        })?;
-                    let pob = obligations
-                        .iter()
-                        .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
-                            ))
-                        })?;
-                    let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
-                        ))
-                    })?;
-                    let pstmt = pclaim
-                        .get("statement")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
-                            ))
-                        })?;
-                    let passumps = parse_strict_claim_assumptions_set(
-                        pclaim,
-                        &format!("{field} route '{rid}' premise '{pid}'.claim"),
-                    )?;
-                    expected_list.push(ExpectedReductionPremise {
-                        obligation_id: pid.to_string(),
-                        claim_statement: pstmt.to_string(),
-                        assumption_ids: passumps,
-                    });
-                }
-                Some(expected_list)
+                Some(resolve_expected_reduction_premises_indexed(
+                    &field,
+                    rid,
+                    &subject_index,
+                    &mut lean_stats.parent_subject_record_scans,
+                )?)
             } else if let Some(rid) = acc
                 .get("route_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && !routes.is_empty()
+                && !subject_index.route_by_id.is_empty()
             {
-                let route_rec = routes
-                    .iter()
-                    .find(|r| r.get("id").and_then(Value::as_str).map(str::trim) == Some(rid))
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_target_mismatch: {field} references missing route '{rid}'"
-                        ))
-                    })?;
-                let prem_ids = route_rec
-                    .get("premises")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_target_mismatch: {field} route '{rid}' has missing or empty premises"
-                        ))
-                    })?;
-                let mut expected_list = Vec::with_capacity(prem_ids.len());
-                for (pidx, pid_val) in prem_ids.iter().enumerate() {
-                    let pid = pid_val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "evidence_formal_target_mismatch: {field} route '{rid}' premises[{pidx}] must be a non-empty string"
-                            ))
-                        })?;
-                    let pob = obligations
-                        .iter()
-                        .find(|o| o.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' is missing"
-                            ))
-                        })?;
-                    let pclaim = pob.get("claim").filter(|v| v.is_object()).ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim"
-                        ))
-                    })?;
-                    let pstmt = pclaim
-                        .get("statement")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CoreError::Validation(format!(
-                                "evidence_formal_target_mismatch: {field} route '{rid}' premise obligation '{pid}' missing claim.statement"
-                            ))
-                        })?;
-                    let passumps = parse_strict_claim_assumptions_set(
-                        pclaim,
-                        &format!("{field} route '{rid}' premise '{pid}'.claim"),
-                    )?;
-                    expected_list.push(ExpectedReductionPremise {
-                        obligation_id: pid.to_string(),
-                        claim_statement: pstmt.to_string(),
-                        assumption_ids: passumps,
-                    });
-                }
-                Some(expected_list)
+                Some(resolve_expected_reduction_premises_indexed(
+                    &field,
+                    rid,
+                    &subject_index,
+                    &mut lean_stats.parent_subject_record_scans,
+                )?)
             } else {
                 None
             }
@@ -2800,41 +2773,70 @@ fn validate_native_lean_acceptance_formal_targets(
         };
         let is_eligible_for_credit =
             acc.get("witness_eligible").and_then(Value::as_bool) != Some(false);
-        // P1-1, P0-2, P1-3: Unconditionally validate every accepted lean-kernel counterexample,
-        // proof, or reduction against the shared authenticated Lean evidence validator with
-        // mandatory mathematical subject bindings.
+        // P1-1, P0-2, P1-3, Round 27 P2-2: Unconditionally validate every accepted lean-kernel
+        // counterexample, proof, or reduction against the shared authenticated Lean evidence
+        // validator using ONE shared set of snapshot/subject indexes.
         if matches!(acc_outcome, "counterexample" | "proof" | "reduction") {
-            let _ = crate::problem_v7::validate_authenticated_lean_acceptance_in_snapshot(
-                snap,
-                artifacts,
-                &crate::problem_v7::AuthenticatedLeanAcceptanceCheck {
-                    field: &field,
-                    entry: acc,
-                    parent: native,
-                    expected_claim_statement: Some(ob_stmt),
-                    expected_assumptions: Some(&ob_assumptions),
-                    expected_outcome: acc_outcome,
-                    expected_route_premises: expected_route_premises.as_deref(),
-                    require_settled_correspondence: is_eligible_for_credit,
-                    require_live_review: false,
-                    require_production: true,
-                    verifier_dir_opt,
-                    indexes_opt: None,
-                },
-            )?;
+            let review_idx = shared_review_index.get_or_insert_with(|| {
+                let idx = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
+                lean_stats.parent_review_record_scans += idx.indexed_record_count;
+                idx
+            });
+            let link_idx = shared_link_index.get_or_insert_with(|| {
+                let idx = crate::problem_v7::NativeLinkIndex::build_from_snapshot(snap);
+                lean_stats.parent_link_scans += idx.indexed_link_count;
+                idx
+            });
+            let parent_indexes = crate::problem_v7::ParentReviewIndexes {
+                review: review_idx,
+                links: link_idx,
+                subjects: &subject_index,
+            };
+            let (_, delta) =
+                crate::problem_v7::validate_authenticated_lean_acceptance_in_snapshot_with_stats(
+                    snap,
+                    artifacts,
+                    &crate::problem_v7::AuthenticatedLeanAcceptanceCheck {
+                        field: &field,
+                        entry: acc,
+                        parent: native,
+                        expected_claim_statement: Some(ob_stmt),
+                        expected_assumptions: Some(&ob_assumptions),
+                        expected_outcome: acc_outcome,
+                        expected_route_premises: expected_route_premises.as_deref(),
+                        require_settled_correspondence: is_eligible_for_credit,
+                        require_live_review: false,
+                        require_production: true,
+                        verifier_dir_opt,
+                        indexes_opt: Some(parent_indexes),
+                    },
+                )?;
+            lean_stats.parent_link_scans += delta.link_scans;
+            lean_stats.parent_review_record_scans += delta.review_record_scans;
+            lean_stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+            lean_stats.parent_subject_record_scans += delta.subject_record_scans;
         }
     }
     // P0-2: Independently validate the composed root witness (explicit summary_policy_version or
     // positive historical provenance, well-founded conflict resolution, mandatory checkpoint/claim
     // binding, policy agreement, Lean semantic edge equality, and exact exported witness ids) plus
-    // indexed live review lineage across all accepted entries and established routes.
-    let _ = validate_delivered_native_attempt_review_lineage_with_stats(
+    // indexed live review lineage across all accepted entries and established routes, reusing the
+    // already-built indexes with zero duplicate index construction.
+    let mut lineage_stats = validate_delivered_native_attempt_review_lineage_with_shared_indexes(
         snap,
         artifacts,
         native_key_opt,
         native,
+        Some(&subject_index),
+        &mut shared_review_index,
+        &mut shared_link_index,
     )?;
-    Ok(())
+    lineage_stats.parent_link_scans += lean_stats.parent_link_scans;
+    lineage_stats.parent_review_record_scans += lean_stats.parent_review_record_scans;
+    lineage_stats.parent_assignment_supersession_scans +=
+        lean_stats.parent_assignment_supersession_scans;
+    lineage_stats.parent_subject_record_scans += lean_stats.parent_subject_record_scans;
+    Ok(lineage_stats)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2851,6 +2853,28 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
     artifacts: Option<&ArtifactStore>,
     native_key_opt: Option<&str>,
     native: &Value,
+) -> CoreResult<ParentNativeAttemptValidationStats> {
+    let mut review_index_opt = None;
+    let mut link_index_opt = None;
+    validate_delivered_native_attempt_review_lineage_with_shared_indexes(
+        snap,
+        artifacts,
+        native_key_opt,
+        native,
+        None,
+        &mut review_index_opt,
+        &mut link_index_opt,
+    )
+}
+
+fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
+    snap: &'a StoreSnapshot,
+    artifacts: Option<&ArtifactStore>,
+    native_key_opt: Option<&str>,
+    native: &'a Value,
+    shared_subject_index: Option<&'a crate::problem_v7::DeliveredNativeIndexes<'a>>,
+    shared_review_index: &mut Option<crate::review::ReviewSnapshotIndex<'a>>,
+    shared_link_index: &mut Option<crate::problem_v7::NativeLinkIndex<'a>>,
 ) -> CoreResult<ParentNativeAttemptValidationStats> {
     let acceptances = native
         .get("acceptances")
@@ -2886,17 +2910,30 @@ pub fn validate_delivered_native_attempt_review_lineage_with_stats(
                     .into(),
             ));
         };
-        let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
-        let link_index = crate::problem_v7::NativeLinkIndex::build_from_snapshot(snap);
-        let subject_index = crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
-        let parent_indexes = crate::problem_v7::ParentReviewIndexes {
-            review: &review_index,
-            links: &link_index,
-            subjects: &subject_index,
+        let review_index = shared_review_index.get_or_insert_with(|| {
+            let idx = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
+            stats.parent_review_record_scans += idx.indexed_record_count;
+            idx
+        });
+        let link_index = shared_link_index.get_or_insert_with(|| {
+            let idx = crate::problem_v7::NativeLinkIndex::build_from_snapshot(snap);
+            stats.parent_link_scans += idx.indexed_link_count;
+            idx
+        });
+        let owned_subject_index;
+        let subject_index = if let Some(pre) = shared_subject_index {
+            pre
+        } else {
+            owned_subject_index =
+                crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
+            stats.parent_subject_record_scans += owned_subject_index.indexed_subject_count;
+            &owned_subject_index
         };
-        stats.parent_review_record_scans += review_index.indexed_record_count;
-        stats.parent_link_scans += link_index.indexed_link_count;
-        stats.parent_subject_record_scans += subject_index.indexed_subject_count;
+        let parent_indexes = crate::problem_v7::ParentReviewIndexes {
+            review: review_index,
+            links: link_index,
+            subjects: subject_index,
+        };
         let acc_by_id: BTreeMap<&str, &Value> = acceptances
             .iter()
             .filter_map(|a| {
