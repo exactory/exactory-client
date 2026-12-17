@@ -2425,10 +2425,12 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
             &serde_json::to_vec_pretty(&tv)?,
             false,
         )?;
-        // Refresh ws review_assignments for ckp_id and ckr_id to match the pure v1 checkpoint digests!
-        for (target_cid, asg_id, run_id, rev_id_str) in [
-            (ckp_id.as_str(), "asg-cp1", "run-cp1", "r2"),
-            (ckr_id.as_str(), "asg-cr1", "run-cr1", "r4"),
+        // Refresh ws review_assignments for ckp_id, ckr_id, and objective-000001 to match the pure
+        // v1 packet digests!
+        for (target_cid, asg_id, run_id, rev_id_str, is_ckpt) in [
+            (ckp_id.as_str(), "asg-cp1", "run-cp1", "r2", true),
+            (ckr_id.as_str(), "asg-cr1", "run-cr1", "r4", true),
+            ("objective-000001", "asg-co1", "run-co1", "r5", false),
         ] {
             let v1_pkt = execute_search_command(
                 &att,
@@ -2442,30 +2444,36 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
                     is_check: false,
                 },
             )?;
-            let v1_sha = v1_pkt["checkpoint_sha256"]
-                .as_str()
-                .ok_or("v1 sha")?
-                .to_string();
-            let v1_out_ref = store.build_artifact_store().put_bytes(
-                &serde_json::to_vec(&json!({
-                    "decision": "approve",
-                    "objective_id": "objective-000001",
-                    "contract_digest": v1_pkt["contract_digest"],
-                    "target_id": target_cid,
-                    "packet_sha256": v1_sha,
-                    "checkpoint_sha256": v1_sha,
-                    "reviewer_id": rev_id_str,
-                    "blocking_objections": [],
-                    "findings": {"openness": {"outcome": "supported_open"}}
-                }))?,
-                "application/json",
-            )?;
+            let v1_sha = if is_ckpt {
+                v1_pkt["checkpoint_sha256"].as_str().ok_or("v1 sha")?
+            } else {
+                v1_pkt["packet_sha256"].as_str().ok_or("v1 pkt sha")?
+            }
+            .to_string();
+            let mut v1_out_doc = json!({
+                "decision": "approve",
+                "objective_id": "objective-000001",
+                "contract_digest": v1_pkt["contract_digest"],
+                "target_id": target_cid,
+                "packet_sha256": v1_sha,
+                "reviewer_id": rev_id_str,
+                "blocking_objections": [],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            });
+            if is_ckpt {
+                v1_out_doc["checkpoint_sha256"] = json!(v1_sha);
+            }
+            let v1_out_ref = store
+                .build_artifact_store()
+                .put_bytes(&serde_json::to_vec(&v1_out_doc)?, "application/json")?;
             let snap_cur = store.load_snapshot()?;
             let mut asg = snap_cur
                 .get_record("review_assignment", asg_id)
                 .cloned()
                 .ok_or("asg")?;
-            asg["context"]["checkpoint_sha256"] = json!(v1_sha);
+            if is_ckpt {
+                asg["context"]["checkpoint_sha256"] = json!(v1_sha);
+            }
             asg["context"]["packet_sha256"] = json!(v1_sha);
             asg["context"]["native_packet"] = v1_pkt["packet"].clone();
             if let Some(pkt_val) = asg.get("packet").filter(|v| !v.is_null()).cloned() {
@@ -2473,7 +2481,7 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
                 let pkt_bytes = store.build_artifact_store().read_verified(&pkt_ref)?;
                 let mut pkt_doc: Value = serde_json::from_slice(&pkt_bytes)?;
                 if let Some(root) = pkt_doc.as_object_mut() {
-                    if root.contains_key("checkpoint_sha256") {
+                    if is_ckpt && root.contains_key("checkpoint_sha256") {
                         root.insert("checkpoint_sha256".into(), json!(v1_sha));
                     }
                     if root.contains_key("packet_sha256") {
@@ -2484,7 +2492,9 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
                     }
                 }
                 if let Some(ctx) = pkt_doc.get_mut("context").and_then(Value::as_object_mut) {
-                    ctx.insert("checkpoint_sha256".into(), json!(v1_sha));
+                    if is_ckpt {
+                        ctx.insert("checkpoint_sha256".into(), json!(v1_sha));
+                    }
                     ctx.insert("packet_sha256".into(), json!(v1_sha));
                     ctx.insert("native_packet".into(), v1_pkt["packet"].clone());
                 }
@@ -2492,9 +2502,20 @@ fn round6_p0_c_historical_v1_deliver_closure_omitted_empty_incomplete_unrelated_
                     .get_mut("review_subject")
                     .and_then(Value::as_object_mut)
                 {
-                    sub.insert("checkpoint_sha256".into(), json!(v1_sha));
+                    if is_ckpt {
+                        sub.insert("checkpoint_sha256".into(), json!(v1_sha));
+                    }
                     sub.insert("packet_sha256".into(), json!(v1_sha));
                     sub.insert("native_packet".into(), v1_pkt["packet"].clone());
+                    if let Some(env) = sub
+                        .get_mut("subject_envelope")
+                        .and_then(Value::as_object_mut)
+                    {
+                        if is_ckpt {
+                            env.insert("checkpoint_sha256".into(), json!(v1_sha));
+                        }
+                        env.insert("packet_sha256".into(), json!(v1_sha));
+                    }
                 }
                 let new_pkt_ref = store
                     .build_artifact_store()

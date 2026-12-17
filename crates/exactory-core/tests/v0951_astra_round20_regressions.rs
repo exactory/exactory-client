@@ -25961,3 +25961,1516 @@ fn round33_p1_1_route_and_closure_bidirectional_ordering_controls() -> TestResul
     );
     Ok(())
 }
+
+// =========================================================================
+// 38 (Round 33 P0-1):
+//    Reduction-based route authorization MUST enforce route adverse-review
+//    precedence identically to direct `route_review` authorizations:
+//    (A) Earlier reduction-checkpoint approval T1 followed by newer route
+//        implication rejection T2 MUST be refused across `accept`, `complete`,
+//        `audit`, `deliver-closure`, `deliver-attempt`, AND parent
+//        `validate_delivered_native_attempt_full_with_stats`.
+//    (B) A genuinely newer reduction-checkpoint approval T3 (> T2) MUST
+//        restore route eligibility and succeed end-to-end through `accept`,
+//        `complete`, `audit`, `deliver-closure`, `deliver-attempt`, and parent
+//        `record_problem_attempt`.
+// =========================================================================
+#[test]
+fn round34_p0_1_reduction_acceptance_route_chronology_and_recovery() -> TestResult {
+    fn copy_tree_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            if sp.is_dir() {
+                copy_tree_dir(&sp, &dp)?;
+            } else {
+                fs::write(&dp, fs::read(&sp)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    let td = tempdir()?;
+    let ws = td.path().join("ws-r34-p01");
+    let att_root = td.path().join("att-r34-p01");
+    let root_stmt = "Reduction-acceptance route adverse-review precedence theorem.";
+    let root_claim = json!({
+        "statement": root_stmt,
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "r34-root"}
+    });
+    let lemma_claim = json!({
+        "statement": "Premise lemma for reduction-acceptance precedence test.",
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "r34-lemma"}
+    });
+    let _ = init_problem_with_openai_route(&ws, root_stmt)?;
+    let store = ResearchStore::open(&ws, false)?;
+    let arts = store.build_artifact_store();
+    let run = |root: &std::path::Path,
+               cmd: &'static str,
+               target: Option<&str>,
+               spec: Value,
+               exp_rev: Option<u64>,
+               req_id: Option<&str>| {
+        execute_search_command_in_verifier_dir(
+            root,
+            &SearchCommandRequest {
+                command: cmd,
+                target,
+                spec,
+                workspace_root: Some(&ws),
+                expected_revision: exp_rev,
+                request_id: req_id,
+                is_check: false,
+            },
+            None,
+        )
+    };
+    let record_native_review = |asg_id: &str,
+                                run_id: &str,
+                                reviewer_id: &str,
+                                target_id: &str,
+                                pkt_val: &Value,
+                                pkt_sha: &str,
+                                cdig: &str,
+                                is_ckpt: bool,
+                                decision: &str,
+                                blocking: Vec<&str>|
+     -> Result<(), Box<dyn Error>> {
+        let mut out_doc = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "reviewer_id": reviewer_id,
+            "decision": decision,
+            "classification": "analytical",
+            "blocking_objections": blocking,
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let mut ctx = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "native_packet": pkt_val
+        });
+        if is_ckpt {
+            out_doc["checkpoint_sha256"] = json!(pkt_sha);
+            ctx["checkpoint_sha256"] = json!(pkt_sha);
+        }
+        let out_ref = arts.put_bytes(
+            encode_canonical_json(&out_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        let cur_rev = store.load_snapshot()?.revision;
+        let cur_rev = create_review_assignment(
+            &ws,
+            json!({
+                "id": asg_id,
+                "dossier_id": target_id,
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": reviewer_id,
+                "author_id": "author-1",
+                "context": ctx
+            }),
+            cur_rev,
+            &format!("ca-{asg_id}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let _ = record_review_run(
+            &ws,
+            json!({
+                "id": run_id,
+                "assignment_id": asg_id,
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": out_ref,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": build_verified_context_evidence()
+            }),
+            cur_rev,
+            &format!("rr-{asg_id}"),
+        )?;
+        Ok(())
+    };
+
+    let init_r = run(
+        &att_root,
+        "init",
+        None,
+        json!({
+            "schema_version": 1,
+            "original_claim": root_claim,
+            "assumption_ids": [],
+            "root_obligation": "obligation-000001",
+            "root_attack_slug": "main-r34",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"],
+            "resource_policy": {"max_total_moves": 64, "max_total_runs": 64, "max_workers": 2},
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(0),
+        Some("init-r34"),
+    )?;
+    let mut seq = init_r["revision"].as_u64().ok_or("seq")?;
+    let cdig = init_r["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cdig")?
+        .to_string();
+    seq = run(
+        &att_root,
+        "focus",
+        None,
+        json!({"session_id": "claude:r34", "focus_request_id": "foc-r34"}),
+        Some(seq),
+        Some("foc-r34"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // 1. Propose, admit, prove, and accept lemma obligation `ob_l`.
+    let pr_l = run(
+        &att_root,
+        "propose",
+        None,
+        json!({
+            "schema_version": 3,
+            "method": "analytic",
+            "category": "main",
+            "relationship": "prerequisite",
+            "role": "research",
+            "slug": "lemma-r34",
+            "native_parent": null,
+            "claim": lemma_claim,
+            "task": {"kind": "proof"},
+            "studies": {
+                "problem": "a".repeat(64),
+                "novelty": "b".repeat(64),
+                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+            },
+            "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+            "account": {"mode": "new", "historical_usage": "known"}
+        }),
+        Some(seq),
+        Some("prop-l"),
+    )?;
+    seq = pr_l["revision"].as_u64().ok_or("seq")?;
+    let prop_l_id = pr_l["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    let ob_l = pr_l["result"]["obligation_id"]
+        .as_str()
+        .ok_or("oid")?
+        .to_string();
+    let prop_l_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&prop_l_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-prop-l",
+        "run-prop-l",
+        "rev-prop-l",
+        &prop_l_id,
+        &prop_l_pkt["packet"],
+        prop_l_pkt["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": prop_l_id,
+            "kind": "proposal",
+            "decision": "approve",
+            "reviewer": {"id": "rev-prop-l", "attestation_id": "review-assignment:asg-prop-l"},
+            "findings": {}
+        }),
+        Some(seq),
+        Some("rv-prop-l"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let adm_l = run(
+        &att_root,
+        "admit",
+        Some(&prop_l_id),
+        json!({}),
+        Some(seq),
+        Some("adm-l"),
+    )?;
+    seq = adm_l["revision"].as_u64().ok_or("seq")?;
+    let node_l = adm_l["result"]["node_id"]
+        .as_str()
+        .ok_or("node_l")?
+        .to_string();
+
+    let log_l = b"r34 lemma step\n";
+    let res_l = serde_json::to_vec(&json!({
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "evidence",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_l)
+    }))?;
+    let sdir_l = att_root.join("lemma-r34/deterministic/step-1");
+    fs::create_dir_all(&sdir_l)?;
+    fs::write(sdir_l.join("inspection.log"), log_l)?;
+    fs::write(sdir_l.join("result.json"), &res_l)?;
+    fs::write(att_root.join("proof.tex"), b"\\documentclass{article}\n")?;
+    let step_l_sha = compute_sha256_hex(&res_l);
+
+    let ck_l = run(
+        &att_root,
+        "checkpoint",
+        Some(&node_l),
+        json!({
+            "kind": "proof",
+            "outcome": "proof",
+            "classification": "analytical",
+            "obligation_id": ob_l,
+            "claim": lemma_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [step_l_sha],
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("ck-l"),
+    )?;
+    seq = ck_l["revision"].as_u64().ok_or("seq")?;
+    let ck_l_id = ck_l["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ck_l")?
+        .to_string();
+    let ck_l_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&ck_l_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-ck-l",
+        "run-ck-l",
+        "rev-ck-l",
+        &ck_l_id,
+        &ck_l_pkt["packet"],
+        ck_l_pkt["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        true,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": ck_l_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-ck-l", "attestation_id": "review-assignment:asg-ck-l"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-ck-l"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let acc_l = run(
+        &att_root,
+        "accept",
+        Some(&ck_l_id),
+        json!({
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("acc-l"),
+    )?;
+    seq = acc_l["revision"].as_u64().ok_or("seq")?;
+    let acc_l_id = acc_l["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("acc_l")?
+        .to_string();
+
+    // 2. Propose and admit a reduction node bound to `route_id` reducing `obligation-000001` to `[ob_l]`.
+    let pr_r = run(
+        &att_root,
+        "propose",
+        None,
+        json!({
+            "schema_version": 3,
+            "method": "analytic",
+            "category": "main",
+            "relationship": "main",
+            "role": "research",
+            "slug": "red-r34",
+            "native_parent": null,
+            "claim": root_claim,
+            "route": {
+                "conclusion": "obligation-000001",
+                "premises": [ob_l],
+                "classification": "analytical"
+            },
+            "task": {"kind": "reduction"},
+            "studies": {
+                "problem": "a".repeat(64),
+                "novelty": "b".repeat(64),
+                "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+            },
+            "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+            "account": {"mode": "new", "historical_usage": "known"}
+        }),
+        Some(seq),
+        Some("prop-r"),
+    )?;
+    seq = pr_r["revision"].as_u64().ok_or("seq")?;
+    let prop_r_id = pr_r["result"]["proposal_id"]
+        .as_str()
+        .ok_or("pid")?
+        .to_string();
+    let route_id = pr_r["result"]["route_id"]
+        .as_str()
+        .ok_or("rid")?
+        .to_string();
+    let prop_r_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&prop_r_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-prop-r",
+        "run-prop-r",
+        "rev-prop-r",
+        &prop_r_id,
+        &prop_r_pkt["packet"],
+        prop_r_pkt["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": prop_r_id,
+            "kind": "proposal",
+            "decision": "approve",
+            "reviewer": {"id": "rev-prop-r", "attestation_id": "review-assignment:asg-prop-r"},
+            "findings": {}
+        }),
+        Some(seq),
+        Some("rv-prop-r"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let adm_r = run(
+        &att_root,
+        "admit",
+        Some(&prop_r_id),
+        json!({}),
+        Some(seq),
+        Some("adm-r"),
+    )?;
+    seq = adm_r["revision"].as_u64().ok_or("seq")?;
+    let node_r = adm_r["result"]["node_id"]
+        .as_str()
+        .ok_or("node_r")?
+        .to_string();
+
+    let log_r = b"r34 reduction step\n";
+    let res_r = serde_json::to_vec(&json!({
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "evidence",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log_r)
+    }))?;
+    let sdir_r = att_root.join("red-r34/deterministic/step-1");
+    fs::create_dir_all(&sdir_r)?;
+    fs::write(sdir_r.join("inspection.log"), log_r)?;
+    fs::write(sdir_r.join("result.json"), &res_r)?;
+    let step_r_sha = compute_sha256_hex(&res_r);
+
+    // Capture the immutable implication packet for `route_id`.
+    let rt_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&route_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    let rt_sha = rt_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("rt_sha")?
+        .to_string();
+
+    // Create reduction checkpoint bound to `route_id`.
+    let ck_red = run(
+        &att_root,
+        "checkpoint",
+        Some(&node_r),
+        json!({
+            "kind": "reduction",
+            "outcome": "reduction",
+            "classification": "analytical",
+            "obligation_id": "obligation-000001",
+            "route_id": route_id,
+            "claim": root_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [step_r_sha],
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("ck-red"),
+    )?;
+    seq = ck_red["revision"].as_u64().ok_or("seq")?;
+    let ck_red_id = ck_red["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ck_red")?
+        .to_string();
+    let ck_red_pkt = run(
+        &att_root,
+        "review-packet",
+        Some(&ck_red_id),
+        json!({}),
+        None,
+        None,
+    )?;
+    let ck_red_sha = ck_red_pkt["packet_sha256"]
+        .as_str()
+        .ok_or("sha")?
+        .to_string();
+
+    // T1: Record earlier approval on reduction checkpoint `ck_red_id` and submit it to controller.
+    record_native_review(
+        "asg-red-t1-app",
+        "run-red-t1-app",
+        "rev-red-t1",
+        &ck_red_id,
+        &ck_red_pkt["packet"],
+        &ck_red_sha,
+        &cdig,
+        true,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": ck_red_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-red-t1", "attestation_id": "review-assignment:asg-red-t1-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-red-t1"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // Snapshot pre-accept state so we can test `accept` refusal AND T3 recovery cleanly!
+    let att_pre_accept = td.path().join("att-r34-pre-accept");
+    copy_tree_dir(&att_root, &att_pre_accept)?;
+    let mut seq_pre_accept = seq;
+
+    // On `att_root`, accept T1 BEFORE T2 exists so we also produce a real pre-T2 delivered
+    // attempt whose route is established via `reduction_acceptance`!
+    let acc_red = run(
+        &att_root,
+        "accept",
+        Some(&ck_red_id),
+        json!({
+            "outcome": "reduction",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("acc-red-t1"),
+    )?;
+    seq = acc_red["revision"].as_u64().ok_or("seq")?;
+    let acc_red_id = acc_red["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("acc_red")?
+        .to_string();
+
+    let cls_pkt_t1 = run(
+        &att_root,
+        "review-packet",
+        Some("objective-000001"),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-cls-t1",
+        "run-cls-t1",
+        "rev-cls-t1",
+        "objective-000001",
+        &cls_pkt_t1["packet"],
+        cls_pkt_t1["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        &att_root,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t1", "attestation_id": "review-assignment:asg-cls-t1"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-cls-t1"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // Snapshot pre-complete state so we can test `complete` refusal against T2!
+    let att_pre_complete = td.path().join("att-r34-pre-complete");
+    copy_tree_dir(&att_root, &att_pre_complete)?;
+    let seq_pre_complete = seq;
+
+    seq = run(
+        &att_root,
+        "complete",
+        None,
+        json!({"acceptance_ids": [&acc_l_id, &acc_red_id], "deliverables": ["proof.tex"]}),
+        Some(seq),
+        Some("comp-t1"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let del_pre_t2 = run(
+        &att_root,
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq),
+        Some("del-att-pre-t2"),
+    )?;
+    seq = del_pre_t2["revision"].as_u64().ok_or("seq")?;
+    let dig_pre_t2 = del_pre_t2["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig_pre_t2")?
+        .to_string();
+
+    // T2: Record genuinely NEWER route rejection on `route_id`'s immutable implication packet!
+    record_native_review(
+        "asg-rt-t2-rej",
+        "run-rt-t2-rej",
+        "rev-rt-t2",
+        &route_id,
+        &rt_pkt["packet"],
+        &rt_sha,
+        &cdig,
+        false,
+        "reject",
+        vec!["newer route implication rejection T2"],
+    )?;
+
+    // ---- Part A: ALL SIX surfaces MUST refuse T1 reduction authorization after T2 ----
+    // 1a. `accept` on `att_pre_accept` (store-only T2) MUST refuse!
+    let acc_store_t2_err = run(
+        &att_pre_accept,
+        "accept",
+        Some(&ck_red_id),
+        json!({
+            "outcome": "reduction",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq_pre_accept),
+        Some("acc-red-after-store-t2"),
+    )
+    .err()
+    .ok_or(
+        "accept of older reduction approval T1 after newer store route rejection T2 must fail",
+    )?;
+    assert!(
+        acc_store_t2_err
+            .to_string()
+            .contains("accept_reduction_route_superseded"),
+        "expected accept_reduction_route_superseded, got: {acc_store_t2_err}"
+    );
+    // 1b. Submit T2 to `att_pre_accept` journal too, then `accept` MUST STILL refuse!
+    seq_pre_accept = run(
+        &att_pre_accept,
+        "review",
+        None,
+        json!({
+            "target_id": route_id,
+            "kind": "result",
+            "decision": "reject",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-rt-t2", "attestation_id": "review-assignment:asg-rt-t2-rej"},
+            "blocking_objections": ["newer route implication rejection T2"],
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq_pre_accept),
+        Some("rv-rt-t2"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let acc_journal_t2_err = run(
+        &att_pre_accept,
+        "accept",
+        Some(&ck_red_id),
+        json!({
+            "outcome": "reduction",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq_pre_accept),
+        Some("acc-red-after-journal-t2"),
+    )
+    .err()
+    .ok_or("accept of older reduction approval T1 after recorded route rejection T2 must fail")?;
+    assert!(
+        acc_journal_t2_err
+            .to_string()
+            .contains("accept_reduction_route_superseded"),
+        "expected accept_reduction_route_superseded, got: {acc_journal_t2_err}"
+    );
+
+    // 2. `complete` on `att_pre_complete` MUST refuse!
+    let comp_t2_err = run(
+        &att_pre_complete,
+        "complete",
+        None,
+        json!({"acceptance_ids": [&acc_l_id, &acc_red_id], "deliverables": ["proof.tex"]}),
+        Some(seq_pre_complete),
+        Some("comp-after-t2"),
+    )
+    .err()
+    .ok_or("complete with T1 reduction route superseded by T2 must fail")?;
+    assert!(
+        comp_t2_err
+            .to_string()
+            .contains("completion_route_review_superseded"),
+        "expected completion_route_review_superseded, got: {comp_t2_err}"
+    );
+
+    // 3. `audit` on `att_root` MUST report `ok: false` (`audit_review_superseded`)!
+    let audit_t2 = run(&att_root, "audit", None, json!({}), None, None)?;
+    assert_eq!(
+        audit_t2["ok"],
+        json!(false),
+        "audit must fail when reduction route is superseded by newer T2: {audit_t2}"
+    );
+    assert!(
+        audit_t2["findings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|f| {
+                f["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("audit_review_superseded"))
+            })),
+        "expected audit_review_superseded in findings: {audit_t2}"
+    );
+
+    // 4. `deliver-closure` on `att_root` MUST refuse!
+    let del_cls_t2_err = run(
+        &att_root,
+        "deliver-closure",
+        None,
+        json!({"workspace": ws.display().to_string()}),
+        Some(seq),
+        Some("del-cls-after-t2"),
+    )
+    .err()
+    .ok_or("deliver-closure with T1 reduction route superseded by T2 must fail")?;
+    assert!(
+        del_cls_t2_err
+            .to_string()
+            .contains("native_route_review_superseded"),
+        "expected native_route_review_superseded on deliver-closure, got: {del_cls_t2_err}"
+    );
+
+    // 5. `deliver-attempt` on `att_root` MUST refuse!
+    let del_att_t2_err = run(
+        &att_root,
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq),
+        Some("del-att-after-t2"),
+    )
+    .err()
+    .ok_or("deliver-attempt with T1 reduction route superseded by T2 must fail")?;
+    assert!(
+        del_att_t2_err
+            .to_string()
+            .contains("native_route_review_superseded"),
+        "expected native_route_review_superseded on deliver-attempt, got: {del_att_t2_err}"
+    );
+
+    // 6. Parent `validate_delivered_native_attempt_full_with_stats` on `dig_pre_t2` MUST refuse!
+    let snap_t2 = store.load_snapshot()?;
+    let native_pre_t2 = snap_t2
+        .get_record("native_attempt", &dig_pre_t2)
+        .ok_or("native_pre_t2")?;
+    let parent_t2_err = validate_delivered_native_attempt_full_with_stats(
+        &snap_t2,
+        Some(&arts),
+        Some(&dig_pre_t2),
+        native_pre_t2,
+        None,
+    )
+    .err()
+    .ok_or("parent validation must refuse reduction-established route superseded by T2")?;
+    assert!(
+        parent_t2_err
+            .to_string()
+            .contains("native_route_review_superseded"),
+        "expected native_route_review_superseded in parent validation, got: {parent_t2_err}"
+    );
+
+    // ---- Part B: Genuinely newer reduction approval T3 (> T2) restores route eligibility and
+    //      succeeds end-to-end through `accept`, `complete`, `audit`, `deliver-closure`,
+    //      `deliver-attempt`, and parent `record_problem_attempt`! ----
+    record_native_review(
+        "asg-red-t3-app",
+        "run-red-t3-app",
+        "rev-red-t3",
+        &ck_red_id,
+        &ck_red_pkt["packet"],
+        &ck_red_sha,
+        &cdig,
+        true,
+        "approve",
+        vec![],
+    )?;
+    seq_pre_accept = run(
+        &att_pre_accept,
+        "review",
+        None,
+        json!({
+            "target_id": ck_red_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-red-t3", "attestation_id": "review-assignment:asg-red-t3-app"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq_pre_accept),
+        Some("rv-red-t3"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let acc_red_t3 = run(
+        &att_pre_accept,
+        "accept",
+        Some(&ck_red_id),
+        json!({
+            "outcome": "reduction",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq_pre_accept),
+        Some("acc-red-t3"),
+    )?;
+    seq_pre_accept = acc_red_t3["revision"].as_u64().ok_or("seq")?;
+    let acc_red_t3_id = acc_red_t3["result"]["acceptance_id"]
+        .as_str()
+        .ok_or("acc_red_t3")?
+        .to_string();
+
+    let cls_pkt_t3 = run(
+        &att_pre_accept,
+        "review-packet",
+        Some("objective-000001"),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-cls-t4",
+        "run-cls-t4",
+        "rev-cls-t4",
+        "objective-000001",
+        &cls_pkt_t3["packet"],
+        cls_pkt_t3["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq_pre_accept = run(
+        &att_pre_accept,
+        "review",
+        None,
+        json!({
+            "target_id": "objective-000001",
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-cls-t4", "attestation_id": "review-assignment:asg-cls-t4"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq_pre_accept),
+        Some("rv-cls-t4"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    seq_pre_accept = run(
+        &att_pre_accept,
+        "complete",
+        None,
+        json!({"acceptance_ids": [&acc_l_id, &acc_red_t3_id], "deliverables": ["proof.tex"]}),
+        Some(seq_pre_accept),
+        Some("comp-t3"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    assert_eq!(
+        run(&att_pre_accept, "audit", None, json!({}), None, None)?["ok"],
+        json!(true),
+        "audit must pass after genuinely newer reduction approval T3"
+    );
+    seq_pre_accept = run(
+        &att_pre_accept,
+        "deliver-closure",
+        None,
+        json!({"workspace": ws.display().to_string()}),
+        Some(seq_pre_accept),
+        Some("del-cls-t3"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let del_att_t3 = run(
+        &att_pre_accept,
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq_pre_accept),
+        Some("del-att-t3"),
+    )?;
+    let dig_t3 = del_att_t3["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig_t3")?
+        .to_string();
+    let pa_rev = store.load_snapshot()?.revision;
+    let _ = record_problem_attempt(
+        &ws,
+        json!({
+            "id": "pa-r34-t3",
+            "statement_id": "stmt-1",
+            "kind": "solver",
+            "solver": {"native_attempt_digest": dig_t3, "applicability": "direct"},
+            "outcomes": {
+                "resolved": true,
+                "footholds": [],
+                "unresolved": [],
+                "obstructions": []
+            },
+            "proportion": {"extension_reason": null}
+        }),
+        pa_rev,
+        "pa-r34-t3",
+    )?;
+    Ok(())
+}
+
+// =========================================================================
+// 39 (Round 33 P1-3):
+//    Many distinct established routes sharing ONE workspace snapshot MUST
+//    build the verified packet-derived chronology index ONCE across the full
+//    parent validation (`chronology_scope_resolutions == 1`), keep aggregate
+//    chronology candidate scans bounded O(K + R) instead of O(R * K), and
+//    report accurate parent scan statistics while still catching a late store
+//    adverse review on the final route.
+// =========================================================================
+#[test]
+fn round34_p1_3_parent_many_routes_shares_single_chronology_memo() -> TestResult {
+    const ROUTE_COUNT: usize = 20;
+    const NOISE_ASSIGNMENTS: usize = 40;
+
+    let td = tempdir()?;
+    let ws = td.path().join("ws-r34-p13");
+    let att_root = td.path().join("att-r34-p13");
+    let root_stmt = "Many established routes shared chronology memo theorem.";
+    let root_claim = json!({
+        "statement": root_stmt,
+        "quantifiers": [],
+        "assumption_ids": [],
+        "proof_policy": "reviewed",
+        "scope": {"kind": "named", "name": "r34-many-root"}
+    });
+    let _ = init_problem_with_openai_route(&ws, root_stmt)?;
+    let store = ResearchStore::open(&ws, false)?;
+    let arts = store.build_artifact_store();
+    let run = |cmd: &'static str,
+               target: Option<&str>,
+               spec: Value,
+               exp_rev: Option<u64>,
+               req_id: Option<&str>| {
+        execute_search_command_in_verifier_dir(
+            &att_root,
+            &SearchCommandRequest {
+                command: cmd,
+                target,
+                spec,
+                workspace_root: Some(&ws),
+                expected_revision: exp_rev,
+                request_id: req_id,
+                is_check: false,
+            },
+            None,
+        )
+    };
+    let record_native_review = |asg_id: &str,
+                                run_id: &str,
+                                reviewer_id: &str,
+                                target_id: &str,
+                                pkt_val: &Value,
+                                pkt_sha: &str,
+                                cdig: &str,
+                                is_ckpt: bool,
+                                decision: &str,
+                                blocking: Vec<&str>|
+     -> Result<(), Box<dyn Error>> {
+        let mut out_doc = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "reviewer_id": reviewer_id,
+            "decision": decision,
+            "classification": "analytical",
+            "blocking_objections": blocking,
+            "findings": {"openness": {"outcome": "supported_open"}}
+        });
+        let mut ctx = json!({
+            "objective_id": "objective-000001",
+            "contract_digest": cdig,
+            "target_id": target_id,
+            "packet_sha256": pkt_sha,
+            "native_packet": pkt_val
+        });
+        if is_ckpt {
+            out_doc["checkpoint_sha256"] = json!(pkt_sha);
+            ctx["checkpoint_sha256"] = json!(pkt_sha);
+        }
+        let out_ref = arts.put_bytes(
+            encode_canonical_json(&out_doc)?.as_bytes(),
+            "application/json",
+        )?;
+        let cur_rev = store.load_snapshot()?.revision;
+        let cur_rev = create_review_assignment(
+            &ws,
+            json!({
+                "id": asg_id,
+                "dossier_id": target_id,
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": reviewer_id,
+                "author_id": "author-1",
+                "context": ctx
+            }),
+            cur_rev,
+            &format!("ca-{asg_id}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let _ = record_review_run(
+            &ws,
+            json!({
+                "id": run_id,
+                "assignment_id": asg_id,
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": out_ref,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": build_verified_context_evidence()
+            }),
+            cur_rev,
+            &format!("rr-{asg_id}"),
+        )?;
+        Ok(())
+    };
+
+    let init_r = run(
+        "init",
+        None,
+        json!({
+            "schema_version": 1,
+            "original_claim": root_claim,
+            "assumption_ids": [],
+            "root_obligation": "obligation-000001",
+            "root_attack_slug": "main-many",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"],
+            "resource_policy": {"max_total_moves": 128, "max_total_runs": 128, "max_workers": 2},
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(0),
+        Some("init-many"),
+    )?;
+    let mut seq = init_r["revision"].as_u64().ok_or("seq")?;
+    let cdig = init_r["result"]["contract_digest"]
+        .as_str()
+        .ok_or("cdig")?
+        .to_string();
+    seq = run(
+        "focus",
+        None,
+        json!({"session_id": "claude:many", "focus_request_id": "foc-many"}),
+        Some(seq),
+        Some("foc-many"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // Open `ROUTE_COUNT` distinct lemma obligations + `ROUTE_COUNT` established review-backed routes.
+    let mut last_route_id = String::new();
+    let mut last_route_pkt = Value::Null;
+    let mut last_route_sha = String::new();
+    let mut first_lemma_prop = String::new();
+    let mut first_lemma_ob = String::new();
+    let mut first_lemma_claim = Value::Null;
+    for i in 0..ROUTE_COUNT {
+        let lclaim = json!({
+            "statement": format!("Auxiliary lemma {i} for shared chronology memo test."),
+            "quantifiers": [],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": format!("lemma-many-{i}")}
+        });
+        let pr_l = run(
+            "propose",
+            None,
+            json!({
+                "schema_version": 3,
+                "method": "analytic",
+                "category": "main",
+                "relationship": "prerequisite",
+                "role": "research",
+                "slug": format!("lem-{i:02}"),
+                "native_parent": null,
+                "claim": lclaim,
+                "task": {"kind": "proof"},
+                "studies": {
+                    "problem": "a".repeat(64),
+                    "novelty": "b".repeat(64),
+                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                },
+                "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+                "account": {"mode": "new", "historical_usage": "known"}
+            }),
+            Some(seq),
+            Some(&format!("prop-l-{i:02}")),
+        )?;
+        seq = pr_l["revision"].as_u64().ok_or("seq")?;
+        let ob_i = pr_l["result"]["obligation_id"]
+            .as_str()
+            .ok_or("ob_i")?
+            .to_string();
+        if i == 0 {
+            first_lemma_prop = pr_l["result"]["proposal_id"]
+                .as_str()
+                .ok_or("pid0")?
+                .to_string();
+            first_lemma_ob = ob_i.clone();
+            first_lemma_claim = lclaim;
+        }
+        let pr_r = run(
+            "propose",
+            None,
+            json!({
+                "schema_version": 3,
+                "method": "analytic",
+                "category": "main",
+                "relationship": "main",
+                "role": "research",
+                "slug": format!("rt-{i:02}"),
+                "native_parent": null,
+                "claim": root_claim,
+                "route": {
+                    "conclusion": "obligation-000001",
+                    "premises": [ob_i],
+                    "classification": "analytical"
+                },
+                "task": {"kind": "reduction"},
+                "studies": {
+                    "problem": "a".repeat(64),
+                    "novelty": "b".repeat(64),
+                    "strategies": [{"method": "analytic", "digest": "c".repeat(64)}]
+                },
+                "limits": {"max_moves": 16, "max_runs": 16, "timeout_seconds": 60, "workers": 1},
+                "account": {"mode": "new", "historical_usage": "known"}
+            }),
+            Some(seq),
+            Some(&format!("prop-r-{i:02}")),
+        )?;
+        seq = pr_r["revision"].as_u64().ok_or("seq")?;
+        let rid = pr_r["result"]["route_id"]
+            .as_str()
+            .ok_or("rid")?
+            .to_string();
+        let rpkt = run("review-packet", Some(&rid), json!({}), None, None)?;
+        let rsha = rpkt["packet_sha256"].as_str().ok_or("rsha")?.to_string();
+        let asg_id = format!("asg-rt-{i:02}");
+        let run_id = format!("run-rt-{i:02}");
+        let rev_id = format!("rev-rt-{i:02}");
+        record_native_review(
+            &asg_id,
+            &run_id,
+            &rev_id,
+            &rid,
+            &rpkt["packet"],
+            &rsha,
+            &cdig,
+            false,
+            "approve",
+            vec![],
+        )?;
+        seq = run(
+            "review",
+            None,
+            json!({
+                "target_id": rid,
+                "kind": "result",
+                "decision": "approve",
+                "classification": "analytical",
+                "reviewer": {"id": rev_id, "attestation_id": format!("review-assignment:{asg_id}")},
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }),
+            Some(seq),
+            Some(&format!("rv-rt-{i:02}")),
+        )?["revision"]
+            .as_u64()
+            .ok_or("seq")?;
+        last_route_id = rid;
+        last_route_pkt = rpkt["packet"].clone();
+        last_route_sha = rsha;
+    }
+
+    // Prove & accept `first_lemma_ob` so the attempt has a real accepted checkpoint too.
+    let prop0_pkt = run(
+        "review-packet",
+        Some(&first_lemma_prop),
+        json!({}),
+        None,
+        None,
+    )?;
+    record_native_review(
+        "asg-prop0",
+        "run-prop0",
+        "rev-prop0",
+        &first_lemma_prop,
+        &prop0_pkt["packet"],
+        prop0_pkt["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        false,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        "review",
+        None,
+        json!({
+            "target_id": first_lemma_prop,
+            "kind": "proposal",
+            "decision": "approve",
+            "reviewer": {"id": "rev-prop0", "attestation_id": "review-assignment:asg-prop0"},
+            "findings": {}
+        }),
+        Some(seq),
+        Some("rv-prop0"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    let adm0 = run(
+        "admit",
+        Some(&first_lemma_prop),
+        json!({}),
+        Some(seq),
+        Some("adm0"),
+    )?;
+    seq = adm0["revision"].as_u64().ok_or("seq")?;
+    let node0 = adm0["result"]["node_id"]
+        .as_str()
+        .ok_or("node0")?
+        .to_string();
+    let log0 = b"many routes lemma0\n";
+    let res0 = serde_json::to_vec(&json!({
+        "step": "step-1",
+        "kind": "certificate",
+        "status": "evidence",
+        "exit_code": 0,
+        "log_sha256": compute_sha256_hex(log0)
+    }))?;
+    let sdir0 = att_root.join("lem-00/deterministic/step-1");
+    fs::create_dir_all(&sdir0)?;
+    fs::write(sdir0.join("inspection.log"), log0)?;
+    fs::write(sdir0.join("result.json"), &res0)?;
+    fs::write(att_root.join("proof.tex"), b"\\documentclass{article}\n")?;
+    let ck0 = run(
+        "checkpoint",
+        Some(&node0),
+        json!({
+            "kind": "proof",
+            "outcome": "proof",
+            "classification": "analytical",
+            "obligation_id": first_lemma_ob,
+            "claim": first_lemma_claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [compute_sha256_hex(&res0)],
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("ck0"),
+    )?;
+    seq = ck0["revision"].as_u64().ok_or("seq")?;
+    let ck0_id = ck0["result"]["checkpoint_id"]
+        .as_str()
+        .ok_or("ck0")?
+        .to_string();
+    let ck0_pkt = run("review-packet", Some(&ck0_id), json!({}), None, None)?;
+    record_native_review(
+        "asg-ck0",
+        "run-ck0",
+        "rev-ck0",
+        &ck0_id,
+        &ck0_pkt["packet"],
+        ck0_pkt["packet_sha256"].as_str().ok_or("sha")?,
+        &cdig,
+        true,
+        "approve",
+        vec![],
+    )?;
+    seq = run(
+        "review",
+        None,
+        json!({
+            "target_id": ck0_id,
+            "kind": "result",
+            "decision": "approve",
+            "classification": "analytical",
+            "reviewer": {"id": "rev-ck0", "attestation_id": "review-assignment:asg-ck0"},
+            "findings": {"openness": {"outcome": "supported_open"}}
+        }),
+        Some(seq),
+        Some("rv-ck0"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+    seq = run(
+        "accept",
+        Some(&ck0_id),
+        json!({
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "dependency_ids": []
+        }),
+        Some(seq),
+        Some("acc0"),
+    )?["revision"]
+        .as_u64()
+        .ok_or("seq")?;
+
+    // Deliver the attempt containing 20 distinct established review-backed routes.
+    let del = run(
+        "deliver-attempt",
+        None,
+        json!({
+            "workspace": ws.display().to_string(),
+            "authoring_provenance": [{"model_family": "anthropic", "serving_provider": "anthropic"}]
+        }),
+        Some(seq),
+        Some("del-many"),
+    )?;
+    let dig = del["result"]["native_attempt_digest"]
+        .as_str()
+        .ok_or("dig")?
+        .to_string();
+
+    // Populate 40 extra completed non-ordinary native assignments in the workspace store so
+    // `K = 60+` — if each of the 20 routes rebuilt `PinnedChronologyMemo`, candidate scans would
+    // explode to `>= 20 * 60 = 1,200` and `chronology_scope_resolutions` would be `21`!
+    for j in 0..NOISE_ASSIGNMENTS {
+        let noise_pkt = json!({
+            "target_id": format!("route-noise-{j:03}"),
+            "objective_id": "objective-other",
+            "contract_digest": cdig,
+            "conclusion": "obligation-000001",
+            "premises": ["obligation-999999"]
+        });
+        let noise_sha = compute_canonical_digest(&noise_pkt)?;
+        let out_ref = arts.put_bytes(
+            encode_canonical_json(&json!({
+                "objective_id": "objective-other",
+                "contract_digest": cdig,
+                "target_id": format!("route-noise-{j:03}"),
+                "packet_sha256": noise_sha,
+                "reviewer_id": format!("rev-noise-{j:03}"),
+                "decision": "approve",
+                "blocking_objections": []
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let cur_rev = store.load_snapshot()?.revision;
+        let cur_rev = create_review_assignment(
+            &ws,
+            json!({
+                "id": format!("asg-noise-{j:03}"),
+                "dossier_id": format!("route-noise-{j:03}"),
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": format!("rev-noise-{j:03}"),
+                "author_id": "author-1",
+                "context": {
+                    "objective_id": "objective-other",
+                    "contract_digest": cdig,
+                    "target_id": format!("route-noise-{j:03}"),
+                    "packet_sha256": noise_sha,
+                    "native_packet": noise_pkt
+                }
+            }),
+            cur_rev,
+            &format!("ca-noise-{j:03}"),
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let _ = record_review_run(
+            &ws,
+            json!({
+                "id": format!("run-noise-{j:03}"),
+                "assignment_id": format!("asg-noise-{j:03}"),
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": out_ref,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": build_verified_context_evidence()
+            }),
+            cur_rev,
+            &format!("rr-noise-{j:03}"),
+        )?;
+    }
+
+    let snap = store.load_snapshot()?;
+    let native = snap.get_record("native_attempt", &dig).ok_or("native")?;
+    let total_assignments = snap
+        .records
+        .get("review_assignment")
+        .map(std::collections::BTreeMap::len)
+        .unwrap_or(0);
+    let stats = validate_delivered_native_attempt_full_with_stats(
+        &snap,
+        Some(&arts),
+        Some(&dig),
+        native,
+        None,
+    )?;
+    assert_eq!(
+        stats.lifecycle.chronology_scope_resolutions, 1,
+        "parent validation across lifecycle + {ROUTE_COUNT} established routes must build the verified packet index ONCE, got stats={stats:?}"
+    );
+    // Linear bound: ONE pass over all K assignments (`total_assignments`) plus ~1-2 candidate
+    // scans per route/checkpoint — strictly far below `ROUTE_COUNT * total_assignments` (~1,240).
+    let linear_cap = total_assignments + 4 * ROUTE_COUNT + 8;
+    assert!(
+        stats.lifecycle.chronology_candidate_scans <= linear_cap,
+        "aggregate chronology_candidate_scans must stay O(K + R) <= {linear_cap} (not O(R*K)={}), got {} (stats={stats:?})",
+        ROUTE_COUNT * total_assignments,
+        stats.lifecycle.chronology_candidate_scans
+    );
+    assert!(
+        stats.parent_review_record_scans >= ROUTE_COUNT,
+        "parent_review_record_scans must record live route + chronology review scans, got {}",
+        stats.parent_review_record_scans
+    );
+
+    // Negative check: record a late store adverse review on the 20th route -> parent validation
+    // MUST catch it on the shared memo!
+    record_native_review(
+        "asg-last-rt-rej",
+        "run-last-rt-rej",
+        "rev-last-rt-rej",
+        &last_route_id,
+        &last_route_pkt,
+        &last_route_sha,
+        &cdig,
+        false,
+        "reject",
+        vec!["late rejection on 20th route"],
+    )?;
+    let snap_after = store.load_snapshot()?;
+    let native_after = snap_after
+        .get_record("native_attempt", &dig)
+        .ok_or("native_after")?;
+    let err = validate_delivered_native_attempt_full_with_stats(
+        &snap_after,
+        Some(&arts),
+        Some(&dig),
+        native_after,
+        None,
+    )
+    .err()
+    .ok_or("late rejection on 20th established route must be caught by parent validation")?;
+    assert!(
+        err.to_string().contains("native_route_review_superseded"),
+        "expected native_route_review_superseded on 20th route, got: {err}"
+    );
+    Ok(())
+}

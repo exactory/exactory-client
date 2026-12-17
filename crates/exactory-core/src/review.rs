@@ -3413,22 +3413,33 @@ fn build_verified_review_subject(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Validate EVERY caller-supplied label against the verified canonical native_packet (P0-5).
-    if let Some(ctx_target) = ctx_obj
-        .get("target_id")
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "review_subject_invalid: context.target_id must be a non-empty string"
-                            .into(),
-                    )
-                })
-        })
-        .transpose()?
+    // Validate EVERY caller-supplied label against the verified canonical native_packet (P0-5),
+    // rejecting leading or trailing whitespace so persisted context labels stay byte-canonical
+    // across creation and attestation verification (Round 33 P1-1).
+    let read_canonical_ctx_str = |key: &str| -> CoreResult<Option<&str>> {
+        match ctx_obj.get(key).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => {
+                let raw = v.as_str().ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "review_subject_invalid: context.{key} must be a non-empty string"
+                    ))
+                })?;
+                if raw.trim().is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "review_subject_invalid: context.{key} must be a non-empty string"
+                    )));
+                }
+                if raw != raw.trim() {
+                    return Err(CoreError::Validation(format!(
+                        "review_subject_invalid: context.{key} must not have leading or trailing whitespace"
+                    )));
+                }
+                Ok(Some(raw))
+            }
+        }
+    };
+    if let Some(ctx_target) = read_canonical_ctx_str("target_id")?
         && pkt_target_id != Some(ctx_target)
     {
         return Err(CoreError::Validation(format!(
@@ -3436,21 +3447,7 @@ fn build_verified_review_subject(
             pkt_target_id
         )));
     }
-    let ctx_objective_id = ctx_obj
-        .get("objective_id")
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "review_subject_invalid: context.objective_id must be a non-empty string"
-                            .into(),
-                    )
-                })
-        })
-        .transpose()?;
+    let ctx_objective_id = read_canonical_ctx_str("objective_id")?;
     if let (Some(ctx_obj_id), Some(pkt_oid)) = (ctx_objective_id, pkt_objective_id)
         && pkt_oid != ctx_obj_id
     {
@@ -3458,24 +3455,10 @@ fn build_verified_review_subject(
             "review_subject_mismatch: context.objective_id '{ctx_obj_id}' does not match native_packet objective_id '{pkt_oid}'"
         )));
     }
-    let ctx_contract_digest = ctx_obj
-        .get("contract_digest")
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            let s = v
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "review_subject_invalid: context.contract_digest must be a non-empty string"
-                            .into(),
-                    )
-                })?;
-            crate::store::validate_sha256_hex(s)?;
-            Ok::<&str, CoreError>(s)
-        })
-        .transpose()?;
+    let ctx_contract_digest = read_canonical_ctx_str("contract_digest")?;
+    if let Some(s) = ctx_contract_digest {
+        crate::store::validate_sha256_hex(s)?;
+    }
     if let Some(pkt_cd) = pkt_contract_digest {
         crate::store::validate_sha256_hex(pkt_cd)?;
     }
@@ -3500,21 +3483,7 @@ fn build_verified_review_subject(
             ));
         }
     }
-    if let Some(ctx_ckpt_sha) = ctx_obj
-        .get("checkpoint_sha256")
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Validation(
-                        "review_subject_invalid: context.checkpoint_sha256 must be a non-empty string".into(),
-                    )
-                })
-        })
-        .transpose()?
-    {
+    if let Some(ctx_ckpt_sha) = read_canonical_ctx_str("checkpoint_sha256")? {
         if !is_checkpoint_pkt {
             return Err(CoreError::Validation(
                 "review_subject_mismatch: context.checkpoint_sha256 requires a checkpoint native_packet".into(),
@@ -3527,20 +3496,7 @@ fn build_verified_review_subject(
         }
     }
     for pkt_key in ["packet_sha256", "blind_packet_sha256"] {
-        if let Some(ctx_pkt_sha) = ctx_obj
-            .get(pkt_key)
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::Validation(format!(
-                            "review_subject_invalid: context.{pkt_key} must be a non-empty string"
-                        ))
-                    })
-            })
-            .transpose()?
+        if let Some(ctx_pkt_sha) = read_canonical_ctx_str(pkt_key)?
             && ctx_pkt_sha != computed_digest
         {
             return Err(CoreError::Validation(format!(

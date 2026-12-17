@@ -2897,15 +2897,19 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
         stats.parent_subject_record_scans += owned_subject_index.indexed_subject_count;
         &owned_subject_index
     };
+    let mut shared_chronology_memo = crate::problem_v7::PinnedChronologyMemo::new();
     let lifecycle_stats =
         crate::problem_v7::validate_native_attempt_delivery_event_and_omissions_with_shared_indexes(
-            snap,
-            artifacts,
-            native_key_opt,
-            native,
-            root_witness.is_v2,
-            Some(subject_index),
+            crate::problem_v7::NativeDeliveryValidationInput {
+                snap,
+                artifacts_opt: artifacts,
+                native_key_opt,
+                native,
+                is_v2: root_witness.is_v2,
+                shared_subject_index: Some(subject_index),
+            },
             shared_review_index,
+            Some(&mut shared_chronology_memo),
         )?;
     stats.lifecycle = lifecycle_stats;
     if root_witness.resolved || root_witness.is_v2 {
@@ -2941,6 +2945,7 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
             })
             .collect();
         let mut authed_acc_ids: BTreeSet<String> = BTreeSet::new();
+        let mut authed_acc_invocations: BTreeMap<String, (String, String)> = BTreeMap::new();
         for acc_id in &root_witness.witness_acceptance_ids {
             let acc = acc_by_id.get(acc_id.as_str()).copied().ok_or_else(|| {
                 CoreError::Validation(format!(
@@ -2962,6 +2967,7 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
             stats.parent_assignment_supersession_scans +=
                 res.scan_delta.assignment_supersession_scans;
             stats.parent_subject_record_scans += res.scan_delta.subject_record_scans;
+            authed_acc_invocations.insert(acc_id.clone(), (res.assignment_id, res.invocation_id));
             authed_acc_ids.insert(acc_id.clone());
         }
         // P0-2: Authenticate ALL accepted records (including competing proofs and counterexamples)
@@ -3000,6 +3006,8 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
                 stats.parent_assignment_supersession_scans +=
                     res.scan_delta.assignment_supersession_scans;
                 stats.parent_subject_record_scans += res.scan_delta.subject_record_scans;
+                authed_acc_invocations
+                    .insert(acc_id.to_string(), (res.assignment_id, res.invocation_id));
             }
         }
         let mut authed_route_ids: BTreeSet<String> = BTreeSet::new();
@@ -3013,8 +3021,19 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
                         "native_attempt_witness_mismatch: witness route '{route_id}' missing from native_attempt.routes"
                     ))
                 })?;
-            if route.pointer("/establishment/kind").and_then(Value::as_str) == Some("route_review")
-            {
+            let est_kind = route
+                .pointer("/establishment/kind")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if route.get("acceptance_id").and_then(Value::as_str).is_some() {
+                        Some("reduction_acceptance")
+                    } else if route.get("review_id").and_then(Value::as_str).is_some() {
+                        Some("route_review")
+                    } else {
+                        None
+                    }
+                });
+            if est_kind == Some("route_review") {
                 let req_pol = root_witness
                     .witness_route_policies
                     .get(route_id)
@@ -3022,14 +3041,55 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
                     .unwrap_or("reviewed");
                 let field = format!("native_attempt.witness_route ({route_id})");
                 let delta = crate::problem_v7::validate_live_native_route_review_standing_indexed(
-                    &field,
-                    snap,
-                    art_store,
-                    native,
-                    route,
-                    req_pol,
-                    Some(parent_indexes),
+                    &crate::problem_v7::LiveNativeRouteStandingRequest {
+                        field_prefix: &field,
+                        snap,
+                        artifacts: art_store,
+                        native,
+                        route,
+                        required_policy: req_pol,
+                        indexes_opt: Some(parent_indexes),
+                    },
+                    Some(&mut shared_chronology_memo),
                 )?;
+                stats.parent_link_scans += delta.link_scans;
+                stats.parent_review_record_scans += delta.review_record_scans;
+                stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
+                stats.parent_subject_record_scans += delta.subject_record_scans;
+                authed_route_ids.insert(route_id.clone());
+            } else if est_kind == Some("reduction_acceptance") {
+                let est_acc_id = route
+                    .pointer("/establishment/acceptance_id")
+                    .or_else(|| route.get("acceptance_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "native_route_review_unauthenticated: witness route '{route_id}' reduction establishment is missing acceptance_id"
+                        ))
+                    })?;
+                let (asg_id, inv_id) = authed_acc_invocations.get(est_acc_id).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "native_route_review_unauthenticated: witness route '{route_id}' references unauthenticated reduction acceptance '{est_acc_id}'"
+                    ))
+                })?;
+                let field = format!("native_attempt.witness_route ({route_id})");
+                let delta =
+                    crate::problem_v7::validate_live_native_reduction_route_chronology_indexed(
+                        &crate::problem_v7::LiveNativeReductionRouteChronologyRequest {
+                            field_prefix: &field,
+                            snap,
+                            artifacts: art_store,
+                            native,
+                            route,
+                            acceptance_id: est_acc_id,
+                            approving_assignment_id: asg_id,
+                            approving_invocation_id: inv_id,
+                            indexes: parent_indexes,
+                        },
+                        &mut shared_chronology_memo,
+                    )?;
                 stats.parent_link_scans += delta.link_scans;
                 stats.parent_review_record_scans += delta.review_record_scans;
                 stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
@@ -3043,12 +3103,21 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
                     route.get("status").and_then(Value::as_str),
                     Some("established" | "accepted")
                 );
-                if !is_established
-                    || route.pointer("/establishment/kind").and_then(Value::as_str)
-                        != Some("route_review")
-                {
+                if !is_established {
                     continue;
                 }
+                let est_kind = route
+                    .pointer("/establishment/kind")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        if route.get("acceptance_id").and_then(Value::as_str).is_some() {
+                            Some("reduction_acceptance")
+                        } else if route.get("review_id").and_then(Value::as_str).is_some() {
+                            Some("route_review")
+                        } else {
+                            None
+                        }
+                    });
                 let Some(route_id) = route
                     .get("id")
                     .and_then(Value::as_str)
@@ -3060,31 +3129,83 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
                 if !authed_route_ids.insert(route_id.to_string()) {
                     continue;
                 }
-                let req_pol = route
-                    .get("conclusion")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .and_then(|cid| subject_index.ob_by_id.get(cid).copied())
-                    .and_then(|o| o.get("proof_policy"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("reviewed");
-                let field = format!("native_attempt.route ({route_id})");
-                let delta = crate::problem_v7::validate_live_native_route_review_standing_indexed(
-                    &field,
-                    snap,
-                    art_store,
-                    native,
-                    route,
-                    req_pol,
-                    Some(parent_indexes),
-                )?;
-                stats.parent_link_scans += delta.link_scans;
-                stats.parent_review_record_scans += delta.review_record_scans;
-                stats.parent_assignment_supersession_scans += delta.assignment_supersession_scans;
-                stats.parent_subject_record_scans += delta.subject_record_scans;
+                if est_kind == Some("route_review") {
+                    let req_pol = route
+                        .get("conclusion")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .and_then(|cid| subject_index.ob_by_id.get(cid).copied())
+                        .and_then(|o| o.get("proof_policy"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("reviewed");
+                    let field = format!("native_attempt.route ({route_id})");
+                    let delta =
+                        crate::problem_v7::validate_live_native_route_review_standing_indexed(
+                            &crate::problem_v7::LiveNativeRouteStandingRequest {
+                                field_prefix: &field,
+                                snap,
+                                artifacts: art_store,
+                                native,
+                                route,
+                                required_policy: req_pol,
+                                indexes_opt: Some(parent_indexes),
+                            },
+                            Some(&mut shared_chronology_memo),
+                        )?;
+                    stats.parent_link_scans += delta.link_scans;
+                    stats.parent_review_record_scans += delta.review_record_scans;
+                    stats.parent_assignment_supersession_scans +=
+                        delta.assignment_supersession_scans;
+                    stats.parent_subject_record_scans += delta.subject_record_scans;
+                } else if est_kind == Some("reduction_acceptance") {
+                    let est_acc_id = route
+                        .pointer("/establishment/acceptance_id")
+                        .or_else(|| route.get("acceptance_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_route_review_unauthenticated: route '{route_id}' reduction establishment is missing acceptance_id"
+                            ))
+                        })?;
+                    let (asg_id, inv_id) =
+                        authed_acc_invocations.get(est_acc_id).ok_or_else(|| {
+                            CoreError::Validation(format!(
+                                "native_route_review_unauthenticated: route '{route_id}' references unauthenticated reduction acceptance '{est_acc_id}'"
+                            ))
+                        })?;
+                    let field = format!("native_attempt.route ({route_id})");
+                    let delta =
+                        crate::problem_v7::validate_live_native_reduction_route_chronology_indexed(
+                            &crate::problem_v7::LiveNativeReductionRouteChronologyRequest {
+                                field_prefix: &field,
+                                snap,
+                                artifacts: art_store,
+                                native,
+                                route,
+                                acceptance_id: est_acc_id,
+                                approving_assignment_id: asg_id,
+                                approving_invocation_id: inv_id,
+                                indexes: parent_indexes,
+                            },
+                            &mut shared_chronology_memo,
+                        )?;
+                    stats.parent_link_scans += delta.link_scans;
+                    stats.parent_review_record_scans += delta.review_record_scans;
+                    stats.parent_assignment_supersession_scans +=
+                        delta.assignment_supersession_scans;
+                    stats.parent_subject_record_scans += delta.subject_record_scans;
+                }
             }
         }
+        stats.lifecycle.chronology_candidate_scans += shared_chronology_memo.candidate_scans;
+        stats.lifecycle.chronology_adv_auth_calls += shared_chronology_memo.adv_auth_calls;
+        stats.lifecycle.chronology_scope_resolutions += shared_chronology_memo.scope_resolutions;
+        stats.lifecycle.chronology_scope_index_membership_checks +=
+            shared_chronology_memo.scope_index_membership_checks;
+        stats.lifecycle.lifecycle_event_scans += shared_chronology_memo.event_scans;
     }
     Ok(stats)
 }
