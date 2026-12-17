@@ -4964,7 +4964,7 @@ fn assess_assignment_state_from_maps(
 }
 
 /// Pre-indexed borrowed view over review tables in a `StoreSnapshot` so repeated assignment and
-/// route evaluations run in O(1) amortized lookups instead of rescanning full tables (Round 25 P1-4).
+/// route evaluations run in O(log N) BTreeMap lookups instead of rescanning full tables (Round 25 P1-4).
 #[derive(Debug)]
 pub(crate) struct ReviewSnapshotIndex<'a> {
     pub(crate) routes: BorrowedRecordTable<'a>,
@@ -4974,8 +4974,10 @@ pub(crate) struct ReviewSnapshotIndex<'a> {
     pub(crate) route_states_by_id: BTreeMap<&'a str, Value>,
     pub(crate) contaminated_assignments: BTreeSet<&'a str>,
     pub(crate) superseded_assignments: BTreeSet<&'a str>,
-    pub(crate) native_math_assignments_by_target:
+    pub(crate) checkpoint_result_assignments_by_target:
         BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a str>>,
+    pub(crate) packet_derived_result_assignments_by_scope:
+        BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
     pub(crate) attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) corrections_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
     pub(crate) indexed_record_count: usize,
@@ -5013,8 +5015,12 @@ impl<'a> ReviewSnapshotIndex<'a> {
             }
         }
         let mut superseded_assignments: BTreeSet<&'a str> = BTreeSet::new();
-        let mut native_math_assignments_by_target: BTreeMap<
+        let mut checkpoint_result_assignments_by_target: BTreeMap<
             (&'a str, &'a str, &'a str),
+            Vec<&'a str>,
+        > = BTreeMap::new();
+        let mut packet_derived_result_assignments_by_scope: BTreeMap<
+            (&'a str, &'a str),
             Vec<&'a str>,
         > = BTreeMap::new();
         if let Some(asg_map) = assignments {
@@ -5022,31 +5028,96 @@ impl<'a> ReviewSnapshotIndex<'a> {
             for (aid, stored) in asg_map {
                 indexed_record_count += 1;
                 let val = &stored.value;
-                if val.get("role").and_then(Value::as_str).map(str::trim) == Some("native_math") {
+                let role = val
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                // Match the exact role policy accepted by `resolve_review_attestation_in_snapshot_with_policy`
+                // for `lookup.role == "result"` (`"native_math"` OR `"result"`, Round 28 P0-1).
+                if matches!(role, "native_math" | "result") {
                     let obj_id = val
                         .pointer("/review_subject/objective_id")
                         .or_else(|| val.pointer("/context/objective_id"))
+                        .or_else(|| val.pointer("/context/native_packet/objective_id"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
                     let cdig = val
                         .pointer("/review_subject/contract_digest")
                         .or_else(|| val.pointer("/context/contract_digest"))
+                        .or_else(|| val.pointer("/context/native_packet/contract_digest"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    let target_id = val
+                    let inline_pkt = val
+                        .pointer("/context/native_packet")
+                        .filter(|v| v.is_object());
+                    let inline_pkt_target = inline_pkt.and_then(|pkt| {
+                        let is_ckpt = pkt
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim().starts_with("checkpoint-"))
+                            && pkt.get("kind").is_some_and(Value::is_string)
+                            && pkt.get("claim").is_some_and(Value::is_object);
+                        let is_cls = pkt.get("kind").and_then(Value::as_str)
+                            == Some("objective_closure_candidate");
+                        if is_ckpt {
+                            pkt.get("id")
+                        } else if is_cls {
+                            pkt.get("objective_id")
+                        } else {
+                            pkt.get("target_id")
+                        }
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    });
+                    let explicit_target_id = val
                         .pointer("/review_subject/target_id")
                         .or_else(|| val.pointer("/context/target_id"))
-                        .or_else(|| val.get("dossier_id"))
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .unwrap_or("");
-                    if !target_id.is_empty() {
-                        native_math_assignments_by_target
+                        .filter(|s| !s.is_empty())
+                        .or(inline_pkt_target);
+                    if let Some(target_id) = explicit_target_id {
+                        checkpoint_result_assignments_by_target
                             .entry((obj_id, cdig, target_id))
                             .or_default()
                             .push(aid.as_str());
+                    } else {
+                        if let Some(dossier_id) = val
+                            .get("dossier_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            checkpoint_result_assignments_by_target
+                                .entry((obj_id, cdig, dossier_id))
+                                .or_default()
+                                .push(aid.as_str());
+                        }
+                        // When `target_id` is omitted and `native_packet` is not inline (for
+                        // example supplied via CAS `ArtifactRef` or stored only in the verified
+                        // blind packet), also index by `(obj_id, cdig)` scope so packet-derived
+                        // checkpoint targets can never escape chronology discovery (Round 28 P0-1).
+                        let has_native_trigger = role == "native_math"
+                            || val.get("packet").is_some_and(Value::is_object)
+                            || val.get("review_subject").is_some_and(Value::is_object)
+                            || val
+                                .get("context")
+                                .and_then(Value::as_object)
+                                .is_some_and(|c| {
+                                    NATIVE_MATH_SUBJECT_TRIGGER_KEYS
+                                        .iter()
+                                        .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
+                                });
+                        if has_native_trigger {
+                            packet_derived_result_assignments_by_scope
+                                .entry((obj_id, cdig))
+                                .or_default()
+                                .push(aid.as_str());
+                        }
                     }
                 }
                 if let Some(parent_id) = val
@@ -5129,7 +5200,8 @@ impl<'a> ReviewSnapshotIndex<'a> {
             route_states_by_id,
             contaminated_assignments,
             superseded_assignments,
-            native_math_assignments_by_target,
+            checkpoint_result_assignments_by_target,
+            packet_derived_result_assignments_by_scope,
             attempts_by_assignment,
             corrections_by_assignment,
             indexed_record_count,

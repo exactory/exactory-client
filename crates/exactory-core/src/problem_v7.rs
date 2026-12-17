@@ -1484,14 +1484,66 @@ pub struct LifecycleValidationStats {
     pub causal_visits: usize,
     pub review_record_scans: usize,
     pub lifecycle_event_scans: usize,
+    pub chronology_candidate_scans: usize,
+    pub chronology_adv_auth_calls: usize,
+}
+
+type LatestAdverseByCkptMap = BTreeMap<(String, String, String, String), Option<(String, u64)>>;
+
+struct PendingCkptAdverseInvs<'a> {
+    cid: &'a str,
+    ckpt_sha: String,
+    invs: Vec<(String, String)>,
+}
+
+/// Reusable per-snapshot memo for checkpoint-level store adverse-review chronology checks
+/// (Round 28 P2-1): shares ONE lazily built event-revision index, ONE per-checkpoint cache of
+/// latest authenticated adverse reviews, and ONE aggregate work budget across all chronology
+/// checks on a pinned snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedChronologyMemo {
+    pub(crate) attempt_event_rev_by_id: Option<BTreeMap<(String, String), u64>>,
+    pub(crate) latest_adverse_by_ckpt: LatestAdverseByCkptMap,
+    pub(crate) budget: crate::math_search::WitnessWorkBudget,
+    pub(crate) index_budget: crate::math_search::WitnessWorkBudget,
+    pub(crate) candidate_scans: usize,
+    pub(crate) adv_auth_calls: usize,
+}
+
+impl PinnedChronologyMemo {
+    pub(crate) fn new() -> Self {
+        Self {
+            attempt_event_rev_by_id: None,
+            latest_adverse_by_ckpt: BTreeMap::new(),
+            budget: crate::math_search::WitnessWorkBudget::new(
+                crate::math_search::MAX_WITNESS_WORK_UNITS,
+            ),
+            index_budget: crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS),
+            candidate_scans: 0,
+            adv_auth_calls: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EventRevMapRef<'a> {
+    Borrowed(&'a BTreeMap<(&'a str, &'a str), u64>),
+    Owned(&'a BTreeMap<(String, String), u64>),
+}
+
+impl EventRevMapRef<'_> {
+    fn get_rev(self, rec_kind: &str, inv_id: &str) -> Option<u64> {
+        match self {
+            Self::Borrowed(m) => m.get(&(rec_kind, inv_id)).copied(),
+            Self::Owned(m) => m.get(&(rec_kind.to_string(), inv_id.to_string())).copied(),
+        }
+    }
 }
 
 #[derive(Clone)]
 struct VerifiedCausalAcceptance {
     checkpoint_id: String,
     checkpoint_sha256: String,
-    orig_asg_id: String,
-    orig_inv_id: String,
     authenticated_deps: Vec<String>,
     orig_order_rev: u64,
 }
@@ -1509,6 +1561,7 @@ struct LifecycleValidationCache {
     verified_adv: BTreeMap<(String, String, String, bool), VerifiedAdverseReviewCacheEntry>,
     causal_reach: BTreeMap<(String, String), Option<String>>,
     adverse_causes: Vec<(String, String, u64)>,
+    latest_adverse_by_ckpt: LatestAdverseByCkptMap,
     budget: crate::math_search::WitnessWorkBudget,
     stats: LifecycleValidationStats,
 }
@@ -1520,6 +1573,7 @@ impl LifecycleValidationCache {
             verified_adv: BTreeMap::new(),
             causal_reach: BTreeMap::new(),
             adverse_causes: Vec::new(),
+            latest_adverse_by_ckpt: BTreeMap::new(),
             budget: crate::math_search::WitnessWorkBudget::new(
                 crate::math_search::MAX_WITNESS_WORK_UNITS,
             ),
@@ -1796,35 +1850,57 @@ pub(crate) struct CheckpointChronologyCheckRequest<'a> {
     pub(crate) snap: &'a StoreSnapshot,
     pub(crate) artifacts: &'a ArtifactStore,
     pub(crate) review_index: &'a crate::review::ReviewSnapshotIndex<'a>,
-    pub(crate) attempt_event_rev_by_id: Option<&'a BTreeMap<(&'a str, &'a str), u64>>,
     pub(crate) obj_id: &'a str,
     pub(crate) contract_digest: &'a str,
     pub(crate) ckpt_id: &'a str,
     pub(crate) ckpt_sha: &'a str,
-    pub(crate) approving_asg_id: &'a str,
     pub(crate) approving_inv_id: &'a str,
     pub(crate) context_label: &'a str,
     pub(crate) err_prefix: &'a str,
 }
 
-fn collect_other_native_math_assignments_for_checkpoint<'a>(
+/// Collects all candidate result-role (`"native_math"` and `"result"`) review assignments that
+/// might target `(obj_id, contract_digest, ckpt_id)` — covering BOTH explicit/dossier-indexed
+/// assignments and packet-derived assignments whose target is stored only inside the verified
+/// CAS blind packet (Round 28 P0-1). Returns `(assignment_id, is_explicit_target)` pairs.
+fn collect_checkpoint_chronology_candidates<'a>(
     review_index: &'a crate::review::ReviewSnapshotIndex<'a>,
     obj_id: &str,
     contract_digest: &str,
     ckpt_id: &str,
-    approving_asg_id: &str,
-) -> Vec<&'a str> {
-    let mut out: Vec<&'a str> = Vec::new();
+) -> Vec<(&'a str, bool)> {
+    let mut out: Vec<(&'a str, bool)> = Vec::new();
     let mut seen: BTreeSet<&'a str> = BTreeSet::new();
     for key in [
         (obj_id, contract_digest, ckpt_id),
         (obj_id, "", ckpt_id),
+        ("", contract_digest, ckpt_id),
         ("", "", ckpt_id),
     ] {
-        if let Some(ids) = review_index.native_math_assignments_by_target.get(&key) {
+        if let Some(ids) = review_index
+            .checkpoint_result_assignments_by_target
+            .get(&key)
+        {
             for &aid in ids {
-                if aid != approving_asg_id && seen.insert(aid) {
-                    out.push(aid);
+                if seen.insert(aid) {
+                    out.push((aid, true));
+                }
+            }
+        }
+    }
+    for scope_key in [
+        (obj_id, contract_digest),
+        (obj_id, ""),
+        ("", contract_digest),
+        ("", ""),
+    ] {
+        if let Some(ids) = review_index
+            .packet_derived_result_assignments_by_scope
+            .get(&scope_key)
+        {
+            for &aid in ids {
+                if seen.insert(aid) {
+                    out.push((aid, false));
                 }
             }
         }
@@ -1832,55 +1908,332 @@ fn collect_other_native_math_assignments_for_checkpoint<'a>(
     out
 }
 
-/// Enforces checkpoint-level adverse-review chronology independently of acceptance lifecycle
-/// transitions (Round 27 P0-1 & P1-1): inspects only `native_math` assignments targeting
-/// `(obj_id, contract_digest, ckpt_id)` via `ReviewSnapshotIndex::native_math_assignments_by_target`,
-/// authenticates any completed adverse reviews of `(ckpt_id, ckpt_sha)` (including superseded
-/// historical adverse assignments and adverse reviews recorded while zero acceptances were active),
-/// and requires `approving_inv_id`'s ordering revision to be strictly greater than the latest
-/// authenticated adverse review.
-pub(crate) fn verify_checkpoint_approval_postdates_store_adverse_reviews(
-    req: &CheckpointChronologyCheckRequest<'_>,
-) -> CoreResult<()> {
-    let candidates = collect_other_native_math_assignments_for_checkpoint(
-        req.review_index,
-        req.obj_id,
-        req.contract_digest,
-        req.ckpt_id,
-        req.approving_asg_id,
+fn is_artifact_integrity_error(err: &CoreError) -> bool {
+    if matches!(err, CoreError::Io { .. }) {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("digest mismatch")
+        || msg.contains("attestation_packet_missing")
+        || msg.contains("attestation_output_missing")
+        || msg.contains("failed to read")
+        || msg.contains("artifact")
+}
+
+fn has_native_math_assignment_scope(
+    cand_asg: &Value,
+    is_explicit_target: bool,
+    obj_id: &str,
+    contract_digest: &str,
+    ckpt_id: &str,
+) -> bool {
+    if is_explicit_target {
+        return true;
+    }
+    if cand_asg.get("role").and_then(Value::as_str).map(str::trim) == Some("native_math") {
+        return true;
+    }
+    if cand_asg
+        .get("dossier_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(ckpt_id)
+    {
+        return true;
+    }
+    if cand_asg
+        .pointer("/context/objective_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(obj_id)
+        || cand_asg
+            .pointer("/context/contract_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(contract_digest)
+    {
+        return true;
+    }
+    cand_asg
+        .get("context")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            [
+                "native_packet",
+                "native_packet_ref",
+                "target_id",
+                "checkpoint_sha256",
+                "packet_sha256",
+                "blind_packet_sha256",
+                "result_candidate",
+            ]
+            .iter()
+            .any(|k| c.get(*k).is_some_and(|v| !v.is_null()))
+        })
+}
+
+fn extract_packet_derived_target_id(np: &Value) -> Option<&str> {
+    let is_ckpt = np
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().starts_with("checkpoint-"))
+        && np.get("kind").is_some_and(Value::is_string)
+        && np.get("claim").is_some_and(Value::is_object);
+    let is_cls = np.get("kind").and_then(Value::as_str) == Some("objective_closure_candidate");
+    if is_ckpt {
+        np.get("id")
+    } else if is_cls {
+        np.get("objective_id")
+    } else {
+        np.get("target_id")
+    }
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+struct CheckpointAdverseScanInput<'a> {
+    snap: &'a StoreSnapshot,
+    artifacts: &'a ArtifactStore,
+    review_index: &'a crate::review::ReviewSnapshotIndex<'a>,
+    obj_id: &'a str,
+    contract_digest: &'a str,
+    ckpt_id: &'a str,
+    ckpt_sha: &'a str,
+    err_prefix: &'a str,
+}
+
+/// Authenticates every completed matching adverse review (`"native_math"` or `"result"`, including
+/// packet-derived targets) for `(obj_id, contract_digest, ckpt_id, ckpt_sha)` (Round 28 P0-1 &
+/// P1-1), failing closed on missing or corrupted evidence for any completed matching assignment
+/// while requiring full `verify_review_against_attestation_output` binding before treating a
+/// review as an authenticated adverse decision.
+fn collect_authenticated_checkpoint_adverse_invocations(
+    input: &CheckpointAdverseScanInput<'_>,
+    budget: &mut crate::math_search::WitnessWorkBudget,
+    candidate_scans: &mut usize,
+    adv_auth_calls: &mut usize,
+    review_record_scans: &mut usize,
+) -> CoreResult<Vec<(String, String)>> {
+    let candidates = collect_checkpoint_chronology_candidates(
+        input.review_index,
+        input.obj_id,
+        input.contract_digest,
+        input.ckpt_id,
     );
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let mut authed_adverse_invs: Vec<(&str, String)> = Vec::new();
-    for cand_asg_id in candidates {
-        let Some(cand_asg) = req.snap.get_record("review_assignment", cand_asg_id) else {
+    let mut authed_adverse_invs: Vec<(String, String)> = Vec::new();
+    for (cand_asg_id, is_explicit_target) in candidates {
+        budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+        *candidate_scans += 1;
+        let Some(cand_asg) = input.snap.get_record("review_assignment", cand_asg_id) else {
             continue;
         };
         let Ok((asg_state, _)) =
-            crate::review::assess_assignment_state_indexed(req.review_index, cand_asg_id)
+            crate::review::assess_assignment_state_indexed(input.review_index, cand_asg_id)
         else {
             continue;
         };
         if asg_state.get("ready").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        let Some(out_val) = asg_state.get("output").filter(|v| !v.is_null()) else {
-            continue;
-        };
-        let Ok(out_ref) = serde_json::from_value::<ArtifactRef>(out_val.clone()) else {
-            continue;
-        };
-        let Ok(out_bytes) = req.artifacts.read_verified(&out_ref) else {
-            continue;
-        };
-        let Some(parsed_out) = std::str::from_utf8(&out_bytes)
+        // Step 1: Determine whether this completed assignment matches `(obj_id, contract_digest,
+        // ckpt_id, ckpt_sha)` using its verified blind packet (or historical context fields).
+        let in_native_scope = has_native_math_assignment_scope(
+            cand_asg,
+            is_explicit_target,
+            input.obj_id,
+            input.contract_digest,
+            input.ckpt_id,
+        );
+        let cand_strict: bool;
+        if let Some(pkt_val) = cand_asg.get("packet").filter(|v| v.is_object()) {
+            let pkt_ref: ArtifactRef = match serde_json::from_value(pkt_val.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    if in_native_scope {
+                        return Err(CoreError::Validation(format!(
+                            "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' has invalid blind packet reference: {e}",
+                            input.err_prefix, input.ckpt_id
+                        )));
+                    }
+                    continue;
+                }
+            };
+            let pkt_bytes = match input.artifacts.read_verified(&pkt_ref) {
+                Ok(b) => b,
+                Err(e) => {
+                    if in_native_scope {
+                        return Err(CoreError::Validation(format!(
+                            "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' blind packet integrity check failed: {e}",
+                            input.err_prefix, input.ckpt_id
+                        )));
+                    }
+                    continue;
+                }
+            };
+            let pkt_json: Value = match std::str::from_utf8(&pkt_bytes)
+                .ok()
+                .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok())
+            {
+                Some(v) => v,
+                None => {
+                    if in_native_scope {
+                        return Err(CoreError::Validation(format!(
+                            "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' blind packet is not valid JSON",
+                            input.err_prefix, input.ckpt_id
+                        )));
+                    }
+                    continue;
+                }
+            };
+            let native_pkt_opt = pkt_json
+                .pointer("/review_subject/native_packet")
+                .or_else(|| pkt_json.get("native_packet"))
+                .filter(|v| v.is_object());
+            if let Some(np) = native_pkt_opt {
+                if extract_packet_derived_target_id(np) != Some(input.ckpt_id) {
+                    continue;
+                }
+                let pkt_obj = pkt_json
+                    .pointer("/review_subject/objective_id")
+                    .or_else(|| pkt_json.pointer("/review_subject/subject_envelope/objective_id"))
+                    .or_else(|| np.get("objective_id"))
+                    .or_else(|| cand_asg.pointer("/context/objective_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if pkt_obj.is_some_and(|o| o != input.obj_id) {
+                    continue;
+                }
+                let pkt_cdig = pkt_json
+                    .pointer("/review_subject/contract_digest")
+                    .or_else(|| {
+                        pkt_json.pointer("/review_subject/subject_envelope/contract_digest")
+                    })
+                    .or_else(|| np.get("contract_digest"))
+                    .or_else(|| cand_asg.pointer("/context/contract_digest"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if pkt_cdig.is_some_and(|c| c != input.contract_digest) {
+                    continue;
+                }
+                let actual_np_sha = compute_canonical_digest(np)?;
+                if actual_np_sha != input.ckpt_sha {
+                    continue;
+                }
+                cand_strict = true;
+            } else {
+                // Non-strict / historical blind packet without `native_packet`.
+                let ctx_target = cand_asg
+                    .pointer("/review_subject/target_id")
+                    .or_else(|| cand_asg.pointer("/context/target_id"))
+                    .or_else(|| cand_asg.get("dossier_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                if ctx_target != Some(input.ckpt_id) {
+                    continue;
+                }
+                let ctx_obj = cand_asg
+                    .pointer("/context/objective_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if ctx_obj.is_some_and(|o| o != input.obj_id) {
+                    continue;
+                }
+                let ctx_cdig = cand_asg
+                    .pointer("/context/contract_digest")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if ctx_cdig.is_some_and(|c| c != input.contract_digest) {
+                    continue;
+                }
+                let ctx_sha = cand_asg
+                    .pointer("/context/checkpoint_sha256")
+                    .or_else(|| cand_asg.pointer("/context/packet_sha256"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if ctx_sha.is_some_and(|s| s != input.ckpt_sha) {
+                    continue;
+                }
+                cand_strict = false;
+            }
+        } else {
+            // Historical assignment without a stored blind packet artifact.
+            let ctx_target = cand_asg
+                .pointer("/review_subject/target_id")
+                .or_else(|| cand_asg.pointer("/context/target_id"))
+                .or_else(|| cand_asg.get("dossier_id"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if ctx_target != Some(input.ckpt_id) {
+                continue;
+            }
+            let ctx_obj = cand_asg
+                .pointer("/context/objective_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ctx_obj.is_some_and(|o| o != input.obj_id) {
+                continue;
+            }
+            let ctx_cdig = cand_asg
+                .pointer("/context/contract_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ctx_cdig.is_some_and(|c| c != input.contract_digest) {
+                continue;
+            }
+            let ctx_sha = cand_asg
+                .pointer("/context/checkpoint_sha256")
+                .or_else(|| cand_asg.pointer("/context/packet_sha256"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ctx_sha.is_some_and(|s| s != input.ckpt_sha) {
+                continue;
+            }
+            cand_strict = false;
+        }
+
+        // Step 2: This completed assignment positively matches `(obj_id, contract_digest, ckpt_id,
+        // ckpt_sha)`. Any missing, unreadable, or corrupted output artifact MUST fail closed with
+        // an integrity error so evidence loss cannot hide an adverse review (Round 28 P1-1).
+        let out_val = asg_state.get("output").filter(|v| !v.is_null()).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' is missing output artifact reference",
+                input.err_prefix, input.ckpt_id
+            ))
+        })?;
+        let out_ref: ArtifactRef = serde_json::from_value(out_val.clone()).map_err(|e| {
+            CoreError::Validation(format!(
+                "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' has invalid output artifact reference: {e}",
+                input.err_prefix, input.ckpt_id
+            ))
+        })?;
+        let out_bytes = input.artifacts.read_verified(&out_ref).map_err(|e| {
+            CoreError::Validation(format!(
+                "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' output artifact integrity check failed: {e}",
+                input.err_prefix, input.ckpt_id
+            ))
+        })?;
+        let parsed_out = std::str::from_utf8(&out_bytes)
             .ok()
             .and_then(|s| parse_strict_json(s.trim(), DEFAULT_JSON_MAX_DEPTH).ok())
             .and_then(|v| v.as_object().cloned())
-        else {
-            continue;
-        };
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "{}: completed review_assignment '{cand_asg_id}' on checkpoint '{}' output artifact is not a valid JSON object",
+                    input.err_prefix, input.ckpt_id
+                ))
+            })?;
         let Some(dec_raw) = parsed_out
             .get("decision")
             .and_then(Value::as_str)
@@ -1891,10 +2244,12 @@ pub(crate) fn verify_checkpoint_approval_postdates_store_adverse_reviews(
         let Some(dec_enum) = crate::math_search::MathReviewDecision::parse_strict(dec_raw) else {
             continue;
         };
-        let has_blocking = parsed_out
+        let blocking_arr = parsed_out
             .get("blocking_objections")
             .and_then(Value::as_array)
-            .is_some_and(|v| !v.is_empty());
+            .cloned()
+            .unwrap_or_default();
+        let has_blocking = !blocking_arr.is_empty();
         if !dec_enum.is_adverse(has_blocking) {
             continue;
         }
@@ -1906,70 +2261,169 @@ pub(crate) fn verify_checkpoint_approval_postdates_store_adverse_reviews(
         else {
             continue;
         };
-        let cand_strict = cand_asg
-            .pointer("/review_subject/kind")
-            .and_then(Value::as_str)
-            == Some("native_math_packet")
-            || cand_asg
-                .pointer("/context/native_packet")
-                .is_some_and(Value::is_object);
         let att_id = format!("review-assignment:{cand_asg_id}");
         let lookup = crate::math_search::AttestationLookup {
             attestation_id: &att_id,
             reviewer_id: cand_reviewer,
             role: "result",
-            target_id: req.ckpt_id,
-            objective_id: req.obj_id,
-            checkpoint_sha256: req.ckpt_sha,
-            packet_sha256: req.ckpt_sha,
-            contract_digest: req.contract_digest,
+            target_id: input.ckpt_id,
+            objective_id: input.obj_id,
+            checkpoint_sha256: input.ckpt_sha,
+            packet_sha256: input.ckpt_sha,
+            contract_digest: input.contract_digest,
             require_strict_envelope: cand_strict,
         };
-        let Ok((verified_adv, _)) =
-            crate::math_search::resolve_review_attestation_in_snapshot_with_policy(
-                req.snap,
-                req.artifacts,
+        budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+        *adv_auth_calls += 1;
+        let (verified_adv, scanned) =
+            match crate::math_search::resolve_review_attestation_in_snapshot_with_policy(
+                input.snap,
+                input.artifacts,
                 &lookup,
-                Some(req.review_index),
+                Some(input.review_index),
                 false,
-            )
-        else {
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    if is_artifact_integrity_error(&e) {
+                        return Err(CoreError::Validation(format!(
+                            "{}: completed adverse review_assignment '{cand_asg_id}' on checkpoint '{}' failed evidence integrity check: {e}",
+                            input.err_prefix, input.ckpt_id
+                        )));
+                    }
+                    continue;
+                }
+            };
+        *review_record_scans += scanned;
+        if scanned > 0 {
+            budget.charge(scanned, "native_attempt_lifecycle_resource_limit")?;
+        }
+        // Step 3: Apply the full shared referee-output binding validator before treating this
+        // completed review as an authenticated adverse decision so mismatched target, packet
+        // digest, objective, contract, or reviewer fields can never establish adverse standing
+        // (Round 28 P1-1).
+        let adv_claim = json!({
+            "decision": dec_raw,
+            "blocking_objections": blocking_arr,
+        });
+        if crate::math_search::verify_review_against_attestation_output(
+            &adv_claim,
+            &verified_adv,
+            &lookup,
+            &format!(
+                "checkpoint '{}' adverse review '{cand_asg_id}'",
+                input.ckpt_id
+            ),
+        )
+        .is_err()
+        {
             continue;
-        };
-        authed_adverse_invs.push((cand_asg_id, verified_adv.invocation_id));
+        }
+        let verified_has_blocking = verified_adv
+            .output_blocking_objections
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
+        let verified_dec_ok = verified_adv
+            .output_decision
+            .as_deref()
+            .and_then(crate::math_search::MathReviewDecision::parse_strict)
+            .is_some_and(|d| d.is_adverse(verified_has_blocking));
+        if !verified_dec_ok {
+            continue;
+        }
+        authed_adverse_invs.push((cand_asg_id.to_string(), verified_adv.invocation_id));
     }
-    if authed_adverse_invs.is_empty() {
-        return Ok(());
-    }
-    let owned_event_indexes;
-    let attempt_event_rev_by_id = if let Some(map) = req.attempt_event_rev_by_id {
-        map
+    Ok(authed_adverse_invs)
+}
+
+/// Resolves and caches the latest authenticated store adverse review `(assignment_id, order_rev)`
+/// for `(obj_id, contract_digest, ckpt_id, ckpt_sha)` using `PinnedChronologyMemo`, sharing ONE
+/// lazily built event-revision index and ONE shared budget across the entire snapshot operation
+/// (Round 28 P0-1, P1-1, P2-1).
+pub(crate) fn verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+    req: &CheckpointChronologyCheckRequest<'_>,
+    memo: &mut PinnedChronologyMemo,
+) -> CoreResult<()> {
+    let ckpt_key = (
+        req.obj_id.to_string(),
+        req.contract_digest.to_string(),
+        req.ckpt_id.to_string(),
+        req.ckpt_sha.to_string(),
+    );
+    let latest_adv = if let Some(cached) = memo.latest_adverse_by_ckpt.get(&ckpt_key) {
+        cached.clone()
     } else {
-        let mut idx_budget =
-            crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS);
-        let mut stats = LifecycleValidationStats::default();
-        owned_event_indexes = index_lifecycle_store_events(req.snap, &mut idx_budget, &mut stats)?;
-        &owned_event_indexes.attempt_event_rev_by_id
+        let mut ignored_review_scans = 0usize;
+        let authed_adverse_invs = collect_authenticated_checkpoint_adverse_invocations(
+            &CheckpointAdverseScanInput {
+                snap: req.snap,
+                artifacts: req.artifacts,
+                review_index: req.review_index,
+                obj_id: req.obj_id,
+                contract_digest: req.contract_digest,
+                ckpt_id: req.ckpt_id,
+                ckpt_sha: req.ckpt_sha,
+                err_prefix: req.err_prefix,
+            },
+            &mut memo.budget,
+            &mut memo.candidate_scans,
+            &mut memo.adv_auth_calls,
+            &mut ignored_review_scans,
+        )?;
+        let resolved = if authed_adverse_invs.is_empty() {
+            None
+        } else {
+            if memo.attempt_event_rev_by_id.is_none() {
+                let mut stats = LifecycleValidationStats::default();
+                let ev_idx =
+                    index_lifecycle_store_events(req.snap, &mut memo.index_budget, &mut stats)?;
+                let owned_map: BTreeMap<(String, String), u64> = ev_idx
+                    .attempt_event_rev_by_id
+                    .into_iter()
+                    .map(|((k, id), rev)| ((k.to_string(), id.to_string()), rev))
+                    .collect();
+                memo.attempt_event_rev_by_id = Some(owned_map);
+            }
+            let rev_map = memo
+                .attempt_event_rev_by_id
+                .as_ref()
+                .ok_or_else(|| CoreError::Validation("missing event revision index".into()))?;
+            let mut latest: Option<(String, u64)> = None;
+            for (adv_asg_id, adv_inv_id) in authed_adverse_invs {
+                let adv_order_rev = resolve_review_attempt_ordering_revision_from_ref(
+                    req.snap,
+                    EventRevMapRef::Owned(rev_map),
+                    &adv_inv_id,
+                    &format!("checkpoint '{}' adverse review '{adv_asg_id}'", req.ckpt_id),
+                )?;
+                if latest.as_ref().is_none_or(|(_, r)| adv_order_rev > *r) {
+                    latest = Some((adv_asg_id, adv_order_rev));
+                }
+            }
+            latest
+        };
+        memo.latest_adverse_by_ckpt
+            .insert(ckpt_key, resolved.clone());
+        resolved
     };
-    let orig_order_rev = resolve_review_attempt_ordering_revision(
+    let Some((adv_asg_id, adv_order_rev)) = latest_adv else {
+        return Ok(());
+    };
+    let rev_map = memo
+        .attempt_event_rev_by_id
+        .as_ref()
+        .ok_or_else(|| CoreError::Validation("missing event revision index".into()))?;
+    let orig_order_rev = resolve_review_attempt_ordering_revision_from_ref(
         req.snap,
-        attempt_event_rev_by_id,
+        EventRevMapRef::Owned(rev_map),
         req.approving_inv_id,
         req.context_label,
     )?;
-    for (adv_asg_id, adv_inv_id) in authed_adverse_invs {
-        let adv_order_rev = resolve_review_attempt_ordering_revision(
-            req.snap,
-            attempt_event_rev_by_id,
-            &adv_inv_id,
-            &format!("checkpoint '{}' adverse review '{adv_asg_id}'", req.ckpt_id),
-        )?;
-        if orig_order_rev <= adv_order_rev {
-            return Err(CoreError::Validation(format!(
-                "{}: {} approval (rev={orig_order_rev}) on checkpoint '{}' predates authenticated adverse review '{adv_asg_id}' (rev={adv_order_rev})",
-                req.err_prefix, req.context_label, req.ckpt_id
-            )));
-        }
+    if orig_order_rev <= adv_order_rev {
+        return Err(CoreError::Validation(format!(
+            "{}: {} approval (rev={orig_order_rev}) on checkpoint '{}' predates authenticated adverse review '{adv_asg_id}' (rev={adv_order_rev})",
+            req.err_prefix, req.context_label, req.ckpt_id
+        )));
     }
     Ok(())
 }
@@ -1983,7 +2437,6 @@ pub(crate) struct ClosureLifecycleCheckRequest<'a> {
     pub(crate) scoped_acceptance_ids: &'a BTreeSet<String>,
     pub(crate) acc_ckpt_by_id: &'a BTreeMap<String, String>,
     pub(crate) acc_ckpt_sha_by_id: &'a BTreeMap<String, String>,
-    pub(crate) acc_asg_by_id: &'a BTreeMap<String, String>,
     pub(crate) verified_acc_inv_by_id: &'a BTreeMap<String, String>,
 }
 
@@ -1998,8 +2451,8 @@ struct DestAdverseAuthContext<'a> {
 
 /// Validates a closure's exact contributing acceptance IDs and their checkpoints against BOTH
 /// destination `native_acceptance_lifecycle` records AND store-level checkpoint adverse reviews
-/// (Round 26 P1-2, Round 27 P0-1 & P1-1), blocking publication of stale or superseded closures
-/// even on first delivery while ignoring unrelated historical acceptances.
+/// (Round 26 P1-2, Round 27 P0-1 & P1-1, Round 28 P0-1/P1-1/P2-1), sharing ONE review index, ONE
+/// event-revision index, and ONE per-checkpoint adverse cache across all supporting acceptances.
 pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
     req: &ClosureLifecycleCheckRequest<'_>,
 ) -> CoreResult<()> {
@@ -2045,67 +2498,149 @@ pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
         }
     }
     let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(req.dest_snap);
-    let has_other_ckpt_assignments = req.scoped_acceptance_ids.iter().any(|acc_id| {
-        let Some(ckpt_id) = req.acc_ckpt_by_id.get(acc_id) else {
-            return false;
-        };
-        let asg_id = req.acc_asg_by_id.get(acc_id).map_or("", String::as_str);
-        !collect_other_native_math_assignments_for_checkpoint(
+    let has_ckpt_candidates = scoped_ckpts.iter().any(|&ckpt_id| {
+        !collect_checkpoint_chronology_candidates(
             &review_index,
             req.obj_id,
             req.contract_digest,
             ckpt_id,
-            asg_id,
         )
         .is_empty()
     });
-    if matching_adverse_lcs.is_empty() && !has_other_ckpt_assignments {
+    if matching_adverse_lcs.is_empty() && !has_ckpt_candidates {
         return Ok(());
     }
     let mut index_budget =
         crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS);
+    if review_index.indexed_record_count > 0 {
+        index_budget.charge(
+            review_index.indexed_record_count,
+            "native_attempt_lifecycle_resource_limit",
+        )?;
+    }
+    let mut work_budget =
+        crate::math_search::WitnessWorkBudget::new(crate::math_search::MAX_WITNESS_WORK_UNITS);
     let mut stats = LifecycleValidationStats::default();
-    let event_indexes = index_lifecycle_store_events(req.dest_snap, &mut index_budget, &mut stats)?;
-    let auth_ctx = DestAdverseAuthContext {
-        snap: req.dest_snap,
-        art_store: req.artifacts,
-        review_index: &review_index,
-        attempt_event_rev_by_id: &event_indexes.attempt_event_rev_by_id,
-        obj_id: req.obj_id,
-        expected_contract_digest: req.contract_digest,
-    };
+    let mut event_indexes_opt: Option<LifecycleStoreEventIndexes<'_>> = None;
     let mut authed_adv_ckpt_revs: BTreeMap<String, u64> = BTreeMap::new();
-    let mut seen_adv_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for ex_lc in matching_adverse_lcs {
-        if let Some((adv_ckpt_id, adv_order_rev)) =
-            authenticate_destination_adverse_lifecycle_record(
-                &auth_ctx,
-                ex_lc,
-                &mut seen_adv_pairs,
-            )?
-        {
-            let entry = authed_adv_ckpt_revs.entry(adv_ckpt_id).or_insert(0);
-            if adv_order_rev > *entry {
-                *entry = adv_order_rev;
+    if !matching_adverse_lcs.is_empty() {
+        let ev_idx = index_lifecycle_store_events(req.dest_snap, &mut index_budget, &mut stats)?;
+        let auth_ctx = DestAdverseAuthContext {
+            snap: req.dest_snap,
+            art_store: req.artifacts,
+            review_index: &review_index,
+            attempt_event_rev_by_id: &ev_idx.attempt_event_rev_by_id,
+            obj_id: req.obj_id,
+            expected_contract_digest: req.contract_digest,
+        };
+        let mut seen_adv_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        for ex_lc in matching_adverse_lcs {
+            if let Some((adv_ckpt_id, adv_order_rev)) =
+                authenticate_destination_adverse_lifecycle_record(
+                    &auth_ctx,
+                    ex_lc,
+                    &mut seen_adv_pairs,
+                )?
+            {
+                let entry = authed_adv_ckpt_revs.entry(adv_ckpt_id).or_insert(0);
+                if adv_order_rev > *entry {
+                    *entry = adv_order_rev;
+                }
             }
         }
+        event_indexes_opt = Some(ev_idx);
     }
+    let mut latest_store_adv_by_ckpt: BTreeMap<(String, String), Option<(String, u64)>> =
+        BTreeMap::new();
     for acc_id in req.scoped_acceptance_ids {
         let Some(ckpt_id) = req.acc_ckpt_by_id.get(acc_id) else {
             continue;
         };
-        let Some(orig_inv_id) = req.verified_acc_inv_by_id.get(acc_id) else {
-            if authed_adv_ckpt_revs.contains_key(ckpt_id) {
+        if let Some(ckpt_sha) = req.acc_ckpt_sha_by_id.get(acc_id) {
+            let ckpt_cache_key = (ckpt_id.clone(), ckpt_sha.clone());
+            let store_adv = if let Some(cached) = latest_store_adv_by_ckpt.get(&ckpt_cache_key) {
+                cached.clone()
+            } else {
+                let authed_invs = collect_authenticated_checkpoint_adverse_invocations(
+                    &CheckpointAdverseScanInput {
+                        snap: req.dest_snap,
+                        artifacts: req.artifacts,
+                        review_index: &review_index,
+                        obj_id: req.obj_id,
+                        contract_digest: req.contract_digest,
+                        ckpt_id,
+                        ckpt_sha,
+                        err_prefix: "native_closure_superseded_acceptance",
+                    },
+                    &mut work_budget,
+                    &mut stats.chronology_candidate_scans,
+                    &mut stats.chronology_adv_auth_calls,
+                    &mut stats.review_record_scans,
+                )?;
+                let resolved = if authed_invs.is_empty() {
+                    None
+                } else {
+                    if event_indexes_opt.is_none() {
+                        event_indexes_opt = Some(index_lifecycle_store_events(
+                            req.dest_snap,
+                            &mut index_budget,
+                            &mut stats,
+                        )?);
+                    }
+                    let ev_idx = event_indexes_opt
+                        .as_ref()
+                        .ok_or_else(|| CoreError::Validation("missing event index".into()))?;
+                    let mut latest: Option<(String, u64)> = None;
+                    for (adv_asg_id, adv_inv_id) in authed_invs {
+                        let adv_rev = resolve_review_attempt_ordering_revision(
+                            req.dest_snap,
+                            &ev_idx.attempt_event_rev_by_id,
+                            &adv_inv_id,
+                            &format!("checkpoint '{ckpt_id}' adverse review '{adv_asg_id}'"),
+                        )?;
+                        if latest.as_ref().is_none_or(|(_, r)| adv_rev > *r) {
+                            latest = Some((adv_asg_id, adv_rev));
+                        }
+                    }
+                    latest
+                };
+                latest_store_adv_by_ckpt.insert(ckpt_cache_key, resolved.clone());
+                resolved
+            };
+            if let Some((adv_asg_id, store_adv_rev)) = store_adv {
+                let Some(orig_inv_id) = req.verified_acc_inv_by_id.get(acc_id) else {
+                    return Err(CoreError::Validation(format!(
+                        "native_closure_superseded_acceptance: closure acceptance '{acc_id}' on adversely reviewed checkpoint '{ckpt_id}' lacks verified invocation ordering"
+                    )));
+                };
+                let ev_idx = event_indexes_opt
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Validation("missing event index".into()))?;
+                let orig_order_rev = resolve_review_attempt_ordering_revision(
+                    req.dest_snap,
+                    &ev_idx.attempt_event_rev_by_id,
+                    orig_inv_id,
+                    &format!("closure acceptance '{acc_id}'"),
+                )?;
+                if orig_order_rev <= store_adv_rev {
+                    return Err(CoreError::Validation(format!(
+                        "native_closure_superseded_acceptance: closure acceptance '{acc_id}' (rev={orig_order_rev}) on checkpoint '{ckpt_id}' predates authenticated adverse review '{adv_asg_id}' (rev={store_adv_rev})"
+                    )));
+                }
+            }
+        }
+        if let Some(&adv_order_rev) = authed_adv_ckpt_revs.get(ckpt_id) {
+            let Some(orig_inv_id) = req.verified_acc_inv_by_id.get(acc_id) else {
                 return Err(CoreError::Validation(format!(
                     "native_closure_superseded_acceptance: closure acceptance '{acc_id}' on adversely reviewed checkpoint '{ckpt_id}' lacks verified invocation ordering"
                 )));
-            }
-            continue;
-        };
-        if let Some(&adv_order_rev) = authed_adv_ckpt_revs.get(ckpt_id) {
+            };
+            let ev_idx = event_indexes_opt
+                .as_ref()
+                .ok_or_else(|| CoreError::Validation("missing event index".into()))?;
             let orig_order_rev = resolve_review_attempt_ordering_revision(
                 req.dest_snap,
-                &event_indexes.attempt_event_rev_by_id,
+                &ev_idx.attempt_event_rev_by_id,
                 orig_inv_id,
                 &format!("closure acceptance '{acc_id}'"),
             )?;
@@ -2114,27 +2649,6 @@ pub(crate) fn validate_closure_acceptances_against_destination_lifecycles(
                     "native_closure_superseded_acceptance: closure acceptance '{acc_id}' (rev={orig_order_rev}) on checkpoint '{ckpt_id}' predates destination adverse review (rev={adv_order_rev})"
                 )));
             }
-        }
-        if let (Some(ckpt_sha), Some(asg_id)) = (
-            req.acc_ckpt_sha_by_id.get(acc_id),
-            req.acc_asg_by_id.get(acc_id),
-        ) {
-            verify_checkpoint_approval_postdates_store_adverse_reviews(
-                &CheckpointChronologyCheckRequest {
-                    snap: req.dest_snap,
-                    artifacts: req.artifacts,
-                    review_index: &review_index,
-                    attempt_event_rev_by_id: Some(&event_indexes.attempt_event_rev_by_id),
-                    obj_id: req.obj_id,
-                    contract_digest: req.contract_digest,
-                    ckpt_id,
-                    ckpt_sha,
-                    approving_asg_id: asg_id,
-                    approving_inv_id: orig_inv_id,
-                    context_label: &format!("closure acceptance '{acc_id}'"),
-                    err_prefix: "native_closure_superseded_acceptance",
-                },
-            )?;
         }
     }
     Ok(())
@@ -2323,6 +2837,20 @@ fn resolve_review_attempt_ordering_revision(
     inv_id: &str,
     label: &str,
 ) -> CoreResult<u64> {
+    resolve_review_attempt_ordering_revision_from_ref(
+        snap,
+        EventRevMapRef::Borrowed(attempt_event_rev_by_id),
+        inv_id,
+        label,
+    )
+}
+
+fn resolve_review_attempt_ordering_revision_from_ref(
+    snap: &StoreSnapshot,
+    attempt_event_rev_by_id: EventRevMapRef<'_>,
+    inv_id: &str,
+    label: &str,
+) -> CoreResult<u64> {
     let (rec_kind, att_rec) = snap
         .get_record("review_attempt", inv_id)
         .map(|r| ("review_attempt", r))
@@ -2344,7 +2872,7 @@ fn resolve_review_attempt_ordering_revision(
         })?),
     };
     if !snap.events.is_empty() {
-        let Some(&ev_rev) = attempt_event_rev_by_id.get(&(rec_kind, inv_id)) else {
+        let Some(ev_rev) = attempt_event_rev_by_id.get_rev(rec_kind, inv_id) else {
             return Err(CoreError::Validation(format!(
                 "native_attempt_acceptance_status_unauthenticated: {label} {rec_kind} '{inv_id}' lacks a committed store event establishing supersession ordering"
             )));
@@ -2422,59 +2950,71 @@ fn verify_causal_acceptance_subject_binding_cached(
             "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' checkpoint_sha256 '{cur_ckpt_sha}' disagrees with checkpoint '{cur_ckpt_id}' digest '{entry_ckpt_sha}'"
         )));
     }
-    let cand = ckpt_entry
-        .get("result_candidate")
-        .filter(|v| v.is_object())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' missing result_candidate for v2 acceptance '{cur_id}'"
-            ))
-        })?;
-    let computed_cand_dig = compute_canonical_digest(cand)?;
-    let acc_cand_dig = cur_acc
-        .get("result_candidate_digest")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CoreError::Validation(format!(
-                "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' missing result_candidate_digest"
-            ))
-        })?;
-    if acc_cand_dig != computed_cand_dig {
-        return Err(CoreError::Validation(format!(
-            "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' result_candidate_digest '{acc_cand_dig}' disagrees with checkpoint '{cur_ckpt_id}' candidate digest '{computed_cand_dig}'"
-        )));
-    }
-    if let Some(entry_cand_dig) = ckpt_entry
-        .get("result_candidate_digest")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && entry_cand_dig != computed_cand_dig
-    {
-        return Err(CoreError::Validation(format!(
-            "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' result_candidate_digest disagrees with computed candidate digest"
-        )));
-    }
+    // Determine historical v1 vs strict v2 standing BEFORE requiring v2 `result_candidate` fields
+    // so genuine `0.95.0` historical closures authenticate cleanly when compared chronologically
+    // against adverse checkpoint reviews (Round 28 P1-2).
+    let require_strict_orig =
+        !is_positively_identified_historical_v1_acceptance(ctx.native, cur_acc);
     let acc_deps =
         extract_sorted_string_list(cur_acc.get("dependency_ids"), "acceptance.dependency_ids")?;
-    let cand_deps = extract_sorted_string_list(
-        cand.get("dependency_ids"),
-        "checkpoint.result_candidate.dependency_ids",
-    )?;
-    if acc_deps != cand_deps {
-        return Err(CoreError::Validation(format!(
-            "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' dependency_ids disagree with checkpoint '{cur_ckpt_id}' result_candidate"
-        )));
-    }
+    let cand_deps = if require_strict_orig
+        || ckpt_entry
+            .get("result_candidate")
+            .is_some_and(Value::is_object)
+    {
+        let cand = ckpt_entry
+            .get("result_candidate")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' missing result_candidate for v2 acceptance '{cur_id}'"
+                ))
+            })?;
+        let computed_cand_dig = compute_canonical_digest(cand)?;
+        let acc_cand_dig = cur_acc
+            .get("result_candidate_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' missing result_candidate_digest"
+                ))
+            })?;
+        if acc_cand_dig != computed_cand_dig {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' result_candidate_digest '{acc_cand_dig}' disagrees with checkpoint '{cur_ckpt_id}' candidate digest '{computed_cand_dig}'"
+            )));
+        }
+        if let Some(entry_cand_dig) = ckpt_entry
+            .get("result_candidate_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && entry_cand_dig != computed_cand_dig
+        {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: checkpoint '{cur_ckpt_id}' result_candidate_digest disagrees with computed candidate digest"
+            )));
+        }
+        let cand_deps = extract_sorted_string_list(
+            cand.get("dependency_ids"),
+            "checkpoint.result_candidate.dependency_ids",
+        )?;
+        if acc_deps != cand_deps {
+            return Err(CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: acceptance '{cur_id}' dependency_ids disagree with checkpoint '{cur_ckpt_id}' result_candidate"
+            )));
+        }
+        cand_deps
+    } else {
+        acc_deps
+    };
 
     // Authenticate the acceptance's original approving review assignment and mathematical subject
     // against the live verified referee blind packet (`orig_verified.authenticated_native_packet`)
     // and affirmative unblocked approval output before following any causal dependency edges
     // (Round 23 P0-2, Round 24 P0-1 & P1-4).
-    let require_strict_orig =
-        !is_positively_identified_historical_v1_acceptance(ctx.native, cur_acc);
     let prior_link_opt = ctx.authenticated_links_by_id.get(cur_id).copied();
     let Some(art_store) = ctx.artifacts_opt else {
         return Err(CoreError::Validation(format!(
@@ -2681,8 +3221,6 @@ fn verify_causal_acceptance_subject_binding_cached(
     let entry = VerifiedCausalAcceptance {
         checkpoint_id: cur_ckpt_id.to_string(),
         checkpoint_sha256: cur_ckpt_sha.to_string(),
-        orig_asg_id: asg_id.to_string(),
-        orig_inv_id: orig_verified.invocation_id,
         authenticated_deps: auth_deps,
         orig_order_rev,
     };
@@ -3316,13 +3854,18 @@ pub(crate) fn validate_proposed_native_attempt_lifecycle_before_publish(
         allow_uncommitted_controller_invalidation: true,
         projected_tx_changes,
     };
+    let mut local_review_index = None;
     let _ = validate_v2_native_attempt_links_and_lifecycles(
-        dest_snap,
-        Some(artifacts),
-        proposed_summary,
-        att_root,
-        obj_id,
-        Some(&overlay),
+        V2LifecycleValidationInput {
+            snap: dest_snap,
+            artifacts_opt: Some(artifacts),
+            native: proposed_summary,
+            att_root,
+            obj_id,
+            overlay_opt: Some(&overlay),
+            shared_subject_index: None,
+        },
+        &mut local_review_index,
     )?;
     Ok(())
 }
@@ -3350,6 +3893,27 @@ pub fn validate_native_attempt_delivery_event_and_omissions_with_stats(
     native_key_opt: Option<&str>,
     native: &Value,
     is_v2: bool,
+) -> CoreResult<LifecycleValidationStats> {
+    let mut local_review_index = None;
+    validate_native_attempt_delivery_event_and_omissions_with_shared_indexes(
+        snap,
+        artifacts_opt,
+        native_key_opt,
+        native,
+        is_v2,
+        None,
+        &mut local_review_index,
+    )
+}
+
+pub(crate) fn validate_native_attempt_delivery_event_and_omissions_with_shared_indexes<'a, 'b>(
+    snap: &'a StoreSnapshot,
+    artifacts_opt: Option<&'b ArtifactStore>,
+    native_key_opt: Option<&str>,
+    native: &'a Value,
+    is_v2: bool,
+    shared_subject_index: Option<&'b DeliveredNativeIndexes<'a>>,
+    shared_review_index: &mut Option<crate::review::ReviewSnapshotIndex<'a>>,
 ) -> CoreResult<LifecycleValidationStats> {
     let (att_root, obj_id) = if is_v2 {
         extract_required_v2_native_identity(native)?
@@ -3422,23 +3986,39 @@ pub fn validate_native_attempt_delivery_event_and_omissions_with_stats(
         return Ok(LifecycleValidationStats::default());
     }
     validate_v2_native_attempt_links_and_lifecycles(
-        snap,
-        artifacts_opt,
-        native,
-        att_root,
-        obj_id,
-        None,
+        V2LifecycleValidationInput {
+            snap,
+            artifacts_opt,
+            native,
+            att_root,
+            obj_id,
+            overlay_opt: None,
+            shared_subject_index,
+        },
+        shared_review_index,
     )
 }
 
-fn validate_v2_native_attempt_links_and_lifecycles(
-    snap: &StoreSnapshot,
-    artifacts_opt: Option<&ArtifactStore>,
-    native: &Value,
-    att_root: &str,
-    obj_id: &str,
-    overlay_opt: Option<&ProposedLifecycleOverlay<'_>>,
+struct V2LifecycleValidationInput<'a, 'b> {
+    snap: &'a StoreSnapshot,
+    artifacts_opt: Option<&'b ArtifactStore>,
+    native: &'a Value,
+    att_root: &'b str,
+    obj_id: &'b str,
+    overlay_opt: Option<&'b ProposedLifecycleOverlay<'b>>,
+    shared_subject_index: Option<&'b DeliveredNativeIndexes<'a>>,
+}
+
+fn validate_v2_native_attempt_links_and_lifecycles<'a, 'b>(
+    input: V2LifecycleValidationInput<'a, 'b>,
+    shared_review_index: &mut Option<crate::review::ReviewSnapshotIndex<'a>>,
 ) -> CoreResult<LifecycleValidationStats> {
+    let snap = input.snap;
+    let artifacts_opt = input.artifacts_opt;
+    let native = input.native;
+    let att_root = input.att_root;
+    let obj_id = input.obj_id;
+    let overlay_opt = input.overlay_opt;
     let acceptances = native
         .get("acceptances")
         .and_then(Value::as_array)
@@ -3454,7 +4034,7 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 .map(|id| (id, a))
         })
         .collect();
-    let mut cached_subject_index: Option<DeliveredNativeIndexes<'_>> = None;
+    let mut owned_subject_index: Option<DeliveredNativeIndexes<'a>> = None;
     let mut historical_acc_by_id: BTreeMap<&str, &Value> = BTreeMap::new();
     // Round 27 P1-3: Validate any unmigrated historical v1 acceptances preserved in
     // `historical_acceptances` so they can reconcile historical v1 terminal lifecycles under
@@ -3469,8 +4049,12 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                     .into(),
             )
         })?;
-        let subject_idx = cached_subject_index
-            .get_or_insert_with(|| DeliveredNativeIndexes::build_from_native(native));
+        let subject_idx = if let Some(pre) = input.shared_subject_index {
+            pre
+        } else {
+            owned_subject_index
+                .get_or_insert_with(|| DeliveredNativeIndexes::build_from_native(native))
+        };
         for h in hist_arr {
             let hid = h
                 .get("id")
@@ -3633,8 +4217,32 @@ fn validate_v2_native_attempt_links_and_lifecycles(
     let mut authed_adv_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     let mut accepted_by_ckpt: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
     let mut cached_contract_digest: Option<String> = None;
-    let mut cached_event_indexes: Option<LifecycleStoreEventIndexes<'_>> = None;
-    let mut cached_review_index: Option<crate::review::ReviewSnapshotIndex<'_>> = None;
+    // Round 26 P1-4 & Round 28 P1-4: Centralize ONE snapshot-index budget, ONE review index,
+    // ONE subject index, and ONE event index (including exact projected post-transaction delivery
+    // event cost on pre-publication validation) across BOTH non-accepted AND all-accepted
+    // chronology branches so pre-publication and post-commit costs match to the unit.
+    let mut index_budget =
+        crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS);
+    let mut review_index_charged = false;
+    let mut event_indexes_opt: Option<LifecycleStoreEventIndexes<'a>> = None;
+    let ensure_event_indexes = |ev_slot: &mut Option<LifecycleStoreEventIndexes<'a>>,
+                                idx_budget: &mut crate::math_search::WitnessWorkBudget,
+                                stats: &mut LifecycleValidationStats|
+     -> CoreResult<()> {
+        if ev_slot.is_none() {
+            let built = index_lifecycle_store_events(snap, idx_budget, stats)?;
+            if let Some(ov) = overlay_opt {
+                let projected_event_units = 1usize.saturating_add(ov.projected_tx_changes);
+                idx_budget.charge(
+                    projected_event_units,
+                    "native_attempt_lifecycle_resource_limit",
+                )?;
+                stats.lifecycle_event_scans += projected_event_units;
+            }
+            *ev_slot = Some(built);
+        }
+        Ok(())
+    };
     if has_non_accepted {
         let contract_obj = native
             .get("contract")
@@ -3655,32 +4263,27 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                         .into(),
                 )
             })?;
-        let subject_index = cached_subject_index
-            .take()
-            .unwrap_or_else(|| DeliveredNativeIndexes::build_from_native(native));
-        // Round 26 P1-4: Use a dedicated snapshot-index budget for reusable one-time index
-        // construction and account for the exact projected post-transaction delivery event cost
-        // during pre-publication validation so unrelated workspace events do not starve the
-        // per-objective graph budget and a passing publication remains valid after commit.
-        let mut index_budget =
-            crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS);
-        let event_indexes =
-            index_lifecycle_store_events(snap, &mut index_budget, &mut cache.stats)?;
-        if let Some(ov) = overlay_opt {
-            let projected_event_units = 1usize.saturating_add(ov.projected_tx_changes);
-            index_budget.charge(
-                projected_event_units,
-                "native_attempt_lifecycle_resource_limit",
-            )?;
-            cache.stats.lifecycle_event_scans += projected_event_units;
-        }
-        let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
-        cache.stats.review_record_scans += review_index.indexed_record_count;
-        if review_index.indexed_record_count > 0 {
-            index_budget.charge(
-                review_index.indexed_record_count,
-                "native_attempt_lifecycle_resource_limit",
-            )?;
+        let subject_index = if let Some(pre) = input.shared_subject_index {
+            pre
+        } else {
+            owned_subject_index
+                .get_or_insert_with(|| DeliveredNativeIndexes::build_from_native(native))
+        };
+        ensure_event_indexes(&mut event_indexes_opt, &mut index_budget, &mut cache.stats)?;
+        let event_indexes = event_indexes_opt
+            .as_ref()
+            .ok_or_else(|| CoreError::Validation("missing lifecycle event index".into()))?;
+        let review_index = shared_review_index
+            .get_or_insert_with(|| crate::review::ReviewSnapshotIndex::build_from_snapshot(snap));
+        if !review_index_charged {
+            review_index_charged = true;
+            cache.stats.review_record_scans += review_index.indexed_record_count;
+            if review_index.indexed_record_count > 0 {
+                index_budget.charge(
+                    review_index.indexed_record_count,
+                    "native_attempt_lifecycle_resource_limit",
+                )?;
+            }
         }
         let lc_ctx = LifecycleTransitionContext {
             snap,
@@ -3689,12 +4292,12 @@ fn validate_v2_native_attempt_links_and_lifecycles(
             att_root,
             obj_id,
             native_contract_digest: &native_contract_digest,
-            subject_index: &subject_index,
+            subject_index,
             acc_by_id: &present_acc_by_id,
             authenticated_links_by_id: &authenticated_links_by_id,
             attempt_event_rev_by_id: &event_indexes.attempt_event_rev_by_id,
             committed_controller_invs_by_key: &event_indexes.committed_controller_invs_by_key,
-            review_index: &review_index,
+            review_index,
             overlay_opt,
         };
         let mut non_accepted_ids: Vec<&str> = Vec::new();
@@ -3856,9 +4459,6 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 .map(|(asg_id, ckpt_id, _, _)| (asg_id.clone(), ckpt_id.clone())),
         );
         cached_contract_digest = Some(native_contract_digest);
-        cached_subject_index = Some(subject_index);
-        cached_event_indexes = Some(event_indexes);
-        cached_review_index = Some(review_index);
     }
     // Round 26 P0-1 & Round 27 P1-3: Unconditionally enforce terminal destination lifecycle
     // immutability by logical acceptance identity across all destination
@@ -3950,11 +4550,13 @@ fn validate_v2_native_attempt_links_and_lifecycles(
             }
         }
     }
-    // Round 26 P0-1 & Round 27 P0-1: Preserve authenticated destination adverse-review constraints
-    // AND checkpoint-level store adverse-review chronology independently of acceptance lifecycle
-    // transitions so any active acceptance on an adversely reviewed checkpoint (even when the
-    // adverse review was recorded while zero acceptances were active) must carry a genuinely later
-    // approval (`orig_order_rev > adv_order_rev`).
+    // Round 26 P0-1, Round 27 P0-1, Round 28 P0-1/P1-1/P1-2/P1-4/P2-1:
+    // Preserve authenticated destination adverse-review constraints AND checkpoint-level store
+    // adverse-review chronology independently of acceptance lifecycle transitions. Authenticate
+    // candidate store adverse reviews AT MOST ONCE per `(ckpt_id, ckpt_sha)` BEFORE requiring
+    // event-index construction or original-acceptance authentication so pending or benign secondary
+    // assignments never break historical v1 closures and repeated acceptances on one checkpoint
+    // share one cached adverse revision and one projected snapshot-index budget.
     if has_dest_adverse_lcs || (!accepted_by_ckpt.is_empty() && artifacts_opt.is_some()) {
         let Some(art_store) = artifacts_opt else {
             return Err(CoreError::Validation(
@@ -3977,50 +4579,89 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 compute_canonical_digest(contract_obj)?
             }
         };
-        let review_index = match cached_review_index {
-            Some(idx) => idx,
-            None => crate::review::ReviewSnapshotIndex::build_from_snapshot(snap),
-        };
-        let mut ckpts_with_other_asgs: Vec<(&str, &Value, &str)> = Vec::new();
+        let review_index: &crate::review::ReviewSnapshotIndex<'a> = shared_review_index
+            .get_or_insert_with(|| crate::review::ReviewSnapshotIndex::build_from_snapshot(snap));
+        if !review_index_charged {
+            cache.stats.review_record_scans += review_index.indexed_record_count;
+            if review_index.indexed_record_count > 0 {
+                index_budget.charge(
+                    review_index.indexed_record_count,
+                    "native_attempt_lifecycle_resource_limit",
+                )?;
+            }
+        }
+        let subject_index: &DeliveredNativeIndexes<'a> =
+            if let Some(pre) = input.shared_subject_index {
+                pre
+            } else {
+                owned_subject_index
+                    .get_or_insert_with(|| DeliveredNativeIndexes::build_from_native(native))
+            };
+
+        // Phase A: Discover and authenticate store-level checkpoint adverse reviews ONCE per
+        // unique `(cid, ckpt_sha)` before authenticating any original acceptance or building the
+        // lifecycle event index.
+        let mut ckpt_adverse_invs: Vec<PendingCkptAdverseInvs<'_>> = Vec::new();
         for (&cid, acc_list) in &accepted_by_ckpt {
-            for &(aid, acc) in acc_list {
-                let approving_asg_id = authenticated_links_by_id
-                    .get(aid)
-                    .and_then(|l| l.pointer("/review/assignment_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        acc.get("review_assignment_id")
+            let ckpt_sha_opt = subject_index
+                .ckpt_by_id
+                .get(cid)
+                .and_then(|c| c.get("checkpoint_sha256"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    acc_list.iter().find_map(|(_, acc)| {
+                        acc.get("checkpoint_sha256")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                     })
-                    .unwrap_or("");
-                if !collect_other_native_math_assignments_for_checkpoint(
-                    &review_index,
+                });
+            let Some(ckpt_sha) = ckpt_sha_opt else {
+                continue;
+            };
+            let ckpt_cache_key = (
+                obj_id.to_string(),
+                native_contract_digest.clone(),
+                cid.to_string(),
+                ckpt_sha.to_string(),
+            );
+            if cache.latest_adverse_by_ckpt.contains_key(&ckpt_cache_key) {
+                continue;
+            }
+            let authed_invs = collect_authenticated_checkpoint_adverse_invocations(
+                &CheckpointAdverseScanInput {
+                    snap,
+                    artifacts: art_store,
+                    review_index,
                     obj_id,
-                    &native_contract_digest,
+                    contract_digest: &native_contract_digest,
+                    ckpt_id: cid,
+                    ckpt_sha,
+                    err_prefix: "native_attempt_selective_supersession_refused",
+                },
+                &mut cache.budget,
+                &mut cache.stats.chronology_candidate_scans,
+                &mut cache.stats.chronology_adv_auth_calls,
+                &mut cache.stats.review_record_scans,
+            )?;
+            if authed_invs.is_empty() {
+                cache.latest_adverse_by_ckpt.insert(ckpt_cache_key, None);
+            } else {
+                ckpt_adverse_invs.push(PendingCkptAdverseInvs {
                     cid,
-                    approving_asg_id,
-                )
-                .is_empty()
-                {
-                    ckpts_with_other_asgs.push((aid, acc, cid));
-                }
+                    ckpt_sha: ckpt_sha.to_string(),
+                    invs: authed_invs,
+                });
             }
         }
-        if has_dest_adverse_lcs || !ckpts_with_other_asgs.is_empty() {
-            let subject_index = match cached_subject_index {
-                Some(idx) => idx,
-                None => DeliveredNativeIndexes::build_from_native(native),
-            };
-            let mut index_budget =
-                crate::math_search::WitnessWorkBudget::new(MAX_SNAPSHOT_INDEX_SCAN_UNITS);
-            let event_indexes = match cached_event_indexes {
-                Some(idx) => idx,
-                None => index_lifecycle_store_events(snap, &mut index_budget, &mut cache.stats)?,
-            };
+
+        if has_dest_adverse_lcs || !ckpt_adverse_invs.is_empty() {
+            ensure_event_indexes(&mut event_indexes_opt, &mut index_budget, &mut cache.stats)?;
+            let event_indexes = event_indexes_opt
+                .as_ref()
+                .ok_or_else(|| CoreError::Validation("missing lifecycle event index".into()))?;
             let lc_ctx = LifecycleTransitionContext {
                 snap,
                 artifacts_opt,
@@ -4028,19 +4669,19 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 att_root,
                 obj_id,
                 native_contract_digest: &native_contract_digest,
-                subject_index: &subject_index,
+                subject_index,
                 acc_by_id: &present_acc_by_id,
                 authenticated_links_by_id: &authenticated_links_by_id,
                 attempt_event_rev_by_id: &event_indexes.attempt_event_rev_by_id,
                 committed_controller_invs_by_key: &event_indexes.committed_controller_invs_by_key,
-                review_index: &review_index,
+                review_index,
                 overlay_opt,
             };
             if has_dest_adverse_lcs {
                 let auth_ctx = DestAdverseAuthContext {
                     snap,
                     art_store,
-                    review_index: &review_index,
+                    review_index,
                     attempt_event_rev_by_id: &event_indexes.attempt_event_rev_by_id,
                     obj_id,
                     expected_contract_digest: &native_contract_digest,
@@ -4089,34 +4730,56 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                     }
                 }
             }
-            for (aid, acc, cid) in ckpts_with_other_asgs {
-                cache
-                    .budget
-                    .charge(1, "native_attempt_lifecycle_resource_limit")?;
-                let orig = verify_causal_acceptance_subject_binding_cached(
-                    &lc_ctx, &mut cache, aid, acc,
-                )
-                .map_err(|e| {
-                    CoreError::Validation(format!(
-                        "native_attempt_selective_supersession_refused: accepted '{aid}' on checkpoint '{cid}' failed checkpoint chronology authentication: {e}"
-                    ))
-                })?;
-                verify_checkpoint_approval_postdates_store_adverse_reviews(
-                    &CheckpointChronologyCheckRequest {
+            for PendingCkptAdverseInvs {
+                cid,
+                ckpt_sha,
+                invs: authed_invs,
+            } in ckpt_adverse_invs
+            {
+                let mut latest: Option<(String, u64)> = None;
+                for (adv_asg_id, adv_inv_id) in authed_invs {
+                    let adv_order_rev = resolve_review_attempt_ordering_revision(
                         snap,
-                        artifacts: art_store,
-                        review_index: &review_index,
-                        attempt_event_rev_by_id: Some(&event_indexes.attempt_event_rev_by_id),
-                        obj_id,
-                        contract_digest: &native_contract_digest,
-                        ckpt_id: cid,
-                        ckpt_sha: &orig.checkpoint_sha256,
-                        approving_asg_id: &orig.orig_asg_id,
-                        approving_inv_id: &orig.orig_inv_id,
-                        context_label: &format!("acceptance '{aid}'"),
-                        err_prefix: "native_attempt_selective_supersession_refused",
-                    },
-                )?;
+                        &event_indexes.attempt_event_rev_by_id,
+                        &adv_inv_id,
+                        &format!("checkpoint '{cid}' adverse review '{adv_asg_id}'"),
+                    )?;
+                    if latest.as_ref().is_none_or(|(_, r)| adv_order_rev > *r) {
+                        latest = Some((adv_asg_id, adv_order_rev));
+                    }
+                }
+                let ckpt_cache_key = (
+                    obj_id.to_string(),
+                    native_contract_digest.clone(),
+                    cid.to_string(),
+                    ckpt_sha,
+                );
+                cache
+                    .latest_adverse_by_ckpt
+                    .insert(ckpt_cache_key, latest.clone());
+                if let Some((adv_asg_id, adv_order_rev)) = latest
+                    && let Some(acc_list) = accepted_by_ckpt.get(cid)
+                {
+                    for &(aid, acc) in acc_list {
+                        cache
+                            .budget
+                            .charge(1, "native_attempt_lifecycle_resource_limit")?;
+                        let orig = verify_causal_acceptance_subject_binding_cached(
+                            &lc_ctx, &mut cache, aid, acc,
+                        )
+                        .map_err(|e| {
+                            CoreError::Validation(format!(
+                                "native_attempt_selective_supersession_refused: accepted '{aid}' on checkpoint '{cid}' failed checkpoint chronology authentication: {e}"
+                            ))
+                        })?;
+                        if orig.orig_order_rev <= adv_order_rev {
+                            return Err(CoreError::Validation(format!(
+                                "native_attempt_selective_supersession_refused: acceptance '{aid}' approval (rev={}) on checkpoint '{cid}' predates authenticated adverse review '{adv_asg_id}' (rev={adv_order_rev})",
+                                orig.orig_order_rev
+                            )));
+                        }
+                    }
+                }
             }
         }
     }
@@ -10046,6 +10709,521 @@ mod tests {
             err.to_string()
                 .contains("native_attempt_lifecycle_resource_limit"),
             "expected native_attempt_lifecycle_resource_limit, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn round29_p1_4_all_accepted_chronology_projected_budget_parity_and_lifecycle_index_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Part A (Round 28 P2-1 / P2-2): Verify `NativeLifecycleLogicalIndex` validates N=1,000
+        // existing + N=1,000 proposed lifecycles in O(N log N) work (tight budget 3*N+10, where
+        // quadratic O(N^2) = 1,000,000 would immediately exhaust budget) and rejects logical-
+        // identity status substitution.
+        const BULK_N: usize = 1_000;
+        let att_root = "/tmp/r29-p14-budget";
+        let obj_id = "objective-000001";
+        let mut existing_lcs: BTreeMap<String, crate::store::StoredRecord> = BTreeMap::new();
+        let mut proposed_lcs: Vec<(String, Value)> = Vec::with_capacity(BULK_N);
+        for i in 0..BULK_N {
+            let aid = format!("acceptance-{i:06}");
+            let dig = crate::fs_atomic::compute_sha256_hex(format!("deliv-{i}").as_bytes());
+            let lc_key = compute_canonical_digest(&json!({
+                "attack_root": att_root,
+                "objective_id": obj_id,
+                "acceptance_id": aid,
+                "delivered_acceptance_digest": dig
+            }))?;
+            let lc_val = json!({
+                "attack_root": att_root,
+                "objective_id": obj_id,
+                "acceptance_id": aid,
+                "status": "invalidated",
+                "delivered_acceptance_digest": dig,
+                "checkpoint_id": "checkpoint-000001",
+                "reason": "controller_invalidated"
+            });
+            existing_lcs.insert(
+                lc_key.clone(),
+                crate::store::StoredRecord {
+                    value: lc_val.clone(),
+                    digest: compute_canonical_digest(&lc_val)?,
+                },
+            );
+            proposed_lcs.push((lc_key, lc_val));
+        }
+        let mut tight_budget = crate::math_search::WitnessWorkBudget::new(3 * BULK_N + 10);
+        let mut lc_idx = NativeLifecycleLogicalIndex::build_from_records(
+            Some(&existing_lcs),
+            att_root,
+            obj_id,
+            &mut tight_budget,
+        )?;
+        for (k, v) in &proposed_lcs {
+            lc_idx.verify_and_record(k, v, &mut tight_budget)?;
+        }
+        let mut sub_lc = proposed_lcs[0].1.clone();
+        sub_lc["status"] = json!("superseded");
+        let sub_key = compute_canonical_digest(&json!({
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "acceptance_id": "acceptance-000000",
+            "delivered_acceptance_digest": "f".repeat(64)
+        }))?;
+        let mut conflict_budget = crate::math_search::WitnessWorkBudget::new(64);
+        let sub_err = lc_idx
+            .verify_and_record(&sub_key, &sub_lc, &mut conflict_budget)
+            .err()
+            .ok_or("logical-identity status substitution must fail")?;
+        assert!(
+            sub_err
+                .to_string()
+                .contains("native_attempt_lifecycle_conflict"),
+            "expected native_attempt_lifecycle_conflict, got: {sub_err}"
+        );
+
+        // Part B (Round 28 P1-4 / Section 3 #6): Exact projected snapshot-index budget parity for
+        // an ENTIRELY ACCEPTED summary whose checkpoint has an earlier authenticated store adverse
+        // review (forcing BOTH review_index AND event_indexes construction in the all-accepted
+        // chronology path!).
+        let td = tempfile::tempdir()?;
+        let ws = td.path().join("ws-r29-p14-all-acc");
+        let mut ws_rev = crate::problem::init_problem_workspace(
+            &ws,
+            json!({
+                "slug": "r29-p14-all-acc",
+                "area": "math.NT",
+                "field": "Number Theory",
+                "authors": ["author-1"],
+                "statement": "All-accepted chronology projected budget parity theorem.",
+                "review_protocol": "exactory-problem-review-v7"
+            }),
+            0,
+            "init-r29-p14",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::register_review_route(
+            &ws,
+            json!({
+                "id": "route-openai",
+                "adapter": "openai_responses_v1",
+                "model": "gpt-6.3-astra",
+                "endpoint": "https://api.openai.com/v1/responses",
+                "configuration": {}
+            }),
+            ws_rev,
+            "reg-r29-p14",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::set_review_budget(
+            &ws,
+            Some(2048),
+            "r29 budget",
+            ws_rev,
+            "bud-r29",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::record_route_probe(
+            &ws,
+            json!({
+                "id": "probe-r29-p14",
+                "route_id": "route-openai",
+                "status": "completed",
+                "allowed_control": "allow-r29",
+                "evidence_control": "evid-r29",
+                "observed_text": "allow-r29 evid-r29",
+                "excluded_sources_checked": crate::review::EXCLUDED_SOURCES,
+                "excluded_controls": [],
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            ws_rev,
+            "probe-r29-p14",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let store = crate::store::ResearchStore::open(&ws, false)?;
+        let arts = store.build_artifact_store();
+
+        let claim = json!({
+            "statement": "All-accepted chronology projected budget parity theorem.",
+            "quantifiers": [],
+            "assumption_ids": [],
+            "proof_policy": "reviewed",
+            "scope": {"kind": "named", "name": "r29p14"}
+        });
+        let contract = json!({
+            "schema_version": 1,
+            "original_claim": claim,
+            "assumption_ids": [],
+            "root_obligation": "obligation-000001",
+            "root_attack_slug": "main-r29p14",
+            "requested_outcome": "proof",
+            "proof_policy": "reviewed",
+            "required_deliverables": ["proof.tex"]
+        });
+        let cdig = compute_canonical_digest(&contract)?;
+        let cid = crate::math_search::compute_claim_identity(&claim)?;
+        let cand = json!({
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "claim_identity": cid,
+            "dependency_ids": []
+        });
+        let cand_dig = compute_canonical_digest(&cand)?;
+        let ck_rec = json!({
+            "id": "checkpoint-000001",
+            "node_id": "node-000001",
+            "obligation_id": "obligation-000001",
+            "kind": "proof",
+            "claim": claim,
+            "origin": {"kind": "journal_move", "move": 1},
+            "evidence_digests": [],
+            "result_candidate": cand
+        });
+        let ck_sha = crate::math_search::compute_checkpoint_canonical_digest(&ck_rec)?;
+
+        // 1. Earlier adverse review (rev < approval) so chronology branch builds event index!
+        let adv_out = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": "checkpoint-000001",
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha,
+                "reviewer_id": "rev-adv-early",
+                "decision": "reject",
+                "classification": "analytical",
+                "blocking_objections": ["earlier gap"],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        ws_rev = crate::review::create_review_assignment(
+            &ws,
+            json!({
+                "id": "asg-adv-early",
+                "dossier_id": "checkpoint-000001",
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": "rev-adv-early",
+                "author_id": "author-1",
+                "context": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "checkpoint_sha256": ck_sha,
+                    "packet_sha256": ck_sha,
+                    "native_packet": ck_rec
+                }
+            }),
+            ws_rev,
+            "ca-adv-early",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        ws_rev = crate::review::record_review_run(
+            &ws,
+            json!({
+                "id": "run-adv-early",
+                "assignment_id": "asg-adv-early",
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": adv_out,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            ws_rev,
+            "rr-adv-early",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+
+        // 2. Later approving review (rev > adverse) for the all-accepted summary!
+        let app_out = arts.put_bytes(
+            crate::store::encode_canonical_json(&json!({
+                "objective_id": obj_id,
+                "contract_digest": cdig,
+                "target_id": "checkpoint-000001",
+                "packet_sha256": ck_sha,
+                "checkpoint_sha256": ck_sha,
+                "reviewer_id": "rev-app-late",
+                "decision": "approve",
+                "classification": "analytical",
+                "blocking_objections": [],
+                "findings": {"openness": {"outcome": "supported_open"}}
+            }))?
+            .as_bytes(),
+            "application/json",
+        )?;
+        let app_out_dig = app_out.sha256.clone();
+        ws_rev = crate::review::create_review_assignment(
+            &ws,
+            json!({
+                "id": "asg-app-late",
+                "dossier_id": "checkpoint-000001",
+                "role": "native_math",
+                "route_id": "route-openai",
+                "reviewer_id": "rev-app-late",
+                "author_id": "author-1",
+                "context": {
+                    "objective_id": obj_id,
+                    "contract_digest": cdig,
+                    "target_id": "checkpoint-000001",
+                    "checkpoint_sha256": ck_sha,
+                    "packet_sha256": ck_sha,
+                    "native_packet": ck_rec
+                }
+            }),
+            ws_rev,
+            "ca-app-late",
+        )?["revision"]
+            .as_u64()
+            .ok_or("rev")?;
+        let _ = crate::review::record_review_run(
+            &ws,
+            json!({
+                "id": "run-app-late",
+                "assignment_id": "asg-app-late",
+                "route_id": "route-openai",
+                "status": "completed",
+                "output": app_out,
+                "request": {"tools": [], "store": false, "retention_control": "sent_store_false"},
+                "context_evidence": {
+                    "input_verified": true,
+                    "context_provenance": "harness_constructed_http_wire",
+                    "excluded_sources": crate::review::EXCLUDED_SOURCES,
+                    "tool_calls_count": 0,
+                    "compaction_detected": false,
+                    "canary_clean": true,
+                    "email_leak_clean": true,
+                    "isolation_assurance_tier": "harness_constructed_http_wire"
+                }
+            }),
+            ws_rev,
+            "rr-app-late",
+        )?;
+
+        let mut ck_entry = ck_rec;
+        ck_entry["checkpoint_sha256"] = json!(ck_sha);
+        ck_entry["result_candidate_digest"] = json!(cand_dig);
+        let acc = json!({
+            "id": "acceptance-000001",
+            "checkpoint_id": "checkpoint-000001",
+            "obligation_id": "obligation-000001",
+            "outcome": "proof",
+            "classification": "analytical",
+            "standard": "reviewed",
+            "status": "accepted",
+            "claims_openness": true,
+            "evidence_digests": [],
+            "dependency_ids": [],
+            "claim_identity": cid,
+            "checkpoint_sha256": ck_sha,
+            "result_candidate_digest": cand_dig,
+            "acceptance_policy_version": 2,
+            "witness_eligible": true,
+            "review_id": "review-000002",
+            "review_assignment_id": "asg-app-late",
+            "attestation_invocation_id": "run-app-late",
+            "attestation_output_digest": app_out_dig
+        });
+        let deliv_dig = compute_delivered_acceptance_canonical_digest(&acc)?;
+        let link_key = compute_canonical_digest(&json!({
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "acceptance_digest": deliv_dig
+        }))?;
+        let link_val = json!({
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "acceptance_digest": deliv_dig,
+            "delivered_acceptance_digest": deliv_dig,
+            "acceptance_id": "acceptance-000001",
+            "checkpoint_id": "checkpoint-000001",
+            "evidence_digests": [],
+            "review": {
+                "assignment_id": "asg-app-late",
+                "invocation_id": "run-app-late",
+                "output_digest": app_out_dig,
+                "reviewer_id": "rev-app-late",
+                "checkpoint_sha256": ck_sha,
+                "contract_digest": cdig,
+                "strict_envelope": true,
+                "acceptance_policy_version": 2,
+                "summary_policy_version": 2
+            }
+        });
+        let summary = json!({
+            "summary_policy_version": 2,
+            "attack_root": att_root,
+            "objective_id": obj_id,
+            "contract": contract,
+            "obligations": [{"id": "obligation-000001", "claim": claim, "proof_policy": "reviewed", "status": "accepted"}],
+            "checkpoints": [ck_entry],
+            "acceptances": [acc],
+            "routes": [],
+            "state": {
+                "proof_status": "proved",
+                "execution_status": "resolved",
+                "witness_mode": "strict_v2",
+                "root_resolution_eligible": true,
+                "root_resolution_outcome": "proof",
+                "root_witness_kind": "direct_proof",
+                "root_witness_acceptance_ids": ["acceptance-000001"],
+                "root_witness_route_ids": []
+            }
+        });
+        let summary_dig = compute_canonical_digest(&summary)?;
+
+        let mut snap = store.load_snapshot()?;
+        let ridx_units =
+            crate::review::ReviewSnapshotIndex::build_from_snapshot(&snap).indexed_record_count;
+        let existing_ev_units: usize = snap.events.iter().map(|e| 1 + e.changes.len()).sum();
+        // Projected tx changes = 2 (native_attempt + native_attempt_current) + 1 (new link) = 3 ->
+        // new delivery event costs 1 + 3 = 4 units.
+        let projected_ev_units = 4usize;
+        let pad_empty_events =
+            MAX_SNAPSHOT_INDEX_SCAN_UNITS - ridx_units - existing_ev_units - projected_ev_units;
+        let base_rev = snap.events.last().map_or(0, |e| e.revision);
+        let make_empty_ev = |rev: u64| crate::store::StoreEvent {
+            revision: rev,
+            request_id: format!("pad-{rev}"),
+            operation: "test.nop".into(),
+            payload: json!({}),
+            changes: Vec::new(),
+            result: json!({}),
+            digest: "0".repeat(64),
+        };
+        snap.events
+            .extend((1..=pad_empty_events as u64).map(|k| make_empty_ev(base_rev + k)));
+        validate_proposed_native_attempt_lifecycle_before_publish(
+            &snap,
+            &arts,
+            &summary,
+            &[(link_key.clone(), link_val.clone())],
+            &[],
+            &[],
+            2,
+        )?;
+        let mut post_snap = snap.clone();
+        post_snap
+            .records
+            .entry("native_acceptance_review".into())
+            .or_default()
+            .insert(
+                link_key.clone(),
+                crate::store::StoredRecord {
+                    value: link_val.clone(),
+                    digest: compute_canonical_digest(&link_val)?,
+                },
+            );
+        post_snap.events.push(crate::store::StoreEvent {
+            revision: base_rev + pad_empty_events as u64 + 1,
+            request_id: "deliver-all-acc-exact-fit".into(),
+            operation: "native_math.deliver_attempt".into(),
+            payload: json!({"digest": summary_dig}),
+            changes: vec![
+                crate::store::StoreChange {
+                    kind: "native_attempt".into(),
+                    key: summary_dig.clone(),
+                    value: summary.clone(),
+                },
+                crate::store::StoreChange {
+                    kind: "native_attempt_current".into(),
+                    key: "cur".into(),
+                    value: json!({
+                        "attack_root": att_root,
+                        "objective_id": obj_id,
+                        "native_attempt_digest": summary_dig
+                    }),
+                },
+                crate::store::StoreChange {
+                    kind: "native_acceptance_review".into(),
+                    key: link_key.clone(),
+                    value: link_val.clone(),
+                },
+            ],
+            result: json!({}),
+            digest: "2".repeat(64),
+        });
+        let post_stats = validate_native_attempt_delivery_event_and_omissions_with_stats(
+            &post_snap,
+            Some(&arts),
+            Some(&summary_dig),
+            &summary,
+            true,
+        )?;
+        assert_eq!(
+            post_stats.lifecycle_event_scans + ridx_units,
+            MAX_SNAPSHOT_INDEX_SCAN_UNITS
+        );
+        // +1 single extra event on post_snap ALSO exceeds MAX_SNAPSHOT_INDEX_SCAN_UNITS, proving
+        // exact 1-to-1 unit parity between pre-publication and post-commit snapshot-index budgets.
+        post_snap
+            .events
+            .push(make_empty_ev(base_rev + pad_empty_events as u64 + 2));
+        let post_over_err = validate_native_attempt_delivery_event_and_omissions_with_stats(
+            &post_snap,
+            Some(&arts),
+            Some(&summary_dig),
+            &summary,
+            true,
+        )
+        .err()
+        .ok_or("post-commit must refuse when event+review index cost exceeds budget")?;
+        assert!(
+            post_over_err
+                .to_string()
+                .contains("native_attempt_lifecycle_resource_limit"),
+            "expected native_attempt_lifecycle_resource_limit on post_snap, got: {post_over_err}"
+        );
+
+        // +1 single extra event pushes projected post-commit cost to MAX + 1 -> pre-publish MUST
+        // REFUSE BEFORE COMMIT!
+        snap.events
+            .push(make_empty_ev(base_rev + pad_empty_events as u64 + 1));
+        let over_err = validate_proposed_native_attempt_lifecycle_before_publish(
+            &snap,
+            &arts,
+            &summary,
+            &[(link_key, link_val)],
+            &[],
+            &[],
+            2,
+        )
+        .err()
+        .ok_or(
+            "all-accepted chronology pre-publish must refuse when projected cost exceeds budget",
+        )?;
+        assert!(
+            over_err
+                .to_string()
+                .contains("native_attempt_lifecycle_resource_limit"),
+            "expected native_attempt_lifecycle_resource_limit, got: {over_err}"
         );
         Ok(())
     }

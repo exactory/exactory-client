@@ -437,6 +437,7 @@ pub struct WorkspaceAttestationResolver<'a> {
     store: &'a ResearchStore,
     pinned_snapshot: Option<&'a StoreSnapshot>,
     pinned_review_index: Option<crate::review::ReviewSnapshotIndex<'a>>,
+    pinned_chronology_memo: Option<std::sync::Mutex<crate::problem_v7::PinnedChronologyMemo>>,
 }
 
 impl<'a> WorkspaceAttestationResolver<'a> {
@@ -446,6 +447,7 @@ impl<'a> WorkspaceAttestationResolver<'a> {
             store,
             pinned_snapshot: None,
             pinned_review_index: None,
+            pinned_chronology_memo: None,
         }
     }
 
@@ -456,6 +458,9 @@ impl<'a> WorkspaceAttestationResolver<'a> {
             pinned_snapshot: Some(snapshot),
             pinned_review_index: Some(crate::review::ReviewSnapshotIndex::build_from_snapshot(
                 snapshot,
+            )),
+            pinned_chronology_memo: Some(std::sync::Mutex::new(
+                crate::problem_v7::PinnedChronologyMemo::new(),
             )),
         }
     }
@@ -1988,34 +1993,50 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
         &self,
         input: &CheckpointChronologyInput<'_>,
     ) -> CoreResult<()> {
-        let owned_snap;
-        let owned_index;
-        let (snap, review_index): (&StoreSnapshot, &crate::review::ReviewSnapshotIndex<'_>) =
-            if let (Some(pinned), Some(idx)) =
-                (self.pinned_snapshot, self.pinned_review_index.as_ref())
-            {
-                (pinned, idx)
-            } else {
-                owned_snap = self.store.load_snapshot()?;
-                owned_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(&owned_snap);
-                (&owned_snap, &owned_index)
-            };
         let artifacts = self.store.build_artifact_store();
-        crate::problem_v7::verify_checkpoint_approval_postdates_store_adverse_reviews(
+        if let (Some(pinned), Some(review_index), Some(memo_lock)) = (
+            self.pinned_snapshot,
+            self.pinned_review_index.as_ref(),
+            self.pinned_chronology_memo.as_ref(),
+        ) {
+            let mut memo = memo_lock.lock().map_err(|_| {
+                CoreError::Validation(
+                    "chronology_cache_poisoned: pinned chronology memo lock poisoned".into(),
+                )
+            })?;
+            return crate::problem_v7::verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
+                &crate::problem_v7::CheckpointChronologyCheckRequest {
+                    snap: pinned,
+                    artifacts: &artifacts,
+                    review_index,
+                    obj_id: input.objective_id,
+                    contract_digest: input.contract_digest,
+                    ckpt_id: input.checkpoint_id,
+                    ckpt_sha: input.checkpoint_sha256,
+                    approving_inv_id: input.approving_invocation_id,
+                    context_label: input.context_label,
+                    err_prefix: input.err_prefix,
+                },
+                &mut memo,
+            );
+        }
+        let owned_snap = self.store.load_snapshot()?;
+        let owned_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(&owned_snap);
+        let mut local_memo = crate::problem_v7::PinnedChronologyMemo::new();
+        crate::problem_v7::verify_checkpoint_approval_postdates_store_adverse_reviews_cached(
             &crate::problem_v7::CheckpointChronologyCheckRequest {
-                snap,
+                snap: &owned_snap,
                 artifacts: &artifacts,
-                review_index,
-                attempt_event_rev_by_id: None,
+                review_index: &owned_index,
                 obj_id: input.objective_id,
                 contract_digest: input.contract_digest,
                 ckpt_id: input.checkpoint_id,
                 ckpt_sha: input.checkpoint_sha256,
-                approving_asg_id: input.approving_assignment_id,
                 approving_inv_id: input.approving_invocation_id,
                 context_label: input.context_label,
                 err_prefix: input.err_prefix,
             },
+            &mut local_memo,
         )
     }
 }
@@ -7229,7 +7250,7 @@ const SUMMARY_POLICY_VERSION_V2: u64 = 2;
 pub(crate) const MAX_WITNESS_WORK_UNITS: usize = 100_000;
 const MAX_WITNESS_ROUTE_DEPTH: usize = 256;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct WitnessWorkBudget {
     used: usize,
     limit: usize,
@@ -23836,7 +23857,6 @@ fn deliver_closure_record(
         }
         let mut acc_ckpt_by_id: BTreeMap<String, String> = BTreeMap::new();
         let mut acc_ckpt_sha_by_id: BTreeMap<String, String> = BTreeMap::new();
-        let mut acc_asg_by_id: BTreeMap<String, String> = BTreeMap::new();
         let mut verified_acc_inv_by_id: BTreeMap<String, String> = verified_cls_lineage
             .assignments
             .iter()
@@ -23859,17 +23879,6 @@ fn deliver_closure_record(
             {
                 acc_ckpt_sha_by_id.insert(acc_id.clone(), csha);
             }
-            if let Some(verified) = verified_cls_lineage.assignments.get(acc_id) {
-                acc_asg_by_id.insert(acc_id.clone(), verified.assignment_id.clone());
-            } else if let Some(att_id) = acc
-                .pointer("/review/reviewer/attestation_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                && let Some(asg_id) = att_id.strip_prefix(REVIEW_ASSIGNMENT_ATTESTATION_PREFIX_STR)
-                && !asg_id.is_empty()
-            {
-                acc_asg_by_id.insert(acc_id.clone(), asg_id.to_string());
-            }
             if !verified_acc_inv_by_id.contains_key(acc_id)
                 && let Some(inv_id) = acc
                     .get("attestation_invocation_id")
@@ -23891,7 +23900,6 @@ fn deliver_closure_record(
                 scoped_acceptance_ids: &scoped_cls_acc_ids,
                 acc_ckpt_by_id: &acc_ckpt_by_id,
                 acc_ckpt_sha_by_id: &acc_ckpt_sha_by_id,
-                acc_asg_by_id: &acc_asg_by_id,
                 verified_acc_inv_by_id: &verified_acc_inv_by_id,
             },
         )?;
@@ -24412,36 +24420,29 @@ fn build_audit_report(
     verifier_dir_opt: Option<&Path>,
 ) -> CoreResult<Value> {
     let mut findings = Vec::new();
-    // Round 27 P1-2: Distinguish active contributing reviews (which must remain unsuperseded) from
-    // historical/superseded reviews and inactive acceptances (which are still cryptographically
-    // audited via `resolve_historical_review_attestation` without flagging legitimate replacements).
-    let mut active_contributing_review_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut active_node_ids: BTreeSet<&str> = BTreeSet::new();
-    for acc in state.acceptances.values() {
+    // Round 27 P1-2 & Round 28 P1-3: Distinguish active contributing reviews (which must remain
+    // unsuperseded) from historical/superseded reviews and inactive acceptances (audited via
+    // `resolve_historical_review_attestation`). Share `collect_contributing_proposal_reviews` with
+    // `deliver-attempt` (`include_all_non_retreated = true`) so active admitted nodes before their
+    // first accepted result and legacy proposal selections agree across audit and delivery.
+    let mut active_contributing_review_ids: BTreeSet<String> = BTreeSet::new();
+    let mut active_accepted_ids: BTreeSet<String> = BTreeSet::new();
+    for (acc_id, acc) in &state.acceptances {
         if acc.get("status").and_then(Value::as_str) != Some("accepted") {
             continue;
         }
+        active_accepted_ids.insert(acc_id.clone());
         if let Some(rev_id) = acc
             .pointer("/review/id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            active_contributing_review_ids.insert(rev_id);
+            active_contributing_review_ids.insert(rev_id.to_string());
         }
-        if let Some(ckpt_id) = acc
-            .get("checkpoint_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            && let Some(ckpt) = state.checkpoints.get(ckpt_id)
-            && let Some(node_id) = ckpt
-                .get("node_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            active_node_ids.insert(node_id);
-        }
+    }
+    for (_, rid, _) in collect_contributing_proposal_reviews(state, &active_accepted_ids, true) {
+        active_contributing_review_ids.insert(rid);
     }
     for route in state.routes.values() {
         let is_active_route = matches!(
@@ -24456,21 +24457,7 @@ fn build_audit_report(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            active_contributing_review_ids.insert(rev_id);
-        }
-    }
-    for node_id in active_node_ids {
-        if let Some(node) = state.nodes.get(node_id)
-            && let Some(rev_ids) = node.get("approval_review_ids").and_then(Value::as_array)
-        {
-            for rev_id in rev_ids
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                active_contributing_review_ids.insert(rev_id);
-            }
+            active_contributing_review_ids.insert(rev_id.to_string());
         }
     }
     if let Some(closure) = resolve_active_closure(state)
@@ -24480,7 +24467,7 @@ fn build_audit_report(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        active_contributing_review_ids.insert(rev_id);
+        active_contributing_review_ids.insert(rev_id.to_string());
     }
 
     for (review_id, review) in &state.reviews {
@@ -25829,7 +25816,16 @@ pub fn execute_search_command_in_verifier_dir(
     } else {
         None
     };
-    let resolver = parent_store.as_ref().map(WorkspaceAttestationResolver::new);
+    let pinned_parent_snap = parent_store
+        .as_ref()
+        .map(ResearchStore::load_snapshot)
+        .transpose()?;
+    let resolver = match (parent_store.as_ref(), pinned_parent_snap.as_ref()) {
+        (Some(store), Some(snap)) => Some(WorkspaceAttestationResolver::with_pinned_snapshot(
+            store, snap,
+        )),
+        _ => None,
+    };
     execute_search_command_with_resolver_in_verifier_dir(
         attack_root,
         request,

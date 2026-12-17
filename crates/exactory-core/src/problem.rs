@@ -2888,21 +2888,26 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
         .unwrap_or(&[]);
     let root_witness =
         crate::math_search::validate_delivered_native_root_witness_in_snapshot(native, Some(snap))?;
+    let mut stats = ParentNativeAttemptValidationStats::default();
+    let owned_subject_index;
+    let subject_index = if let Some(pre) = shared_subject_index {
+        pre
+    } else {
+        owned_subject_index = crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
+        stats.parent_subject_record_scans += owned_subject_index.indexed_subject_count;
+        &owned_subject_index
+    };
     let lifecycle_stats =
-        crate::problem_v7::validate_native_attempt_delivery_event_and_omissions_with_stats(
+        crate::problem_v7::validate_native_attempt_delivery_event_and_omissions_with_shared_indexes(
             snap,
             artifacts,
             native_key_opt,
             native,
             root_witness.is_v2,
+            Some(subject_index),
+            shared_review_index,
         )?;
-    let mut stats = ParentNativeAttemptValidationStats {
-        lifecycle: lifecycle_stats,
-        parent_link_scans: 0,
-        parent_review_record_scans: 0,
-        parent_assignment_supersession_scans: 0,
-        parent_subject_record_scans: 0,
-    };
+    stats.lifecycle = lifecycle_stats;
     if root_witness.resolved || root_witness.is_v2 {
         let Some(art_store) = artifacts else {
             return Err(CoreError::Validation(
@@ -2920,15 +2925,6 @@ fn validate_delivered_native_attempt_review_lineage_with_shared_indexes<'a>(
             stats.parent_link_scans += idx.indexed_link_count;
             idx
         });
-        let owned_subject_index;
-        let subject_index = if let Some(pre) = shared_subject_index {
-            pre
-        } else {
-            owned_subject_index =
-                crate::problem_v7::DeliveredNativeIndexes::build_from_native(native);
-            stats.parent_subject_record_scans += owned_subject_index.indexed_subject_count;
-            &owned_subject_index
-        };
         let parent_indexes = crate::problem_v7::ParentReviewIndexes {
             review: review_index,
             links: link_index,
