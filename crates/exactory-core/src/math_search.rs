@@ -401,10 +401,11 @@ pub trait AttestationResolver: Send + Sync {
     ) -> CoreResult<VerifiedReviewAttestation>;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct WorkspaceAttestationResolver<'a> {
     store: &'a ResearchStore,
     pinned_snapshot: Option<&'a StoreSnapshot>,
+    pinned_review_index: Option<crate::review::ReviewSnapshotIndex<'a>>,
 }
 
 impl<'a> WorkspaceAttestationResolver<'a> {
@@ -413,6 +414,7 @@ impl<'a> WorkspaceAttestationResolver<'a> {
         Self {
             store,
             pinned_snapshot: None,
+            pinned_review_index: None,
         }
     }
 
@@ -421,6 +423,9 @@ impl<'a> WorkspaceAttestationResolver<'a> {
         Self {
             store,
             pinned_snapshot: Some(snapshot),
+            pinned_review_index: Some(crate::review::ReviewSnapshotIndex::build_from_snapshot(
+                snapshot,
+            )),
         }
     }
 }
@@ -1085,11 +1090,12 @@ fn read_verified_assignment_packet(
     Ok(Some(parsed))
 }
 
-pub(crate) fn resolve_review_attestation_in_snapshot(
+pub(crate) fn resolve_review_attestation_in_snapshot_indexed(
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     lookup: &AttestationLookup<'_>,
-) -> CoreResult<VerifiedReviewAttestation> {
+    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
+) -> CoreResult<(VerifiedReviewAttestation, usize)> {
     let raw_att_id = lookup.attestation_id.trim();
     if raw_att_id.is_empty() {
         return Err(CoreError::Validation(
@@ -1660,40 +1666,78 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
         })?;
     let endpoint = route.get("endpoint").and_then(Value::as_str);
 
-    let is_probe_contaminated = snap
-        .records_of_kind("review_route_probe")
-        .into_iter()
-        .flat_map(|m| m.values())
-        .any(|probe| {
-            probe.value.get("route_id").and_then(Value::as_str) == Some(route_id)
-                && has_contamination_signal(&probe.value)
-        });
+    let mut review_records_inspected = 0usize;
+    let is_probe_contaminated = if let Some(idx) = review_index_opt {
+        review_records_inspected += 1;
+        idx.contaminated_probe_routes.contains(route_id)
+    } else {
+        snap.records_of_kind("review_route_probe")
+            .into_iter()
+            .flat_map(|m| m.values())
+            .any(|probe| {
+                review_records_inspected += 1;
+                probe.value.get("route_id").and_then(Value::as_str) == Some(route_id)
+                    && has_contamination_signal(&probe.value)
+            })
+    };
     if is_probe_contaminated {
         return Err(CoreError::Validation(format!(
             "attestation_contaminated: review_route '{route_id}' has a contaminated probe"
         )));
     }
 
-    for (record_kind, label) in [
-        ("review_attempt", "attempt"),
-        ("review_output_correction", "output correction"),
-    ] {
-        let is_contaminated = snap
-            .records_of_kind(record_kind)
-            .into_iter()
-            .flat_map(|m| m.values())
-            .any(|record| {
-                record.value.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
-                    && has_contamination_signal(&record.value)
-            });
-        if is_contaminated {
+    if let Some(idx) = review_index_opt {
+        let attempts = idx
+            .attempts_by_assignment
+            .get(assignment_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        review_records_inspected += attempts.len();
+        if attempts.iter().any(|rec| has_contamination_signal(rec)) {
             return Err(CoreError::Validation(format!(
-                "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated {label}"
+                "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated attempt"
             )));
+        }
+        let corrections = idx
+            .corrections_by_assignment
+            .get(assignment_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        review_records_inspected += corrections.len();
+        if corrections.iter().any(|rec| has_contamination_signal(rec)) {
+            return Err(CoreError::Validation(format!(
+                "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated output correction"
+            )));
+        }
+    } else {
+        for (record_kind, label) in [
+            ("review_attempt", "attempt"),
+            ("review_output_correction", "output correction"),
+        ] {
+            let is_contaminated = snap
+                .records_of_kind(record_kind)
+                .into_iter()
+                .flat_map(|m| m.values())
+                .any(|record| {
+                    review_records_inspected += 1;
+                    record.value.get("assignment_id").and_then(Value::as_str) == Some(assignment_id)
+                        && has_contamination_signal(&record.value)
+                });
+            if is_contaminated {
+                return Err(CoreError::Validation(format!(
+                    "attestation_contaminated: review_assignment '{assignment_id}' has a contaminated {label}"
+                )));
+            }
         }
     }
 
-    let assignment_state = assess_assignment_state(snap, assignment_id)?;
+    let assignment_state = if let Some(idx) = review_index_opt {
+        let (st, scanned) = crate::review::assess_assignment_state_indexed(idx, assignment_id)?;
+        review_records_inspected += scanned;
+        st
+    } else {
+        assess_assignment_state(snap, assignment_id)?
+    };
     let obligations: Vec<&str> = assignment_state
         .get("obligations")
         .and_then(Value::as_array)
@@ -1825,25 +1869,28 @@ pub(crate) fn resolve_review_attestation_in_snapshot(
             .filter(|v| v.is_object())
             .cloned()
     });
-    Ok(VerifiedReviewAttestation {
-        assignment_id: assignment_id.to_string(),
-        invocation_id,
-        isolation_assurance_tier,
-        independence_standing: panel.standing,
-        output_digest: parsed_output.output_digest,
-        output_decision: parsed_output.output_decision,
-        output_blocking_objections: parsed_output.output_blocking_objections,
-        output_openness_outcome: parsed_output.output_openness_outcome,
-        output_target_id: parsed_output.output_target_id,
-        output_packet_sha256: parsed_output.output_packet_sha256,
-        output_objective_id: parsed_output.output_objective_id,
-        output_contract_digest: parsed_output.output_contract_digest,
-        output_reviewer_id: parsed_output.output_reviewer_id,
-        output_classification: parsed_output.output_classification,
-        output_formal_correspondence: parsed_output.output_formal_correspondence,
-        output_is_structured_json: parsed_output.output_is_structured_json,
-        authenticated_native_packet,
-    })
+    Ok((
+        VerifiedReviewAttestation {
+            assignment_id: assignment_id.to_string(),
+            invocation_id,
+            isolation_assurance_tier,
+            independence_standing: panel.standing,
+            output_digest: parsed_output.output_digest,
+            output_decision: parsed_output.output_decision,
+            output_blocking_objections: parsed_output.output_blocking_objections,
+            output_openness_outcome: parsed_output.output_openness_outcome,
+            output_target_id: parsed_output.output_target_id,
+            output_packet_sha256: parsed_output.output_packet_sha256,
+            output_objective_id: parsed_output.output_objective_id,
+            output_contract_digest: parsed_output.output_contract_digest,
+            output_reviewer_id: parsed_output.output_reviewer_id,
+            output_classification: parsed_output.output_classification,
+            output_formal_correspondence: parsed_output.output_formal_correspondence,
+            output_is_structured_json: parsed_output.output_is_structured_json,
+            authenticated_native_packet,
+        },
+        review_records_inspected,
+    ))
 }
 
 impl AttestationResolver for WorkspaceAttestationResolver<'_> {
@@ -1859,7 +1906,13 @@ impl AttestationResolver for WorkspaceAttestationResolver<'_> {
             &owned_snap
         };
         let artifacts = self.store.build_artifact_store();
-        resolve_review_attestation_in_snapshot(snap, &artifacts, lookup)
+        resolve_review_attestation_in_snapshot_indexed(
+            snap,
+            &artifacts,
+            lookup,
+            self.pinned_review_index.as_ref(),
+        )
+        .map(|(verified, _)| verified)
     }
 }
 
@@ -8912,6 +8965,85 @@ fn has_delivered_positive_witness_memoized(
     Ok((found, hit_cycle))
 }
 
+/// Determines whether a delivered route is eligible to participate in positive witness derivation,
+/// matching the controller's `valid_routes_by_concl` eligibility predicate so unestablished
+/// hypothesis routes and abandoned routes never force unnecessary opposition-cache isolation
+/// (Round 25 P1-2).
+fn is_delivered_route_eligible_for_witness(
+    graph: &DeliveredGraph<'_>,
+    rid: &str,
+    route: &Value,
+) -> bool {
+    if route.get("status").and_then(Value::as_str) == Some("abandoned")
+        || !is_route_established(route)
+    {
+        return false;
+    }
+    let Some(concl) = route
+        .get("conclusion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(concl_ob) = graph.obligations.get(concl) else {
+        return false;
+    };
+    let Some(prem_arr) = route.get("premises").and_then(Value::as_array) else {
+        return false;
+    };
+    if prem_arr.is_empty() {
+        return false;
+    }
+    for pv in prem_arr {
+        let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(prem_ob) = graph.obligations.get(pid) else {
+            return false;
+        };
+        if !prem_ob.assumptions.is_subset(&concl_ob.assumptions) {
+            return false;
+        }
+    }
+    let Some(est) = route.get("establishment").and_then(Value::as_object) else {
+        return false;
+    };
+    match est.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "route_review" => {
+            if concl_ob.policy == "lean-kernel" {
+                return false;
+            }
+            if concl_ob.policy == "certificate"
+                && est.get("classification").and_then(Value::as_str) != Some("analytical")
+            {
+                return false;
+            }
+            est.get("review_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        }
+        "reduction_acceptance" => {
+            let Some(red_aid) = est
+                .get("acceptance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            graph.acceptances.get(red_aid).copied().is_some_and(|acc| {
+                acc.get("obligation_id").and_then(Value::as_str) == Some(concl)
+                    && acc.get("outcome").and_then(Value::as_str) == Some("reduction")
+                    && acc.get("route_id").and_then(Value::as_str) == Some(rid)
+            })
+        }
+        _ => false,
+    }
+}
+
 fn solve_delivered_well_founded_sets(
     graph: &DeliveredGraph<'_>,
     budget: &mut WitnessWorkBudget,
@@ -8932,7 +9064,10 @@ fn solve_delivered_well_founded_sets(
         }
     }
     let mut route_premise_obs: BTreeSet<&str> = BTreeSet::new();
-    for route in graph.routes.values() {
+    for (rid, route) in &graph.routes {
+        if !is_delivered_route_eligible_for_witness(graph, rid, route) {
+            continue;
+        }
         if let Some(prem_arr) = route.get("premises").and_then(Value::as_array) {
             for pv in prem_arr {
                 if let Some(pid) = pv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -12237,74 +12372,91 @@ fn restore_frozen_verifier_dirs_from_root_fd(
 }
 
 /// Empties a verified verifier-owned directory descriptor strictly via descriptor-relative
-/// non-following traversal (`openat(O_DIRECTORY | O_NOFOLLOW)`, `Dir::new`, `unlinkat`). Never
-/// follows symlinks, never calls `chmod` on leaf files, and never traverses outside `root_fd`
-/// (Round 24 P1-2).
+/// Empties every entry inside an open verifier-owned directory descriptor using incremental
+/// descriptor-relative DFS (`openat(O_DIRECTORY | O_NOFOLLOW)`, `Dir::new`, `unlinkat`) holding
+/// at most O(depth) open file descriptors regardless of directory width. Never follows symlinks,
+/// never calls `chmod` on leaf files, never traverses outside `root_fd`, and reports I/O errors
+/// explicitly instead of silently skipping entries (Round 24 P1-2, Round 25 P1-3).
 #[cfg(unix)]
-fn empty_confined_dir_fd(root_fd: &rustix::fd::OwnedFd) {
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
-    enum RemoveStep {
-        Scan(rustix::fd::OwnedFd),
-        Rmdir {
-            parent_fd: rustix::fd::OwnedFd,
-            name: std::ffi::CString,
-        },
+fn empty_confined_dir_fd(root_fd: &rustix::fd::OwnedFd) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fchmod, openat, statat, unlinkat};
+    struct CleanupFrame {
+        dir_fd: rustix::fd::OwnedFd,
+        dir_name_in_parent: Option<std::ffi::CString>,
+        pending_subdirs: Vec<std::ffi::CString>,
     }
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(root_dup) = openat(root_fd, ".", dir_flags, Mode::empty()) else {
-        return;
-    };
-    let mut stack: Vec<RemoveStep> = vec![RemoveStep::Scan(root_dup)];
-    while let Some(step) = stack.pop() {
-        match step {
-            RemoveStep::Rmdir { parent_fd, name } => {
-                let _ = unlinkat(&parent_fd, name.as_c_str(), AtFlags::REMOVEDIR);
+    let scan_dir_entries = |cur_fd: &rustix::fd::OwnedFd| -> io::Result<Vec<std::ffi::CString>> {
+        let iter_fd = openat(cur_fd, ".", dir_flags, Mode::empty()).map_err(io::Error::from)?;
+        let mut dir = Dir::new(iter_fd).map_err(io::Error::from)?;
+        let mut subdirs = Vec::new();
+        while let Some(entry_res) = dir.read() {
+            let entry = entry_res.map_err(io::Error::from)?;
+            let cname = entry.file_name();
+            let bytes = cname.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
             }
-            RemoveStep::Scan(cur_fd) => {
-                let Ok(iter_fd) = openat(&cur_fd, ".", dir_flags, Mode::empty()) else {
-                    continue;
-                };
-                let Ok(mut dir) = Dir::new(iter_fd) else {
-                    continue;
-                };
-                let mut child_dirs: Vec<(rustix::fd::OwnedFd, std::ffi::CString)> = Vec::new();
-                while let Some(Ok(entry)) = dir.read() {
-                    let cname = entry.file_name();
-                    let bytes = cname.to_bytes();
-                    if bytes == b"." || bytes == b".." {
-                        continue;
-                    }
-                    let Ok(st) = statat(&cur_fd, cname, AtFlags::SYMLINK_NOFOLLOW) else {
-                        let _ = unlinkat(&cur_fd, cname, AtFlags::empty());
-                        continue;
-                    };
-                    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-                        if let Ok(child_fd) = openat(&cur_fd, cname, dir_flags, Mode::empty()) {
-                            child_dirs.push((child_fd, cname.to_owned()));
-                        }
-                    } else {
-                        let _ = unlinkat(&cur_fd, cname, AtFlags::empty());
-                    }
+            let st = match statat(cur_fd, cname, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => return Err(io::Error::from(e)),
+            };
+            if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                subdirs.push(cname.to_owned());
+            } else {
+                match unlinkat(cur_fd, cname, AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => return Err(io::Error::from(e)),
                 }
-                for (child_fd, child_name) in child_dirs {
-                    if let Ok(parent_dup) = openat(&cur_fd, ".", dir_flags, Mode::empty()) {
-                        stack.push(RemoveStep::Rmdir {
-                            parent_fd: parent_dup,
-                            name: child_name,
-                        });
-                    }
-                    stack.push(RemoveStep::Scan(child_fd));
+            }
+        }
+        Ok(subdirs)
+    };
+
+    let root_dup = openat(root_fd, ".", dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let root_subdirs = scan_dir_entries(&root_dup)?;
+    let mut stack: Vec<CleanupFrame> = vec![CleanupFrame {
+        dir_fd: root_dup,
+        dir_name_in_parent: None,
+        pending_subdirs: root_subdirs,
+    }];
+    while let Some(top) = stack.last_mut() {
+        if let Some(child_name) = top.pending_subdirs.pop() {
+            let child_fd =
+                match openat(&top.dir_fd, child_name.as_c_str(), dir_flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(e) => return Err(io::Error::from(e)),
+                };
+            // Ensure verified confined directory is writable before emptying nested files.
+            let _ = fchmod(&child_fd, Mode::from_bits_truncate(0o700));
+            let child_subdirs = scan_dir_entries(&child_fd)?;
+            stack.push(CleanupFrame {
+                dir_fd: child_fd,
+                dir_name_in_parent: Some(child_name),
+                pending_subdirs: child_subdirs,
+            });
+        } else if let Some(frame) = stack.pop() {
+            drop(frame.dir_fd);
+            if let Some(child_name) = frame.dir_name_in_parent
+                && let Some(parent) = stack.last()
+            {
+                match unlinkat(&parent.dir_fd, child_name.as_c_str(), AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => return Err(io::Error::from(e)),
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Verifies that `parent_fd / root_name` still resolves (without following symlinks) to the exact
 /// recorded `(dev, ino)` of our verifier-owned temporary directory before restoring frozen
-/// directory bits, emptying contents strictly through `root_fd`, and unlinking the root via
-/// `unlinkat(..., REMOVEDIR)`. If the root was renamed or replaced, refuses to touch the
-/// replacement directory (Round 24 P1-2).
+/// directory bits, emptying contents strictly through `root_fd` with O(depth) open descriptors,
+/// and unlinking the root via `unlinkat(..., REMOVEDIR)`. If the root was renamed or replaced,
+/// refuses to touch the replacement directory (Round 24 P1-2, Round 25 P1-3).
 #[cfg(unix)]
 fn remove_owned_temp_dir_confined(
     parent_fd: Option<&rustix::fd::OwnedFd>,
@@ -12312,10 +12464,10 @@ fn remove_owned_temp_dir_confined(
     root_fd: Option<&rustix::fd::OwnedFd>,
     expected_root_id: Option<(i128, i128)>,
     frozen_dirs: &[FrozenVerifierDir],
-) {
+) -> io::Result<()> {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     let (Some(pfd), Some(rfd), Some(exp_id)) = (parent_fd, root_fd, expected_root_id) else {
-        return;
+        return Ok(());
     };
     let is_still_ours = || -> bool {
         let Ok(st) = statat(pfd, root_name, AtFlags::SYMLINK_NOFOLLOW) else {
@@ -12325,13 +12477,17 @@ fn remove_owned_temp_dir_confined(
             && (i128::from(st.st_dev), i128::from(st.st_ino)) == exp_id
     };
     if !is_still_ours() {
-        return;
+        return Ok(());
     }
     restore_frozen_verifier_dirs_from_root_fd(rfd, frozen_dirs);
-    empty_confined_dir_fd(rfd);
+    empty_confined_dir_fd(rfd)?;
     if is_still_ours() {
-        let _ = unlinkat(pfd, root_name, AtFlags::REMOVEDIR);
+        match unlinkat(pfd, root_name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -13556,6 +13712,7 @@ struct OwnedTempDirGuard {
     #[cfg(unix)]
     root_identity: Option<(i128, i128)>,
     frozen_dirs: Vec<FrozenVerifierDir>,
+    cleaned_up: bool,
 }
 
 impl OwnedTempDirGuard {
@@ -13585,10 +13742,12 @@ impl OwnedTempDirGuard {
         let root_id = self.root_identity_opt();
         freeze_tree_readonly_confined(&root_path, root_id, &root_path, &mut self.frozen_dirs)
     }
-}
 
-impl Drop for OwnedTempDirGuard {
-    fn drop(&mut self) {
+    fn cleanup_confined(&mut self) -> io::Result<()> {
+        if self.cleaned_up {
+            return Ok(());
+        }
+        self.cleaned_up = true;
         #[cfg(unix)]
         {
             remove_owned_temp_dir_confined(
@@ -13597,12 +13756,27 @@ impl Drop for OwnedTempDirGuard {
                 self.root_fd.as_ref(),
                 self.root_identity,
                 &self.frozen_dirs,
-            );
+            )
         }
         #[cfg(not(unix))]
         {
             restore_frozen_verifier_dirs_writable(&self.path, None, &self.frozen_dirs);
-            let _ = fs::remove_dir_all(&self.path);
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for OwnedTempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = self.cleanup_confined() {
+            eprintln!(
+                "exactory verifier temp cleanup incomplete for '{}': {err}",
+                self.path.display()
+            );
         }
     }
 }
@@ -13663,6 +13837,7 @@ fn create_exclusive_private_temp_dir(prefix: &str) -> CoreResult<OwnedTempDirGua
                     #[cfg(unix)]
                     root_identity,
                     frozen_dirs: Vec::new(),
+                    cleaned_up: false,
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -17643,8 +17818,19 @@ fn compute_obligation_witnesses_with_mode(
         }
     }
     let mut route_premise_obs: BTreeSet<&str> = BTreeSet::new();
-    for routes in valid_routes_by_concl.values() {
-        for (premises, _) in routes {
+    for (concl, routes) in &valid_routes_by_concl {
+        let concl_policy = resolve_obligation_policy(state, concl);
+        for (premises, auth) in routes {
+            let route_eff = canonicalize_proof_policy(resolve_route_effective_policy(
+                state,
+                auth,
+                concl_policy,
+            ));
+            if !route_authorization_satisfies_policy(state, auth, route_eff)
+                || !route_premises_respect_assumptions(state, concl, premises)?
+            {
+                continue;
+            }
             for pid in premises {
                 route_premise_obs.insert(pid.as_str());
             }
@@ -23187,10 +23373,13 @@ fn deliver_attempt_records(
                     }),
                 )?;
                 for (link_key, acc_link_val) in &proposed_acc_links {
-                    if tx
-                        .get_record("native_acceptance_review", link_key)
-                        .is_none()
-                    {
+                    if let Some(existing) = tx.get_record("native_acceptance_review", link_key) {
+                        crate::problem_v7::verify_existing_acceptance_link_matches(
+                            link_key,
+                            existing,
+                            acc_link_val,
+                        )?;
+                    } else {
                         put_immutable_record(
                             tx,
                             "native_acceptance_review",
@@ -23200,10 +23389,11 @@ fn deliver_attempt_records(
                     }
                 }
                 for (lc_key, lc_val) in &proposed_lifecycles {
-                    if tx
-                        .get_record("native_acceptance_lifecycle", lc_key)
-                        .is_none()
-                    {
+                    if let Some(existing) = tx.get_record("native_acceptance_lifecycle", lc_key) {
+                        crate::problem_v7::verify_existing_lifecycle_matches(
+                            lc_key, existing, lc_val,
+                        )?;
+                    } else {
                         put_immutable_record(
                             tx,
                             "native_acceptance_lifecycle",
@@ -27823,7 +28013,15 @@ mod tests {
                     .to_string_lossy()
                     .to_string();
                 let moved_orig = parent_dir.join(format!("{orig_fname}-moved"));
+                if is_immutable {
+                    // macOS-15 APFS requires write permission on a directory to rename it; toggle
+                    // momentarily to simulate an external concurrent rename, then restore `0o500`.
+                    fs::set_permissions(&replaced_path, fs::Permissions::from_mode(0o700))?;
+                }
                 fs::rename(&replaced_path, &moved_orig)?;
+                if is_immutable {
+                    fs::set_permissions(&moved_orig, fs::Permissions::from_mode(0o500))?;
+                }
                 fs::create_dir_all(&replaced_path)?;
                 let replacement_sentinel = replaced_path.join("victim.txt");
                 fs::write(
@@ -28032,6 +28230,65 @@ mod tests {
         assert!(canon_clean.join(".lake/build/large.olean").is_file());
 
         restore_frozen_verifier_dirs_writable(&canon_priv, None, &frozen_dirs);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verifier_temp_guard_wide_tree_cleanup_under_low_nofile_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_ENV: &str = "EXACTORY_TEST_LOW_NOFILE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe()?;
+            let status = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "ulimit -n 48 && exec \"$1\" --exact math_search::tests::verifier_temp_guard_wide_tree_cleanup_under_low_nofile_limit --test-threads=1",
+                    "sh",
+                ])
+                .arg(&exe)
+                .env(CHILD_ENV, "1")
+                .status()?;
+            assert!(
+                status.success(),
+                "wide-tree cleanup child under ulimit -n 48 must succeed, got: {status}"
+            );
+            return Ok(());
+        }
+
+        let td = tempdir()?;
+        let sentinel = td.path().join("external-sentinel.txt");
+        fs::write(&sentinel, b"DO-NOT-TOUCH-WIDE-NOFILE")?;
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o444))?;
+        let canon_sentinel = fs::canonicalize(&sentinel)?;
+
+        let mut guard = create_exclusive_private_temp_dir("exactory-r25-wide-nofile")?;
+        let root_path = guard.path().to_path_buf();
+        // Freeze a few read-only directories first (exercising `restore_frozen_verifier_dirs_from_root_fd`),
+        // then create 160 wide sibling subdirectories (far exceeding the 48-FD child limit!) with
+        // nested files and symlinks pointing to the external sentinel.
+        for fidx in 0..8usize {
+            let fdir = root_path.join(format!("frozen-{fidx:02}"));
+            fs::create_dir_all(&fdir)?;
+            fs::write(fdir.join("const.lean"), format!("def k{fidx} := {fidx}\n"))?;
+            let root_id = guard.root_identity_opt();
+            freeze_dir_confined_and_record(&root_path, root_id, &fdir, &mut guard.frozen_dirs)?;
+        }
+        for idx in 0..160usize {
+            let sub = root_path.join(format!("dir-{idx:03}/leaf"));
+            fs::create_dir_all(&sub)?;
+            fs::write(sub.join("data.txt"), format!("payload-{idx}"))?;
+            std::os::unix::fs::symlink(&canon_sentinel, sub.join("sentinel-link"))?;
+        }
+        guard.cleanup_confined()?;
+        assert!(
+            !root_path.exists(),
+            "wide 160-subdir temp tree must be completely removed under ulimit -n 48"
+        );
+        assert!(sentinel.is_file());
+        assert_eq!(fs::metadata(&sentinel)?.permissions().mode() & 0o777, 0o444);
+        assert_eq!(fs::read(&sentinel)?, b"DO-NOT-TOUCH-WIDE-NOFILE");
         Ok(())
     }
 }

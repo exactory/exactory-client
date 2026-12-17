@@ -23,7 +23,6 @@ use crate::math_search::{
     compute_claim_identity, compute_delivered_acceptance_canonical_digest,
     compute_delivered_route_canonical_digest, compute_native_step_verification_key,
     is_v2_delivered_native_summary, parse_optional_formal_correspondence,
-    resolve_review_attestation_in_snapshot,
     validate_delivered_native_acceptance_credit_closure_with_budget,
     validate_delivered_native_acceptance_credit_closures_batch_with_budget,
     validate_formal_semantics_value, verify_authenticated_step_verification_record_in_verifier_dir,
@@ -1312,6 +1311,8 @@ pub struct LifecycleValidationStats {
     pub orig_auth_calls: usize,
     pub adv_auth_calls: usize,
     pub causal_visits: usize,
+    pub review_record_scans: usize,
+    pub lifecycle_event_scans: usize,
 }
 
 #[derive(Clone)]
@@ -1334,6 +1335,7 @@ struct LifecycleValidationCache {
     verified_orig: BTreeMap<String, VerifiedCausalAcceptance>,
     verified_adv: BTreeMap<(String, String, String, bool), VerifiedAdverseReviewCacheEntry>,
     causal_reach: BTreeMap<(String, String), Option<String>>,
+    adverse_causes: Vec<(String, String, u64)>,
     budget: crate::math_search::WitnessWorkBudget,
     stats: LifecycleValidationStats,
 }
@@ -1344,6 +1346,7 @@ impl LifecycleValidationCache {
             verified_orig: BTreeMap::new(),
             verified_adv: BTreeMap::new(),
             causal_reach: BTreeMap::new(),
+            adverse_causes: Vec::new(),
             budget: crate::math_search::WitnessWorkBudget::new(
                 crate::math_search::MAX_WITNESS_WORK_UNITS,
             ),
@@ -1353,24 +1356,139 @@ impl LifecycleValidationCache {
 }
 
 struct ProposedLifecycleOverlay<'a> {
-    proposed_links_by_key: &'a BTreeMap<String, Value>,
-    proposed_lifecycles_by_key: &'a BTreeMap<String, Value>,
+    new_links_by_key: &'a BTreeMap<String, Value>,
+    new_lifecycles_by_key: &'a BTreeMap<String, Value>,
     allow_uncommitted_controller_invalidation: bool,
 }
 
+fn project_acceptance_link_semantic_fields(link: &Value) -> Value {
+    let mut obj = serde_json::Map::new();
+    for key in [
+        "attack_root",
+        "objective_id",
+        "acceptance_digest",
+        "delivered_acceptance_digest",
+        "acceptance_id",
+        "checkpoint_id",
+        "evidence_digests",
+        "review",
+    ] {
+        if let Some(val) = link.get(key)
+            && !val.is_null()
+        {
+            obj.insert(key.to_string(), val.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
+fn project_lifecycle_semantic_fields(lc: &Value) -> Value {
+    let mut obj = serde_json::Map::new();
+    for key in [
+        "attack_root",
+        "objective_id",
+        "acceptance_id",
+        "status",
+        "delivered_acceptance_digest",
+        "checkpoint_id",
+        "reason",
+        "adverse_review",
+    ] {
+        if let Some(val) = lc.get(key)
+            && !val.is_null()
+        {
+            obj.insert(key.to_string(), val.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
+pub(crate) fn verify_existing_acceptance_link_matches(
+    link_key: &str,
+    existing: &Value,
+    proposed: &Value,
+) -> CoreResult<()> {
+    let existing_dig =
+        compute_canonical_digest(&project_acceptance_link_semantic_fields(existing))?;
+    let proposed_dig =
+        compute_canonical_digest(&project_acceptance_link_semantic_fields(proposed))?;
+    if existing_dig != proposed_dig {
+        return Err(CoreError::Validation(format!(
+            "native_review_link_conflict: destination store already contains a conflicting native_acceptance_review record at key '{link_key}'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_existing_lifecycle_matches(
+    lc_key: &str,
+    existing: &Value,
+    proposed: &Value,
+) -> CoreResult<()> {
+    let existing_dig = compute_canonical_digest(&project_lifecycle_semantic_fields(existing))?;
+    let proposed_dig = compute_canonical_digest(&project_lifecycle_semantic_fields(proposed))?;
+    if existing_dig != proposed_dig {
+        return Err(CoreError::Validation(format!(
+            "native_attempt_lifecycle_conflict: destination store already contains a conflicting native_acceptance_lifecycle record at key '{lc_key}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Indexes the first committed `StoreEvent.revision` for every `review_attempt` and
-/// `review_output_correction` record in O(|events|).
-fn index_review_attempt_event_revisions(snap: &StoreSnapshot) -> BTreeMap<(&str, &str), u64> {
+/// `review_output_correction` record in O(|events|), charged against `budget` (Round 25 P1-4).
+fn index_review_attempt_event_revisions<'a>(
+    snap: &'a StoreSnapshot,
+    budget: &mut crate::math_search::WitnessWorkBudget,
+    stats: &mut LifecycleValidationStats,
+) -> CoreResult<BTreeMap<(&'a str, &'a str), u64>> {
     let mut map = BTreeMap::new();
     for ev in &snap.events {
+        budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+        stats.lifecycle_event_scans += 1;
         for ch in &ev.changes {
+            budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+            stats.lifecycle_event_scans += 1;
             if ch.kind == "review_attempt" || ch.kind == "review_output_correction" {
                 map.entry((ch.kind.as_str(), ch.key.as_str()))
                     .or_insert(ev.revision);
             }
         }
     }
-    map
+    Ok(map)
+}
+
+/// Pre-indexes committed `native_math.deliver_attempt` `native_acceptance_lifecycle` changes
+/// carrying `reason == "controller_invalidated"` in a single O(|events|) budgeted scan so bulk
+/// controller invalidations never rescan `snap.events` per acceptance (Round 25 P1-4).
+fn index_committed_controller_invalidation_events<'a>(
+    snap: &'a StoreSnapshot,
+    budget: &mut crate::math_search::WitnessWorkBudget,
+    stats: &mut LifecycleValidationStats,
+) -> CoreResult<BTreeMap<&'a str, Vec<&'a Value>>> {
+    let mut map: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+    for ev in &snap.events {
+        budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+        stats.lifecycle_event_scans += 1;
+        if ev.operation != "native_math.deliver_attempt" {
+            continue;
+        }
+        for ch in &ev.changes {
+            budget.charge(1, "native_attempt_lifecycle_resource_limit")?;
+            stats.lifecycle_event_scans += 1;
+            if ch.kind == "native_acceptance_lifecycle"
+                && ch
+                    .value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("controller_invalidated")
+            {
+                map.entry(ch.key.as_str()).or_default().push(&ch.value);
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Resolves an authenticated monotonic ordering revision for a `review_attempt` or
@@ -1597,16 +1715,24 @@ fn verify_causal_acceptance_subject_binding_cached(
         require_strict_envelope: require_strict_orig,
     };
     cache.stats.orig_auth_calls += 1;
-    let orig_verified = crate::math_search::resolve_review_attestation_in_snapshot(
-        ctx.snap,
-        art_store,
-        &orig_lookup,
-    )
-    .map_err(|e| {
-        CoreError::Validation(format!(
-            "native_attempt_acceptance_status_unauthenticated: original subject authentication failed for '{cur_id}': {e}"
-        ))
-    })?;
+    let (orig_verified, orig_scanned) =
+        crate::math_search::resolve_review_attestation_in_snapshot_indexed(
+            ctx.snap,
+            art_store,
+            &orig_lookup,
+            Some(ctx.review_index),
+        )
+        .map_err(|e| {
+            CoreError::Validation(format!(
+                "native_attempt_acceptance_status_unauthenticated: original subject authentication failed for '{cur_id}': {e}"
+            ))
+        })?;
+    cache.stats.review_record_scans += orig_scanned;
+    if orig_scanned > 0 {
+        cache
+            .budget
+            .charge(orig_scanned, "native_attempt_lifecycle_resource_limit")?;
+    }
     if !require_strict_orig && orig_verified.authenticated_native_packet.is_some() {
         return Err(CoreError::Validation(format!(
             "native_review_policy_downgrade_refused: original review_assignment '{asg_id}' for '{cur_id}' carries a v2 native_packet and cannot downgrade to historical v1"
@@ -1885,6 +2011,8 @@ struct LifecycleTransitionContext<'a> {
     acc_by_id: &'a BTreeMap<&'a str, &'a Value>,
     authenticated_links_by_id: &'a BTreeMap<&'a str, &'a Value>,
     attempt_event_rev_by_id: &'a BTreeMap<(&'a str, &'a str), u64>,
+    committed_controller_invs_by_key: &'a BTreeMap<&'a str, Vec<&'a Value>>,
+    review_index: &'a crate::review::ReviewSnapshotIndex<'a>,
     overlay_opt: Option<&'a ProposedLifecycleOverlay<'a>>,
 }
 
@@ -1918,10 +2046,14 @@ fn validate_native_acceptance_lifecycle_transition(
         "acceptance_id": acc_id,
         "delivered_acceptance_digest": current_deliv_dig,
     }))?;
-    let lc = ctx
-        .overlay_opt
-        .and_then(|ov| ov.proposed_lifecycles_by_key.get(&lc_key))
-        .or_else(|| snap.get_record("native_acceptance_lifecycle", &lc_key))
+    // Round 25 P1-1: Existing immutable destination records ALWAYS take precedence over proposed
+    // overlay entries (which are restricted strictly to keys not already present in `snap`).
+    let existing_lc = snap.get_record("native_acceptance_lifecycle", &lc_key);
+    let lc = existing_lc
+        .or_else(|| {
+            ctx.overlay_opt
+                .and_then(|ov| ov.new_lifecycles_by_key.get(&lc_key))
+        })
         .ok_or_else(|| {
             CoreError::Validation(format!(
                 "native_attempt_acceptance_status_unauthenticated: v2 acceptance '{acc_id}' status '{acc_status}' lacks matching native_acceptance_lifecycle record"
@@ -2079,14 +2211,24 @@ fn validate_native_acceptance_lifecycle_transition(
                     .budget
                     .charge(1, "native_attempt_lifecycle_resource_limit")?;
                 cache.stats.adv_auth_calls += 1;
-                let verified_adv = crate::math_search::resolve_review_attestation_in_snapshot(
-                    snap, art_store, &lookup,
-                )
-                .map_err(|e| {
-                    CoreError::Validation(format!(
-                        "native_attempt_acceptance_status_unauthenticated: live adverse review authentication failed for acceptance '{acc_id}': {e}"
-                    ))
-                })?;
+                let (verified_adv, adv_scanned) =
+                    crate::math_search::resolve_review_attestation_in_snapshot_indexed(
+                        snap,
+                        art_store,
+                        &lookup,
+                        Some(ctx.review_index),
+                    )
+                    .map_err(|e| {
+                        CoreError::Validation(format!(
+                            "native_attempt_acceptance_status_unauthenticated: live adverse review authentication failed for acceptance '{acc_id}': {e}"
+                        ))
+                    })?;
+                cache.stats.review_record_scans += adv_scanned;
+                if adv_scanned > 0 {
+                    cache
+                        .budget
+                        .charge(adv_scanned, "native_attempt_lifecycle_resource_limit")?;
+                }
                 if !require_strict_adv && verified_adv.authenticated_native_packet.is_some() {
                     return Err(CoreError::Validation(format!(
                         "native_review_policy_downgrade_refused: adverse review '{adv_asg_id}' for '{acc_id}' carries a v2 native_packet and cannot downgrade to historical v1"
@@ -2236,46 +2378,42 @@ fn validate_native_acceptance_lifecycle_transition(
                     "native_attempt_acceptance_status_unauthenticated: review '{adv_asg_id}' cited for superseding '{acc_id}' is an unblocked approval"
                 )));
             }
+            cache.adverse_causes.push((
+                causal_acc_id.to_string(),
+                adv_ckpt_id.to_string(),
+                cached_adv.adv_order_rev,
+            ));
             Ok(())
         }
         "controller_invalidated" => {
-            if ctx.overlay_opt.is_some_and(|ov| {
-                ov.allow_uncommitted_controller_invalidation
-                    && ov.proposed_lifecycles_by_key.contains_key(&lc_key)
-            }) {
+            // Round 25 P1-1: Only records genuinely inserted by the upcoming transaction (absent
+            // from `dest_snap`) receive the uncommitted controller-invalidation exemption.
+            if existing_lc.is_none()
+                && ctx.overlay_opt.is_some_and(|ov| {
+                    ov.allow_uncommitted_controller_invalidation
+                        && ov.new_lifecycles_by_key.contains_key(&lc_key)
+                })
+            {
                 return Ok(());
             }
-            let has_committed_event = snap.events.iter().rev().any(|ev| {
-                ev.operation == "native_math.deliver_attempt"
-                    && ev.changes.iter().any(|ch| {
-                        ch.kind == "native_acceptance_lifecycle"
-                            && ch.key == lc_key
-                            && ch
-                                .value
-                                .get("acceptance_id")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                == Some(acc_id)
-                            && ch
-                                .value
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
+            let has_committed_event = ctx
+                .committed_controller_invs_by_key
+                .get(lc_key.as_str())
+                .is_some_and(|entries| {
+                    entries.iter().any(|val| {
+                        val.get("acceptance_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            == Some(acc_id)
+                            && val.get("status").and_then(Value::as_str).map(str::trim)
                                 == Some(acc_status)
-                            && ch
-                                .value
+                            && val
                                 .get("delivered_acceptance_digest")
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 == Some(current_deliv_dig)
-                            && ch
-                                .value
-                                .get("reason")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                == Some("controller_invalidated")
                     })
-            });
+                });
             if !has_committed_event {
                 return Err(CoreError::Validation(format!(
                     "native_attempt_acceptance_status_unauthenticated: controller_invalidated transition for acceptance '{acc_id}' requires committed native_math.deliver_attempt event provenance"
@@ -2291,8 +2429,9 @@ fn validate_native_acceptance_lifecycle_transition(
 
 /// Validates proposed v2 acceptance links and non-accepted lifecycle transitions against a pinned
 /// destination snapshot BEFORE `deliver-attempt` commits `native_attempt` or advances
-/// `native_attempt_current` (Round 24 P1-1). Shares the exact same memoized, budgeted validator
-/// used by parent problem validation.
+/// `native_attempt_current` (Round 24 P1-1, Round 25 P1-1). Enforces exact semantic agreement
+/// with every pre-existing immutable record so proposed overlays can never shadow conflicting
+/// stored records or bypass committed-event provenance checks on already-stored entries.
 pub(crate) fn validate_proposed_native_attempt_lifecycle_before_publish(
     dest_snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
@@ -2301,11 +2440,25 @@ pub(crate) fn validate_proposed_native_attempt_lifecycle_before_publish(
     proposed_lifecycles: &[(String, Value)],
 ) -> CoreResult<()> {
     let (att_root, obj_id) = extract_required_v2_native_identity(proposed_summary)?;
-    let proposed_links_map: BTreeMap<String, Value> = proposed_links.iter().cloned().collect();
-    let proposed_lc_map: BTreeMap<String, Value> = proposed_lifecycles.iter().cloned().collect();
+    let mut new_links_map: BTreeMap<String, Value> = BTreeMap::new();
+    for (link_key, proposed_link) in proposed_links {
+        if let Some(existing) = dest_snap.get_record("native_acceptance_review", link_key) {
+            verify_existing_acceptance_link_matches(link_key, existing, proposed_link)?;
+        } else {
+            new_links_map.insert(link_key.clone(), proposed_link.clone());
+        }
+    }
+    let mut new_lc_map: BTreeMap<String, Value> = BTreeMap::new();
+    for (lc_key, proposed_lc) in proposed_lifecycles {
+        if let Some(existing) = dest_snap.get_record("native_acceptance_lifecycle", lc_key) {
+            verify_existing_lifecycle_matches(lc_key, existing, proposed_lc)?;
+        } else {
+            new_lc_map.insert(lc_key.clone(), proposed_lc.clone());
+        }
+    }
     let overlay = ProposedLifecycleOverlay {
-        proposed_links_by_key: &proposed_links_map,
-        proposed_lifecycles_by_key: &proposed_lc_map,
+        new_links_by_key: &new_links_map,
+        new_lifecycles_by_key: &new_lc_map,
         allow_uncommitted_controller_invalidation: true,
     };
     let _ = validate_v2_native_attempt_links_and_lifecycles(
@@ -2454,7 +2607,7 @@ fn validate_v2_native_attempt_links_and_lifecycles(
         }
     }
     if let Some(ov) = overlay_opt {
-        for (k, v) in ov.proposed_links_by_key {
+        for (k, v) in ov.new_links_by_key {
             if snap.get_record("native_acceptance_review", k).is_none() {
                 all_links.push(v);
             }
@@ -2573,7 +2726,21 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 }
             }
         }
-        let attempt_event_rev_by_id = index_review_attempt_event_revisions(snap);
+        let attempt_event_rev_by_id =
+            index_review_attempt_event_revisions(snap, &mut cache.budget, &mut cache.stats)?;
+        let committed_controller_invs_by_key = index_committed_controller_invalidation_events(
+            snap,
+            &mut cache.budget,
+            &mut cache.stats,
+        )?;
+        let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
+        cache.stats.review_record_scans += review_index.indexed_record_count;
+        if review_index.indexed_record_count > 0 {
+            cache.budget.charge(
+                review_index.indexed_record_count,
+                "native_attempt_lifecycle_resource_limit",
+            )?;
+        }
         let lc_ctx = LifecycleTransitionContext {
             snap,
             artifacts_opt,
@@ -2586,8 +2753,11 @@ fn validate_v2_native_attempt_links_and_lifecycles(
             acc_by_id: &present_acc_by_id,
             authenticated_links_by_id: &authenticated_links_by_id,
             attempt_event_rev_by_id: &attempt_event_rev_by_id,
+            committed_controller_invs_by_key: &committed_controller_invs_by_key,
+            review_index: &review_index,
             overlay_opt,
         };
+        let mut non_accepted_ids: Vec<&str> = Vec::new();
         for acc in acceptances {
             let status = acc
                 .get("status")
@@ -2608,6 +2778,7 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                             .into(),
                     )
                 })?;
+            non_accepted_ids.push(acc_id);
             let current_deliv_dig =
                 crate::math_search::compute_delivered_acceptance_canonical_digest(acc)?;
             validate_native_acceptance_lifecycle_transition(
@@ -2617,6 +2788,127 @@ fn validate_v2_native_attempt_links_and_lifecycles(
                 acc,
                 &current_deliv_dig,
             )?;
+        }
+
+        // Round 25 P0-1: Enforce consistent transitive supersession across the full affected
+        // acceptance set and reverse-dependency closure so selective suppression of one branch
+        // (e.g., marking a counterexample superseded while keeping its shared dependency or a
+        // competing proof accepted) fails closed, while genuine later re-approvals (distinct
+        // acceptance ID with `orig_order_rev > adv_order_rev` not depending on superseded entries)
+        // remain permitted.
+        let mut accepted_by_ckpt: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
+        let mut rev_deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for acc in acceptances {
+            cache
+                .budget
+                .charge(1, "native_attempt_lifecycle_resource_limit")?;
+            let Some(aid) = acc
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let status = acc
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if status == ACCEPTED_STATUS_VALUE
+                && let Some(cid) = acc
+                    .get("checkpoint_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                accepted_by_ckpt.entry(cid).or_default().push((aid, acc));
+            }
+            let deps =
+                extract_sorted_string_list(acc.get("dependency_ids"), "acceptance.dependency_ids")?;
+            for dep in deps {
+                cache
+                    .budget
+                    .charge(1, "native_attempt_lifecycle_resource_limit")?;
+                if let Some((&dep_str, _)) = present_acc_by_id.get_key_value(dep.as_str()) {
+                    rev_deps.entry(dep_str).or_default().push(aid);
+                }
+            }
+        }
+        let mut checked_adv_ckpts: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut cascade_queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        let mut cascade_seen: BTreeSet<&str> = BTreeSet::new();
+        for &na_id in &non_accepted_ids {
+            if cascade_seen.insert(na_id) {
+                cascade_queue.push_back(na_id);
+            }
+        }
+        let adverse_causes = std::mem::take(&mut cache.adverse_causes);
+        for (causal_acc_id, adv_ckpt_id, adv_order_rev) in &adverse_causes {
+            if let Some(causal_acc) = present_acc_by_id.get(causal_acc_id.as_str()).copied() {
+                let c_status = causal_acc
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if c_status == ACCEPTED_STATUS_VALUE {
+                    return Err(CoreError::Validation(format!(
+                        "native_attempt_selective_supersession_refused: causal acceptance '{causal_acc_id}' on adversely reviewed checkpoint '{adv_ckpt_id}' cannot remain accepted"
+                    )));
+                }
+                if let Some((&causal_str, _)) =
+                    present_acc_by_id.get_key_value(causal_acc_id.as_str())
+                    && cascade_seen.insert(causal_str)
+                {
+                    cascade_queue.push_back(causal_str);
+                }
+            }
+            if checked_adv_ckpts.insert((adv_ckpt_id.clone(), *adv_order_rev))
+                && let Some(surviving_on_ckpt) = accepted_by_ckpt.get(adv_ckpt_id.as_str())
+            {
+                for &(surv_id, surv_acc) in surviving_on_ckpt {
+                    cache
+                        .budget
+                        .charge(1, "native_attempt_lifecycle_resource_limit")?;
+                    let surv_orig = verify_causal_acceptance_subject_binding_cached(
+                        &lc_ctx, &mut cache, surv_id, surv_acc,
+                    )
+                    .map_err(|e| {
+                        CoreError::Validation(format!(
+                            "native_attempt_selective_supersession_refused: surviving accepted '{surv_id}' on adversely reviewed checkpoint '{adv_ckpt_id}' failed post-adverse re-approval authentication: {e}"
+                        ))
+                    })?;
+                    if surv_orig.orig_order_rev <= *adv_order_rev {
+                        return Err(CoreError::Validation(format!(
+                            "native_attempt_selective_supersession_refused: surviving acceptance '{surv_id}' (rev={}) on checkpoint '{adv_ckpt_id}' predates adverse review (rev={adv_order_rev}) and cannot remain accepted",
+                            surv_orig.orig_order_rev
+                        )));
+                    }
+                }
+            }
+        }
+        while let Some(cur_id) = cascade_queue.pop_front() {
+            cache
+                .budget
+                .charge(1, "native_attempt_lifecycle_resource_limit")?;
+            if let Some(dependents) = rev_deps.get(cur_id) {
+                for &dep_id in dependents {
+                    cache
+                        .budget
+                        .charge(1, "native_attempt_lifecycle_resource_limit")?;
+                    if let Some(dep_acc) = present_acc_by_id.get(dep_id).copied()
+                        && dep_acc.get("status").and_then(Value::as_str).map(str::trim)
+                            == Some(ACCEPTED_STATUS_VALUE)
+                    {
+                        return Err(CoreError::Validation(format!(
+                            "native_attempt_selective_supersession_refused: acceptance '{dep_id}' depends on non-accepted acceptance '{cur_id}' and cannot remain accepted"
+                        )));
+                    }
+                    if cascade_seen.insert(dep_id) {
+                        cascade_queue.push_back(dep_id);
+                    }
+                }
+            }
         }
     }
     Ok(cache.stats)
@@ -2629,6 +2921,26 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
     native: &Value,
     acc: &Value,
     require_cross_family: bool,
+) -> CoreResult<Option<(serde_json::Map<String, Value>, String)>> {
+    validate_live_native_acceptance_review_standing_indexed(
+        field_prefix,
+        snap,
+        artifacts,
+        native,
+        acc,
+        require_cross_family,
+        None,
+    )
+}
+
+pub(crate) fn validate_live_native_acceptance_review_standing_indexed(
+    field_prefix: &str,
+    snap: &StoreSnapshot,
+    artifacts: &ArtifactStore,
+    native: &Value,
+    acc: &Value,
+    require_cross_family: bool,
+    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
 ) -> CoreResult<Option<(serde_json::Map<String, Value>, String)>> {
     let matching_links = collect_native_acceptance_review_links(snap, native, acc);
     let expected_invocation_id = acc
@@ -2871,7 +3183,11 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let asg_state = assess_assignment_state(snap, assignment_id)?;
+    let asg_state = if let Some(idx) = review_index_opt {
+        crate::review::assess_assignment_state_indexed(idx, assignment_id)?.0
+    } else {
+        assess_assignment_state(snap, assignment_id)?
+    };
     if !asg_state
         .get("ready")
         .and_then(Value::as_bool)
@@ -2897,7 +3213,13 @@ pub(crate) fn validate_live_native_acceptance_review_standing(
         contract_digest: effective_contract_digest,
         require_strict_envelope,
     };
-    let verified = resolve_review_attestation_in_snapshot(snap, artifacts, &lookup).map_err(|e| {
+    let (verified, _) = crate::math_search::resolve_review_attestation_in_snapshot_indexed(
+        snap,
+        artifacts,
+        &lookup,
+        review_index_opt,
+    )
+    .map_err(|e| {
         CoreError::Validation(format!(
             "native_review_attestation_invalid: {field_prefix} live attestation revalidation failed for native acceptance '{acc_id}': {e}"
         ))
@@ -3199,13 +3521,14 @@ fn collect_native_route_review_links<'a>(
         .collect()
 }
 
-pub(crate) fn validate_live_native_route_review_standing(
+pub(crate) fn validate_live_native_route_review_standing_indexed(
     field_prefix: &str,
     snap: &StoreSnapshot,
     artifacts: &ArtifactStore,
     native: &Value,
     route: &Value,
     required_policy: &str,
+    review_index_opt: Option<&crate::review::ReviewSnapshotIndex<'_>>,
 ) -> CoreResult<()> {
     let route_id = route
         .get("id")
@@ -3472,7 +3795,11 @@ pub(crate) fn validate_live_native_route_review_standing(
             "native_route_review_subject_mismatch: {field_prefix} reconstructed route packet digest '{reconstructed_route_pkt_sha}' for route '{route_id}' disagrees with authenticated packet '{effective_packet_sha}'"
         )));
     }
-    let asg_state = assess_assignment_state(snap, assignment_id)?;
+    let asg_state = if let Some(idx) = review_index_opt {
+        crate::review::assess_assignment_state_indexed(idx, assignment_id)?.0
+    } else {
+        assess_assignment_state(snap, assignment_id)?
+    };
     if !asg_state
         .get("ready")
         .and_then(Value::as_bool)
@@ -3495,7 +3822,13 @@ pub(crate) fn validate_live_native_route_review_standing(
         contract_digest: effective_contract_digest,
         require_strict_envelope: is_strict_link,
     };
-    let verified = resolve_review_attestation_in_snapshot(snap, artifacts, &lookup).map_err(|e| {
+    let (verified, _) = crate::math_search::resolve_review_attestation_in_snapshot_indexed(
+        snap,
+        artifacts,
+        &lookup,
+        review_index_opt,
+    )
+    .map_err(|e| {
         CoreError::Validation(format!(
             "native_route_review_attestation_invalid: {field_prefix} live attestation revalidation failed for route '{route_id}': {e}"
         ))

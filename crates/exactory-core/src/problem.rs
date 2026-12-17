@@ -2842,6 +2842,7 @@ fn validate_native_lean_acceptance_formal_targets(
                     .into(),
             ));
         };
+        let review_index = crate::review::ReviewSnapshotIndex::build_from_snapshot(snap);
         let mut authed_acc_ids: BTreeSet<String> = BTreeSet::new();
         for acc_id in &root_witness.witness_acceptance_ids {
             let acc = acceptances
@@ -2853,8 +2854,14 @@ fn validate_native_lean_acceptance_formal_targets(
                     ))
                 })?;
             let field = format!("native_attempt.witness_acceptance ({acc_id})");
-            let _ = crate::problem_v7::validate_live_native_acceptance_review_standing(
-                &field, snap, art_store, native, acc, false,
+            let _ = crate::problem_v7::validate_live_native_acceptance_review_standing_indexed(
+                &field,
+                snap,
+                art_store,
+                native,
+                acc,
+                false,
+                Some(&review_index),
             )?;
             authed_acc_ids.insert(acc_id.clone());
         }
@@ -2879,8 +2886,14 @@ fn validate_native_lean_acceptance_formal_targets(
                     continue;
                 }
                 let field = format!("native_attempt.acceptance ({acc_id})");
-                let _ = crate::problem_v7::validate_live_native_acceptance_review_standing(
-                    &field, snap, art_store, native, acc, false,
+                let _ = crate::problem_v7::validate_live_native_acceptance_review_standing_indexed(
+                    &field,
+                    snap,
+                    art_store,
+                    native,
+                    acc,
+                    false,
+                    Some(&review_index),
                 )?;
             }
         }
@@ -2902,8 +2915,14 @@ fn validate_native_lean_acceptance_formal_targets(
                     .map(String::as_str)
                     .unwrap_or("reviewed");
                 let field = format!("native_attempt.witness_route ({route_id})");
-                crate::problem_v7::validate_live_native_route_review_standing(
-                    &field, snap, art_store, native, route, req_pol,
+                crate::problem_v7::validate_live_native_route_review_standing_indexed(
+                    &field,
+                    snap,
+                    art_store,
+                    native,
+                    route,
+                    req_pol,
+                    Some(&review_index),
                 )?;
                 authed_route_ids.insert(route_id.clone());
             }
@@ -2947,8 +2966,14 @@ fn validate_native_lean_acceptance_formal_targets(
                     })
                     .unwrap_or("reviewed");
                 let field = format!("native_attempt.route ({route_id})");
-                crate::problem_v7::validate_live_native_route_review_standing(
-                    &field, snap, art_store, native, route, req_pol,
+                crate::problem_v7::validate_live_native_route_review_standing_indexed(
+                    &field,
+                    snap,
+                    art_store,
+                    native,
+                    route,
+                    req_pol,
+                    Some(&review_index),
                 )?;
             }
         }

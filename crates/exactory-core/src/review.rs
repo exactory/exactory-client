@@ -2210,10 +2210,10 @@ fn summarize_capacity_state(
     (verified_tokens, state)
 }
 
-fn evaluate_route_state_from_maps(
-    routes: BorrowedRecordTable<'_>,
-    probes: BorrowedRecordTable<'_>,
-    context_events: BorrowedRecordTable<'_>,
+fn evaluate_route_state_from_slices<'a>(
+    routes: BorrowedRecordTable<'a>,
+    route_probes_slice: &[&'a Value],
+    route_context_events: &[&'a Value],
     route_id: &str,
 ) -> CoreResult<Value> {
     let route = lookup_record_value(routes, route_id)
@@ -2226,10 +2226,7 @@ fn evaluate_route_state_from_maps(
 
     let mut retired_at_rev: Option<u64> = None;
     let mut has_contamination_event = false;
-    for ev in iter_record_values(context_events) {
-        if ev.get("route_id").and_then(Value::as_str) != Some(route_id) {
-            continue;
-        }
+    for ev in route_context_events {
         match ev.get("kind").and_then(Value::as_str) {
             Some("route_retired") => {
                 let r = ev
@@ -2246,9 +2243,7 @@ fn evaluate_route_state_from_maps(
     }
     let retired = retired_at_rev.is_some();
 
-    let mut route_probes: Vec<&Value> = iter_record_values(probes)
-        .filter(|p| p.get("route_id").and_then(Value::as_str) == Some(route_id))
-        .collect();
+    let mut route_probes: Vec<&Value> = route_probes_slice.to_vec();
     route_probes.sort_by_key(|p| {
         (
             p.get("recorded_revision")
@@ -2312,6 +2307,21 @@ fn evaluate_route_state_from_maps(
         "verified_capacity_tokens": verified_capacity_tokens,
         "capacity_state": capacity_state,
     }))
+}
+
+fn evaluate_route_state_from_maps(
+    routes: BorrowedRecordTable<'_>,
+    probes: BorrowedRecordTable<'_>,
+    context_events: BorrowedRecordTable<'_>,
+    route_id: &str,
+) -> CoreResult<Value> {
+    let route_context_events: Vec<&Value> = iter_record_values(context_events)
+        .filter(|ev| ev.get("route_id").and_then(Value::as_str) == Some(route_id))
+        .collect();
+    let route_probes: Vec<&Value> = iter_record_values(probes)
+        .filter(|p| p.get("route_id").and_then(Value::as_str) == Some(route_id))
+        .collect();
+    evaluate_route_state_from_slices(routes, &route_probes, &route_context_events, route_id)
 }
 
 #[must_use]
@@ -4113,14 +4123,16 @@ fn find_active_stop<'a>(
     })
 }
 
-fn compute_assignment_attempts(
+fn compute_assignment_attempts_from_slice(
     routes: BorrowedRecordTable<'_>,
-    attempts: BorrowedRecordTable<'_>,
+    candidate_attempts: &[&Value],
     refusals: BorrowedRecordTable<'_>,
     assignment_id: &str,
     fallback_route_id: Option<&str>,
 ) -> (Vec<Value>, Vec<Value>) {
-    let mut completed: Vec<Value> = iter_record_values(attempts)
+    let mut completed: Vec<Value> = candidate_attempts
+        .iter()
+        .copied()
         .filter(|a| {
             if a.get("assignment_id").and_then(Value::as_str) != Some(assignment_id)
                 || a.get("origin").and_then(Value::as_str) != Some("instrumented")
@@ -4155,6 +4167,25 @@ fn compute_assignment_attempts(
         }
     }
     (accepted, refused)
+}
+
+fn compute_assignment_attempts(
+    routes: BorrowedRecordTable<'_>,
+    attempts: BorrowedRecordTable<'_>,
+    refusals: BorrowedRecordTable<'_>,
+    assignment_id: &str,
+    fallback_route_id: Option<&str>,
+) -> (Vec<Value>, Vec<Value>) {
+    let matching: Vec<&Value> = iter_record_values(attempts)
+        .filter(|a| a.get("assignment_id").and_then(Value::as_str) == Some(assignment_id))
+        .collect();
+    compute_assignment_attempts_from_slice(
+        routes,
+        &matching,
+        refusals,
+        assignment_id,
+        fallback_route_id,
+    )
 }
 
 fn has_pending_invocation(
@@ -4930,6 +4961,233 @@ fn assess_assignment_state_from_maps(
         "refused_attempt_ids": refused_ids,
         "route_state": route_state,
     }))
+}
+
+/// Pre-indexed borrowed view over review tables in a `StoreSnapshot` so repeated assignment and
+/// route evaluations run in O(1) amortized lookups instead of rescanning full tables (Round 25 P1-4).
+#[derive(Debug)]
+pub(crate) struct ReviewSnapshotIndex<'a> {
+    pub(crate) routes: BorrowedRecordTable<'a>,
+    pub(crate) assignments: BorrowedRecordTable<'a>,
+    pub(crate) refusals: BorrowedRecordTable<'a>,
+    pub(crate) contaminated_probe_routes: BTreeSet<&'a str>,
+    pub(crate) route_states_by_id: BTreeMap<&'a str, Value>,
+    pub(crate) contaminated_assignments: BTreeSet<&'a str>,
+    pub(crate) attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
+    pub(crate) corrections_by_assignment: BTreeMap<&'a str, Vec<&'a Value>>,
+    pub(crate) indexed_record_count: usize,
+}
+
+impl<'a> ReviewSnapshotIndex<'a> {
+    pub(crate) fn build_from_snapshot(snapshot: &'a StoreSnapshot) -> Self {
+        let routes = snapshot.records_of_kind("review_route");
+        let assignments = snapshot.records_of_kind("review_assignment");
+        let refusals = snapshot.records_of_kind("review_output_refusal");
+        let mut indexed_record_count = 0usize;
+
+        let mut probes_by_route: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+        let mut contaminated_probe_routes: BTreeSet<&'a str> = BTreeSet::new();
+        for probe in iter_record_values(snapshot.records_of_kind("review_route_probe")) {
+            indexed_record_count += 1;
+            if let Some(rid) = probe.get("route_id").and_then(Value::as_str) {
+                if has_contamination_signal(probe) {
+                    contaminated_probe_routes.insert(rid);
+                }
+                probes_by_route.entry(rid).or_default().push(probe);
+            }
+        }
+        let mut context_events_by_route: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+        let mut contaminated_assignments: BTreeSet<&'a str> = BTreeSet::new();
+        for ev in iter_record_values(snapshot.records_of_kind("review_context_event")) {
+            indexed_record_count += 1;
+            if let Some(rid) = ev.get("route_id").and_then(Value::as_str) {
+                context_events_by_route.entry(rid).or_default().push(ev);
+            }
+            if ev.get("kind").and_then(Value::as_str) == Some("contamination")
+                && let Some(aid) = ev.get("assignment_id").and_then(Value::as_str)
+            {
+                contaminated_assignments.insert(aid);
+            }
+        }
+        let mut route_states_by_id: BTreeMap<&'a str, Value> = BTreeMap::new();
+        if let Some(route_map) = routes {
+            for rid in route_map.keys() {
+                indexed_record_count += 1;
+                let r_probes = probes_by_route
+                    .get(rid.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let r_evs = context_events_by_route
+                    .get(rid.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if let Ok(st) =
+                    evaluate_route_state_from_slices(routes, r_probes, r_evs, rid.as_str())
+                {
+                    route_states_by_id.insert(rid.as_str(), st);
+                }
+            }
+        }
+        let mut attempts_by_assignment: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+        for att in iter_record_values(snapshot.records_of_kind("review_attempt")) {
+            indexed_record_count += 1;
+            if let Some(aid) = att.get("assignment_id").and_then(Value::as_str) {
+                attempts_by_assignment.entry(aid).or_default().push(att);
+            }
+        }
+        let mut corrections_by_assignment: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
+        for cor in iter_record_values(snapshot.records_of_kind("review_output_correction")) {
+            indexed_record_count += 1;
+            if let Some(aid) = cor.get("assignment_id").and_then(Value::as_str) {
+                corrections_by_assignment.entry(aid).or_default().push(cor);
+            }
+        }
+        Self {
+            routes,
+            assignments,
+            refusals,
+            contaminated_probe_routes,
+            route_states_by_id,
+            contaminated_assignments,
+            attempts_by_assignment,
+            corrections_by_assignment,
+            indexed_record_count,
+        }
+    }
+}
+
+pub(crate) fn assess_assignment_state_indexed(
+    index: &ReviewSnapshotIndex<'_>,
+    assignment_id: &str,
+) -> CoreResult<(Value, usize)> {
+    let mut records_inspected = 1usize;
+    let asg = lookup_record_value(index.assignments, assignment_id).ok_or_else(|| {
+        CoreError::Validation(format!("unknown review_assignment '{assignment_id}'"))
+    })?;
+    let route_id = asg.get("route_id").and_then(Value::as_str).unwrap_or("");
+    let route_state = index
+        .route_states_by_id
+        .get(route_id)
+        .cloned()
+        .ok_or_else(|| CoreError::Validation(format!("unknown review_route '{route_id}'")))?;
+    let mut obligations: Vec<String> = Vec::new();
+
+    let fallback_route_id = (!route_id.trim().is_empty()).then_some(route_id);
+    let asg_attempts = index
+        .attempts_by_assignment
+        .get(assignment_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    records_inspected += asg_attempts.len();
+    let (accepted, refused) = compute_assignment_attempts_from_slice(
+        index.routes,
+        asg_attempts,
+        index.refusals,
+        assignment_id,
+        fallback_route_id,
+    );
+    let refused_ids: Vec<String> = refused
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    let (selected_attempt, selected_is_correction) = if let Some(first) = accepted.first() {
+        (Some(first.clone()), false)
+    } else if !refused.is_empty() {
+        let asg_cors = index
+            .corrections_by_assignment
+            .get(assignment_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        records_inspected += asg_cors.len();
+        let cor = asg_cors
+            .iter()
+            .copied()
+            .filter(|c| {
+                let cor_adapter = resolve_record_route_adapter(index.routes, c, fallback_route_id);
+                is_context_evidence_verified(c, cor_adapter, true)
+            })
+            .min_by_key(|c| {
+                (
+                    c.get("recorded_revision")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    c.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .cloned();
+        let is_cor = cor.is_some();
+        (cor, is_cor)
+    } else {
+        (None, false)
+    };
+
+    let eval_route_state = if selected_is_correction {
+        let sel_route_id = selected_attempt
+            .as_ref()
+            .and_then(|s| s.get("route_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(route_id);
+        if sel_route_id != route_id {
+            index.route_states_by_id.get(sel_route_id).cloned()
+        } else {
+            Some(route_state.clone())
+        }
+    } else {
+        Some(route_state.clone())
+    };
+
+    if eval_route_state
+        .as_ref()
+        .and_then(|st| st.get("context_status"))
+        .and_then(Value::as_str)
+        != Some("verified_for_route")
+    {
+        obligations.push("route_unverified".into());
+    }
+    if asg.get("route_digest") != route_state.get("route_digest") {
+        obligations.push("route_digest_mismatch".into());
+    }
+    if index.contaminated_assignments.contains(assignment_id) {
+        obligations.push("assignment_contaminated".into());
+    }
+
+    if let Some(ref sel) = selected_attempt {
+        let sel_rev = sel
+            .get("recorded_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(ret_rev) = eval_route_state
+            .as_ref()
+            .and_then(|st| st.get("retired_at_revision"))
+            .and_then(Value::as_u64)
+            && sel_rev > ret_rev
+        {
+            obligations.push("observed_after_route_retired".into());
+        }
+    } else {
+        if route_state.get("retired").and_then(Value::as_bool) == Some(true) {
+            obligations.push("route_retired".into());
+        }
+        obligations.push("missing_authenticated_attempt".into());
+    }
+
+    Ok((
+        json!({
+            "assignment_id": assignment_id,
+            "ready": obligations.is_empty(),
+            "obligations": obligations,
+            "attempt_id": selected_attempt.as_ref().and_then(|a| a.get("id")).cloned(),
+            "output": selected_attempt.as_ref().and_then(|a| a.get("output")).cloned(),
+            "refused_attempt_ids": refused_ids,
+            "route_state": route_state,
+        }),
+        records_inspected,
+    ))
 }
 
 pub fn assess_assignment_state(snapshot: &StoreSnapshot, assignment_id: &str) -> CoreResult<Value> {
